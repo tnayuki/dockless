@@ -1,11 +1,22 @@
 // dockless serve: the Docker Engine API on a unix socket, spoken to as Docker's clients do (a store of its
 // own under .test-data; alpine pulled once, network access the first time).
+import CDockless
 import Darwin
 import Foundation
 import Testing
 
 @Suite(.serialized) struct ApiTests {
     static let home = "\(Fixture.data)/api-home"
+    // the test store as this dockless keeps one: one made by a dockless of another store format (a
+    // checkout of another version run here) is made anew, its images pulled again; an older one this
+    // dockless would only hide, a newer one it may not run at all
+    static let storeOK: Void = {
+        let chains = "\(home)/chains"
+        let names = (try? FileManager.default.contentsOfDirectory(atPath: chains)) ?? []
+        if names.contains(where: { !$0.hasPrefix(".") && !$0.contains(".tmp.") && dkl_chain_ok("\(chains)/\($0)") != 1 }) {
+            try? FileManager.default.removeItem(atPath: home)
+        }
+    }()
     static let sock = "/tmp/dockless-api-test-\(getpid()).sock"  // short: a unix socket's path is capped at 104 bytes, a checkout's is not
 
     // one request on a connection of its own: the status and the body (chunks joined)
@@ -139,6 +150,7 @@ import Testing
     // a server on the test store, up until the returned process is ended
     static func startServer() throws -> Process {
         try Fixture.ready.get()
+        _ = storeOK
         try FileManager.default.createDirectory(atPath: home, withIntermediateDirectories: true)
         let left = endLeftServer()
         let server = Process()

@@ -14,7 +14,8 @@ enum Layers {
             throw Failure(errorText(err))
         }
     }
-    // a chain's table of the format this dockless reads (a later dockless's, in a store it left, is not)
+    // a chain's table of the format this dockless reads (0.2's, of the format before, and a later
+    // dockless's, in a store it left, are not)
     static func chainOK(_ path: String) -> Bool { dkl_chain_ok(path) == 1 }
     // a stage's root (its changes over parent's chain) made a layer: its diff ID and chain ID (hex)
     static func commit(parent: String?, upper: String, chains: String) throws -> (diff: String, chain: String) {

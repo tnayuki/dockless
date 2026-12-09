@@ -12,9 +12,9 @@ static unsigned fhash(uint64_t a, uint64_t b) { return (unsigned)((a ^ (b >> 2) 
 
 // A shared futex is its page's in a MAP_SHARED mapping, which every process mapping it has; in a
 // private one, as on Linux, the address space's at that address: its page changes when a write
-// copies it (a chunk shared after fork), and a waiter keyed by the old one would never be woken.
-// Tagged (the low bit of the address space's, as Linux's FUT_OFF_MMSHARED), it stays apart from a
-// private futex at the same address: a wake of one kind never takes a waiter of the other.
+// copies it (a layer's page, a chunk shared after fork), and a waiter keyed by the old one would
+// never be woken. Tagged (the low bit of the address space's, as Linux's FUT_OFF_MMSHARED), it stays
+// apart from a private futex at the same address: a wake of one kind never takes a waiter of the other.
 static void futex_key(mm_t *m, uint64_t va, int shared, uint64_t *k1, uint64_t *k2) {
   if (shared) {
     pthread_mutex_lock(&m->lock);

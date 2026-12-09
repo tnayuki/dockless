@@ -74,13 +74,16 @@ static void page_init(vma_t *v, uint64_t va, uint64_t pa) {
 // give every covered page of a chunk this mm owns alone its frame and contents
 static void chunk_populate(mm_t *m, uint64_t va16, uint64_t pa16) {
   uint64_t *e = pte_walk(m, m->root, va16, 1);
+  int read = 0;
   for (int k = 0; k < 4; k++) {
     if (has_frame(e[k])) continue;
     vma_t *v = vma_find(m, va16 + k * PG);
     if (!v) continue;
     page_init(v, va16 + k * PG, pa16 + k * PG);
     e[k] = (pa16 + k * PG) | PTE_SWF;
+    if (v->fd >= 0 && va16 + k * PG - v->start < v->filesz) read = 1;
   }
+  ST_ADD(st_fread, read);
 }
 
 void unmap_range(mm_t *m, uint64_t start, uint64_t end) {
@@ -303,6 +306,37 @@ static void chunk_validate(mm_t *m, uint64_t va16) {
   }
 }
 
+// A private mapping's chunk that has nothing yet, as the image's layer's own pages (vm.h) when its
+// four pages are exactly those: the file still the image's (sys_fd_layer) and its contents on 16 KB
+// pages of their own in the layer (they start on a 16 KB boundary: sys/index.c; zeros after their
+// end), the chunk wholly in the area and on one of those pages, and nothing in it past the area's
+// file bytes but those zeros. Read-only in the window, copy-on-write in the tables whatever the
+// area's protection (an mprotect to writable keeps it so): a write copies it (cow_break). 1 if so
+// (m->lock held)
+static int lay_chunk(mm_t *m, vma_t *v, uint64_t va16) {
+  if (v->fd < 0 || v->obj || (v->flags & MAP_SHARED) || v->tramp || va16 < v->start || va16 + CH > v->end) return 0;
+  int lfd;
+  uint64_t data, size;
+  if (sys_fd_layer(v->fd, &lfd, &data, &size) || (data & (CH - 1))) return 0;
+  uint64_t rel = va16 - v->start, fo = v->off + rel;
+  if (rel >= v->filesz || fo < v->off) return 0;  // (past the area's file bytes, or an offset that wrapped: zeros, read)
+  if (fo >= size || ((data + fo) & (CH - 1))) return 0;
+  if (rel + CH > v->filesz && v->off + v->filesz < size) return 0;  // (the area's file bytes end before the file: zeros follow them)
+  uint64_t len = 0, base = lay_ipa(lfd, &len);
+  if (!base || data + fo + CH > len) return 0;  // (a data file shorter than its table says: read, zeros where it ends)
+  uint64_t pa16 = base + data + fo, *e = pte_walk(m, m->root, va16, 1);
+  // the page read in by the host first: a guest's first touch of a layer page not in the page cache
+  // could come back from hv_vcpu_run as an exit of no known reason (3, seen on grafana's cold start).
+  // Why Hypervisor.framework fails there is not known: a lone vCPU, outside the sandbox, reading such
+  // pages (kicked by hv_vcpus_exit meanwhile or not) never did.
+  (void)*(volatile uint8_t *)pa_host(pa16);
+  win_map(m, va16, pa16, 1);
+  if (v->prot & PROT_EXEC) sys_icache_invalidate(pa_host(pa16), CH);
+  for (int k = 0; k < 4; k++) e[k] = (pa16 + k * PG) | PTE_SWF | PTE_COW;
+  ST_ADD(st_lay, 1);
+  return 1;
+}
+
 // read-ahead for file mappings: the chunks after one just read, while they are in the same area and
 // have nothing yet (Linux's fault-around) (m->lock held)
 static void fault_around(mm_t *m, vma_t *v, uint64_t va16) {
@@ -311,9 +345,11 @@ static void fault_around(mm_t *m, vma_t *v, uint64_t va16) {
     uint64_t c = va16 + n * CH;
     if (c + CH > v->end || c - v->start >= v->filesz) return;
     if (chunk_of(m, c, NULL)) return;
-    uint64_t pa16 = chunk_alloc();
-    win_map(m, c, pa16, 0);
-    chunk_populate(m, c, pa16);
+    if (!lay_chunk(m, v, c)) {
+      uint64_t pa16 = chunk_alloc();
+      win_map(m, c, pa16, 0);
+      chunk_populate(m, c, pa16);
+    }
     chunk_validate(m, c);
   }
 }
@@ -340,9 +376,12 @@ int fault_in_locked(mm_t *m, uint64_t va, int write) {
   int fresh = !has_frame(*e);
   if (fresh) {
     uint64_t pa16 = chunk_of(m, va16, NULL);
-    if (!pa16) { pa16 = chunk_alloc(); win_map(m, va16, pa16, 0); }
-    else if (*refs(pa16) > 1) { cow_break(m, va16); pa16 = chunk_of(m, va16, NULL); }  // shared: copy before writing new pages
-    chunk_populate(m, va16, pa16);
+    if (!pa16 && !write && lay_chunk(m, v, va16)) {}  // the layer's pages themselves
+    else {
+      if (!pa16) { pa16 = chunk_alloc(); win_map(m, va16, pa16, 0); }
+      else if (*refs(pa16) > 1) { cow_break(m, va16); pa16 = chunk_of(m, va16, NULL); }  // shared: copy before writing new pages
+      chunk_populate(m, va16, pa16);
+    }
   }
   if (write) {  // copy a chunk still shared; one no longer shared may still be read-only in the window
     uint64_t pa16 = chunk_of(m, va16, NULL);
@@ -406,7 +445,7 @@ mm_t *mm_fork(mm_t *p) {
         for (int k = 0; k < 4; k++) if (has_frame(e[k])) ce[k] = (cp + k * PG) | (e[k] & ~(PTE_ADDR | PTE_COW));
         continue;
       }
-      __atomic_add_fetch(refs(pa16), 1, __ATOMIC_SEQ_CST);
+      if (!is_lay(pa16)) __atomic_add_fetch(refs(pa16), 1, __ATOMIC_SEQ_CST);  // (a layer's counts no references)
       int sharedmap = 0;  // MAP_SHARED areas own whole chunks (vm_mmap): shared, not copied
       for (int k = 0; k < 4; k++) if (has_frame(e[k])) { vma_t *pv = vma_find(p, va16 + k * PG); if (pv && (pv->flags & MAP_SHARED)) sharedmap = 1; }
       if (sharedmap) {

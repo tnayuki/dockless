@@ -87,6 +87,7 @@ void sys_dispatch_fds(ctx_t *c, uint8_t mask);  // sys_dispatch, mask: which of 
 int sys_fd_dup(int h);
 int sys_fd_close(int h);
 ssize_t sys_fd_pread(int h, void *buf, size_t n, off_t off);
+int sys_fd_layer(int h, int *fd, uint64_t *data, uint64_t *size);
 int sys_fd_fstat(int h, struct stat *st);
 int sys_fd_getfl(int h);
 int sys_fd_cloexec(int h);

@@ -250,6 +250,7 @@ const char *idx_name(const struct idx_ent *e, size_t *n);
 uint32_t idx_nchildren(const struct idx_ent *e);
 const struct idx_ent *idx_child(const struct idx_ent *e, uint32_t i);
 ssize_t idx_pread(const struct idx_ent *e, void *buf, size_t n, uint64_t off);
+int idx_where(const struct idx_ent *e, int *fd, uint64_t *data, uint64_t *size);
 struct ovr { int where; const struct idx_ent *e; int lower_vis; struct stat ust; char canon[4096]; size_t cl; char host[4096]; int held; };  // where: 0 missing, 1 root, 2 image; host: (not the layers', in a mount) its host path, if resolved
 struct ov_dent { char name[256]; uint8_t type; uint64_t ino; };
 void ov_setup(void);

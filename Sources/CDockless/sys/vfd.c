@@ -213,6 +213,14 @@ static int64_t vf_size(struct vfile *v) {
   int u = vf_upfd(v);
   return u >= 0 && !fstat(u, &st) ? (int64_t)st.st_size : (int64_t)v->e->st.size;
 }
+// where the fd's bytes lie in the image's layer data, for a private mapping to map them in place
+// (vm/mm.c): the layer's data file, their offset in it and the file's size, while the file is still
+// the image's (not copied into root); -1 otherwise
+int sys_fd_layer(int h, int *fd, uint64_t *data, uint64_t *size) {
+  struct vfile *v = vf_get(h);
+  if (!v || v->dir || vf_upfd(v) >= 0) return -1;
+  return idx_where(v->e, fd, data, size);
+}
 ssize_t sys_fd_pread(int h, void *buf, size_t n, off_t off) {
   struct vfile *v = vf_get(h);
   if (!v) return pread(h, buf, n, off);

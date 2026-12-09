@@ -39,6 +39,7 @@ static void stats_print(void) {
   if (!vm_stats) return;
   fprintf(stderr, "[dockless] stats: guest %.2fs | syscalls %llu, %.2fs | faults %llu, %.2fs | canceled exits %llu\n", st_guest / 1e9, st_nsys, st_sys / 1e9, st_nfault, st_fault / 1e9, st_ncancel);
   fprintf(stderr, "[dockless] stats: park %llu, %.2fs + unpark %.2fs | fork %llu, %.2fs | exec %llu, %.2fs\n", st_npark, st_park / 1e9, st_unpark / 1e9, st_nfork, st_fork / 1e9, st_nexec, st_exec / 1e9);
+  fprintf(stderr, "[dockless] stats: file chunks: %llu the layer's own, %llu read into memory\n", st_lay, st_fread);
   int order[460]; for (int k = 0; k < 460; k++) order[k] = k;
   for (int a = 0; a < 460; a++) for (int b = a + 1; b < 460; b++) if (st_sys_ns[order[b]] > st_sys_ns[order[a]]) { int x = order[a]; order[a] = order[b]; order[b] = x; }
   for (int k = 0; k < 12 && st_sys_ns[order[k]]; k++)
@@ -196,6 +197,11 @@ int64_t vm_mmap(mm_t *m, uint64_t addr, uint64_t len, int prot, int lflags, int 
     if ((lflags & 3) == MAP_SHARED && (addr & (CH - 1))) {
       if (!(addr = vma_gap(m, len + CH))) return -ENOMEM;
       addr = (addr + CH - 1) & ~(CH - 1);
+    } else if (clash && !anon && (lflags & 3) == MAP_PRIVATE && ((addr - off) & (CH - 1))) {
+      // a private file mapping where its 16 KB chunks line up with the file's 16 KB pages (Linux places
+      // file mappings for its large pages too): a chunk of it can then be the layer's own (mm.c, lay_chunk)
+      uint64_t a = vma_gap(m, len + CH);
+      if (a) addr = a + ((off - a) & (CH - 1));
     }
   }
   uint64_t filesz = 0;

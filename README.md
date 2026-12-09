@@ -24,7 +24,8 @@ Nothing to boot, nothing to size in advance, and a stopped container's memory is
 
 - **Disk is what your files use.** An image is kept as its layers, each layer's files once however
   many images share it; a container starts as an empty directory over its image and holds only what
-  it changes, so ten take the disk of one, and there is no VM disk image that only grows.
+  it changes, so ten take the disk of one, and there is no VM disk image that only grows. The
+  libraries and programs they map are shared the same way: one copy in memory, the Mac's page cache's.
 - **An image's files read where they are.** dockless maps a table of each image's tree and reads its
   layers without unpacking them: a `stat` of a file of the image takes 2.4 µs (2.9 natively),
   opening and reading one 7.4 µs (19 natively), listing a directory 23 µs (90), so `require`,
@@ -88,7 +89,9 @@ docker build -t app .
 - Images come from any OCI registry, linux/arm64 only (layers gzip- or zstd-compressed), into
   `~/.dockless` (`$DOCKLESS_HOME`): each layer's files once (`layers/`), the tree up to each layer as a
   table (`chains/`), and containers, each a directory of what it changed over its image. The path is kept
-  short because a container's unix sockets become host paths, which macOS caps at 104 bytes.
+  short because a container's unix sockets become host paths, which macOS caps at 104 bytes. The
+  store's format changed in 0.3: images dockless 0.2 pulled or built are not read (nor listed), so
+  pull or build them again; a pull writes the image's layers anew in place of 0.2's.
 - `-v HOST:GUEST` shows a Mac directory or a single file at GUEST (`:ro` makes writes fail with
   EROFS); a named volume is a directory in `~/.dockless/volumes`, which starts as a copy of what the
   container has where it is mounted. Both are the Mac's own files, not a copy.
@@ -197,7 +200,11 @@ the memory and the file sharing above come from. The command is `dockless`; the 
   directory, then in the table, which dockless maps (a whiteout, an empty file flagged `UF_OPAQUE`, hides
   the image's entry; a directory so flagged hides the image's below it), and what the directory
   lacks is remembered until it changes. An image's file opened to read needs no host fd: its guest
-  fd stands for a range of the layer's file, read with `pread` (mmap and exec too). Writing to one,
+  fd stands for a range of the layer's file, read with `pread`. Mapped privately (a program, a
+  library), its pages are the layer's own: each layer's file is mapped read-only into guest memory
+  past RAM as it is first needed, shared by every process and container and the Mac's page cache,
+  and copied only when written. For that a layer's file gives the files likely to be mapped (ELF
+  files, and any of 1 MB or more) 16 KB pages of their own; the rest it packs. Writing to one,
   or changing its metadata, copies it into the container's directory first; removing one leaves a
   whiteout. A build step's changes become a layer the same way back: its directory as a tar.
 - **Lookups.** Outside the image's table (a container's own files, mounts) resolving a path costs a

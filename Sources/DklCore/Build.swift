@@ -189,7 +189,7 @@ public enum Build {
                 let diffs = Array(l.dropFirst())
                 // (its chain and layers still here, pinned while the lock says no sweep runs: a prune may have taken them)
                 let here = Store.withLayersLock(exclusive: false) { () -> Bool in
-                    guard lower.map(Store.exists) ?? true, diffs.allSatisfy({ Store.exists("\(Store.home)/layers/\($0.dropFirst(7))") }) else { return false }
+                    guard lower.map(Layers.chainOK) ?? true, diffs.allSatisfy({ Store.exists("\(Store.home)/layers/\($0.dropFirst(7))") }) else { return false }
                     Store.pin("build", lower.map { [$0] } ?? [], layers: diffs)
                     return true
                 }

@@ -12,8 +12,29 @@
 #include <CommonCrypto/CommonDigest.h>
 #include <copyfile.h>
 
-#define IDX_MAGIC 0x3358444958444b44ull  // "DKXDIX3"
+#define IDX_MAGIC 0x3458444958444b44ull  // "DKXDIX4": 3 was 0.2's, its layers' contents packed (not read)
 #define NOBLOB 0xffffffffu
+// A layer's data file as one a guest can map in place: a header of LAYER_HDR bytes (LAYER_MAGIC, then
+// zeros), then the files' contents. Those of a file likely to be mapped (any ELF file, and any of 1 MB
+// or more: a JVM's modules, ICU's data) have 16 KB pages (the host's) to themselves, zeros after them
+// to the end of the last, so a guest page of a mapping can be the layer's page itself (vm/mm.c);
+// the rest are packed, 16-byte aligned and never on a 16 KB boundary, so that starting on one says a
+// file has its pages to itself. A file guessed wrong is only copied when mapped, as before. The
+// magic is the layout's version: 0.2's data files have none (they start with a file's bytes) and are
+// not used, a pull writes the layer's again.
+#define LAYER_MAGIC 0x3441544144444c44ull  // "DLDDATA4"
+#define LAYER_HDR 16384ull
+static int lay_paged(uint64_t size, const char *first, size_t n) { return size >= (1u << 20) || (n >= 4 && !memcmp(first, "\177ELF", 4)); }
+static int lay_current(int fd) { uint64_t m = 0; return pread(fd, &m, sizeof m, 0) == (ssize_t)sizeof m && m == LAYER_MAGIC; }
+// where a layer's data goes as it is read: its new data file, or nowhere when the layer's data is there
+// already (another chain has it: offsets come out the same)
+struct dsink { int fd, skip; };
+static int d_put(struct dsink *s, const void *p, size_t n) { return s->skip || write(s->fd, p, n) == (ssize_t)n ? 0 : -1; }
+static int d_zeros(struct dsink *s, uint64_t n) {
+  static const char z[4096];
+  while (n) { size_t c = n < sizeof z ? (size_t)n : sizeof z; if (d_put(s, z, c)) return -1; n -= c; }
+  return 0;
+}
 
 // ---- an open table, and the one this process's container reads
 struct ix {
@@ -130,6 +151,14 @@ const char *idx_name(const struct idx_ent *e, size_t *n) { *n = e->path_len - e-
 uint32_t idx_nchildren(const struct idx_ent *e) { return e->child_count; }
 const struct idx_ent *idx_child(const struct idx_ent *e, uint32_t i) { return &G.ents[G.children[e->child_start + i]]; }
 ssize_t idx_pread(const struct idx_ent *e, void *buf, size_t n, uint64_t off) { return ix_pread(&G, e, buf, n, off); }
+// where a regular file's contents are, for a mapping to use the layer's pages: its layer's data file
+// (an fd of the table's, not to be closed), their offset in it and the file's size; -1 when the entry
+// has none, or they are in the table itself (not laid out in pages)
+int idx_where(const struct idx_ent *e, int *fd, uint64_t *data, uint64_t *size) {
+  if (!G.h || e->blob == NOBLOB || e->blob >= G.h->nblobs || !S_ISREG(e->st.mode) || !G.blobs[e->blob].name[0]) return -1;
+  *fd = G.bfd[e->blob]; *data = e->data; *size = (uint64_t)e->st.size;
+  return 0;
+}
 
 // ---- a table being made: entries by path (a deleted one keeps its slot, mode 0), strings, layers
 static unsigned tmp_seq(void);
@@ -406,7 +435,8 @@ int dkl_layer_import(const char *parent, const char *blob, const char *diffid, c
   struct tarin t;
   memset(&t, 0, sizeof t);
   t.fd = -1;
-  int dfd = -1, r = -1;
+  struct dsink d = {.fd = -1};
+  int r = -1;
   char dpath[PATH_MAX], dtmp[PATH_MAX], ldir[PATH_MAX];
   int have_data = 0;
   char *pax_path = NULL, *pax_link = NULL, *long_name = NULL, *long_link = NULL;
@@ -420,8 +450,10 @@ int dkl_layer_import(const char *parent, const char *blob, const char *diffid, c
   snprintf(dpath, sizeof dpath, "%s/%s", ldir, diffid);
   snprintf(dtmp, sizeof dtmp, "%s.tmp.%d.%u", dpath, getpid(), tmp_seq());
   struct stat dst;
-  have_data = !stat(dpath, &dst);  // another chain has this layer: its data stays, offsets come out the same
-  if (!have_data && (dfd = open(dtmp, O_CREAT | O_TRUNC | O_WRONLY | O_CLOEXEC, 0600)) < 0) FAIL("%s: %s", dtmp, strerror(errno));
+  // another chain has this layer: its data stays, offsets come out the same (0.2's is written again)
+  if (!stat(dpath, &dst)) { int k = open(dpath, O_RDONLY | O_CLOEXEC); have_data = d.skip = k >= 0 && lay_current(k); if (k >= 0) close(k); }
+  if (!have_data && (d.fd = open(dtmp, O_CREAT | O_TRUNC | O_WRONLY | O_CLOEXEC, 0600)) < 0) FAIL("%s: %s", dtmp, strerror(errno));
+  { uint64_t m = LAYER_MAGIC; if (d_put(&d, &m, sizeof m) || d_zeros(&d, LAYER_HDR - sizeof m)) FAIL("%s: %s", dtmp, strerror(errno)); }
   if (parent && parent[0] && strcmp(parent, "-")) { if (b_load(&b, parent)) FAIL("%s: unreadable chain", parent); }
   else {
     b_rehash(&b, 1024);
@@ -442,7 +474,7 @@ int dkl_layer_import(const char *parent, const char *blob, const char *diffid, c
   }
   if (magic[0] == 0x1f && magic[1] == 0x8b) { t.gz = 1; if (inflateInit2(&t.z, 15 + 32) != Z_OK) FAIL("zlib"); }
   CC_SHA256_Init(&t.sha);
-  uint64_t dl = 0;
+  uint64_t dl = LAYER_HDR;
   enum { BUFSZ = 1 << 20 };
   if (!(buf = malloc(BUFSZ))) FAIL("out of memory");
   char hdr[512];
@@ -515,8 +547,13 @@ int dkl_layer_import(const char *parent, const char *blob, const char *diffid, c
     pax_size = pax_uid = pax_gid = pax_mtime = -1; pax_mtime_ns = 0;
     if (tar_path(name, g, sizeof g)) FAIL("layer refused (a path outside the root: %s)", name);
     size_t gl = strlen(g);
-    uint64_t body = (type == '0' || type == 0 || type == '7') ? size : 0;  // (others carry none we keep; skipped below)
     const char *base = gl == 1 ? "" : strrchr(g, '/') + 1;
+    // (others carry none we keep, nor does a whiteout whatever it carries: skipped below)
+    uint64_t body = (type == '0' || type == 0 || type == '7') && strncmp(base, ".wh.", 4) ? size : 0;
+    // the first of the entry's data, read now: what it is decides where the contents go
+    size_t first = size < BUFSZ ? (size_t)size : BUFSZ;
+    if (first && tar_read(&t, buf, first) != (ssize_t)first) FAIL("truncated tar");
+    uint64_t align = body && lay_paged(body, buf, first) ? LAYER_HDR : 16;
     if (!strncmp(base, ".wh.", 4)) {  // whiteouts: what lower layers put there goes
       size_t dl_ = (size_t)(base - g) > 1 ? (size_t)(base - g) - 1 : 1;
       if (!strcmp(base, ".wh..wh..opq")) b_delete_below(&b, g, dl_, 0, layer);
@@ -542,6 +579,12 @@ int dkl_layer_import(const char *parent, const char *blob, const char *diffid, c
       s->mtime = s->atime = s->ctime = mtime; s->mtime_ns = s->atime_ns = s->ctime_ns = mtime_ns;
       s->size = 0; s->rdev = 0;
       x->e.link_len = 0; x->e.blob = NOBLOB;
+      if (body) {  // where the contents start: a page of their own, or packed off any 16 KB boundary
+        uint64_t at = (dl + align - 1) & ~(align - 1);
+        if (align < LAYER_HDR && !(at & (LAYER_HDR - 1))) at += 16;
+        if (d_zeros(&d, at - dl)) FAIL("%s: %s", dtmp, strerror(errno));
+        dl = at;
+      }
       switch (type) {
         case '0': case 0: case '7':
           s->mode = S_IFREG | perm; s->size = (int64_t)size;
@@ -571,17 +614,17 @@ int dkl_layer_import(const char *parent, const char *blob, const char *diffid, c
     }
     // the entry's data: into the layer's file when it is a regular file's, else skipped
     uint64_t left = size, padn = (512 - (size & 511)) & 511;
-    while (left) {
-      size_t c = left < BUFSZ ? (size_t)left : BUFSZ;
-      if (tar_read(&t, buf, c) != (ssize_t)c) FAIL("truncated tar");
-      if (body && !have_data && write(dfd, buf, c) != (ssize_t)c) FAIL("%s: %s", dtmp, strerror(errno));
+    for (size_t c = first; left;) {  // (the first part is in buf already)
+      if (body && d_put(&d, buf, c)) FAIL("%s: %s", dtmp, strerror(errno));
       left -= c;
+      if (!left) break;
+      c = left < BUFSZ ? (size_t)left : BUFSZ;
+      if (tar_read(&t, buf, c) != (ssize_t)c) FAIL("truncated tar");
     }
     if (body) {
       dl += body;
-      static const char z[16];
-      uint64_t pad = (16 - (dl & 15)) & 15;
-      if (pad && !have_data && write(dfd, z, pad) != (ssize_t)pad) FAIL("%s: %s", dtmp, strerror(errno));
+      uint64_t pad = (align - (dl & (align - 1))) & (align - 1);  // (a page's: zeros to its end)
+      if (pad && d_zeros(&d, pad)) FAIL("%s: %s", dtmp, strerror(errno));
       dl += pad;
     }
     if (padn && tar_read(&t, buf, padn) != (ssize_t)padn) FAIL("truncated tar");
@@ -597,15 +640,15 @@ int dkl_layer_import(const char *parent, const char *blob, const char *diffid, c
   char hex[65];
   for (int i = 0; i < 32; i++) snprintf(hex + 2 * i, 3, "%02x", dg[i]);
   if (strcmp(hex, diffid)) FAIL("layer diff id mismatch");
-  if (!have_data) {
-    if (fsync(dfd) || close(dfd)) { dfd = -1; FAIL("%s: %s", dtmp, strerror(errno)); }
-    dfd = -1;
+  if (!have_data) {  // (in place of 0.2's, if it was there: whoever has that open keeps reading it)
+    if (fsync(d.fd) || close(d.fd)) { d.fd = -1; FAIL("%s: %s", dtmp, strerror(errno)); }
+    d.fd = -1;
     if (rename(dtmp, dpath)) FAIL("%s: %s", dpath, strerror(errno));
   } else if ((uint64_t)dst.st_size != dl) FAIL("%s: not this layer's data", dpath);
   if (b_write(&b, out)) FAIL("%s: %s", out, strerror(errno));
   r = 0;
 fail:
-  if (dfd >= 0) { close(dfd); unlink(dtmp); }
+  if (d.fd >= 0) { close(d.fd); unlink(dtmp); }
   free(buf);
   if (t.gz) inflateEnd(&t.z);
   if (t.zd) ZSTD_freeDStream(t.zd);
@@ -974,7 +1017,8 @@ char *dkl_layers_blobs(const char *chain) {
   if (fd < 0) return NULL;
   struct idx_hdr h;
   char *out = NULL;
-  // (a table of any version: a later dockless's, in a store it left, keeps its layers from a sweep too)
+  // (a table of any version: 0.2's, or a later dockless's in a store it left, keeps its layers from a
+  // sweep too)
   if (pread(fd, &h, sizeof h, 0) == (ssize_t)sizeof h && (h.magic & 0xffffffffffffull) == (IDX_MAGIC & 0xffffffffffffull) && h.nblobs < 4096 &&
       (out = calloc(h.nblobs + 1, 66))) {
     struct idx_blob b;
@@ -1113,8 +1157,7 @@ int dkl_layer_commit(const char *parent, const char *upper, const char *chains, 
     } else strcpy(chain, diff);
     char out[PATH_MAX];
     snprintf(out, sizeof out, "%s/%s", chains, chain);
-    struct stat st;
-    if (stat(out, &st) && dkl_layer_import(ph ? parent : NULL, tmp, diff, out, err, errlen)) goto out;
+    if (!dkl_chain_ok(out) && dkl_layer_import(ph ? parent : NULL, tmp, diff, out, err, errlen)) goto out;
     memcpy(diff_out, diff, 65);
     memcpy(chain_out, chain, 65);
     r = 0;

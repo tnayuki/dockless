@@ -7,7 +7,8 @@
 //   b/                   builds under way, and the build cache
 //   layers/<diffID>      a layer's files' contents, once (CDockless's sys/index.c)
 //   chains/<chainID>     the table of an image's tree up to a layer
-// What dockless 0.1 left there (images as unpacked trees, containers as their clones) is not read.
+// What dockless 0.1 left there (images as unpacked trees, containers as their clones) is not read, nor
+// 0.2's images (their chains a table of the format before, their layers' contents packed).
 //   volumes/<name>       named volumes
 import CryptoKit
 import Darwin
@@ -188,8 +189,8 @@ public enum Store {
         let dir = "\(home)/i/\(id)"
         return isImage(dir) ? dir : nil
     }
-    // an image's directory as this dockless keeps one (0.1's had rootfs instead of chain; a later
-    // dockless's chain, in a store it left, is a table of a format this one does not read)
+    // an image's directory as this dockless keeps one (0.1's had rootfs instead of chain; 0.2's chain is
+    // a table of the format before, and a later dockless's, in a store it left, of one after: not read)
     static func isImage(_ dir: String) -> Bool {
         guard exists("\(dir)/config.json"), exists("\(dir)/chain") else { return false }
         return lower(ofImage: dir).map(Layers.chainOK) ?? true
@@ -286,7 +287,9 @@ public enum Store {
     }
     static func unpin(_ op: String) { unlink("\(home)/pins/\(getpid())-\(op)") }
 
-    // chains and layers no image or container reads any more
+    // chains and layers no image or container reads any more. 0.2's images and containers, not read,
+    // still keep theirs, not lost to a sweep that removing another image began: they go when the same
+    // image is pulled again (its chains and layers' data written again in place).
     static func sweepLayers() { withLayersLock(exclusive: true) { sweepLayersLocked() } }
     private static func sweepLayersLocked() {
         var chains = Set<String>()
@@ -305,7 +308,7 @@ public enum Store {
         }
         for id in (try? FileManager.default.contentsOfDirectory(atPath: "\(home)/i")) ?? [] where isID(id) {
             let dir = "\(home)/i/\(id)"
-            // (an image of a later dockless's too: not read here, its chains and layers kept all the same)
+            // (an image of 0.2's or of a later dockless's too: not read here, its chains and layers kept all the same)
             guard exists("\(dir)/config.json"), exists("\(dir)/chain"), lower(ofImage: dir) != nil else { continue }
             let d = diffIDs(ofImage: dir)
             for c in chainIDs(d) { chains.insert(String(c.dropFirst(7))) }

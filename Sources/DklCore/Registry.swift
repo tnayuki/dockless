@@ -325,7 +325,7 @@ public enum Registry {
             // a layer's blob is one file however many pull it: fetched, read in and removed under its lock (one
             // that waited finds the chain made)
             try Store.withLock(String(d.dropFirst(7))) {
-                if Layers.chainOK(chain) { return }  // (one of another format is made again)
+                if Layers.chainOK(chain) { return }  // (one of another format, 0.2's say, is made again)
                 warn("dockless: layer \(i + 1)/\(digests.count) \(d.prefix(19))")
                 let lb = try c.blob(d, size: sizes[i])
                 defer { unlink(lb) }  // read: the compressed layer is not kept

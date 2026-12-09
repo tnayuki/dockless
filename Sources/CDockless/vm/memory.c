@@ -30,12 +30,56 @@ uint64_t chunk_alloc(void) {
   return pa;
 }
 void chunk_put(uint64_t pa) {
+  if (is_lay(pa)) return;  // (a layer's: counted by no one, never freed)
   if (__atomic_sub_fetch(refs(pa), 1, __ATOMIC_SEQ_CST)) return;
   madvise(pa_host(pa), CH, MADV_FREE_REUSABLE);
   pthread_mutex_lock(&ram_lock);
   if (nfree == cap_free) { cap_free = cap_free ? cap_free * 2 : 4096; free_chunks = realloc(free_chunks, cap_free * 8); }
   free_chunks[nfree++] = pa;
   pthread_mutex_unlock(&ram_lock);
+}
+
+// Layers in guest memory (vm.h): each data file mapped once, whole, read-only, at the next free place
+// of the region, and given to the VM there. A private mapping, not a shared one: Hypervisor.framework
+// refuses a read-only shared mapping of a file, and with no write allowed the pages stay the page
+// cache's all the same.
+uint8_t *lay;
+uint32_t lay_refs = 1u << 30;
+uint64_t st_lay, st_fread;
+static struct { uint64_t dev, ino, ipa, len; } lays[256];
+static int nlays;
+static uint64_t lay_next;
+static pthread_mutex_t lay_lock = PTHREAD_MUTEX_INITIALIZER;
+// the guest physical address of the data file fd at its offset 0, mapped if it was not, and in *len
+// how much of it is mapped (its size, to a whole chunk: past its end, zeros); 0 when it cannot be (no
+// room left, too many)
+uint64_t lay_ipa(int fd, uint64_t *len_out) {
+  struct stat st;
+  if (fstat(fd, &st)) return 0;
+  pthread_mutex_lock(&lay_lock);
+  uint64_t r = 0;
+  for (int k = 0; k < nlays && !r; k++) if (lays[k].dev == (uint64_t)st.st_dev && lays[k].ino == st.st_ino) { r = lays[k].ipa; *len_out = lays[k].len; }
+  if (r || nlays == (int)(sizeof lays / sizeof *lays)) goto out;
+  uint64_t len = ((uint64_t)st.st_size + CH - 1) & ~(CH - 1);
+  if (!len || len > LAY_SIZE - lay_next) goto out;
+  if (!lay) {
+    void *w = mmap(NULL, LAY_SIZE, PROT_NONE, MAP_PRIVATE | MAP_ANON | MAP_NORESERVE, -1, 0);
+    if (w == MAP_FAILED) goto out;
+    lay = w;
+  }
+  void *p = mmap(lay + lay_next, len, PROT_READ, MAP_PRIVATE | MAP_FIXED, fd, 0);
+  if (p == MAP_FAILED) goto out;
+  if (hv_vm_map(p, LAY_IPA + lay_next, len, HV_MEMORY_READ | HV_MEMORY_EXEC)) {
+    mmap(p, len, PROT_NONE, MAP_PRIVATE | MAP_ANON | MAP_FIXED | MAP_NORESERVE, -1, 0);
+    goto out;
+  }
+  r = LAY_IPA + lay_next;
+  lays[nlays].dev = (uint64_t)st.st_dev; lays[nlays].ino = st.st_ino; lays[nlays].ipa = r; lays[nlays].len = len; nlays++;
+  *len_out = len;
+  lay_next += len;
+out:
+  pthread_mutex_unlock(&lay_lock);
+  return r;
 }
 
 // split in four, handed out from a per-table-allocator pool

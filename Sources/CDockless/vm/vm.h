@@ -503,8 +503,21 @@ int peer_tid_add(int tid, int tgid);
 void peer_tid_gone(int slot);
 void kill_here(int pid, int tgid, int sig, int thread, uint32_t ruid, uint32_t euid, int kill, int from);
 
-static inline void *pa_host(uint64_t pa) { return ram + (pa - RAM_IPA); }
-static inline uint32_t *refs(uint64_t pa) { return &chunk_refs[(pa - RAM_IPA) / CH]; }
+// Layers. Past RAM, guest physical memory holds the image's layer data files (sys/index.c), each
+// mapped whole and read-only as it is needed: a private mapping of an image's file can then have the
+// layer's own pages (mm.c, lay_chunk), shared by every process and container that maps them and the
+// Mac's page cache, never copied. A layer chunk counts no references: refs gives a count no one
+// changes (chunk_put and fork leave a layer's alone), more than one, so a write always copies it, as
+// a chunk shared copy-on-write is copied.
+#define LAY_IPA (RAM_IPA + RAM_SIZE)
+#define LAY_SIZE (32ull << 30)
+extern uint8_t *lay;
+extern uint32_t lay_refs;
+uint64_t lay_ipa(int fd, uint64_t *len);
+extern uint64_t st_lay, st_fread;  // (DOCKLESS_STATS) file chunks given the layer's pages, and read into memory
+static inline int is_lay(uint64_t pa) { return pa >= LAY_IPA; }
+static inline void *pa_host(uint64_t pa) { return is_lay(pa) ? lay + (pa - LAY_IPA) : ram + (pa - RAM_IPA); }
+static inline uint32_t *refs(uint64_t pa) { return is_lay(pa) ? &lay_refs : &chunk_refs[(pa - RAM_IPA) / CH]; }
 // The window maps whole chunks, so the host can write any page of a mapped chunk. Every page of a
 // mapped chunk that an area covers therefore has its contents from the moment the chunk is mapped
 // (a valid entry, or an invalid one carrying the frame), and a chunk shared copy-on-write is mapped
