@@ -305,7 +305,11 @@ int deliver(vtask_t *t, int restart) {
   if (t->fault_sig == sig) {  // si_code, si_addr
     *(int32_t *)(f->siginfo + 8) = t->fault_code;
     *(uint64_t *)(f->siginfo + 16) = t->fault_addr;
-    f->fault = t->fault_addr;
+    if (sig == 31) {  // seccomp's (vm/seccomp.c): si_errno its filter's data, si_syscall, si_arch; no fault address
+      *(int32_t *)(f->siginfo + 4) = t->fault_errno;
+      *(int32_t *)(f->siginfo + 24) = t->fault_sysno;
+      *(uint32_t *)(f->siginfo + 28) = t->fault_arch;
+    } else f->fault = t->fault_addr;
     t->fault_sig = 0;
   }
   memcpy(f->regs, r.x, sizeof f->regs);

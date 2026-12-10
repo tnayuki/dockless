@@ -642,6 +642,9 @@ int vm_proc(const char *guest, char *out, int follow, const char *dir) {
         ids_caps_bnd(&p->leader_caps, &s.cap_nobnd, &s.cap_amb);
       }
       status_sig_caps(f, &s);
+      // no_new_privs, and the thread's seccomp mode and its filters (vm/seccomp.c)
+      int nf = 0, sm = lead ? seccomp_status(lead, &nf) : 0;
+      fprintf(f, "NoNewPrivs:\t%u\nSeccomp:\t%d\nSeccomp_filters:\t%d\n", id.no_new_privs, sm, nf);
     } else if (!fixed_file(f, name)) { fclose(f); f = NULL; unlink(out); r = -2; }
     if (f) fclose(f);
 

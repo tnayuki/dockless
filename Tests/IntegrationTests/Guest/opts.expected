@@ -90,7 +90,7 @@ PR_SET_TIMING=1          EINVAL
 PR_SET_NAME              0
 PR_GET_NAME              probe-name
 /proc/self/comm          probe-name
-PR_GET_SECCOMP           EINVAL
+PR_GET_SECCOMP           0
 PR_SET_SECCOMP=bad       EINVAL
 PR_CAPBSET_READ(37)      1
 PR_CAPBSET_DROP(37)      0

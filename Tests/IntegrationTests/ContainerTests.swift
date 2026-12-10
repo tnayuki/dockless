@@ -338,6 +338,45 @@ import Testing
         #expect(r.stdout == want.joined(separator: "\n") + "\n", "\(r.stderr)")
     }
 
+    // seccomp as Linux runs it (Seccomp.c's cases): the calls' answers, refused programs, ERRNO, TRAP's siginfo,
+    // stacked filters, an argument looked at, TSYNC, a fork's and an exec's, the kills, strict mode,
+    // /proc's Seccomp lines. Docker on arm64 Linux (--security-opt seccomp=unconfined) prints the same but
+    // its listener line (avail=0 new=0: dockless has no user notification)
+    @Test func seccompFilters() throws {
+        let want = [
+            "start mode=0",
+            "avail 0 0 0 0 0 0 0 -95",
+            "sizes 0 80 24 64",
+            "ops -22 -22 -22",
+            "no-nnp exit 0",
+            "strict write ok",
+            "strict signal 9",
+            "refused -22 -22 -22 -22 -22 -22 -22 -22 -22 -14",
+            "flags -22",
+            "listener avail=-95 new=-22",
+            "errno-filter 0",
+            "getppid -42 getpid-ok 1",
+            "tsync thread getppid -42",
+            "trap-filter 0",
+            "trap ret=1234 code=1 errno=7 nr=155 arch=0xc00000b7 addr=1",
+            "stacked gettid -6 getppid -42",
+            "trace -38 log 0 notif -38",
+            "arg 0:1 99:-13",
+            "status mode=2 filters=+9 prctl=2",
+            "fork exit 0",
+            "exec mode=2 getppid=-42 prctl=2",
+            "execve exit 0",
+            "tsync diverged tid=1 esrch=-3 getsid=1",
+            "kill-process signal 31",
+            "kill-thread signal 31",
+            "kill-thread-of-two exit 5",
+            "trap-blocked signal 31",
+        ]
+        let r = try F.dockless(["/tmp/dockless-tests/seccomp"], timeout: 60)
+        #expect(r.stdout == want.joined(separator: "\n") + "\n", "\(r.stderr)")
+        #expect(r.status == 0)
+    }
+
     // an eventfd, a timerfd and a memfd passed by SCM_RIGHTS stay what they were (an eventfd's 8-byte counter,
     // its original closed first); /proc names each as Linux does
     @Test func fdsStayWhatTheyAreThroughScmRights() throws {

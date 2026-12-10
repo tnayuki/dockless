@@ -357,6 +357,7 @@ static void task_done(vtask_t *t) {
     pthread_mutex_lock(&dkl_ids_mu); p->leader_caps = t->caps; pthread_mutex_unlock(&dkl_ids_mu);
     p->leader_blocked = t->blocked;
   }
+  seccomp_drop(t);
   if (--p->ntasks == 0 && !p->zombie) proc_exit_locked(p, p->exiting ? p->status : 0);
   else if (!p->zombie) { pdeath_locked(p, t->tid); peer_publish(p); }  // (a thread's end: the children it made)
   pthread_cond_broadcast(&proc_cond);  // a waiter may have seen the zombie with this task still counted

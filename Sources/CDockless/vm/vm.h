@@ -157,6 +157,10 @@ typedef struct vtask {
   int in_stop;                   // waiting while its process is stopped
   int fault_sig, fault_code;     // a synchronous signal being delivered: its siginfo
   uint64_t fault_addr;
+  int fault_errno, fault_sysno;  // (SIGSYS's from seccomp: si_errno, si_syscall and si_arch)
+  uint32_t fault_arch;
+  int sc_mode;                   // seccomp (vm/seccomp.c): 0 none, 1 strict, 2 filters
+  struct sc_filter *sc_filter;   // the top of its stack of filters (a reference)
 } vtask_t;
 #define CALL_FDS 272  // SCM_MAX_FD (253) and a few paths
 #define ST_ADD(var, v) do { if (vm_stats) __atomic_add_fetch(&(var), (v), __ATOMIC_RELAXED); } while (0)
@@ -453,6 +457,16 @@ int64_t do_tkill(vtask_t *by, int tgid, int tid, int sig);
 int64_t do_sigqueue(vtask_t *by, int tgid, int tid, int sig, const uint8_t info[128]);
 int user_ok(mm_t *m, uint64_t va, uint64_t len);
 int user_write(mm_t *m, uint64_t va, const void *in, size_t n);  // n bytes into guest memory, -EFAULT where not writable
+// seccomp (vm/seccomp.c): a call's judgement at its entry (0: made; 1: not, *ret its result; 2: the thread is
+// done; 3: the whole process), by its architecture's AUDIT_ARCH_* and its number there
+#define AUDIT_ARCH_AARCH64 0xC00000B7u
+#define AUDIT_ARCH_X86_64 0xC000003Eu
+int seccomp_entry(vtask_t *t, uint32_t arch, int nr, const uint64_t args[6], uint64_t ip, int64_t *ret);
+int64_t do_seccomp(vtask_t *t, unsigned op, unsigned flags, uint64_t uargs);
+int64_t seccomp_prctl(vtask_t *t, int option, uint64_t a1, uint64_t a2);
+void seccomp_fork(vtask_t *from, vtask_t *to);
+void seccomp_drop(vtask_t *t);
+int seccomp_status(vtask_t *t, int *filters);
 int user_read(mm_t *m, uint64_t va, void *out, size_t n);  // guest memory copied out, -EFAULT where not readable
 int user_str(mm_t *m, uint64_t va, char *buf, size_t n);  // a guest string copied out: -EFAULT, or -ENAMETOOLONG past n
 void fd_tables_init(void);

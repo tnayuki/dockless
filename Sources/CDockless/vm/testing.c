@@ -101,7 +101,7 @@ void dkl_test_proc_free(proc_t *p) {
   pthread_mutex_lock(&proc_lock);
   for (int i = 0; i < MAXVTIMERS; i++) if (vtimers[i].used && vtimers[i].p == p) vtimer_free(i);  // (they would fire at it)
   for (int i = 0; i < MAXPROC; i++) if (procs[i] == p) procs[i] = NULL;
-  for (vtask_t *t = p->tasks; t;) { vtask_t *n = t->next; free(t); t = n; }
+  for (vtask_t *t = p->tasks; t;) { vtask_t *n = t->next; seccomp_drop(t); free(t); t = n; }
   if (p->files) files_put(p->files);
   pthread_mutex_unlock(&proc_lock);
   free(p->cmdline); free(p->environ);
@@ -120,6 +120,7 @@ void dkl_test_task_free(vtask_t *t) {
   pthread_mutex_lock(&proc_lock);
   for (vtask_t **pp = &t->proc->tasks; *pp; pp = &(*pp)->next) if (*pp == t) { *pp = t->next; t->proc->ntasks--; break; }
   pthread_mutex_unlock(&proc_lock);
+  seccomp_drop(t);
   free(t);
 }
 // (under proc_lock: a timer's dispatch worker sets them)

@@ -251,6 +251,7 @@ int64_t do_clone(vtask_t *t, uint64_t flags, uint64_t newsp, uint64_t ptid, uint
   nt->caps = t->caps;  // (its creator's capabilities, as Linux's: a thread's own from then on)
   pthread_mutex_lock(&dkl_ids_mu); nt->ids = t->ids; pthread_mutex_unlock(&dkl_ids_mu);  // (its ids too)
   sched_fork(t, nt);   // (its scheduling and I/O priorities)
+  seccomp_fork(t, nt);  // (and its seccomp mode and filters)
   nt->peer = tslot;
   nt->blocked = t->blocked;
   nt->persona = t->persona;

@@ -439,10 +439,15 @@ int vm_syscall(vtask_t *t) {
   t->orig_x0 = a[0];
   t->last_nr = nr; t->in_call = 1;
   DBG("vm sys %d (%llx, %llx, %llx, %llx) tid %d\n", nr, a[0], a[1], a[2], a[3], t->tid);
+  int masked = 0;
+  if (t->sc_mode) {  // seccomp (vm/seccomp.c): judged before anything of it is done (its mask not yet taken too)
+    int sc = seccomp_entry(t, AUDIT_ARCH_AARCH64, nr, a, c->pc, &r);
+    if (sc >= 2) return sc - 1;
+    if (sc == 1) goto call_done;
+  }
   // the waits that take a signal mask (ppoll, pselect6, epoll_pwait, epoll_pwait2): it is the thread's while
   // they wait, and for the signal they end with; the caller's again after (after its handler, for EINTR: the
   // signal's frame restores it, as rt_sigsuspend's)
-  int masked = 0;
   if (nr == 73 || nr == 72 || nr == 22 || nr == 441) {
     uint64_t mp = nr == 73 ? a[3] : nr == 72 ? 0 : a[4], ms = nr == 73 ? a[4] : nr == 72 ? 0 : a[5];
     if (nr == 72 && a[5]) {  // pselect6's: a pointer and a size, together
@@ -467,7 +472,9 @@ int vm_syscall(vtask_t *t) {
     case 94:  // exit_group
       pthread_mutex_lock(&proc_lock); p->exiting = 1; proc_exit_locked(p, ((int)a[0] & 255) << 8); pthread_mutex_unlock(&proc_lock);
       return 2;
-    case 167:  // prctl: PR_SET_PDEATHSIG and PR_GET_PDEATHSIG, the thread's; the rest in sys/
+    case 167:  // prctl: PR_SET_PDEATHSIG and PR_GET_PDEATHSIG, the thread's; PR_GET_SECCOMP and PR_SET_SECCOMP
+      // (vm/seccomp.c); the rest in sys/
+      if ((int)a[0] == 21 || (int)a[0] == 22) { r = seccomp_prctl(t, (int)a[0], a[1], a[2]); break; }
       if (a[0] == 1) {
         if (a[1] > 64) { r = -EINVAL; break; }
         pthread_mutex_lock(&proc_lock);
@@ -580,6 +587,7 @@ int vm_syscall(vtask_t *t) {
       pthread_mutex_unlock(&proc_lock);
       break;
     }
+    case 277: r = do_seccomp(t, (unsigned)a[0], (unsigned)a[1], a[2]); break;  // seccomp (vm/seccomp.c)
     case 178: r = t->tid; break;
     case 173: pthread_mutex_lock(&proc_lock); r = p->parent ? p->parent->pid : 0; pthread_mutex_unlock(&proc_lock); break;
     case 155: case 156: {  // getpgid, getsid: of another engine's process on the root too, as it published them (vm/peers.c)
