@@ -230,6 +230,37 @@ import Testing
         #expect(try Self.call("GET", "/containers/web/json").status == 404)
     }
 
+    // --link on the default bridge: the alias (and the linked container's name) resolves to it from the
+    // linker, inspect gives the link back as Docker does, and a link to no container is refused
+    @Test func linkAliasResolvesAndConnects() throws {
+        let server = try Self.startServer()
+        defer {
+            for n in ["linked-db", "linker"] { _ = try? Self.call("DELETE", "/containers/\(n)?force=1") }
+            server.terminate()
+            server.waitUntilExit()
+        }
+        try Self.alpine()
+        let db: [String: Any] = ["Image": "alpine:3.22", "Cmd": ["sh", "-c", "while :; do echo hello-db | nc -l -p 5432; done"]]
+        #expect(try Self.call("POST", "/containers/create?name=linked-db", db).status == 201)
+        #expect(try Self.call("POST", "/containers/linked-db/start").status == 204)
+
+        let linker: [String: Any] = [
+            "Image": "alpine:3.22",
+            "Cmd": ["sh", "-c", "for h in db linked-db; do for i in $(seq 50); do nc $h 5432 </dev/null && break; sleep 0.2; done; done"],
+            "HostConfig": ["Links": ["linked-db:db"]],
+        ]
+        #expect(try Self.call("POST", "/containers/create?name=linker", linker).status == 201)
+        #expect((try Self.json("GET", "/containers/linker/json")["HostConfig"] as? [String: Any])?["Links"] as? [String] == ["/linked-db:/linker/db"])
+        #expect(try Self.call("POST", "/containers/linker/start").status == 204)
+        #expect(try Self.json("POST", "/containers/linker/wait")["StatusCode"] as? Int == 0)
+        #expect(Fixture.words(Self.text(try Self.call("GET", "/containers/linker/logs?stdout=1&stderr=1").body)) == "hello-db hello-db")
+
+        let bad = try Self.call("POST", "/containers/create", ["Image": "alpine:3.22", "HostConfig": ["Links": ["no-such-db:db"]]])
+        #expect(bad.status == 400)
+        let message = (try? JSONSerialization.jsonObject(with: bad.body) as? [String: Any])?["message"] as? String
+        #expect(message == "could not get container for no-such-db: No such container: no-such-db")
+    }
+
     // alpine:3.22 in the store, every test's image: pulled only when it is not there (a pull asks Docker
     // Hub each time, which answers 429 after many); what the pull answered, nil when there was none
     @discardableResult

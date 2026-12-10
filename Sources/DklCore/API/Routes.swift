@@ -55,9 +55,19 @@ extension API {
             let c = try mustContainer(b["Container"] as? String ?? "")
             if p[2] == "connect" {
                 let ep = b["EndpointConfig"] as? [String: Any] ?? [:]
+                var ls = c.hostConfig["DklLinks"] as? [[String: String]] ?? []
+                // a connect again without links keeps the endpoint's (one with them replaces them)
+                if c.networks[n.name] == nil || ep["Links"] is [String] { ls.removeAll { $0["Network"] == n.name } }
+                for l in ep["Links"] as? [String] ?? [] {  // network connect --link (resolved before anything changes)
+                    let (lid, alias) = try resolveLink(l)
+                    ls.append(["Id": lid, "Alias": alias, "Network": n.name])
+                }
                 c.networks[n.name] = Endpoint(aliases: (ep["Aliases"] as? [String] ?? []).filter { $0 != c.name })
+                c.hostConfig["DklLinks"] = ls
             } else {
                 c.networks[n.name] = nil
+                // the links asked on that endpoint went with it (a later connect does not bring them back)
+                if let ls = c.hostConfig["DklLinks"] as? [[String: String]] { c.hostConfig["DklLinks"] = ls.filter { $0["Network"] != n.name } }
             }
             c.save()
             writeHosts()

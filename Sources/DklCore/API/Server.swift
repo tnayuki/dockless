@@ -421,6 +421,27 @@ extension API {
             hc["Mounts"] = ms
         }
         hc["DklAnonymousVolumes"] = anon
+        // --link: HostConfig's (the default bridge), and an endpoint's (a user-defined network, as the CLI
+        // sends them there)
+        var links: [[String: String]] = []
+        for l in hc.removeValue(forKey: "Links") as? [String] ?? [] {
+            let (lid, alias) = try resolveLink(l)
+            links.append(["Id": lid, "Alias": alias])
+        }
+        for (k, v) in nc["EndpointsConfig"] as? [String: [String: Any]] ?? [:] {
+            for l in v["Links"] as? [String] ?? [] {
+                let (lid, alias) = try resolveLink(l)
+                let n = k == "default" || k.isEmpty ? "bridge" : network(k)?.name ?? k  // as eps names it
+                if links.contains(where: { $0["Id"] == lid && $0["Alias"] == alias && $0["Network"] == n }) { continue }
+                // HostConfig's too (the CLI sends both): one link, the endpoint's
+                if let i = links.firstIndex(where: { $0["Id"] == lid && $0["Alias"] == alias && $0["Network"] == nil }) {
+                    links[i] = ["Id": lid, "Alias": alias, "Network": n, "Host": "1"]
+                } else {
+                    links.append(["Id": lid, "Alias": alias, "Network": n])
+                }
+            }
+        }
+        if !links.isEmpty { hc["DklLinks"] = links }
         let c = Ctr(id: id, name: name, image: image, imageID: "sha256:\(iid)", config: cfg, hostConfig: hc)
 
         // networks: the mode's, and every endpoint asked for; another container's (container:NAME) shares its address
@@ -494,8 +515,10 @@ extension API {
     static func networkSettings(_ c: Ctr) -> [String: Any] {
         var ns: [String: Any] = [:]
         for (n, e) in c.networks {
+            let links = linkStrings(c, network: n)
             ns[n] = [
-                "IPAMConfig": NSNull(), "Links": NSNull(), "Aliases": e.aliases.isEmpty ? NSNull() as Any : e.aliases as Any, "NetworkID": network(n)?.id ?? "",
+                "IPAMConfig": NSNull(), "Links": links.isEmpty ? NSNull() as Any : links as Any,
+                "Aliases": e.aliases.isEmpty ? NSNull() as Any : e.aliases as Any, "NetworkID": network(n)?.id ?? "",
                 "EndpointID": e.endpoint,
                 "Gateway": gateway, "IPAddress": c.ip, "IPPrefixLen": 16, "IPv6Gateway": "", "GlobalIPv6Address": "", "GlobalIPv6PrefixLen": 0, "MacAddress": "",
                 "DriverOpts": NSNull(), "DNSNames": [c.name, c.short] + e.aliases,
@@ -566,6 +589,9 @@ extension API {
         let argv = (c.config["Entrypoint"] as? [String] ?? []) + (c.config["Cmd"] as? [String] ?? [])
         var hc = c.hostConfig
         hc["DklAnonymousVolumes"] = nil
+        hc["DklLinks"] = nil
+        let links = linkStrings(c, network: nil)
+        hc["Links"] = links.isEmpty ? hc["Links"] ?? NSNull() as Any : links as Any  // (a container of 0.2 kept them as sent)
         let firstNet = c.networks.keys.contains("bridge") ? "bridge" : c.networks.keys.sorted().first ?? ""
         return [
             "Id": c.id, "Created": c.created, "Path": argv.first ?? "", "Args": Array(argv.dropFirst()), "State": state, "Image": c.imageID,

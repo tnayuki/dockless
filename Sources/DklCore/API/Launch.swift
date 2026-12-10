@@ -470,6 +470,7 @@ extension API {
             c.watching = false
             if containers[c.id] != nil && !Store.exists("\(dir)/containers/\(c.id).json") {  // AutoRemove: its monitor took it
                 containers[c.id] = nil
+                rewriteHostsAround(c)
                 event("container", "destroy", id: c.id, attrs: c.attrs)
             }
             lock.broadcast()

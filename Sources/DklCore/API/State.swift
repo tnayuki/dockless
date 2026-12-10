@@ -258,6 +258,7 @@ extension API {
         // one AutoRemove took while no server watched: its record is gone
         for c in containers.values where !c.removing && !Store.exists("\(dir)/containers/\(c.id).json") {
             containers[c.id] = nil
+            rewriteHostsAround(c)
             event("container", "destroy", id: c.id, attrs: c.attrs)
         }
         let r = ref.hasPrefix("/") ? String(ref.dropFirst()) : ref
@@ -311,9 +312,27 @@ extension API {
             let hostname = c.config["Hostname"] as? String ?? c.short
             lines.append("\(c.ip)\t\(hostname) \(c.short)")
             lines.append("\(gateway)\thost.docker.internal gateway.docker.internal")
+            // --link: the alias, the linked container's name and short id, whichever network it is on (an
+            // endpoint's while c is still on that network); an alias that is also a peer's name is the linked
+            // container's alone (musl gives every line that names it)
+            var linked = Set<String>()
+            let active = links(c).compactMap { l -> (alias: String, o: Ctr)? in
+                guard l.network.map({ c.networks[$0] != nil }) ?? true, linked.insert("\(l.id) \(l.alias.lowercased())").inserted, let o = containers[l.id], !o.ip.isEmpty else {
+                    return nil
+                }
+                return (l.alias, o)
+            }
+            let aliases = Set(active.map { $0.alias.lowercased() })  // (a lookup's names are not case-sensitive)
+            // a name another link's alias takes is not this container's, unless it is its own link's
+            func free(_ name: String, _ o: Ctr) -> Bool { !aliases.contains(name.lowercased()) || linked.contains("\(o.id) \(name.lowercased())") }
+            for (alias, o) in active {
+                let names = [alias] + [o.name, o.short].filter { free($0, o) }
+                lines.append("\(o.ip)\t" + Array(NSOrderedSet(array: names)).map { "\($0)" }.joined(separator: " "))
+            }
             for (n, _) in c.networks where n != "bridge" {
                 for o in containers.values where o.id != c.id && o.networks[n] != nil && !o.ip.isEmpty {
-                    let names = [o.name] + (o.networks[n]?.aliases ?? []) + [o.short]
+                    let names = ([o.name] + (o.networks[n]?.aliases ?? []) + [o.short]).filter { free($0, o) }
+                    if names.isEmpty { continue }
                     lines.append("\(o.ip)\t" + Array(NSOrderedSet(array: names)).map { "\($0)" }.joined(separator: " "))
                 }
             }
@@ -328,10 +347,41 @@ extension API {
             try? (lines.joined(separator: "\n") + "\n").write(toFile: "\(netDir)/hosts.\(c.short)", atomically: true, encoding: .utf8)
         }
     }
-    // lock held: the hosts files of c and of whoever shares a network with it
+    // lock held: the hosts files of c, of whoever shares a network with it and of whoever links to it
     static func rewriteHostsAround(_ c: Ctr) {
         let nets = Set(c.networks.keys)
-        writeHosts(Set(containers.values.filter { $0.id == c.id || !nets.isDisjoint(with: $0.networks.keys) }.map { $0.id }))
+        writeHosts(
+            Set(
+                containers.values.filter { o in o.id == c.id || !nets.isDisjoint(with: o.networks.keys) || links(o).contains { $0.id == c.id } }.map { $0.id }
+            ))
+    }
+    // a container's links (--link NAME[:ALIAS]), as create resolved them: the linked container by id, so
+    // a rename keeps it; network is the endpoint the link was asked on, nil for HostConfig's; host, one
+    // asked in both (it goes with the endpoint, and inspect shows it in HostConfig too)
+    static func links(_ c: Ctr) -> [(id: String, alias: String, network: String?, host: Bool)] {
+        (c.hostConfig["DklLinks"] as? [[String: String]] ?? []).compactMap { l in
+            guard let id = l["Id"], let alias = l["Alias"] else { return nil }
+            return (id, alias, l["Network"], l["Host"] != nil)
+        }
+    }
+    // lock held: NAME[:ALIAS] (or /NAME:/LINKER/ALIAS, as inspect gives it back), as Docker parses it,
+    // to a container of the server
+    static func resolveLink(_ l: String) throws -> (id: String, alias: String) {
+        let p = l.split(separator: ":", omittingEmptySubsequences: false).map(String.init)
+        guard p.count <= 2 else { throw APIError(400, "bad format for links: \(l)") }
+        var name = p[0]
+        var alias = p.count == 2 ? p[1] : p[0]
+        if name.hasPrefix("/") {
+            name.removeFirst()
+            alias = (alias as NSString).lastPathComponent
+        }
+        guard !name.isEmpty, !alias.isEmpty else { throw APIError(400, "bad format for links: \(l)") }
+        guard let o = container(name) else { throw APIError(400, "could not get container for \(name): No such container: \(name)") }
+        return (o.id, alias)
+    }
+    // lock held: c's links as inspect shows them, /NAME:/LINKER/ALIAS (those to a container gone dropped)
+    static func linkStrings(_ c: Ctr, network: String?) -> [String] {
+        links(c).filter { $0.network == network || network == nil && $0.host }.compactMap { l in containers[l.id].map { "/\($0.name):/\(c.name)/\(l.alias)" } }
     }
 }
 
