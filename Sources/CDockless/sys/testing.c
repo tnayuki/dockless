@@ -7,6 +7,7 @@ void dkl_test_reset(const char *r, const char *private_dir) {
   dkl_test_path_reset();
   dkl_test_net_reset();
   memset(&ids_global, 0, sizeof ids_global);
+  memset(sys_caps(), 0, sizeof *sys_caps());
   dkl_ids_cur = NULL;
   sys_set_hostname("");
   dkl_exe_guest[0] = 0;

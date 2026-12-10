@@ -38,6 +38,10 @@ extension API {
         // (as Docker resolves them for a container's processes, root's too: HostConfig.GroupAdd added)
         let groups = try Run.userGroups(c.rootfs, user ?? "root", gid: gid, extra: c.hostConfig["GroupAdd"] as? [String] ?? [], lower: c.lower)
             .map(String.init).joined(separator: ",")
+        // its bounding set, as Docker's: HostConfig.CapAdd, CapDrop and Privileged (an exec's too)
+        let caps = try Run.capabilities(
+            add: c.hostConfig["CapAdd"] as? [String] ?? [], drop: c.hostConfig["CapDrop"] as? [String] ?? [],
+            privileged: c.hostConfig["Privileged"] as? Bool ?? false)
         var a: [String] = (e?.tty ?? c.tty) ? ["-t"] : []
         // its pid namespace: the container's engine makes it, an exec joins it; a healthcheck (an Exec of no id,
         // made with the run it is for) too. Not a container whose engine did not make one: one started by a
@@ -50,8 +54,8 @@ extension API {
             a.append("--shared-pids")
         }
         a += [
-            "--path-cache", "1", "--ids", "\(uid):\(uid):\(uid):\(gid):\(gid):\(gid)", "--groups", groups, "--net", netDir, "--ip", c.ip,
-            "--hosts", "hosts.\(c.short)", "--hostname", c.config["Hostname"] as? String ?? c.short,
+            "--path-cache", "1", "--ids", "\(uid):\(uid):\(uid):\(gid):\(gid):\(gid)", "--groups", groups, "--caps", String(caps, radix: 16),
+            "--net", netDir, "--ip", c.ip, "--hosts", "hosts.\(c.short)", "--hostname", c.config["Hostname"] as? String ?? c.short,
         ]
         if e == nil { for p in c.ports where p.proto == "tcp" { a += ["-p", "\(p.guest):\(p.host)"] } }
         for m in try mounts(c) { a += ["-v", m] }

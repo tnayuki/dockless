@@ -32,6 +32,17 @@ import Testing
         #expect(try Run.userGroups(root, "root", gid: 0) == [0, 0, 60])
         #expect(try Run.userGroups(root, "4242", gid: 0) == [0])
         #expect(throws: (any Error).self) { try Run.userGroups(root, "web", gid: 34, extra: ["none"]) }
+        // the bounding set, as Docker's: its default, an add winning over a drop, ALL either way, --privileged all
+        let dflt: UInt64 = 0xa804_25fb
+        #expect(try Run.capabilities(add: [], drop: [], privileged: false) == dflt)
+        #expect(try Run.capabilities(add: ["sys_admin"], drop: ["CAP_KILL"], privileged: false) == (dflt | 1 << 21) & ~(1 << 5))
+        #expect(try Run.capabilities(add: ["CHOWN"], drop: ["CHOWN"], privileged: false) == dflt)
+        #expect(try Run.capabilities(add: ["DAC_READ_SEARCH"], drop: ["ALL"], privileged: false) == 1 << 2)
+        #expect(try Run.capabilities(add: ["ALL"], drop: ["CHOWN"], privileged: false) == Run.capAll - 1)
+        #expect(try Run.capabilities(add: ["ALL"], drop: ["ALL"], privileged: false) == Run.capAll)
+        #expect(try Run.capabilities(add: [], drop: ["CHOWN"], privileged: true) == Run.capAll)
+        #expect(throws: (any Error).self) { try Run.capabilities(add: ["NO_SUCH"], drop: [], privileged: false) }
+        #expect(throws: (any Error).self) { try Run.capabilities(add: [], drop: ["NO_SUCH"], privileged: true) }
         // a working directory through a link is refused; one through plain directories is made
         symlink("/tmp", "\(root)/link")
         #expect(throws: (any Error).self) { try Run.workdir(root, "/link/x") }

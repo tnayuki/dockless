@@ -270,6 +270,12 @@ import Testing
         let none = "0000000000000000"
         #expect(try F.dockless(sh).stdout == "CapPrm:\t\(all)\nCapEff:\t\(all)\nCapBnd:\t\(all)\n")
         #expect(try F.dockless(sh, options: ["--ids", "1000:1000:1000:1000:1000:1000"]).stdout == "CapPrm:\t\(none)\nCapEff:\t\(none)\nCapBnd:\t\(all)\n")
+        // a bounding set (Docker's default): root's only those, kept across exec; another uid's none, the set kept
+        let docker = "00000000a80425fb"
+        #expect(try F.dockless(sh, options: ["--caps", "a80425fb"]).stdout == "CapPrm:\t\(docker)\nCapEff:\t\(docker)\nCapBnd:\t\(docker)\n")
+        #expect(
+            try F.dockless(sh, options: ["--caps", "a80425fb", "--ids", "1000:1000:1000:1000:1000:1000"]).stdout
+                == "CapPrm:\t\(none)\nCapEff:\t\(none)\nCapBnd:\t\(docker)\n")
     }
 
     // the calls that name a thread (sched_*, ioprio_*, prlimit64): for itself, for none there is (ESRCH), for a
@@ -292,14 +298,14 @@ import Testing
             "ioprio_get 0 0 -3 16389 16389 badwho=-22",
             "ioprio_set 0 16391 0 24576 nopid=-3 badclass=-22 badlevel=0",
         ]
-        let r = try F.dockless(["/tmp/dockless-tests/pidcalls"])
+        let r = try F.dockless(["/tmp/dockless-tests/pidcalls"], options: ["--caps", "a80425fb"])  // (Docker's default capabilities)
         #expect(r.stdout == want.joined(separator: "\n") + "\n", "\(r.stderr)")
     }
 
     // whose priorities a process may change (another uid's: not without CAP_SYS_NICE, by sched_*, setpriority or
     // ioprio_set for a thread, a group or a user), and what is each thread's own (its nice; SCHED_RESET_ON_FORK's
     // fork; the flag kept; its utilization clamps), as Docker on arm64 Linux prints pidperms.c's lines with
-    // --cap-add SYS_NICE (dockless's root has every capability)
+    // --cap-add SYS_NICE (its bounding set given the engine as Docker's would be)
     @Test func prioritiesWhoseAndOwn() throws {
         let want = [
             "other sched -1 -1 -1 setpriority -1",
@@ -315,7 +321,7 @@ import Testing
             "uclamp set=0 min=100 max=200 big=-22 crossed=-22 short=-22 min=100",
             "rr_interval null -14 -3",
         ]
-        let r = try F.dockless(["/tmp/dockless-tests/pidperms"])
+        let r = try F.dockless(["/tmp/dockless-tests/pidperms"], options: ["--caps", "a88425fb"])  // (Docker's default and SYS_NICE)
         #expect(r.stdout == want.joined(separator: "\n") + "\n", "\(r.stderr)")
     }
 

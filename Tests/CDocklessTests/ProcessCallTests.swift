@@ -238,6 +238,17 @@ extension Engine {
             #expect(sys(167, 3) == 1)  // PR_GET_DUMPABLE
             #expect(sys(167, 23, 10) == 1)  // PR_CAPBSET_READ
             #expect(sys(167, 23, 41) == -22)
+            sys_set_caps(0xa804_25fb)  // a bounding set (Docker's default): root's capabilities only those
+            #expect(sys(167, 23, 2) == 0 && sys(167, 23, 1) == 1)
+            let hdr = b.buf(8)
+            let data = b.buf(24)
+            hdr.storeBytes(of: UInt32(0x2008_0522), as: UInt32.self)
+            #expect(sys(90, addr(hdr), addr(data)) == 0 && data.load(as: UInt32.self) == 0xa804_25fb)
+            #expect(sys(167, 24, 1) == 0 && sys(167, 23, 1) == 0)  // PR_CAPBSET_DROP (CAP_SETPCAP's)
+            #expect(sys(167, 24, 41) == -22)
+            sys_set_ids("1000:1000:1000:1000:1000:1000")
+            #expect(sys(167, 24, 0) == -1 && sys(167, 23, 0) == 1)  // without CAP_SETPCAP: EPERM
+            sys_set_ids("0:0:0:0:0:0")
             #expect(sys(167, 39) == 0)  // PR_GET_NO_NEW_PRIVS
             #expect(sys(167, 38, 2) == -22)  // PR_SET_NO_NEW_PRIVS takes 1 only
             #expect(sys(167, 38, 1) == 0 && sys(167, 39) == 1)  // and keeps it (exec then ignores set-ID bits)

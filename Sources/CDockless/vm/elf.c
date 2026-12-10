@@ -162,7 +162,7 @@ static int setup_depth(mm_t *m, const char *path, char **argv, char **envp, uint
   // personality's MMAP_PAGE_ZERO (kept by an exec that took no set-ID bits): page 0 mapped, to read and run,
   // as Linux's loader maps it, for a program the new ids give CAP_SYS_RAWIO (an address below mmap_min_addr
   // asks for it); without, nothing mapped and the exec goes on, as Linux's does
-  struct dkl_caps nc;
+  struct dkl_caps nc = self ? self->caps : *sys_caps();  // (the bounding set kept)
   ids_exec_caps(ids, &nc);  // (the ones the exec gives: its task's, once it is done)
   if (self && (self->persona & 0x0100000) && !exec_setid && dkl_cap(&nc, 17)) {
     pthread_mutex_lock(&m->lock);

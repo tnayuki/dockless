@@ -556,6 +556,7 @@ int vm_start(const char *path, char **argv, char **envp) {
   vtask_t *t = task_new(p, m, start);  // m's first reference stays with the process
   t->tid = p->pid;
   t->ids = p->ids;
+  t->caps = *sys_caps();  // (its bounding set)
   ids_exec_caps(&p->ids, &t->caps);  // (as an exec gives them)
   sched_init(t);
   seccomp_start(t);  // (its profile, before it runs)

@@ -69,6 +69,7 @@ void sockaddr_d2l(struct sockaddr_storage *ss, socklen_t dl, void *la, uint32_t 
 // ---- sys/identity.c
 void sys_set_ids(const char *spec);
 void sys_set_groups(const char *list);
+void sys_set_caps(uint64_t bnd);
 void guest_owner(const struct stat *st, const char *path, int fd, uint32_t *u, uint32_t *g);
 int set_owner(const char *path, int fd, int64_t u, int64_t g);
 void owned_by_creator(const char *path, int fd);

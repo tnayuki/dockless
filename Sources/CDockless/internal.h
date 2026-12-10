@@ -67,6 +67,7 @@ int sys_resolve(const char *guest, char *out, int follow);
 void sys_path_cache(int on);  // remember symlink-free directories: for roots only dockless changes
 void sys_set_ids(const char *spec);
 void sys_set_groups(const char *list);  // the supplementary groups, "g1,g2,..."
+void sys_set_caps(uint64_t bnd);  // the bounding set (Docker's default, CapAdd's and CapDrop's; all for --privileged)
 const char *sys_private_dir(void);
 const char *sys_root_path(void);  // the container's root (host path), once sys_init has it
 void sys_set_private_dir(const char *d);  // per-user scratch directory, made before sandboxing
@@ -142,6 +143,7 @@ static inline int dkl_cap(const struct dkl_caps *c, int cap) { return (int)(((CA
 // calling thread's: 0, or -EPERM); setuid and its kin, the calling thread's (moved: the uids before and after, r,
 // e, s and fs)
 void ids_exec_caps(const struct dkl_ids *id, struct dkl_caps *c);
+struct dkl_caps *sys_caps(void);  // the container's first process's (its bounding set: sys_set_caps)
 void ids_caps(const struct dkl_caps *c, uint64_t *eff, uint64_t *prm, uint64_t *inh);
 void ids_caps_bnd(const struct dkl_caps *c, uint64_t *nobnd, uint64_t *amb);  // (the bounding set's missing, the ambient)
 int64_t ids_capset(uint64_t eff, uint64_t prm, uint64_t inh);

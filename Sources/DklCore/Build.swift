@@ -303,7 +303,8 @@ public enum Build {
                 gid = u.gid
                 a += ["--ids", "\(u.uid):\(u.uid):\(u.uid):\(gid):\(gid):\(gid)"]
             }
-            // its supplementary groups, as a container's (Run.userGroups)
+            // its supplementary groups and its capabilities, as a container's (Run.userGroups, Docker's default)
+            a += ["--caps", String(Run.capDefault, radix: 16)]
             a += ["--groups", try Run.userGroups(st.root, st.user.isEmpty ? "root" : st.user, gid: gid, lower: st.lower).map(String.init).joined(separator: ",")]
             for v in volumes { a += ["-v", v] }
             var env: [String] = []

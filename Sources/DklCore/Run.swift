@@ -88,6 +88,41 @@ public enum Run {
         }
         return (uid, gid, home)
     }
+    // Linux's capabilities by number (CAP_CHOWN is 0), as Docker names them for --cap-add and --cap-drop
+    static let capNames = [
+        "CHOWN", "DAC_OVERRIDE", "DAC_READ_SEARCH", "FOWNER", "FSETID", "KILL", "SETGID", "SETUID", "SETPCAP", "LINUX_IMMUTABLE",
+        "NET_BIND_SERVICE", "NET_BROADCAST", "NET_ADMIN", "NET_RAW", "IPC_LOCK", "IPC_OWNER", "SYS_MODULE", "SYS_RAWIO", "SYS_CHROOT",
+        "SYS_PTRACE", "SYS_PACCT", "SYS_ADMIN", "SYS_BOOT", "SYS_NICE", "SYS_RESOURCE", "SYS_TIME", "SYS_TTY_CONFIG", "MKNOD", "LEASE",
+        "AUDIT_WRITE", "AUDIT_CONTROL", "SETFCAP", "MAC_OVERRIDE", "MAC_ADMIN", "SYSLOG", "WAKE_ALARM", "BLOCK_SUSPEND", "AUDIT_READ",
+        "PERFMON", "BPF", "CHECKPOINT_RESTORE",
+    ]
+    static let capAll: UInt64 = (1 << 41) - 1
+    // Docker's default 14: CHOWN, DAC_OVERRIDE, FOWNER, FSETID, KILL, SETGID, SETUID, SETPCAP, NET_BIND_SERVICE,
+    // NET_RAW, SYS_CHROOT, MKNOD, AUDIT_WRITE, SETFCAP
+    static let capDefault: UInt64 = 0xa804_25fb
+    // the bounding set Docker gives a container: every one with --privileged; else, as moby's TweakCapabilities,
+    // all but those dropped when ALL is added (every one when ALL is dropped too); otherwise the default (none
+    // when ALL is dropped) without those dropped, and those added, an add winning over a drop (a name with or
+    // without CAP_, any case)
+    static func capabilities(add: [String], drop: [String], privileged: Bool) throws -> UInt64 {
+        // (a name none is: Docker's error, as it refuses one)
+        func bits(_ names: [String], _ what: String) throws -> UInt64 {
+            try names.reduce(0) { m, n in
+                var u = n.uppercased()
+                if u.hasPrefix("CAP_") { u.removeFirst(4) }
+                if u == "ALL" { return m }
+                guard let k = capNames.firstIndex(of: u) else { throw Failure("invalid \(what): unknown capability: \"CAP_\(u)\"") }
+                return m | UInt64(1) << UInt64(k)
+            }
+        }
+        let addBits = try bits(add, "CapAdd")
+        let dropBits = try bits(drop, "CapDrop")
+        if privileged { return capAll }
+        func all(_ names: [String]) -> Bool { names.contains { $0.uppercased() == "ALL" || $0.uppercased() == "CAP_ALL" } }
+        if all(add) { return all(drop) ? capAll : capAll & ~dropBits }
+        return (all(drop) ? 0 : capDefault & ~dropBits) | addBits
+    }
+
     // The supplementary groups Docker gives a process run as spec (lookupUser's) whose gid is gid: that gid;
     // unless spec names a group, each group of /etc/group that lists the user's name (from /etc/passwd); then
     // extra's (--group-add: a gid, or a group's name; one none has an error, as runc's). The engine sorts them, as

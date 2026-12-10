@@ -129,6 +129,7 @@ int dkl_main(int argc, char **argv) {
     if (!strcmp(a, "-t") || !strcmp(a, "--tty") || !strcmp(a, "-it") || !strcmp(a, "-ti")) { o.tty = 1; i++; continue; }
     if (!strcmp(a, "-i") || !strcmp(a, "--interactive")) { i++; continue; }  // stdin is the caller's either way
     if (!strcmp(a, "--ids")) { sys_set_ids(v); i += 2; continue; }
+    if (!strcmp(a, "--caps")) { sys_set_caps(strtoull(v, NULL, 16)); i += 2; continue; }  // the bounding set, in hex
     if (!strcmp(a, "--groups")) { sys_set_groups(v); i += 2; continue; }  // the supplementary ones, "g1,g2,..."
     if (!strcmp(a, "--hostname")) { sys_set_hostname(v); i += 2; continue; }
     if (!strcmp(a, "--control-fd")) { dkl_control_fd = atoi(v); i += 2; continue; }

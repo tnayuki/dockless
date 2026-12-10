@@ -29,6 +29,7 @@ int ids_cap(int cap) {
   pthread_mutex_unlock(&dkl_ids_mu);
   return r;
 }
+struct dkl_caps *sys_caps(void) { return &caps_global; }
 
 void sys_set_ids(const char *spec) {
   sscanf(spec, "%u:%u:%u:%u:%u:%u", &ruid, &euid, &suid, &rgid, &egid, &sgid);
@@ -87,6 +88,11 @@ void ids_exec_caps(const struct dkl_ids *id, struct dkl_caps *c) {
   c->noprm = CAP_ALL & ~prm;
   c->noeff = CAP_ALL & ~eff;
   c->securebits &= ~SECBIT_KEEP_CAPS;
+}
+// the bounding set, as Docker gives a container's first process: what an exec may give root
+void sys_set_caps(uint64_t bnd) {
+  caps_global.nobnd = CAP_ALL & ~bnd;
+  ids_exec_caps(IDS, &caps_global);
 }
 // CAP_CHOWN, DAC_OVERRIDE, DAC_READ_SEARCH, FOWNER, FSETID, LINUX_IMMUTABLE, MKNOD, MAC_OVERRIDE: what an fs
 // uid of 0 has effective
