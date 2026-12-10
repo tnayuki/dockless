@@ -1,6 +1,6 @@
 #!/bin/bash
 # Compatibility run over widely used images, through Docker's own CLI and dockless serve: each image is
-# pulled (once: kept in a store for the next run, ~/.cache/dockless/compat-<its format>, every checkout's
+# pulled (once: kept in a store for the next run, ~/.cache/dockless/compat-<its format's hash>, every checkout's
 # whose store has that format) and checked with a command that does real work. Each row lists what the
 # check asked for that dockless lacks or only approximates (docker inspect's Dockless.Unsupported): what
 # to work on next.
@@ -25,7 +25,10 @@ mkdir -p .test-data
 # the images' store: one for every checkout whose store has this format (the source's markers of it),
 # shared by their runs one at a time, so an image is pulled once whichever checkout runs
 FORMAT=$(grep -rhoE '"(DK|DL)[A-Z]+[0-9]+"' Sources/CDockless Sources/DklCore | tr -d '"' | sort -u | tr '\n' '-' | sed 's/-$//')
-export DOCKLESS_HOME=${DOCKLESS_HOME:-${XDG_CACHE_HOME:-$HOME/.cache}/dockless/compat-${FORMAT:-unknown}}
+# (named by a short hash of it: a container's unix sockets are host paths under the store, which macOS caps at
+# 104 bytes, and postgres's under a store named DKXDIX4-DLDDATA4 in full went past them)
+TAG=$(printf %s "${FORMAT:-unknown}" | shasum | cut -c1-8)
+export DOCKLESS_HOME=${DOCKLESS_HOME:-${XDG_CACHE_HOME:-$HOME/.cache}/dockless/compat-$TAG}
 if [ "${1:-}" = --clean ]; then  # (make compat-clean: that store, and only a store of these runs')
   case "$DOCKLESS_HOME" in
     */dockless/compat-?*) echo "removing $DOCKLESS_HOME"; rm -rf -- "$DOCKLESS_HOME"; exit 0 ;;
