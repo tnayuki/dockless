@@ -439,11 +439,11 @@ int vm_syscall(vtask_t *t) {
   t->orig_x0 = a[0];
   t->last_nr = nr; t->in_call = 1;
   DBG("vm sys %d (%llx, %llx, %llx, %llx) tid %d\n", nr, a[0], a[1], a[2], a[3], t->tid);
-  int masked = 0;
+  int masked = 0, filtered = 0;  // (filtered: a result a seccomp filter gave, an EINTR too: never the call made again)
   if (t->sc_mode) {  // seccomp (vm/seccomp.c): judged before anything of it is done (its mask not yet taken too)
     int sc = seccomp_entry(t, AUDIT_ARCH_AARCH64, nr, a, c->pc, &r);
     if (sc >= 2) return sc - 1;
-    if (sc == 1) goto call_done;
+    if (sc == 1) { filtered = 1; goto call_done; }
   }
   // the waits that take a signal mask (ppoll, pselect6, epoll_pwait, epoll_pwait2): it is the thread's while
   // they wait, and for the signal they end with; the caller's again after (after its handler, for EINTR: the
@@ -1314,7 +1314,7 @@ call_done:
   if (vm_log && r < 0 && (nr == 134 || nr == 132 || nr == 135)) fprintf(stderr, "[dockless] tid %d: call %d (%llx, %llx, %llx) -> %lld pc %llx lr %llx\n", t->tid, nr, a[0], a[1], a[2], r, c->pc, c->x[30]);
   hv_vcpu_set_reg(t->vcpu, HV_REG_X0, (uint64_t)r);
   c->x[0] = (uint64_t)r;  // (read by nothing else: where tests, which have no vCPU, find the result)
-  t->restartable = r != -4 ? 0 : never_restarted(nr, a) ? 2 : 1;
+  t->restartable = r != -4 || filtered ? 0 : never_restarted(nr, a) ? 2 : 1;  // (a filter's EINTR: never)
   // the first thread's ids changed (setuid and its kin, setgroups, prctl's): its process's as the others see them
   if (t->tid == p->pid && ((nr >= 143 && nr <= 152) || nr == 159 || nr == 167)) {
     pthread_mutex_lock(&dkl_ids_mu); p->ids = t->ids; pthread_mutex_unlock(&dkl_ids_mu);
