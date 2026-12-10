@@ -96,15 +96,13 @@ extension API {
         do { return try SeccompProfile.compile(Data(json.utf8), caps: capabilities(hc)) } catch let e as SeccompProfile.Failure { throw APIError(400, e.description) }
     }
     // the container's capabilities ("CAP_*"), as a seccomp profile's includes and excludes test them: its bounding
-    // set, whoever its user is (as Docker's). Every one, as dockless gives root (CapAdd and CapDrop: not yet here)
+    // set (HostConfig.CapAdd, CapDrop and Privileged, as the engine is given it), whoever its user is (as Docker's)
     static func capabilities(_ hc: [String: Any]) -> Set<String> {
-        let names = [
-            "CHOWN", "DAC_OVERRIDE", "DAC_READ_SEARCH", "FOWNER", "FSETID", "KILL", "SETGID", "SETUID", "SETPCAP", "LINUX_IMMUTABLE", "NET_BIND_SERVICE",
-            "NET_BROADCAST", "NET_ADMIN", "NET_RAW", "IPC_LOCK", "IPC_OWNER", "SYS_MODULE", "SYS_RAWIO", "SYS_CHROOT", "SYS_PTRACE", "SYS_PACCT", "SYS_ADMIN",
-            "SYS_BOOT", "SYS_NICE", "SYS_RESOURCE", "SYS_TIME", "SYS_TTY_CONFIG", "MKNOD", "LEASE", "AUDIT_WRITE", "AUDIT_CONTROL", "SETFCAP", "MAC_OVERRIDE",
-            "MAC_ADMIN", "SYSLOG", "WAKE_ALARM", "BLOCK_SUSPEND", "AUDIT_READ", "PERFMON", "BPF", "CHECKPOINT_RESTORE",
-        ]
-        return Set(names.map { "CAP_" + $0 })
+        // (a name Docker knows not: none, the container refused for it anyway, as create refuses it)
+        let caps =
+            (try? Run.capabilities(
+                add: hc["CapAdd"] as? [String] ?? [], drop: hc["CapDrop"] as? [String] ?? [], privileged: hc["Privileged"] as? Bool ?? false)) ?? 0
+        return Set(Run.capNames.indices.filter { caps >> UInt64($0) & 1 == 1 }.map { "CAP_" + Run.capNames[$0] })
     }
 
     // HostConfig's Binds, Mounts and Tmpfs as the engine's HOST:GUEST[:ro]

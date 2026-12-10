@@ -43,6 +43,11 @@ import Testing
         #expect(try Run.capabilities(add: [], drop: ["CHOWN"], privileged: true) == Run.capAll)
         #expect(throws: (any Error).self) { try Run.capabilities(add: ["NO_SUCH"], drop: [], privileged: false) }
         #expect(throws: (any Error).self) { try Run.capabilities(add: [], drop: ["NO_SUCH"], privileged: true) }
+        // a seccomp profile's capability conditions see that set, by name
+        let names = API.capabilities([:])
+        #expect(names.contains("CAP_CHOWN") && !names.contains("CAP_SYS_ADMIN") && names.count == 14)
+        #expect(API.capabilities(["CapAdd": ["SYS_ADMIN"], "CapDrop": ["CHOWN"]]).contains("CAP_SYS_ADMIN"))
+        #expect(!API.capabilities(["CapAdd": ["SYS_ADMIN"], "CapDrop": ["CHOWN"]]).contains("CAP_CHOWN"))
         // a working directory through a link is refused; one through plain directories is made
         symlink("/tmp", "\(root)/link")
         #expect(throws: (any Error).self) { try Run.workdir(root, "/link/x") }
