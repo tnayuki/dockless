@@ -465,6 +465,7 @@ int seccomp_entry(vtask_t *t, uint32_t arch, int nr, const uint64_t args[6], uin
 int64_t do_seccomp(vtask_t *t, unsigned op, unsigned flags, uint64_t uargs);
 int64_t seccomp_prctl(vtask_t *t, int option, uint64_t a1, uint64_t a2);
 void seccomp_fork(vtask_t *from, vtask_t *to);
+void seccomp_start(vtask_t *t);  // the --seccomp filter (seccomp_load's) on the first process
 void seccomp_drop(vtask_t *t);
 int seccomp_status(vtask_t *t, int *filters);
 int user_read(mm_t *m, uint64_t va, void *out, size_t n);  // guest memory copied out, -EFAULT where not readable

@@ -365,6 +365,7 @@ extension API {
         guard let image = b["Image"] as? String, !image.isEmpty else { throw APIError(400, "Config cannot be empty in order to create a container") }
         guard let iid = imageID(image) else { throw APIError(404, "No such image: \(image)") }
         var hc = b.removeValue(forKey: "HostConfig") as? [String: Any] ?? [:]
+        if let json = seccompJSON(hc) { _ = try seccompProgram(json, hc) }  // (a profile Docker refuses: refused at the create, as Docker's)
         let nc = b.removeValue(forKey: "NetworkingConfig") as? [String: Any] ?? [:]
         let ic = imageConfigJSON(iid)["config"] as? [String: Any] ?? [:]
         func list(_ v: Any?) -> [String]? { (v as? [String]).flatMap { $0.isEmpty ? nil : $0 } }

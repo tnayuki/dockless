@@ -58,6 +58,7 @@ int dkl_tty_open(void);
 const char *dkl_tty_path(void);
 
 extern int dkl_control_fd;  // vm/signal.c: a server's control fd (--control-fd), or -1
+int seccomp_load(const char *path);  // vm/seccomp.c: --seccomp's file, a classic BPF program, the first process's filter (0, or -1 said)
 extern int dkl_shared_pids;  // vm/peers.c: a container's engines in one pid namespace: 1 its first process's (--shared-pids), 2 an exec's (--join-pids)
 
 // sys/

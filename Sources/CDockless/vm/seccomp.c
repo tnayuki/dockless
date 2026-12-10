@@ -199,6 +199,37 @@ int seccomp_entry(vtask_t *t, uint32_t arch, int nr, const uint64_t args[6], uin
   }
 }
 
+// --seccomp FILE: the container's profile (a Docker one, made into a program by the server: DklCore's
+// Seccomp.swift), read as the options are (the sandbox lets none of the server's files be read after), checked
+// as Linux checks one, and put on the first process before it runs, as runc puts one on before its exec.
+// 0, or -1 for a file not there or not a program Linux would take (said on stderr)
+static struct sc_filter *initial;
+int seccomp_load(const char *path) {
+  FILE *fp = fopen(path, "rb");
+  if (!fp) { fprintf(stderr, "dockless: --seccomp %s: %s\n", path, strerror(errno)); return -1; }
+  struct sc_filter *f = NULL;
+  long n = -1;
+  if (!fseek(fp, 0, SEEK_END) && (n = ftell(fp)) > 0 && !fseek(fp, 0, SEEK_SET) && n % 8 == 0 && n / 8 <= BPF_MAXINSNS) {
+    f = calloc(1, sizeof *f + (size_t)n);
+    if (f && fread(f->insns, 1, (size_t)n, fp) != (size_t)n) { free(f); f = NULL; }
+  }
+  fclose(fp);
+  if (f) { f->refs = 1; f->len = (int)(n / 8); f->depth = 1; }
+  if (!f || check(f->insns, f->len)) {
+    fprintf(stderr, "dockless: --seccomp %s: not a seccomp filter (%ld bytes%s)\n", path, n, f ? ", refused as Linux refuses one" : "");
+    free(f);
+    return -1;
+  }
+  filter_put(initial);
+  initial = f;
+  return 0;
+}
+void seccomp_start(vtask_t *t) {
+  if (!initial) return;
+  t->sc_filter = filter_get(initial);
+  t->sc_mode = 2;
+}
+
 // a new thread or process's first one (to) made by from: its mode and filters
 void seccomp_fork(vtask_t *from, vtask_t *to) {
   to->sc_mode = from->sc_mode;

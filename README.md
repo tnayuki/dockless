@@ -152,6 +152,11 @@ dockless. Still, do not run untrusted images: dockless is young, unaudited and a
   memory (`Tests/IntegrationTests/Guest/boundary.c`). `/dev` shows a fixed set of host devices;
   processes, signals and SysV IPC are the container's own; without a virtual network, wildcard binds
   stay on loopback. Outgoing IP connections (including to the Mac at 10.89.255.254) are not confined.
+- seccomp: a program's own filters (`seccomp(2)`, `prctl(PR_SET_SECCOMP)`) run as Linux runs them, and
+  `docker run --security-opt seccomp=FILE` puts a Docker profile on a container's processes and its
+  execs. **Unlike Docker, dockless puts no profile on by default**: a container without
+  `--security-opt seccomp=FILE` runs unconfined, as with `seccomp=unconfined` (Docker's default profile
+  may follow once its effect on images is known). There is no user notification (`SCMP_ACT_NOTIFY`).
 - The server's socket (`~/.dockless/docker.sock`) is your user's alone (mode 0600): whoever can
   connect to it can run anything as you, as with Docker's.
 - Pulling verifies every manifest, config and layer digest (a layer's uncompressed one too, against

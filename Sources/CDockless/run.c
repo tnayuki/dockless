@@ -134,6 +134,7 @@ int dkl_main(int argc, char **argv) {
     if (!strcmp(a, "--shared-pids")) { dkl_shared_pids = 1; i++; continue; }  // a pid namespace the root's other engines join (vm/peers.c)
     if (!strcmp(a, "--join-pids")) { dkl_shared_pids = 2; i++; continue; }  // the one the container's first engine made (an exec)
     if (!strcmp(a, "--path-cache")) { sys_path_cache(atoi(v)); i += 2; continue; }  // a root only dockless changes (see sys/path.c)
+    if (!strcmp(a, "--seccomp")) { if (seccomp_load(v)) return 2; i += 2; continue; }  // a seccomp filter on the first process (vm/seccomp.c), read before the sandbox
     if (!strcmp(a, "--lower")) { sys_set_lower(v); i += 2; continue; }  // the image, under ROOT (sys/overlay.c)
     if (!strcmp(a, "--env-fd")) {  // the environment, NUL-separated, from an inherited fd: values stay off the command line
       int fd = atoi(v);

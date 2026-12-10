@@ -1,0 +1,22 @@
+{
+  "defaultAction": "SCMP_ACT_ALLOW",
+  "archMap": [
+    {"architecture": "SCMP_ARCH_AARCH64", "subArchitectures": ["SCMP_ARCH_ARM"]},
+    {"architecture": "SCMP_ARCH_X86_64", "subArchitectures": ["SCMP_ARCH_X86", "SCMP_ARCH_X32"]}
+  ],
+  "syscalls": [
+    {"names": ["mkdirat", "mkdir"], "action": "SCMP_ACT_ERRNO", "errnoRet": 13},
+    {"names": ["unlinkat"], "action": "SCMP_ACT_ERRNO", "errnoRet": 30, "includes": {"caps": ["CAP_CHOWN"], "minKernel": "4.0"}},
+    {"names": ["getpriority"], "action": "SCMP_ACT_ERRNO", "args": [{"index": 1, "value": 99, "valueTwo": 0, "op": "SCMP_CMP_EQ"}]},
+    {"names": ["setpriority"], "action": "SCMP_ACT_ERRNO", "errnoRet": 22, "args": [{"index": 2, "value": 5, "valueTwo": 0, "op": "SCMP_CMP_GT"}]},
+    {"names": ["getpgid"], "action": "SCMP_ACT_ERRNO", "errnoRet": 11, "args": [{"index": 0, "value": 65280, "valueTwo": 4608, "op": "SCMP_CMP_MASKED_EQ"}]},
+    {"names": ["getsid"], "action": "SCMP_ACT_ERRNO", "errnoRet": 12, "args": [{"index": 0, "value": 100, "valueTwo": 0, "op": "SCMP_CMP_LT"}]},
+    {"names": ["sched_getscheduler"], "action": "SCMP_ACT_ERRNO", "errnoRet": 9, "args": [{"index": 0, "value": 4294967296, "valueTwo": 0, "op": "SCMP_CMP_LE"}]},
+    {"names": ["sched_getparam"], "action": "SCMP_ACT_ERRNO", "errnoRet": 10, "args": [{"index": 0, "value": 4294967296, "valueTwo": 0, "op": "SCMP_CMP_GE"}]},
+    {"names": ["kill"], "action": "SCMP_ACT_ERRNO", "errnoRet": 4, "args": [{"index": 1, "value": 0, "valueTwo": 0, "op": "SCMP_CMP_NE"}]},
+    {"names": ["getcwd"], "action": "SCMP_ACT_ERRNO", "errnoRet": 5, "excludes": {"caps": ["CAP_KILL"]}},
+    {"names": ["uname", "arch_prctl", "no_such_call"], "action": "SCMP_ACT_ERRNO", "errnoRet": 7, "includes": {"arches": ["amd64"]}},
+    {"names": ["fchmodat"], "action": "SCMP_ACT_ERRNO", "errnoRet": 1, "includes": {"minKernel": "99.0"}},
+    {"names": ["acct"], "action": "SCMP_ACT_KILL_PROCESS"}
+  ]
+}

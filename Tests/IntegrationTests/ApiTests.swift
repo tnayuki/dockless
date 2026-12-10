@@ -443,6 +443,56 @@ import Testing
         #expect(got == want, "\(got.count) bytes of \(want.count), from \(got.prefix(12))")
     }
 
+    // --security-opt seccomp=FILE: the profile on the container's processes and an exec's, as Docker on arm64 Linux
+    // answers secprof.c's calls under secprof.json (each rule's errno, its tests of the arguments, its includes and
+    // excludes, KILL_PROCESS); a profile Docker refuses, refused at the create; unconfined (and none): no filter
+    @Test func seccompProfile() throws {
+        let server = try Self.startServer()
+        defer {
+            for n in ["prof", "plain"] { _ = try? Self.call("DELETE", "/containers/\(n)?force=1") }
+            Self.stopServer(server)
+        }
+        try Self.alpine()
+        let guest = "\(Fixture.repo)/Tests/IntegrationTests/Guest"
+        let profile = try JSONSerialization.jsonObject(with: try Data(contentsOf: URL(fileURLWithPath: "\(guest)/secprof.json")))
+        let opt = "seccomp=" + String(decoding: try JSONSerialization.data(withJSONObject: profile), as: UTF8.self)  // (as the CLI sends the file)
+        let bind = "\(Fixture.root)/tmp/dockless-tests/secprof:/secprof:ro"
+        let want =
+            [
+                "mkdirat -13", "unlinkat -30", "getpriority 0:0 99:-1", "setpriority 3:0 6:-22", "getpgid 0x1234:-11 0:0", "getsid 0:-12 4000000:-3",
+                "sched_getscheduler 2^32:-9 2^32+1:0", "sched_getparam big:-10 0:0", "kill 0:0 99:-4", "getcwd 0", "uname 0", "fchmodat -2", "acct signal 31",
+            ].joined(separator: "\n") + "\n"
+        let body: [String: Any] = ["Image": "alpine:3.22", "Cmd": ["sh", "-c", "/secprof; sleep 30"], "HostConfig": ["SecurityOpt": [opt], "Binds": [bind]]]
+        #expect(try Self.call("POST", "/containers/create?name=prof", body).status == 201)
+        #expect(try Self.call("POST", "/containers/prof/start").status == 204)
+        func logs() throws -> String { Self.text(try Self.call("GET", "/containers/prof/logs?stdout=1&stderr=1").body) }
+        for _ in 0..<100 where try !logs().contains("acct") { usleep(50_000) }
+        let got = try logs()
+        #expect(got == want, "\(got)")
+        // an exec: the container's profile on it too
+        let eid = try Self.json("POST", "/containers/prof/exec", ["Cmd": ["sh", "-c", "mkdir /tmp/x"], "AttachStdout": true, "AttachStderr": true])["Id"] as? String ?? ""
+        let frames = try Self.hijack("/exec/\(eid)/start", ["Detach": false, "Tty": false], stdin: "")
+        #expect(frames.filter { $0.0 == 2 }.map { $0.1 }.joined() == "mkdir: can't create directory '/tmp/x': Permission denied\n", "\(frames)")
+        // refused: both architectures and archMap, a user notification, an op Docker has not
+        for (bad, why) in [
+            (#"{"defaultAction":"SCMP_ACT_ALLOW","architectures":["SCMP_ARCH_AARCH64"],"archMap":[]}"#, "'architectures' and 'archMap'"),
+            (#"{"defaultAction":"SCMP_ACT_NOTIFY"}"#, "SCMP_ACT_NOTIFY"),
+            (#"{"defaultAction":"SCMP_ACT_ALLOW","syscalls":[{"names":["getpid"],"action":"SCMP_ACT_ERRNO","args":[{"index":0,"value":1,"op":"SCMP_CMP_ODD"}]}]}"#, "SCMP_CMP_ODD"),
+        ] {
+            let r = try Self.call("POST", "/containers/create", ["Image": "alpine:3.22", "HostConfig": ["SecurityOpt": ["seccomp=" + bad]]])
+            #expect(r.status == 400 && Self.text(r.body).contains("Decoding seccomp profile failed") && Self.text(r.body).contains(why), "\(Self.text(r.body))")
+        }
+        // unconfined: the calls as they are, none refused
+        let plain: [String: Any] = [
+            "Image": "alpine:3.22", "Cmd": ["sh", "-c", "grep ^Seccomp: /proc/self/status; mkdir /tmp/y && echo made"],
+            "HostConfig": ["SecurityOpt": ["seccomp=unconfined"]],
+        ]
+        #expect(try Self.call("POST", "/containers/create?name=plain", plain).status == 201)
+        #expect(try Self.call("POST", "/containers/plain/start").status == 204)
+        #expect(try Self.json("POST", "/containers/plain/wait")["StatusCode"] as? Int == 0)
+        #expect(Fixture.words(Self.text(try Self.call("GET", "/containers/plain/logs?stdout=1").body)) == "Seccomp: 0 made")
+    }
+
     // any Linux signal reaches the guest (real-time ones too); pause freezes it; stats count it
     @Test func signalsPauseAndStats() throws {
         let server = try Self.startServer()

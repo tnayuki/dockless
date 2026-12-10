@@ -53,6 +53,14 @@ extension API {
         if e == nil { for p in c.ports where p.proto == "tcp" { a += ["-p", "\(p.guest):\(p.host)"] } }
         for m in try mounts(c) { a += ["-v", m] }
         if let lw = c.lower { a += ["--lower", lw] }  // an image of layers under the container's own root
+        // its seccomp profile (--security-opt seccomp=FILE), as one BPF program on its first process, and on an
+        // exec's, as runc's on each (none by default: dockless puts on no profile of its own, unlike Docker)
+        if let json = seccompJSON(c.hostConfig) {
+            let bpf = try seccompProgram(json, c.hostConfig)
+            let path = "\(c.cdir)/seccomp.bpf"
+            try bpf.write(to: URL(fileURLWithPath: path), options: .atomic)
+            a += ["--seccomp", path]
+        }
         a.append(c.rootfs)
         if let e {
             a += e.cmd
@@ -63,6 +71,31 @@ extension API {
         }
         l.args = a
         return l
+    }
+
+    // HostConfig.SecurityOpt's seccomp profile, the JSON the Docker CLI read from FILE (seccomp=FILE, or the older
+    // seccomp:FILE); nil for none, unconfined, or builtin (Docker's default profile, which dockless does not put on)
+    static func seccompJSON(_ hc: [String: Any]) -> String? {
+        for o in hc["SecurityOpt"] as? [String] ?? [] where o.hasPrefix("seccomp=") || o.hasPrefix("seccomp:") {
+            let v = String(o.dropFirst(8))
+            return v == "unconfined" || v == "builtin" ? nil : v
+        }
+        return nil
+    }
+    // that profile as a BPF program (APIError 400 for one Docker refuses too)
+    static func seccompProgram(_ json: String, _ hc: [String: Any]) throws -> Data {
+        do { return try SeccompProfile.compile(Data(json.utf8), caps: capabilities(hc)) } catch let e as SeccompProfile.Failure { throw APIError(400, e.description) }
+    }
+    // the container's capabilities ("CAP_*"), as a seccomp profile's includes and excludes test them: its bounding
+    // set, whoever its user is (as Docker's). Every one, as dockless gives root (CapAdd and CapDrop: not yet here)
+    static func capabilities(_ hc: [String: Any]) -> Set<String> {
+        let names = [
+            "CHOWN", "DAC_OVERRIDE", "DAC_READ_SEARCH", "FOWNER", "FSETID", "KILL", "SETGID", "SETUID", "SETPCAP", "LINUX_IMMUTABLE", "NET_BIND_SERVICE",
+            "NET_BROADCAST", "NET_ADMIN", "NET_RAW", "IPC_LOCK", "IPC_OWNER", "SYS_MODULE", "SYS_RAWIO", "SYS_CHROOT", "SYS_PTRACE", "SYS_PACCT", "SYS_ADMIN",
+            "SYS_BOOT", "SYS_NICE", "SYS_RESOURCE", "SYS_TIME", "SYS_TTY_CONFIG", "MKNOD", "LEASE", "AUDIT_WRITE", "AUDIT_CONTROL", "SETFCAP", "MAC_OVERRIDE",
+            "MAC_ADMIN", "SYSLOG", "WAKE_ALARM", "BLOCK_SUSPEND", "AUDIT_READ", "PERFMON", "BPF", "CHECKPOINT_RESTORE",
+        ]
+        return Set(names.map { "CAP_" + $0 })
     }
 
     // HostConfig's Binds, Mounts and Tmpfs as the engine's HOST:GUEST[:ro]
