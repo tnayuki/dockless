@@ -128,6 +128,23 @@ want BuildKit itself (`docker buildx`, compose's bake) are given the classic bui
 Compose's classic builder never sends a `dockerfile_inline`: it builds the context's Dockerfile
 instead, so put the inline one in a file.
 
+### When a result may not be Linux's
+
+dockless records what a container asked for that it does not have or only approximates: a system call
+it has no answer for, an ioctl or `fcntl` it does not know, a `prctl` or socket option Linux has that it
+refuses, a socket option it keeps and reads back but does not apply, a `MAP_SHARED` mapping it cannot
+share as Linux would.
+The program usually goes on, but its result (a test run, a benchmark, a built layer) may not be the
+one it would have on Docker. What programs try first and do as well without (`io_uring` where they
+fall back to epoll, a thread's name) is left out. The record is the container's, its execs' included:
+
+```sh
+docker inspect -f '{{json .Dockless.Unsupported}}' app   # [] when there is nothing
+dockless unsupported app                                  # a line each: kind, name, the processes
+```
+
+A build says it after the `RUN` step: `unsupported here: prctl PR_SET_PDEATHSIG (postgres)`.
+
 ## Security
 
 A container is kept in by three layers: its own VM, dockless's checks, and a Seatbelt profile around

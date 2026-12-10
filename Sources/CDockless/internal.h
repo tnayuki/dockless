@@ -61,6 +61,12 @@ extern int dkl_control_fd;  // vm/signal.c: a server's control fd (--control-fd)
 int seccomp_load(const char *path);  // vm/seccomp.c: --seccomp's file, a classic BPF program, the first process's filter (0, or -1 said)
 extern int dkl_shared_pids;  // vm/peers.c: a container's engines in one pid namespace: 1 its first process's (--shared-pids), 2 an exec's (--join-pids)
 
+// sys/unsupported.c: what the container asked for that dockless lacks, recorded (--unsupported FILE)
+enum { U_SYSCALL, U_IOCTL, U_FCNTL, U_PRCTL, U_SOCKOPT, U_MMAP_SHARED, U_AMD64_SYSCALL, U_SOCKOPT_KEPT, U_KINDS };
+int unsupported_open(const char *path);  // before the sandbox (DOCKLESS_UNIMPL=1: the lines on stderr too)
+void unsupported_note(int kind, int64_t a, int64_t b);  // a: the number asked (b: a socket option's name)
+void vm_task_comm(char *out, size_t n);  // vm/task.c: the calling task's process's name ("?" outside one)
+
 // sys/
 void sys_init(const char *root, const char *self);
 int sys_resolve(const char *guest, char *out, int follow);

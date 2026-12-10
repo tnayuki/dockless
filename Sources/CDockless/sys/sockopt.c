@@ -172,6 +172,7 @@ static int32_t kept_get(int fd, int k) {
   return v;
 }
 static int64_t kept_set(int fd, int k, int32_t v) {
+  if ((kept[k].kind == B ? v != 0 : v) != kept[k].def) unsupported_note(U_SOCKOPT_KEPT, kept[k].lv, kept[k].o);  // (taken, not applied)
   pthread_mutex_lock(&sox_mu);
   struct sox *s = sx(fd, 1);
   if (s) { s->v[k] = kept[k].kind == B ? v != 0 : v; s->have |= 1ull << (k & 63); }
@@ -689,6 +690,13 @@ static int64_t sol_tcp(int set, int fd, int o, void *v, uint32_t len, uint32_t *
   return kept_set(fd, ix, x);
 }
 
+// r, an option of the socket's own protocol's level refused (ENOPROTOOPT) noted as one the container lacks
+// (sys/unsupported.c); one at another protocol's level is Linux's answer too, not noted
+static int64_t noted(int64_t r, int lv, int o) {
+  if (r == -92) unsupported_note(U_SOCKOPT, lv, o);
+  return r;
+}
+
 // setsockopt (set) or getsockopt at Linux's level and option. fd a host fd; v the value (its len, set), or
 // where to write it and lenp what fits there (then what was written)
 int64_t so_opt(int set, int fd, int lv, int o, void *v, uint32_t len, uint32_t *lenp) {
@@ -696,7 +704,7 @@ int64_t so_opt(int set, int fd, int lv, int o, void *v, uint32_t len, uint32_t *
   int e = sk_of(fd, &k);
   if (e) return e;
   if (!set && (int32_t)*lenp < 0) return -22;
-  if (lv == 1) return sol_socket(set, fd, &k, o, v, len, lenp);
+  if (lv == 1) return noted(sol_socket(set, fd, &k, o, v, len, lenp), lv, o);
   if (k.kind == 'u') return -95;  // a unix socket has no options but SOL_SOCKET's
   if (k.kind == 'n') {
     if (lv != 270) return -92;
@@ -705,13 +713,13 @@ int64_t so_opt(int set, int fd, int lv, int o, void *v, uint32_t len, uint32_t *
   }
   int inet = k.fam == 2 || k.fam == 10;
   // a level not the socket's protocol's: ENOPROTOOPT to set, EOPNOTSUPP to read (ip_getsockopt's)
-  if (lv == 0 && inet) return sol_ip(set, fd, &k, o, v, len, lenp);
-  if (lv == 41 && k.fam == 10) return sol_ipv6(set, fd, &k, o, v, len, lenp);
-  if (lv == 6 && k.kind == 'T') return sol_tcp(set, fd, o, v, len, lenp);
+  if (lv == 0 && inet) return noted(sol_ip(set, fd, &k, o, v, len, lenp), lv, o);
+  if (lv == 41 && k.fam == 10) return noted(sol_ipv6(set, fd, &k, o, v, len, lenp), lv, o);
+  if (lv == 6 && k.kind == 'T') return noted(sol_tcp(set, fd, o, v, len, lenp), lv, o);
   if (lv == 17 && k.kind == 'U') {
-    if (o == 1) return set ? (ival(v, len) ? -92 : 0) : put_int(v, lenp, 0, 0);  // UDP_CORK: datagrams are sent as written
+    if (o == 1) return set ? (ival(v, len) ? noted(-92, lv, o) : 0) : put_int(v, lenp, 0, 0);  // UDP_CORK: datagrams are sent as written
     int ix = kept_ix(17, o);
-    if (ix < 0) return -92;
+    if (ix < 0) return noted(-92, lv, o);
     if (!set) return put_int(v, lenp, kept_get(fd, ix), 0);
     return len < 4 ? -22 : kept_set(fd, ix, ival(v, len));
   }

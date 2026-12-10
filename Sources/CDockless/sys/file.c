@@ -95,6 +95,7 @@ int64_t do_ioctl(int fd, unsigned long req, uint64_t arg) {
     case 0x5450: return R(fcntl(fd, F_SETFD, 0));
   }
   DBG("ioctl %d %#lx unsupported\n", fd, req);
+  unsupported_note(U_IOCTL, (int64_t)req, 0);
   return -25;
 }
 

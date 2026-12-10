@@ -1,7 +1,9 @@
 #!/bin/bash
 # Compatibility run over widely used images, through Docker's own CLI and dockless serve: each image is
 # pulled (once: kept in a store for the next run, ~/.cache/dockless/compat-<its format>, every checkout's
-# whose store has that format) and checked with a command that does real work.
+# whose store has that format) and checked with a command that does real work. Each row lists what the
+# check asked for that dockless lacks or only approximates (docker inspect's Dockless.Unsupported): what
+# to work on next.
 #
 #   make compat                 all of them (a release build)
 #   make compat IMAGES="redis php"  the ones whose name matches; scripts/compat.sh runs it directly
@@ -92,19 +94,20 @@ EOF
 )
 
 pass=0 fail=0
-printf '| image | result | pull | check | note |\n| --- | --- | --- | --- | --- |\n' > "$OUT"
+printf '| image | result | pull | check | unsupported | note |\n| --- | --- | --- | --- | --- | --- |\n' > "$OUT"
 while IFS='|' read -r name image opts check expect; do
   [ -z "$name" ] && continue
   if [ $# -gt 0 ]; then hit=0; for w in "$@"; do [[ $name == *$w* ]] && hit=1; done; [ $hit = 1 ] || continue; fi
   t0=$(date +%s)
   if { [ "${COMPAT_PULL:-}" = 1 ] || ! docker image inspect "$image" >/dev/null 2>&1; } && ! docker pull -q "$image" > $TMPD/pull.log 2>&1; then
     fail=$((fail + 1)); echo "FAIL $name (pull)"
-    printf '| %s | fail | - | - | pull: %s |\n' "$name" "$(tail -1 $TMPD/pull.log | tr '|' '/')" >> "$OUT"
+    printf '| %s | fail | - | - | - | pull: %s |\n' "$name" "$(tail -1 $TMPD/pull.log | tr '|' '/')" >> "$OUT"
     continue
   fi
   t1=$(date +%s)
+  docker rm -f "compat-$name" >/dev/null 2>&1  # (one a stopped run left)
   # shellcheck disable=SC2086
-  got=$(timeout "$TIMEOUT" .test-data/tools/docker run --rm --name "compat-$name" $opts "$image" sh -c "$check" 2>$TMPD/err.log)
+  got=$(timeout "$TIMEOUT" .test-data/tools/docker run --name "compat-$name" $opts "$image" sh -c "$check" 2>$TMPD/err.log)
   t2=$(date +%s)
   if echo "$got" | grep -qE "$expect"; then
     pass=$((pass + 1)); res=pass; note=""; echo "ok   $name"
@@ -114,8 +117,11 @@ while IFS='|' read -r name image opts check expect; do
     [ -z "$note" ] && note="got: $(echo "$got" | head -1 | cut -c1-60 | tr '|' '/')"
     echo "FAIL $name: $note"
   fi
-  printf '| %s | %s | %ss | %ss | %s |\n' "$name" "$res" $((t1 - t0)) $((t2 - t1)) "$note" >> "$OUT"
-  docker rm -f "compat-$name" >/dev/null 2>&1  # (a timed-out run's)
+  # (the container kept until here, not --rm, for what it lacked; the image only under COMPAT_RM=1)
+  lacks=$(docker inspect -f '{{range .Dockless.Unsupported}}{{.Kind}} {{if .Name}}{{.Name}}{{else}}{{.Code}}{{end}} ({{join .Processes ","}}); {{end}}' "compat-$name" 2>/dev/null | sed 's/; $//' | tr '|' '/')
+  [ -n "$lacks" ] && echo "     unsupported: $lacks"
+  printf '| %s | %s | %ss | %ss | %s | %s |\n' "$name" "$res" $((t1 - t0)) $((t2 - t1)) "$lacks" "$note" >> "$OUT"
+  docker rm -f "compat-$name" >/dev/null 2>&1  # (a timed-out one still running too)
   [ "${COMPAT_RM:-}" = 1 ] && docker rmi "$image" >/dev/null 2>&1
 done <<< "$CASES"
 # permissions: scripts/perms.sh's probe as several users and capabilities, against Docker's own answers

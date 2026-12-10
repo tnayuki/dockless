@@ -15,6 +15,15 @@ static void *task_thread(void *arg);
 static void vm_dump(int sig);
 
 __thread vtask_t *self;
+// the calling task's process's name, as comm shows it (sys/unsupported.c); "?" off a task (tests)
+void vm_task_comm(char *out, size_t n) {
+  if (!self || !self->proc) { strlcpy(out, "?", n); return; }
+  char c[16];
+  memcpy(c, self->proc->name, 15);  // (an exec on another thread may be rewriting it: 15 bytes and a NUL, whatever they hold)
+  c[15] = 0;
+  for (int k = 0; c[k]; k++) if (c[k] == '\t' || c[k] == '\n') c[k] = ' ';
+  strlcpy(out, c, n);
+}
 // host fds a call borrows for its duration (/dev/fd/N opened by path, the fds sendmsg passes), closed
 // when it returns: a close on another thread cannot free the number mid-call
 static __thread int call_fds[CALL_FDS], ncall_fds;
@@ -227,6 +236,8 @@ int64_t vm_mmap(mm_t *m, uint64_t addr, uint64_t len, int prot, int lflags, int 
       return addr;
     }
   }
+  // shared, but not on 16 KB boundaries (or no object for the file): its process's alone (README)
+  if ((lflags & 3) == MAP_SHARED) unsupported_note(U_MMAP_SHARED, anon != 0, 0);
   vma_add(m, addr, addr + len, prot & 7, lflags & 3, anon ? -1 : fd, off, filesz);
   return addr;
 }

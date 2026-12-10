@@ -147,6 +147,7 @@ static int64_t sys_prctl(const uint64_t *x) {
     }
     case 0x59616d61: case 0x53564d41: return 0;  // PR_SET_PTRACER (Yama), PR_SET_VMA (an anonymous mapping's name)
   }
+  unsupported_note(U_PRCTL, o, 0);  // (recorded if Linux has it: sys/unsupported.c)
   return -22;
 #undef A0
 #undef A1
@@ -273,7 +274,7 @@ void sys_dispatch(ctx_t *c) {
           }
           break;
         }
-        default: r = -22;
+        default: unsupported_note(U_FCNTL, cmd, 0); r = -22;
       }
       break;
     }
@@ -953,8 +954,7 @@ void sys_dispatch(ctx_t *c) {
     }
     default: {
       DBG("syscall %d unimplemented\n", nr);
-      static uint8_t told[512];  // DOCKLESS_UNIMPL=1: each missing call once, to find what images still need
-      if (getenv("DOCKLESS_UNIMPL") && nr >= 0 && nr < 512 && !__atomic_exchange_n(&told[nr], 1, __ATOMIC_RELAXED)) fprintf(stderr, "[dockless] unimplemented system call %d\n", nr);
+      unsupported_note(U_SYSCALL, nr, 0);
       r = -38;
     }
   }

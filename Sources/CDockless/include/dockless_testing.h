@@ -190,6 +190,13 @@ uint64_t dkl_test_task_altstack(struct vtask *t);
 uint64_t dkl_test_task_clear_tid(struct vtask *t);
 void dkl_test_proc_exit(struct proc *p, int status, int exit_signal);  // a zombie for its parent to wait for
 
+// ---- sys/unsupported.c: the record of what a container lacks (kinds as internal.h's U_*: 0 a system
+// call, 1 an ioctl, 2 fcntl, 3 prctl, 4 a socket option refused, 5 a shared mapping, 6 an x86 system call, 7 a
+// socket option kept but not applied)
+int unsupported_open(const char *path);
+void unsupported_note(int kind, int64_t a, int64_t b);
+void dkl_test_unsupported_reset(void);  // no file, nothing seen, DOCKLESS_UNIMPL to be looked at again
+
 // ---- vm/syscall.c: a call as the task makes it (its addresses are guest ones, in the task's mm), and
 // its result; done, if given, is vm_syscall's own answer (1: the thread ends, 2: the process). The task
 // must not wait: a parked task needs a real vCPU back.

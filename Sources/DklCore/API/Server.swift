@@ -579,6 +579,7 @@ extension API {
                 "Gateway": gateway, "GlobalIPv6Address": "", "GlobalIPv6PrefixLen": 0, "IPAddress": c.ip, "IPPrefixLen": 16, "IPv6Gateway": "", "MacAddress": "",
                 "Networks": networkSettings(c),
             ],
+            "Dockless": Unsupported.inspect(Unsupported.file(c.cdir)),  // what it asked for that dockless lacks
         ]
     }
 

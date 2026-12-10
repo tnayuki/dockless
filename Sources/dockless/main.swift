@@ -22,6 +22,9 @@ func usage(_ code: Int32) -> Int32 {
           dockless build [-t TAG] [-f Dockerfile] [--build-arg K=V]... [--secret id=ID,src=PATH|env=VAR]...
                     [--target STAGE] [--no-cache] CONTEXT
                                        the builder docker build uses
+          dockless unsupported [--json] CONTAINER
+                                       what the container asked for that dockless lacks or only
+                                       approximates: its results may not be Linux's
           dockless version
         """)
     return code
@@ -47,6 +50,7 @@ func dispatch(_ args: [String]) -> Int32 {
     case "build": return command(1) { try Build.main(rest) }
     case "serve": return command(1) { try Serve.main(rest) }
     case "service": return command(1) { try Service.main(rest) }
+    case "unsupported": return command(1) { try Unsupported.main(rest) }
     case "__monitor":  // a container's monitor, started by the server (API/Monitor.swift)
         guard rest.count == 1 else { return usage(2) }
         return Serve.monitor(rest[0])

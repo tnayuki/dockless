@@ -48,8 +48,10 @@ make compat IMAGES="redis php" # the ones whose name matches
 make bench                     # where time goes: scripts/bench
 ```
 
-Both build release first. `make compat` writes `.test-data/compat.md`; `DOCKLESS_UNIMPL=1` in the
-environment makes dockless name each system call it does not implement, once. `make bench` runs
+Both build release first. `make compat` writes `.test-data/compat.md`, with what each image's check
+asked for that dockless lacks (docker inspect's `Dockless.Unsupported`): what to work on next.
+`DOCKLESS_UNIMPL=1` in an engine's environment puts the same record on its stderr, each thing once.
+`make bench` runs
 `scripts/bench/bench.c` (computation, system calls, files, threads, fork) and `fsbench.c` (the file
 calls Ruby's require makes) in a container, and `fsbench.c` natively on the same files.
 

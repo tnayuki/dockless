@@ -315,7 +315,13 @@ public enum Build {
             a.append(st.root)
             a += argv
             guard let wd = Builder.layerDir(st, st.workdir.isEmpty ? "/" : st.workdir) else { throw Failure("WORKDIR \(st.workdir) is not a plain directory") }
+            // what the step asked for that dockless lacks: said after it, the layer it made perhaps not Docker's
+            let lacks = NSTemporaryDirectory() + "dockless-run-\(UUID().uuidString).unsupported"
+            defer { unlink(lacks) }
+            a.insert(contentsOf: ["--unsupported", lacks], at: 1)
             let r = try Run.spawnSelf(a, env: env, in: wd)
+            let es = Unsupported.read(lacks)
+            if !es.isEmpty { warn("dockless build:   unsupported here: \(Unsupported.summary(es))") }
             if r != 0 { throw Failure("RUN failed (exit \(r))") }
         }
 

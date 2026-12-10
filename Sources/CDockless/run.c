@@ -138,6 +138,10 @@ int dkl_main(int argc, char **argv) {
     if (!strcmp(a, "--path-cache")) { sys_path_cache(atoi(v)); i += 2; continue; }  // a root only dockless changes (see sys/path.c)
     if (!strcmp(a, "--seccomp")) { if (seccomp_load(v)) return 2; i += 2; continue; }  // a seccomp filter on the first process (vm/seccomp.c), read before the sandbox
     if (!strcmp(a, "--lower")) { sys_set_lower(v); i += 2; continue; }  // the image, under ROOT (sys/overlay.c)
+    if (!strcmp(a, "--unsupported")) {  // where what the container lacks is written (sys/unsupported.c), opened before the sandbox
+      if (unsupported_open(v)) { fprintf(stderr, "dockless: --unsupported %s: %s\n", v, strerror(errno)); return 2; }
+      i += 2; continue;
+    }
     if (!strcmp(a, "--env-fd")) {  // the environment, NUL-separated, from an inherited fd: values stay off the command line
       int fd = atoi(v);
       size_t cap = 1 << 16, n = 0;

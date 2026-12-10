@@ -58,6 +58,7 @@ extension API {
             "--path-cache", "1", "--ids", "\(uid):\(uid):\(uid):\(gid):\(gid):\(gid)", "--groups", groups, "--caps", String(caps, radix: 16),
             "--net", netDir, "--ip", c.ip, "--hosts", "hosts.\(c.short)", "--hostname", c.config["Hostname"] as? String ?? c.short,
         ]
+        a += ["--unsupported", Unsupported.file(c.cdir)]  // what it lacks, the container's and its execs' together
         if e == nil { for p in c.ports where p.proto == "tcp" { a += ["-p", "\(p.guest):\(p.host)"] } }
         for m in try mounts(c) { a += ["-v", m] }
         if let lw = c.lower { a += ["--lower", lw] }  // an image of layers under the container's own root
