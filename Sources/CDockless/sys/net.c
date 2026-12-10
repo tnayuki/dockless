@@ -14,6 +14,7 @@ static void reg_put(const char *proto, uint32_t vip, uint32_t baddr, int vport, 
 static int reg_get(const char *proto, uint32_t vip, int vport);
 static int reg_rev(const char *proto, int hport, uint32_t *addr, int *vport, uint32_t *vip);
 static int peer_asked(int fd, int tport, uint8_t out[16]);
+static int asked_of_me(int fd, uint32_t *out);
 static void nl_put(char *buf, size_t *off, uint16_t type, uint16_t flags, uint32_t seq, const void *body, size_t blen);
 static size_t rta(unsigned char *b, size_t off, uint16_t type, const void *data, size_t n);
 
@@ -50,6 +51,9 @@ void sys_net_config(const char *dir, const char *ip, char **publish, int n) {
 }
 static int is_vnet(uint32_t a) { return (a >> 16) == 0x0A59; }
 static const char *sock_proto(int fd) { int t = 0; socklen_t l = sizeof t; getsockopt(fd, SOL_SOCKET, SO_TYPE, &t, &l); return t == SOCK_DGRAM ? "udp" : "tcp"; }
+// the registry's name for a socket of IPv6 alone (IPV6_V6ONLY, really on ::1): its own entries, beside
+// the ones IPv4 and dual-stack sockets share
+static const char *sock_proto6(int fd) { return strcmp(sock_proto(fd), "udp") ? "tcp6" : "udp6"; }
 static void ipstr(uint32_t a, char *o) { snprintf(o, 16, "%u.%u.%u.%u", a >> 24, (a >> 16) & 255, (a >> 8) & 255, a & 255); }
 static void reg_write(const char *path, const char *val) {
   char tmp[1200]; snprintf(tmp, sizeof tmp, "%s.%d", path, getpid());
@@ -107,6 +111,12 @@ int net_dest(int fd, struct sockaddr_storage *ss) {
     else return 0;
     if (a == HOST_GATEWAY) { memset(&s6->sin6_addr, 0, 16); s6->sin6_addr.s6_addr[10] = s6->sin6_addr.s6_addr[11] = 0xff; s6->sin6_addr.s6_addr[12] = 127; s6->sin6_addr.s6_addr[15] = 1; return 0; }
     if (!(a == my_ip || is_vnet(a))) return 0;
+    // "::1" or "::": a socket of IPv6 alone listening there first (as Linux has it, one IPv4 cannot
+    // reach), on ::1 itself
+    if (IN6_IS_ADDR_LOOPBACK(&s6->sin6_addr) || IN6_IS_ADDR_UNSPECIFIED(&s6->sin6_addr)) {
+      int hp6 = reg_get(sock_proto6(fd), my_ip, ntohs(s6->sin6_port));
+      if (hp6 >= 0) { s6->sin6_addr = in6addr_loopback; s6->sin6_port = htons(hp6); return 0; }
+    }
     int hp = reg_get(sock_proto(fd), a, ntohs(s6->sin6_port));
     if (hp < 0) return strcmp(sock_proto(fd), "udp") ? -111 : 0;  // a UDP connect sends nothing (musl probes families this way)
     memset(&s6->sin6_addr, 0, 16); s6->sin6_addr.s6_addr[10] = s6->sin6_addr.s6_addr[11] = 0xff;
@@ -148,6 +158,24 @@ int64_t net_bind(int fd, struct sockaddr_storage *ss, socklen_t dl) {
     if (!(IN6_IS_ADDR_UNSPECIFIED(&s6->sin6_addr) || IN6_IS_ADDR_LOOPBACK(&s6->sin6_addr))) return -99;
     int vp = ntohs(s6->sin6_port), hp = 0, ss_lo6 = IN6_IS_ADDR_LOOPBACK(&s6->sin6_addr);
     for (int i = 0; i < npub; i++) if (pubs[i].vport == vp && vp) hp = pubs[i].hport;
+    // IPV6_V6ONLY asked (epmd's, beside an IPv4 socket on the same port): IPv6 alone, as on Linux, so
+    // on ::1 itself, in entries of its own (an IPv4 connect reaches the IPv4 socket, an IPv6 one this)
+    int v6only = 0;
+    socklen_t vl = sizeof v6only;
+    if (!getsockopt(fd, IPPROTO_IPV6, IPV6_V6ONLY, &v6only, &vl) && v6only) {
+      s6->sin6_addr = in6addr_loopback; s6->sin6_port = htons(hp);
+      if (bind(fd, (void *)s6, sizeof *s6) < 0) {
+        if (!(hp && errno == EADDRINUSE)) return R(-1);
+        s6->sin6_port = 0;
+        if (bind(fd, (void *)s6, sizeof *s6) < 0) return R(-1);
+      }
+      struct sockaddr_in6 got; socklen_t gl = sizeof got;
+      getsockname(fd, (void *)&got, &gl);
+      int actual = ntohs(got.sin6_port);
+      reg_put(sock_proto6(fd), my_ip, 0, vp ? vp : actual, actual);
+      net_asked(fd, ss_lo6);
+      return 0;
+    }
     int off = 0;
     setsockopt(fd, IPPROTO_IPV6, IPV6_V6ONLY, &off, sizeof off);
     memset(&s6->sin6_addr, 0, 16); s6->sin6_addr.s6_addr[10] = s6->sin6_addr.s6_addr[11] = 0xff;
@@ -233,6 +261,9 @@ static void engine_rows(FILE *f, int v6, pid_t pid, int *sl) {
       memset(w, 0, sizeof w);
       if (!v6) w[0] = htonl(ra); else if (was_asked) w[3] = htonl(1);  // "::1"
     }
+    // one of IPv6 alone net_bind put on ::1: "::" unless it asked for "::1"
+    int on_lo6 = net_dir[0] && v6 && (in->insi_vflag & INI_IPV6) && !w[0] && !w[1] && !w[2] && w[3] == htonl(1);
+    if (on_lo6 && !reg_rev("tcp6", hp, &ra, &vp, NULL) && !was_asked) w[3] = 0;
     // with no virtual network, a wildcard sys/ put on loopback
     int lo = v6 ? w[0] == 0 && w[1] == 0 && w[2] == 0 && w[3] == htonl(1) : w[0] == htonl(0x7f000001);
     if (!net_dir[0] && lo && was_asked) memset(w, 0, sizeof w);
@@ -289,6 +320,18 @@ void net_view(int fd, struct sockaddr_storage *ss, int local) {
   // listening there (its address in the record; an older one's: where the socket listening there is bound)
   int peer_fam = 0;
   uint8_t peer[16];
+  if (ss->ss_family == AF_INET6 && IN6_IS_ADDR_LOOPBACK(&((struct sockaddr_in6 *)ss)->sin6_addr)) {
+    // a socket of IPv6 alone net_bind put on ::1 (or its peer): the guest's port; a listener's address
+    // "::" unless it asked for "::1", a connection's ::1 as it is
+    struct sockaddr_in6 *s6 = (void *)ss;
+    uint32_t a, vip; int vp;
+    if (reg_rev(sock_proto6(fd), ntohs(s6->sin6_port), &a, &vp, &vip)) return;
+    s6->sin6_port = htons(vp);
+    struct sockaddr_storage pr;
+    socklen_t pl = sizeof pr;
+    if (local && !asked(fd) && getpeername(fd, (void *)&pr, &pl)) s6->sin6_addr = in6addr_any;
+    return;
+  }
   if (ss->ss_family == AF_INET6) {
     struct sockaddr_in6 *s6 = (void *)ss;
     if (!IN6_IS_ADDR_V4MAPPED(&s6->sin6_addr) || s6->sin6_addr.s6_addr[12] != 127) return;
@@ -308,7 +351,9 @@ void net_view(int fd, struct sockaddr_storage *ss, int local) {
   if (reg_rev(sock_proto(fd), ntohs(s->sin_port), &a, &vp, &vip)) return;
   if (!local) peer_fam = peer_asked(fd, ntohs(s->sin_port), peer);
   s->sin_port = htons(vp);
+  uint32_t to;
   if (!local && peer_fam == AF_INET) memcpy(&s->sin_addr, peer, 4);
+  else if (local && !a && !asked_of_me(fd, &to)) s->sin_addr.s_addr = to;  // a wildcard listener's connection: where it was asked to go
   else s->sin_addr.s_addr = htonl(local || !vip ? a : vip);
 }
 // connected (or connecting) to an address of the virtual network's: the address the guest asked for,
@@ -386,6 +431,23 @@ void net_connected(int fd, const struct sockaddr_storage *asked_to, const struct
 }
 // the address fd's connect asked for (net_connected), its peer being at host port tport: its family, the
 // address in out; 0 if not known
+// a connection a listener took: the IPv4 address its peer's connect asked for (the peer's record,
+// net_connected's, under the peer's port: its line for this socket's port), as Linux gives the
+// connection's own address; 0, or -1 when not known
+static int asked_of_me(int fd, uint32_t *out) {
+  struct sockaddr_in me, peer;
+  socklen_t ml = sizeof me, pl = sizeof peer;
+  if (getsockname(fd, (void *)&me, &ml) || getpeername(fd, (void *)&peer, &pl) || me.sin_family != AF_INET || peer.sin_family != AF_INET) return -1;
+  char p[1200], v[1024], addr[INET6_ADDRSTRLEN];
+  snprintf(p, sizeof p, "%s/peers/%s-%d", net_dir, sock_proto(fd), ntohs(peer.sin_port));
+  if (reg_read(p, v, sizeof v)) return -1;
+  for (char *save, *line = strtok_r(v, "\n", &save); line; line = strtok_r(NULL, "\n", &save)) {
+    int tp, f;
+    if (sscanf(line, "%d %d %45s", &tp, &f, addr) != 3 || tp != ntohs(me.sin_port)) continue;
+    return f == 4 && inet_pton(AF_INET, addr, out) == 1 ? 0 : -1;
+  }
+  return -1;
+}
 static int peer_asked(int fd, int tport, uint8_t out[16]) {
   struct sockaddr_storage me;
   socklen_t ml = sizeof me;

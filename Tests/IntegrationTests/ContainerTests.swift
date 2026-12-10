@@ -540,6 +540,22 @@ import Testing
         #expect(F.words(own.stdout) == "refused")
     }
 
+    // Erlang's epmd on the virtual network: an IPv4 socket on 0.0.0.0 and an IPv6 one (IPV6_V6ONLY) on ::
+    // of one port. A client by 127.0.0.1 is the IPv4 one's, by ::1 the IPv6 one's, each seeing a loopback
+    // peer, as on Linux (checked on 6.8); the IPv6 one took both before, its IPv4 peer the container's
+    // address, and epmd let no node register (rabbitmq's BOOT FAILED, epmd_close)
+    @Test func ipv6OnlyBesideIPv4OnOnePort() throws {
+        let net = "\(F.data)/net-v6only"
+        try? FileManager.default.removeItem(atPath: net)
+        try FileManager.default.createDirectory(atPath: net, withIntermediateDirectories: true)
+        try "127.0.0.1 localhost\n".write(toFile: "\(net)/hosts", atomically: true, encoding: .utf8)
+        let r = try F.dockless(["/tmp/dockless-tests/v6only"], options: ["--net", net, "--ip", "10.89.0.9"])
+        #expect(
+            r.stdout
+                == "v6 listener [::]:port\nv4 taken by v4 peer 127.0.0.1:other local 127.0.0.1:port; client's peer 127.0.0.1:port\n"
+                + "v6 taken by v6 peer [::1]:other local [::1]:port; client's peer [::1]:port\ntcp6 listed\n", "\(r.stderr)")
+    }
+
     // /proc/net/tcp in another engine of the container (docker exec): testcontainers' wait.ForListeningPort
     // greps it for the port, and the listener goes away with its engine
     @Test func procNetTcpFromAnotherEngine() throws {
