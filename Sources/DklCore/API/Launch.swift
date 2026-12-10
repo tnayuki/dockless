@@ -59,6 +59,7 @@ extension API {
             "--net", netDir, "--ip", c.ip, "--hosts", "hosts.\(c.short)", "--hostname", c.config["Hostname"] as? String ?? c.short,
         ]
         a += ["--unsupported", Unsupported.file(c.cdir)]  // what it lacks, the container's and its execs' together
+        a += try ulimits(c.hostConfig)  // (an exec's too, as runc gives an exec the container's)
         if e == nil { for p in c.ports where p.proto == "tcp" { a += ["-p", "\(p.guest):\(p.host)"] } }
         for m in try mounts(c) { a += ["-v", m] }
         // the x86-64 runner (make fex) for an amd64 container's engines only: an x86-64 program in an arm64
@@ -97,6 +98,26 @@ extension API {
             return v == "unconfined" || v == "builtin" ? nil : v
         }
         return nil
+    }
+    // HostConfig.Ulimits (--ulimit, compose's ulimits) as the engine's --ulimit NAME=SOFT:HARD, over the limits a
+    // container starts with (vm/limits.c): -1 unlimited. A name there is none of, or a soft one above its hard
+    // one, refused as the docker CLI refuses it (the daemon's runc fails the start for either)
+    static let ulimitNames: Set<String> = [
+        "core", "cpu", "data", "fsize", "locks", "memlock", "msgqueue", "nice", "nofile", "nproc", "rss", "rtprio", "rttime", "sigpending", "stack",
+    ]
+    static func ulimits(_ hc: [String: Any]) throws -> [String] {
+        var out: [String] = []
+        for u in hc["Ulimits"] as? [[String: Any]] ?? [] {
+            let name = u["Name"] as? String ?? ""
+            let soft = (u["Soft"] as? NSNumber)?.int64Value ?? 0
+            let hard = (u["Hard"] as? NSNumber)?.int64Value ?? 0
+            guard ulimitNames.contains(name) else { throw APIError(400, "invalid ulimit type: \(name)") }
+            guard (soft < 0 ? UInt64.max : UInt64(soft)) <= (hard < 0 ? UInt64.max : UInt64(hard)) else {
+                throw APIError(400, "ulimit soft limit must be less than or equal to hard limit: \(soft) > \(hard)")
+            }
+            out += ["--ulimit", "\(name)=\(max(soft, -1)):\(max(hard, -1))"]
+        }
+        return out
     }
     // that profile as a BPF program (APIError 400 for one Docker refuses too)
     static func seccompProgram(_ json: String, _ hc: [String: Any]) throws -> Data {

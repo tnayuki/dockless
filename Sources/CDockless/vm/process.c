@@ -147,10 +147,11 @@ static void fd_grow(files_t *f, int n) {
 int fd_install(proc_t *p, int h, int min, int cloexec) {
   files_t *f = p->files;
   if (!f) return -9;  // the process is gone; a thread of it is still finishing a call
-  if (min < 0 || min >= FD_MAX) return -EINVAL;
+  int lim = rlim_nofile(p);  // (RLIMIT_NOFILE: F_DUPFD from it EINVAL, none free below it EMFILE)
+  if (min < 0 || min >= lim) return -EINVAL;
   int g = min;
   while (g < f->n && f->host[g] >= 0) g++;
-  if (g >= FD_MAX) return -24;  // EMFILE
+  if (g >= lim) return -24;  // EMFILE
   fd_grow(f, g + 64);
   f->host[g] = h; f->cloexec[g] = cloexec;
   href_get(h);
@@ -159,7 +160,7 @@ int fd_install(proc_t *p, int h, int min, int cloexec) {
 int fd_install_at(proc_t *p, int h, int g, int cloexec) {
   files_t *f = p->files;
   if (!f) return -9;
-  if (g < 0 || g >= FD_MAX) return -9;
+  if (g < 0 || g >= rlim_nofile(p)) return -9;  // (dup2's, dup3's: EBADF at RLIMIT_NOFILE)
   fd_grow(f, g + 64);
   href_get(h);
   int old = f->host[g];
@@ -225,6 +226,7 @@ int64_t do_clone(vtask_t *t, uint64_t flags, uint64_t newsp, uint64_t ptid, uint
     strlcpy(np->exe, p->exe, sizeof np->exe);
     strlcpy(np->name, t->comm[0] ? t->comm : p->name, sizeof np->name);  // (the calling thread's name, as Linux's comm)
     np->dump_filter = p->dump_filter;
+    memcpy(np->rlim, p->rlim, sizeof np->rlim);
     if (p->cmdline) { np->cmdline = malloc(p->cmdlen + 1); memcpy(np->cmdline, p->cmdline, p->cmdlen); np->cmdlen = p->cmdlen; }
     if (p->environ) { np->environ = malloc(p->envlen + 1); memcpy(np->environ, p->environ, p->envlen); np->envlen = p->envlen; }
     np->start_ns = mono_ns();

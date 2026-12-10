@@ -118,6 +118,11 @@ int64_t ino_init(proc_t *p, int flags) {
   int g = fd_install(p, pp[0], 0, (flags & 02000000) != 0);
   if (g >= 0) hrefs[pp[0]] = 1;
   pthread_mutex_unlock(&proc_lock);
+  if (g < 0) {  // (EMFILE: nothing kept)
+    close(pp[0]); close(pp[1]);
+    pthread_mutex_destroy(&v->lock);
+    v->used = 0;
+  }
   return g;
 }
 

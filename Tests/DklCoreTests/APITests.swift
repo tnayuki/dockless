@@ -140,6 +140,24 @@ enum Wire {
         #expect(try args(probe).contains("--join-pids"))  // (made with the run it is for: a new one's)
     }
 
+    // HostConfig.Ulimits as the engine's --ulimit, a container's and an exec's (-1 unlimited); a name Docker has
+    // not, or a soft limit above its hard one, refused at the start
+    @Test func ulimitsGoToTheEngine() throws {
+        let ul: [[String: Any]] = [["Name": "nofile", "Soft": 2048, "Hard": 8192], ["Name": "memlock", "Soft": -1, "Hard": -1]]
+        _ = create("unit-ulimits", ["Cmd": ["true"], "HostConfig": ["Ulimits": ul]])
+        defer { remove("unit-ulimits") }
+        API.lock.lock()
+        defer { API.lock.unlock() }
+        let c = try #require(API.container("unit-ulimits"))
+        let want = ["--ulimit", "nofile=2048:8192", "--ulimit", "memlock=-1:-1"]
+        #expect(try API.launch(c).args.joined(separator: " ").contains(want.joined(separator: " ")))
+        let exec = Exec(id: "e1", ctr: c.id, body: ["Cmd": ["true"]])
+        #expect(try API.launch(c, exec: exec).args.joined(separator: " ").contains(want.joined(separator: " ")))
+        #expect(throws: APIError.self) { try API.ulimits(["Ulimits": [["Name": "files", "Soft": 1, "Hard": 1]]]) }
+        #expect(throws: APIError.self) { try API.ulimits(["Ulimits": [["Name": "nofile", "Soft": 9, "Hard": 8]]]) }
+        #expect(try API.ulimits(["Ulimits": [["Name": "nofile", "Soft": 8, "Hard": -1]]]) == ["--ulimit", "nofile=8:-1"])
+    }
+
     @Test func systemEndpoints() {
         let ping = Wire.call("GET", "/_ping")
         #expect(ping.status == 200 && ping.text == "OK" && ping.headers["api-version"] == API.version)

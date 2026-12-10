@@ -532,6 +532,7 @@ int vm_start(const char *path, char **argv, char **envp) {
   fd_tables_init();
   proc_t *p = calloc(1, sizeof *p);
   p->dump_filter = 0x33;  // Linux's default: anonymous and ELF headers, private and shared
+  rlim_init(p);
   p->files = calloc(1, sizeof *p->files);
   p->files->users = 1;
   for (int k = 0; k < 3; k++) fd_adopt(p, dup(k), 0);

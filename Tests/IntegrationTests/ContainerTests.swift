@@ -1165,6 +1165,45 @@ import Testing
         #expect(r.stdout == "setuid dir 1000:1000\nsetuid status 0:0\nexec'd dir 1000:1000\nexec'd status 1000:1000\nself dir 0:0\n")
     }
 
+    // resource limits as Docker's (Docker 29 on Linux, the same, its default capabilities): the ones a container
+    // starts with, /proc/self/limits; setrlimit's and prlimit64's checks; a fork's and an exec's; RLIMIT_NOFILE as
+    // descriptors meet it; the mlock family against RLIMIT_MEMLOCK and VmLck, as root and as another uid
+    @Test func resourceLimitsAndLocking() throws {
+        let r = try F.dockless(["/tmp/dockless-tests/rlimits"], options: ["--caps", "a80425fb"], timeout: 60)
+        #expect(
+            r.stdout
+                == "cpu inf inf\nfsize inf inf\ndata inf inf\nstack 8388608 inf\ncore inf inf\nrss inf inf\nnproc inf inf\n"
+                + "nofile 1024 524288\nmemlock 8388608 8388608\nas inf inf\nlocks inf inf\nsigpending - -\n"
+                + "msgqueue 819200 819200\nnice 0 0\nrtprio 0 0\nrttime inf inf\nbad resource=-22\n"
+                + "Limit                     Soft Limit           Hard Limit           Units     \n"
+                + "Max stack size            8388608              unlimited            bytes     \n"
+                + "Max open files            1024                 524288               files     \n"
+                + "Max locked memory         8388608              8388608              bytes     \n"
+                + "Max nice priority         0                    0                    \nnofile soft=4096 0 now 4096 524288\n"
+                + "nofile cross=-22 over-nr-open=-1 inf=-1\nprlimit 0 old 4096 now 4000 negative=-3 bad=-22\nfork nofile 4000\n"
+                + "after exec nofile 4000 524288\ndup2 3999=3999 4000=-9 F_DUPFD 4000=-22 3990=3990\nsoft 8: opened 5, then -24\n"
+                + "hard down=0 up=-1 now 8 2048\n"
+                + "root mlock=0 vmlck=64 again=0 vmlck=64 munlock=0 vmlck=0 mlock2=0 vmlck=4 bad=-22\n"
+                + "root len0=0 nowhere=-12 munlock-nowhere=-12 16M=-12 mlockall-16M=-12 vmlck=0\n"
+                + "root mlockall=0 all=1 future-1M=1024 fork=0 0=-22 onfault=-22 munlockall=0 vmlck=0\n"
+                + "user prlimit parent: as root=0 as 1000=-1; same=0 hard-down=0 hard-up=-1\n"
+                + "user mlock=0 vmlck=64 again=0 vmlck=64 munlock=0 vmlck=0 mlock2=0 vmlck=4 bad=-22\n"
+                + "user len0=0 nowhere=-12 munlock-nowhere=-12 16M=-12 mlockall-16M=-12 vmlck=0\n"
+                + "user mlockall=0 all=1 future-1M=1024 fork=0 0=-22 onfault=-22 munlockall=0 vmlck=0\n")
+    }
+
+    // with CAP_SYS_RESOURCE and CAP_IPC_LOCK (--cap-add): a hard limit raised again, memory locked past
+    // RLIMIT_MEMLOCK (root's; uid 1000's none, its capabilities gone with its setuid); --ulimit's over the defaults
+    @Test func resourceLimitsWithCapabilitiesAndUlimits() throws {
+        let r = try F.dockless(["/tmp/dockless-tests/rlimits"], options: ["--caps", "a90465fb"], timeout: 60)
+        #expect(r.stdout.contains("hard down=0 up=0 now 8 4096\n"))
+        #expect(r.stdout.contains("root len0=0 nowhere=-12 munlock-nowhere=-12 16M=0 mlockall-16M=0 "))
+        #expect(r.stdout.contains("user len0=0 nowhere=-12 munlock-nowhere=-12 16M=-12 mlockall-16M=-12 vmlck=0\n"))
+        let u = try F.dockless(
+            ["/tmp/dockless-tests/rlimits"], options: ["--caps", "a80425fb", "--ulimit", "nofile=2048:8192", "--ulimit", "memlock=-1:-1"], timeout: 60)
+        #expect(u.stdout.contains("nofile 2048 8192\nmemlock inf inf\n"))
+    }
+
     @Test func restartOnlyWhatLinuxRestarts() throws {
         let r = try F.dockless(["/tmp/dockless-tests/eintr"], timeout: 30)
         #expect(

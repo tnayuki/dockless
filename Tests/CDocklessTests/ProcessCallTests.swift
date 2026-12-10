@@ -173,16 +173,9 @@ extension Engine {
             #expect(!str(out).isEmpty)  // the Mac's
         }
 
-        @Test func limitsAndUsage() {
+        // (resource limits are a process's, vm/limits.c's: the integration tests' rlimits)
+        @Test func usage() {
             let b = Box()
-            let l = b.buf(16)
-            #expect(sys(261, 0, 7, 0, addr(l)) == 0)  // prlimit64 RLIMIT_NOFILE
-            #expect(l.load(as: UInt64.self) == 1024 && l.load(fromByteOffset: 8, as: UInt64.self) == 4096)
-            #expect(sys(163, 3, addr(l)) == 0)  // getrlimit RLIMIT_STACK
-            #expect(l.load(as: UInt64.self) == 8 << 20)
-            #expect(sys(163, 9, addr(l)) == 0)
-            #expect(l.load(as: UInt64.self) == ~0)  // the rest: unlimited
-            #expect(sys(261, 0, 7, addr(l), 0) == 0)  // setting: accepted
             let ru = b.buf(144)
             #expect(sys(165, 0, addr(ru)) == 0)
             #expect(sys(165, reg(-1), addr(ru)) == 0)

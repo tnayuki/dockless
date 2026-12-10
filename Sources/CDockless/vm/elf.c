@@ -85,8 +85,8 @@ void exec_pass_drop(void) { if (pass_fd >= 0) sys_fd_close(pass_fd); pass_fd = -
 // exec commits, proc_lock held
 int exec_pass_room(proc_t *p) {
   files_t *f = p->files;
-  if (!f || f->n < FD_MAX) return 1;
-  for (int g = 1; g < f->n && g < FD_MAX; g++) if (f->host[g] < 0 || f->cloexec[g]) return 1;  // (numbers FD_MAX and up are no slots)
+  int lim = rlim_nofile(p);  // (fd_install's bound: RLIMIT_NOFILE's soft one)
+  for (int g = 1; g < lim; g++) if (!f || g >= f->n || f->host[g] < 0 || f->cloexec[g]) return 1;
   return 0;
 }
 void exec_pass_fd(proc_t *p, mm_t *m) {

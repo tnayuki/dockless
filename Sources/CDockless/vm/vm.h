@@ -71,6 +71,7 @@ typedef struct vma {
   uint64_t off;     // file offset of start
   uint64_t filesz;  // bytes of file behind start; the rest reads as zero
   int tramp;        // the signal return page
+  int locked;       // mlock's, mlockall's (VM_LOCKED): only counted (VmLck, RLIMIT_MEMLOCK), nothing here is swapped out
   struct sobj *obj; // MAP_SHARED file or SysV segment: its pages are the object's, shared by every mapping
   uint64_t obj_off; // object offset of start
   struct vma *next;
@@ -104,6 +105,7 @@ struct mm {
   int users;
   int tlb_dirty;
   int dying;             // being torn down: its window is reset whole afterwards, not chunk by chunk
+  int lock_future;       // mlockall's MCL_FUTURE: its new areas locked (none after a fork or an exec)
 };
 #define WA(m, va) win_va((m), (va), 1)
 #define WIN_POOL 8
@@ -240,6 +242,7 @@ struct proc {
   int leader_gone;
   struct dkl_caps leader_caps;
   uint64_t leader_blocked;
+  uint64_t rlim[16][2];  // its resource limits (soft, hard; ~0 unlimited), kept across exec, a fork's its parent's (vm/limits.c; proc_lock)
 };
 #define STOPSIGS (SIGBIT(19) | SIGBIT(20) | SIGBIT(21) | SIGBIT(22))  // SIGSTOP, SIGTSTP, SIGTTIN, SIGTTOU
 #define MAXPROC 4096
@@ -519,7 +522,15 @@ int64_t do_sched(vtask_t *t, int nr, const uint64_t *a);   // the sched_* calls 
 int64_t do_ioprio(vtask_t *t, int nr, const uint64_t *a);  // ioprio_set, ioprio_get
 void sched_fork(vtask_t *from, vtask_t *to);
 void sched_init(vtask_t *t);                   // a first thread's: Linux's defaults
-int sched_thread_there(vtask_t *t, int tid);   // a thread tid there is (0: the caller)
+// resource limits and memory locking (vm/limits.c)
+void rlim_init(proc_t *p);  // a new container's first process's: Docker's defaults, --ulimit's over them
+int rlim_nofile(proc_t *p);  // its RLIMIT_NOFILE's soft one: the guest fd numbers it may have (proc_lock held)
+int64_t do_rlimit(vtask_t *t, int nr, const uint64_t *a);  // getrlimit, setrlimit, prlimit64
+int64_t do_mlock(vtask_t *t, int nr, const uint64_t *a);   // mlock, munlock, mlockall, munlockall, mlock2
+int64_t vm_mlock(mm_t *m, uint64_t addr, uint64_t end, int lock);  // the areas of [addr, end) locked or not (m->lock held; -ENOMEM: a hole)
+void vm_mlock_all(mm_t *m, int lock);  // every area of m
+uint64_t mm_locked(mm_t *m);  // bytes locked (VmLck)
+void limits_lines(FILE *f, proc_t *p);  // /proc/<pid>/limits (p NULL: another engine's process, the container's first limits)
 int peer_pids(int *out, int max);
 void peer_cred_put(uint32_t kind, uint64_t k1, uint64_t k2, int pid, uint32_t uid, uint32_t gid);
 void peer_cred_drop(uint32_t kind, uint64_t k1, uint64_t k2);

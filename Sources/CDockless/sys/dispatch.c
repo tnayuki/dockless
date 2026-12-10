@@ -738,12 +738,6 @@ void sys_dispatch(ctx_t *c) {
     case 157: r = R(setsid()); break;
     case 160: { struct lutsname *u = PTR(A0); memset(u, 0, sizeof *u);
       strcpy(u->s[0], "Linux"); sys_hostname(u->s[1], 65); strcpy(u->s[2], dkl_uname26 ? DKL_RELEASE26 : DKL_RELEASE); strcpy(u->s[3], "#1 SMP dockless"); strcpy(u->s[4], "aarch64"); strcpy(u->s[5], "(none)"); r = 0; break; }
-    case 163: case 261: { // getrlimit / prlimit64
-      int res = nr == 163 ? (int)A0 : (int)A1; uint64_t *newl = nr == 261 ? PTR(A2) : NULL, *old = nr == 163 ? PTR(A1) : PTR(A3);
-      (void)newl;
-      if (old) { old[0] = old[1] = ~0ull; if (res == 7) { old[0] = 1024; old[1] = 4096; } if (res == 3) { old[0] = 8 << 20; } }
-      r = 0; break;
-    }
     case 165: { struct rusage ru; r = R(getrusage((int)A0 == -1 ? RUSAGE_CHILDREN : RUSAGE_SELF, &ru));
       if (!r) { int64_t *o = PTR(A1); memset(o, 0, 144); o[0] = ru.ru_utime.tv_sec; o[1] = ru.ru_utime.tv_usec; o[2] = ru.ru_stime.tv_sec; o[3] = ru.ru_stime.tv_usec; o[4] = ru.ru_maxrss / 1024; }
       break; }

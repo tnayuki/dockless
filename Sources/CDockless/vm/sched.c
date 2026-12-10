@@ -29,7 +29,7 @@ static void uids_of(proc_t *q, uint32_t *r, uint32_t *e) {
   pthread_mutex_unlock(&dkl_ids_mu);
 }
 // (proc_lock held) the thread tid (0: t itself); 0 for none. Another engine's process on the root only for a
-// call whose answer is no thread's own (peers: the affinity calls, prlimit64): what another engine's thread
+// call whose answer is no thread's own (peers: the affinity calls): what another engine's thread
 // has set, or is to be set to, is that engine's, so the others are ESRCH for one, as before.
 static int find(vtask_t *t, int tid, struct target *g, int peers) {
   memset(g, 0, sizeof *g);
@@ -281,15 +281,6 @@ int64_t do_sched(vtask_t *t, int nr, const uint64_t *a) {
     }
   }
   return -38;  // (none other comes here)
-}
-
-// whether a thread tid is there (0: the caller): prlimit64's, which takes any thread's id
-int sched_thread_there(vtask_t *t, int tid) {
-  pthread_mutex_lock(&proc_lock);
-  struct target g;
-  int there = tid >= 0 && find(t, tid, &g, 1);
-  pthread_mutex_unlock(&proc_lock);
-  return there;
 }
 
 // ioprio: a class (RT 1, BE 2, IDLE 3; NONE 0) in bits 13 to 15, its level in the low 3 (hints between,

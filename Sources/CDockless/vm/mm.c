@@ -186,6 +186,7 @@ void vma_add(mm_t *m, uint64_t start, uint64_t end, int prot, int flags, int fd,
   vma_t *v = calloc(1, sizeof *v);
   v->start = start; v->end = end; v->prot = prot; v->flags = flags;
   v->fd = fd >= 0 ? sys_fd_dup(fd) : -1; v->off = off; v->filesz = filesz;
+  v->locked = m->lock_future;  // (mlockall's MCL_FUTURE)
   vma_insert(m, v);
   // a chunk at either edge may be mapped already: the new pages in it get their contents now
   uint64_t edges[2] = {CH_TRUNC(start), CH_TRUNC(end - 1)};
@@ -220,7 +221,7 @@ int64_t vm_mremap(mm_t *m, uint64_t old, uint64_t olen, uint64_t nlen, int flags
     if (nlen < olen) { vma_cut(m, old + nlen, old + olen); unmap_range(m, old + nlen, old + olen); }
     return old;
   }
-  int prot = v->prot, vflags = v->flags;
+  int prot = v->prot, vflags = v->flags, locked = v->locked;  // (locked: the new pages too, as Linux's VM_LOCKED goes with the area)
   uint64_t off = v->off + (old - v->start), filesz = v->filesz > old - v->start ? v->filesz - (old - v->start) : 0;
   int fd = v->fd >= 0 ? sys_fd_dup(v->fd) : -1;  // v goes with the old range
   uint64_t r;
@@ -229,6 +230,7 @@ int64_t vm_mremap(mm_t *m, uint64_t old, uint64_t olen, uint64_t nlen, int flags
   if (!(flags & FIXED) && !clash && old + nlen <= m->mmap_top) {  // in place: the new pages after the old
     uint64_t end = old + olen;
     vma_add(m, end, old + nlen, prot, vflags, fd, off + olen, filesz > olen ? filesz - olen : 0);
+    if (locked) vm_mlock(m, end, old + nlen, 1);
     r = old;
   } else if (!(flags & MAYMOVE)) {
     r = (uint64_t)-ENOMEM;
@@ -238,6 +240,7 @@ int64_t vm_mremap(mm_t *m, uint64_t old, uint64_t olen, uint64_t nlen, int flags
     // readable and writable while the pages come over (the old ones may be PROT_NONE and still hold
     // data), then the mapping's own protection
     vma_add(m, dst, dst + nlen, prot | PROT_READ | PROT_WRITE, vflags, fd, off, filesz < nlen ? filesz : nlen);
+    if (locked) vm_mlock(m, dst, dst + nlen, 1);
     uint64_t n = olen < nlen ? olen : nlen;
     for (uint64_t k = 0; k < n; k += PG) {
       uint64_t *e = pte_walk(m, m->root, old + k, 0);
@@ -411,6 +414,7 @@ mm_t *mm_fork(mm_t *p) {
     *n = *v;
     vma_hold(n);
     n->next = NULL;
+    n->locked = 0;  // (a fork's memory is not locked: Linux's)
     vma_insert(c, n);
   }
   // Copy-on-write chunks in a row go through the window together: the parent's made read-only and the
@@ -500,7 +504,7 @@ static void vma_merge(mm_t *m, uint64_t start, uint64_t end) {
     vma_t *n = v->next;
     if (n->start > end) break;
     if (v->end >= start && v->end == n->start && v->prot == n->prot && v->flags == n->flags && v->fd < 0 && n->fd < 0 &&
-        !v->obj && !n->obj && !v->tramp && !n->tramp) {
+        !v->obj && !n->obj && !v->tramp && !n->tramp && v->locked == n->locked) {
       v->end = n->end;
       v->next = n->next;
       free(n);
@@ -549,6 +553,39 @@ int64_t vm_mprotect(mm_t *m, uint64_t addr, uint64_t len, int prot) {
     *e = (*e & PTE_ADDR) | pte_bits(prot, (*e & PTE_COW) != 0);
   }
   return 0;
+}
+
+// mlock's, munlock's: the areas of [addr, end) (page-aligned) marked locked or not, split at its edges as
+// mprotect splits them; every page of it in some area, else ENOMEM (and nothing changed)
+int64_t vm_mlock(mm_t *m, uint64_t addr, uint64_t end, int lock) {
+  uint64_t covered = addr;
+  for (vma_t *v = m->vmas; v && covered < end; v = v->next) {
+    if (v->end <= covered) continue;
+    if (v->start > covered) return -ENOMEM;
+    covered = v->end;
+  }
+  if (covered < end) return -ENOMEM;
+  vma_t *pieces = NULL;
+  for (vma_t *v = m->vmas; v; v = v->next) {
+    if (v->start >= end) break;
+    if (v->end <= addr) continue;
+    vma_t *n = malloc(sizeof *n);
+    *n = *v;
+    uint64_t s = v->start > addr ? v->start : addr, e = v->end < end ? v->end : end, rel = s - v->start;
+    n->start = s; n->end = e; n->off = v->off + rel; n->filesz = v->filesz > rel ? v->filesz - rel : 0;
+    n->obj_off = v->obj_off + rel;
+    vma_hold(n);
+    n->locked = lock;
+    n->next = pieces; pieces = n;
+  }
+  vma_cut(m, addr, end);
+  while (pieces) { vma_t *n = pieces; pieces = n->next; vma_insert(m, n); }
+  vma_merge(m, addr, end);
+  return 0;
+}
+void vm_mlock_all(mm_t *m, int lock) {
+  for (vma_t *v = m->vmas; v; v = v->next) v->locked = lock;
+  if (m->vmas) vma_merge(m, 0, VA_SIZE);
 }
 
 // a guest range the page tables can name: pte_walk reads only the low 48 bits, so anything above would
