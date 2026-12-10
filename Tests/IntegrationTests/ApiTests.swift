@@ -641,8 +641,14 @@ import Testing
         // container: docker rm's, or --rm's when it ends
         func pathCache(_ cidfile: String) -> String {
             let id = ((try? String(contentsOfFile: cidfile, encoding: .utf8)) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            // (named after the root resolved, as the engine and the server name it: a store under /tmp is /private/tmp's)
+            var home = Self.home
+            if let r = realpath(Self.home, nil) {
+                home = String(cString: r)
+                free(r)
+            }
             var h: UInt64 = 1_469_598_103_934_665_603
-            for b in "\(Self.home)/c/\(id.prefix(12))/rootfs".utf8 { h = (h ^ UInt64(b)) &* 1_099_511_628_211 }
+            for b in "\(home)/c/\(id.prefix(12))/rootfs".utf8 { h = (h ^ UInt64(b)) &* 1_099_511_628_211 }
             return String(format: "/dkl.%016llx", h)
         }
         let kept = "\(project)/kept.cid"
