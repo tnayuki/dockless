@@ -33,7 +33,7 @@ struct dkl_caps *sys_caps(void) { return &caps_global; }
 void sys_set_ids(const char *spec) {
   sscanf(spec, "%u:%u:%u:%u:%u:%u", &ruid, &euid, &suid, &rgid, &egid, &sgid);
   fsuid = euid; fsgid = egid;
-  ids_pflags()->undumpable = 0;  // (dumpable again, as after an exec)
+  __atomic_store_n(&ids_pflags()->undumpable, 0, __ATOMIC_RELAXED);  // (dumpable again, as after an exec)
   ids_exec_caps(IDS, CAPS);  // (the first process's, as an exec gives them)
 }
 // (sorted, as Linux's set_groups keeps them; duplicates kept)
@@ -241,7 +241,7 @@ int64_t ids_change(int nr, uint64_t a0, uint64_t a1, uint64_t a2, uint32_t moved
       if (a != none && (root || a == *re || a == *ef || a == *sv || a == *fs)) *fs = a;
       break;
   }
-  if (*ef != ef0 || *fs != fsb) { IDS->cred_gen++; ids_pflags()->undumpable = 1; }  // (PR_SET_PDEATHSIG's: gone with them, vm/task.c; not dumpable, as Linux's suid_dumpable 0)
+  if (*ef != ef0 || *fs != fsb) { IDS->cred_gen++; __atomic_store_n(&ids_pflags()->undumpable, 1, __ATOMIC_RELAXED); }  // (PR_SET_PDEATHSIG's: gone with them, vm/task.c; not dumpable, as Linux's suid_dumpable 0)
   uint32_t m[8] = {r0, e0, s0, fs0, ruid, euid, suid, fsuid};
   if (u && (nr == 151 || r >= 0)) caps_fix(CAPS, nr == 151, m);  // (the calling thread's own: each thread its own, as Linux's)
   if (moved) memcpy(moved, m, sizeof m);
@@ -354,6 +354,14 @@ static uint32_t setid_kill(uint32_t m) { return (m & S_ISUID) | ((m & (S_ISGID |
 static int setid_take(const char *path, int fd, const struct stat *st) {
   uint32_t m = guest_mode(st, path, fd), kill = setid_kill(m);
   return kill ? set_mode(path, fd, (mode_t)(m & 07777 & ~kill)) : 0;
+}
+// a file dockless makes for the guest to see (/proc's): its owner u and g, recorded unless it has them already
+void ids_set_owner_path(const char *path, uint32_t u, uint32_t g) {
+  struct stat st;
+  uint32_t cu, cg;
+  if (lstat(path, &st)) return;
+  guest_owner(&st, path, -1, &cu, &cg);
+  if (cu != u || cg != g) record_owner(path, -1, u, g, &st);
 }
 // chown: also takes a file's setuid bit away, and setgid with group execute, as Linux does for root
 // too and with both ids -1

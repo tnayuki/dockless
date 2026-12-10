@@ -153,6 +153,7 @@ void ids_caps(const struct dkl_caps *c, uint64_t *eff, uint64_t *prm, uint64_t *
 void ids_caps_bnd(const struct dkl_caps *c, uint64_t *nobnd, uint64_t *amb);  // (the bounding set's missing, the ambient)
 int64_t ids_capset(uint64_t eff, uint64_t prm, uint64_t inh);
 int64_t ids_change(int nr, uint64_t a0, uint64_t a1, uint64_t a2, uint32_t moved[8]);
+void ids_set_owner_path(const char *path, uint32_t u, uint32_t g);  // (sys/identity.c) a file /proc shows: its owner
 int64_t ids_prctl_caps(int option, uint64_t a2, uint64_t a3, uint64_t a4, uint64_t a5);  // prctl's PR_GET/SET_KEEPCAPS and PR_GET/SET_SECUREBITS (sys/identity.c)
 // getgroups (n: the room in out, 0 to ask how many) and setgroups (-EPERM without CAP_SETGID, -EINVAL for too many)
 int64_t ids_getgroups(int n, uint32_t *out);

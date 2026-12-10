@@ -108,8 +108,8 @@ static int64_t sys_prctl(const uint64_t *x) {
   switch (o) {
     case 1: return A1 > 64 ? -22 : 0;  // PR_SET_PDEATHSIG, PR_GET_PDEATHSIG: vm/'s (sys/ alone: no parent to lose)
     case 2: if (!A1) return -14; *(int32_t *)PTR(A1) = 0; return 0;
-    case 3: return !ids_pflags()->undumpable;  // PR_GET_DUMPABLE
-    case 4: if (A1 > 1) return -22; ids_pflags()->undumpable = !A1; return 0;
+    case 3: return !__atomic_load_n(&ids_pflags()->undumpable, __ATOMIC_RELAXED);  // PR_GET_DUMPABLE
+    case 4: if (A1 > 1) return -22; __atomic_store_n(&ids_pflags()->undumpable, !A1, __ATOMIC_RELAXED); return 0;
     case 7: case 8: case 27: case 28: case 23: case 24: case 47: return ids_prctl_caps(o, A1, A2, A3, A4);  // (sys/identity.c)
     case 13: return 0;  // PR_GET_TIMING: statistical
     case 14: return A1 ? -22 : 0;

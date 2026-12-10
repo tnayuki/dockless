@@ -354,7 +354,7 @@ int64_t do_execve_path(vtask_t *t, const char *gp, uint64_t gargv, uint64_t genv
   p->leader_gone = 0;
   // (dumpable again, but after a set-ID exec; the thread's name the program's)
   pthread_mutex_lock(&dkl_ids_mu);
-  p->pflags.undumpable = exec_took_setid() != 0;
+  __atomic_store_n(&p->pflags.undumpable, exec_took_setid() != 0, __ATOMIC_RELAXED);
   // ids changed by another thread while this exec read the program (setuid and its kin): their generation
   // never turned back (PR_SET_PDEATHSIG set since would count as set under the ids exec started with)
   if (t->ids.cred_gen != gen0) ids.cred_gen = (ids.cred_gen > t->ids.cred_gen ? ids.cred_gen : t->ids.cred_gen) + 1;

@@ -1122,6 +1122,14 @@ import Testing
                 + "libc setuid=0 first-thread euid=1000 other Uid 1000\t1000\t1000\t1000\n")
     }
 
+    // a process's /proc entries owned as Linux's task_dump_owner owns them (Docker's, the same): its directory by
+    // its effective uid and gid (what ps shows as its user), its files too once an exec made it dumpable again,
+    // root's after a setuid alone
+    @Test func procEntriesOwnedByTheProcess() throws {
+        let r = try F.dockless(["/tmp/dockless-tests/procowner"], timeout: 60)
+        #expect(r.stdout == "setuid dir 1000:1000\nsetuid status 0:0\nexec'd dir 1000:1000\nexec'd status 1000:1000\nself dir 0:0\n")
+    }
+
     @Test func restartOnlyWhatLinuxRestarts() throws {
         let r = try F.dockless(["/tmp/dockless-tests/eintr"], timeout: 30)
         #expect(

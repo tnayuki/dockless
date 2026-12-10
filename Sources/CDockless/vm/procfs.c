@@ -335,6 +335,15 @@ void peer_answer_file(FILE *f, int pid, const char *name) {
   pthread_mutex_unlock(&proc_lock);
 }
 
+// a process's /proc directory and the file just made in it (out, if it is in it), as Linux's task_dump_owner
+// owns them: the directory by the process's effective uid and gid (which ps shows as its user), the files
+// by them too but while it is not dumpable (a setuid without an exec since), root's
+static void proc_owned(const char *dir, int pid, const char *out, uint32_t u, uint32_t g, int dumpable) {
+  char d[4096];
+  int l = snprintf(d, sizeof d, "%s/%d", dir, pid);
+  ids_set_owner_path(d, u, g);
+  if (out && !strncmp(out, d, (size_t)l) && out[l] == '/') ids_set_owner_path(out, dumpable ? u : 0, dumpable ? g : 0);
+}
 static int peer_proc(const struct peer_view *v, const char *name, char *out, int follow, const char *dir) {
   int pid = v->pid;
   if (!name[0]) {
@@ -342,6 +351,7 @@ static int peer_proc(const struct peer_view *v, const char *name, char *out, int
     mkdir(out, 0700);
     static const char *files[] = {"cmdline", "comm", "environ", "stat", "statm", "status", "cgroup", "mountinfo", "mounts"};
     for (unsigned k = 0; k < sizeof files / sizeof *files; k++) { char x[4096]; snprintf(x, sizeof x, "%s/%s", out, files[k]); int fd = open(x, O_CREAT | O_WRONLY, 0600); if (fd >= 0) close(fd); }
+    proc_owned(dir, pid, NULL, v->uid[1], v->gid[1], 1);  // (its directory: its effective ids as it published them)
     return 0;
   }
   if (!strcmp(name, "exe") || !strcmp(name, "root")) {
@@ -432,6 +442,7 @@ static int peer_proc(const struct peer_view *v, const char *name, char *out, int
   }
   else if (!fixed_file(f, name)) { unlink(out); r = -2; }
   fclose(f);
+  if (!r) proc_owned(dir, pid, out, v->uid[1], v->gid[1], 1);  // (another engine's: its effective ids as it published them)
   return r;
 }
 
@@ -562,6 +573,14 @@ int vm_proc(const char *guest, char *out, int follow, const char *dir) {
       status_sig_caps(tf, &s);
     }
     fclose(tf);
+    {  // (owned by the thread's own effective ids, as its process's are by its first thread's)
+      pthread_mutex_lock(&dkl_ids_mu);
+      struct dkl_ids tid_ids = u ? u->ids : p->ids;
+      pthread_mutex_unlock(&dkl_ids_mu);
+      int dumpable = !__atomic_load_n(&p->pflags.undumpable, __ATOMIC_RELAXED);
+      proc_owned(dir, pid, NULL, p->ids.e_uid, p->ids.e_gid, 1);
+      ids_set_owner_path(out, dumpable ? tid_ids.e_uid : 0, dumpable ? tid_ids.e_gid : 0);
+    }
     pthread_mutex_unlock(&proc_lock);
     return 0;
   }
@@ -657,6 +676,16 @@ int vm_proc(const char *guest, char *out, int follow, const char *dir) {
     if (f) fclose(f);
 
   } else r = -2;
+  if (!r) {  // (followed or not: out is in its directory, or proc_owned leaves it)
+    pthread_mutex_lock(&dkl_ids_mu);
+    uint32_t ou = p->ids.e_uid, og = p->ids.e_gid;
+    struct dkl_ids th = thread ? thread->ids : p->ids;
+    int dumpable = !__atomic_load_n(&p->pflags.undumpable, __ATOMIC_RELAXED);
+    pthread_mutex_unlock(&dkl_ids_mu);
+    proc_owned(dir, pid, out, ou, og, dumpable);
+    // thread-self's status, beside the /proc directory: the calling thread's own
+    if (thread && !strcmp(name, "status")) ids_set_owner_path(out, dumpable ? th.e_uid : 0, dumpable ? th.e_gid : 0);
+  }
   pthread_mutex_unlock(&proc_lock);
   return r;
 }
