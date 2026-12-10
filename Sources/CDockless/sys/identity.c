@@ -36,6 +36,42 @@ void sys_set_ids(const char *spec) {
   ids_pflags()->undumpable = 0;  // (dumpable again, as after an exec)
   ids_exec_caps(IDS, CAPS);  // (the first process's, as an exec gives them)
 }
+// (sorted, as Linux's set_groups keeps them; duplicates kept)
+static void groups_sort(uint32_t *g, uint32_t n) {
+  for (uint32_t i = 1; i < n; i++)
+    for (uint32_t j = i; j && g[j - 1] > g[j]; j--) { uint32_t t = g[j]; g[j] = g[j - 1]; g[j - 1] = t; }
+}
+// the supplementary groups, "g1,g2,..." (as Docker gives a container's first process: its user's from
+// /etc/group, and --group-add's)
+void sys_set_groups(const char *list) {
+  struct dkl_ids *id = IDS;
+  id->ngroups = 0;
+  for (const char *p = list; *p && id->ngroups < DKL_NGROUPS;) {
+    char *end;
+    unsigned long g = strtoul(p, &end, 10);
+    if (end == p) break;
+    id->groups[id->ngroups++] = (uint32_t)g;
+    p = *end == ',' ? end + 1 : end;
+  }
+  groups_sort(id->groups, id->ngroups);
+}
+int64_t ids_getgroups(int n, uint32_t *out) {
+  pthread_mutex_lock(&dkl_ids_mu);
+  int64_t r = IDS->ngroups;
+  if (n < 0 || (n && n < r)) r = -22;
+  else if (n) memcpy(out, IDS->groups, (size_t)r * sizeof *out);
+  pthread_mutex_unlock(&dkl_ids_mu);
+  return r;
+}
+// (CAP_SETGID effective, as Linux asks; the process's own, kept across fork and exec)
+int64_t ids_setgroups(int n, const uint32_t *in) {
+  if (n < 0 || n > DKL_NGROUPS) return n < 0 || n > 65536 ? -22 : -12;
+  pthread_mutex_lock(&dkl_ids_mu);
+  int64_t r = dkl_cap(CAPS, 6) ? 0 : -1;
+  if (!r) { IDS->ngroups = (uint32_t)n; memcpy(IDS->groups, in, (size_t)n * sizeof *in); groups_sort(IDS->groups, IDS->ngroups); }
+  pthread_mutex_unlock(&dkl_ids_mu);
+  return r;
+}
 // Capabilities, as Linux's root has them (no file capabilities, no securebits): an exec gives a program
 // every one permitted if its real or effective uid is 0, effective if the effective one is, none otherwise
 // (the inheritable kept, none of a file's to take them); setuid and its kin drop them as root leaves.
@@ -160,7 +196,7 @@ int64_t ids_change(int nr, uint64_t a0, uint64_t a1, uint64_t a2, uint32_t moved
   int u = nr == 146 || nr == 145 || nr == 147 || nr == 151;  // the uids' (else the gids')
   uint32_t *re = u ? &ruid : &rgid, *ef = u ? &euid : &egid, *sv = u ? &suid : &sgid, *fs = u ? &fsuid : &fsgid;
   uint32_t none = (uint32_t)-1, a = (uint32_t)a0, b = (uint32_t)a1, c = (uint32_t)a2;
-  // (privileged: CAP_SETUID effective for the uids, CAP_SETGID for the gids and setgroups, as Linux asks; root's
+  // (privileged: CAP_SETUID effective for the uids, CAP_SETGID for the gids, as Linux asks; root's
   // unless capset dropped it)
   int root = dkl_cap(CAPS, u ? 7 : 6);
   uint32_t r0 = ruid, e0 = euid, s0 = suid, fs0 = fsuid;  // (the capabilities follow the uids' change)
@@ -199,7 +235,6 @@ int64_t ids_change(int nr, uint64_t a0, uint64_t a1, uint64_t a2, uint32_t moved
       r = *fs;
       if (a != none && (root || a == *re || a == *ef || a == *sv || a == *fs)) *fs = a;
       break;
-    case 159: r = root ? 0 : -1; break;  // setgroups: root's (CAP_SETGID) only
   }
   if (*ef != ef0 || *fs != fsb) { IDS->cred_gen++; ids_pflags()->undumpable = 1; }  // (PR_SET_PDEATHSIG's: gone with them, vm/task.c; not dumpable, as Linux's suid_dumpable 0)
   uint32_t m[8] = {r0, e0, s0, fs0, ruid, euid, suid, fsuid};

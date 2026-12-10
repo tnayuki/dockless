@@ -35,6 +35,9 @@ extension API {
         if !l.env.contains(where: { $0.hasPrefix("HOSTNAME=") }) { l.env.append("HOSTNAME=\(c.config["Hostname"] as? String ?? c.short)") }
         l.cwd = try Run.workdir(c.rootfs, e?.workdir ?? (c.config["WorkingDir"] as? String).flatMap { $0.isEmpty ? nil : $0 } ?? "/", lower: c.lower)
 
+        // (as Docker resolves them for a container's processes, root's too: HostConfig.GroupAdd added)
+        let groups = try Run.userGroups(c.rootfs, user ?? "root", gid: gid, extra: c.hostConfig["GroupAdd"] as? [String] ?? [], lower: c.lower)
+            .map(String.init).joined(separator: ",")
         var a: [String] = (e?.tty ?? c.tty) ? ["-t"] : []
         // its pid namespace: the container's engine makes it, an exec joins it; a healthcheck (an Exec of no id,
         // made with the run it is for) too. Not a container whose engine did not make one: one started by a
@@ -47,8 +50,8 @@ extension API {
             a.append("--shared-pids")
         }
         a += [
-            "--path-cache", "1", "--ids", "\(uid):\(uid):\(uid):\(gid):\(gid):\(gid)", "--net", netDir, "--ip", c.ip, "--hosts", "hosts.\(c.short)", "--hostname",
-            c.config["Hostname"] as? String ?? c.short,
+            "--path-cache", "1", "--ids", "\(uid):\(uid):\(uid):\(gid):\(gid):\(gid)", "--groups", groups, "--net", netDir, "--ip", c.ip,
+            "--hosts", "hosts.\(c.short)", "--hostname", c.config["Hostname"] as? String ?? c.short,
         ]
         if e == nil { for p in c.ports where p.proto == "tcp" { a += ["-p", "\(p.guest):\(p.host)"] } }
         for m in try mounts(c) { a += ["-v", m] }

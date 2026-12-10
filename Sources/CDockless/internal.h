@@ -66,6 +66,7 @@ void sys_init(const char *root, const char *self);
 int sys_resolve(const char *guest, char *out, int follow);
 void sys_path_cache(int on);  // remember symlink-free directories: for roots only dockless changes
 void sys_set_ids(const char *spec);
+void sys_set_groups(const char *list);  // the supplementary groups, "g1,g2,..."
 const char *sys_private_dir(void);
 const char *sys_root_path(void);  // the container's root (host path), once sys_init has it
 void sys_set_private_dir(const char *d);  // per-user scratch directory, made before sandboxing
@@ -119,7 +120,9 @@ int ov_mount_point(const char *guest, int dir);
 // (cred_gen: moved by each change of the effective or fs ids, under dkl_ids_mu: PR_SET_PDEATHSIG's, vm/task.c)
 // (a thread's own, as Linux's credentials are: a new one its creator's; the process's as /proc shows it, its
 // first thread's)
-struct dkl_ids { uint32_t r_uid, e_uid, s_uid, r_gid, e_gid, s_gid, no_new_privs, fs_uid, fs_gid, cred_gen; };
+// (groups: the supplementary ones, as setgroups left them; at most DKL_NGROUPS here, Linux's NGROUPS_MAX far more)
+#define DKL_NGROUPS 64
+struct dkl_ids { uint32_t r_uid, e_uid, s_uid, r_gid, e_gid, s_gid, no_new_privs, fs_uid, fs_gid, cred_gen, ngroups, groups[DKL_NGROUPS]; };
 // what prctl keeps of a process (its memory's, on Linux): PR_SET_DUMPABLE's 0, PR_SET_THP_DISABLE's
 struct dkl_pflags { uint32_t undumpable, thp_disable; };
 extern __thread struct dkl_pflags *dkl_pflags_cur;  // a VM thread's process's (sys/identity.c's own else)
@@ -144,6 +147,9 @@ void ids_caps_bnd(const struct dkl_caps *c, uint64_t *nobnd, uint64_t *amb);  //
 int64_t ids_capset(uint64_t eff, uint64_t prm, uint64_t inh);
 int64_t ids_change(int nr, uint64_t a0, uint64_t a1, uint64_t a2, uint32_t moved[8]);
 int64_t ids_prctl_caps(int option, uint64_t a2, uint64_t a3, uint64_t a4, uint64_t a5);  // prctl's PR_GET/SET_KEEPCAPS and PR_GET/SET_SECUREBITS (sys/identity.c)
+// getgroups (n: the room in out, 0 to ask how many) and setgroups (-EPERM without CAP_SETGID, -EINVAL for too many)
+int64_t ids_getgroups(int n, uint32_t *out);
+int64_t ids_setgroups(int n, const uint32_t *in);
 extern pthread_mutex_t dkl_ids_mu;  // sys/identity.c: held while a process's ids change, or are copied (one state of them)
 extern __thread struct dkl_ids *dkl_ids_cur;  // a VM process's identities while its task runs
 struct dkl_ids *sys_ids(void);  // the container's starting identities

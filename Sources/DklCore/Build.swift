@@ -297,10 +297,14 @@ public enum Build {
         // ---- RUN: dockless run [--ids ...] [-v HOST:GUEST[:ro]]... ROOT ARGV... in the stage's working directory
         func run(_ st: Stage, _ argv: [String], volumes: [String] = [], env extra: [String] = []) throws {
             var a = ["run", "--path-cache", "1"]  // a stage's root is dockless's own
+            var gid = 0
             if !st.user.isEmpty {  // its ids as a container's (Run.lookupUser: a uid's passwd group, a group's name)
                 let u = try Run.lookupUser(st.root, st.user, lower: st.lower)
-                a += ["--ids", "\(u.uid):\(u.uid):\(u.uid):\(u.gid):\(u.gid):\(u.gid)"]
+                gid = u.gid
+                a += ["--ids", "\(u.uid):\(u.uid):\(u.uid):\(gid):\(gid):\(gid)"]
             }
+            // its supplementary groups, as a container's (Run.userGroups)
+            a += ["--groups", try Run.userGroups(st.root, st.user.isEmpty ? "root" : st.user, gid: gid, lower: st.lower).map(String.init).joined(separator: ",")]
             for v in volumes { a += ["-v", v] }
             var env: [String] = []
             for k in st.args.keys where st.env[k] == nil { env.append("\(k)=\(st.args[k]!)") }  // ARG values are visible to RUN

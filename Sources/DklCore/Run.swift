@@ -88,6 +88,39 @@ public enum Run {
         }
         return (uid, gid, home)
     }
+    // The supplementary groups Docker gives a process run as spec (lookupUser's) whose gid is gid: that gid;
+    // unless spec names a group, each group of /etc/group that lists the user's name (from /etc/passwd); then
+    // extra's (--group-add: a gid, or a group's name; one none has an error, as runc's). The engine sorts them, as
+    // Linux's setgroups does. (A number is a uid, its passwd line found by uid, as lookupUser's.)
+    static func userGroups(_ rootfs: String, _ spec: String, gid: Int, extra: [String] = [], lower: String? = nil) throws -> [Int] {
+        let parts = spec.split(separator: ":", maxSplits: 1, omittingEmptySubsequences: false).map(String.init)
+        var name: String?
+        let n = Int(parts[0])
+        for line in rootFile(rootfs, lower: lower, "/etc/passwd").split(separator: "\n") {
+            let f = line.split(separator: ":", omittingEmptySubsequences: false).map(String.init)
+            if f.count > 2 && (n.map { Int(f[2]) == $0 } ?? (f[0] == parts[0])) {
+                name = f[0]
+                break
+            }
+        }
+        var out = [gid]
+        let groups = rootFile(rootfs, lower: lower, "/etc/group").split(separator: "\n").map {
+            $0.split(separator: ":", omittingEmptySubsequences: false).map(String.init)
+        }
+        if parts.count == 1, let name {
+            for f in groups where f.count > 3 && f[3].split(separator: ",").contains(Substring(name)) { out.append(Int(f[2]) ?? 0) }
+        }
+        for g in extra {
+            if let n = Int(g) {
+                out.append(n)
+            } else if let f = groups.first(where: { $0.count > 2 && $0[0] == g }) {
+                out.append(Int(f[2]) ?? 0)
+            } else {
+                throw Failure("unable to find group \(g): no matching entries in group file")
+            }
+        }
+        return out
+    }
 
     // Every process of a container is a dockless process whose arguments name the container's root: when the
     // main process ends, the rest (daemons that detached from it, say) are stopped, as Docker does.

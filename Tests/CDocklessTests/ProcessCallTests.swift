@@ -41,6 +41,9 @@ extension Engine {
             #expect(sys(151, reg(-1)) == 1000)
             #expect(sys(147, reg(-1), 0, reg(-1)) == 0)  // the effective one given: the fs one follows it again
             #expect(sys(151, reg(-1)) == 0)
+            let groups = b.buf(16)
+            for (k, g) in [UInt32(5), 2, 5].enumerated() { groups.storeBytes(of: g, toByteOffset: 4 * k, as: UInt32.self) }
+            #expect(sys(159, 3, addr(groups)) == 0)  // setgroups as root (CAP_SETGID): kept sorted, as Linux's
             #expect(sys(149, 1, 2, 3) == 0)  // setresgid as root
             #expect(resgid() == [1, 2, 3])
             #expect(sys(147, 1, 2, 3) == 0)  // setresuid as root
@@ -70,11 +73,13 @@ extension Engine {
             #expect(sys(176) == 1 && sys(177) == 3)
             #expect(sys(152, 6) == 3)  // setfsgid: the old one, unchanged
             #expect(sys(177) == 3)
-            let groups = b.buf(8)
-            #expect(sys(158, 2, addr(groups)) == 1)
-            #expect(groups.load(as: UInt32.self) == 3)
-            #expect(sys(158, 0, 0) == 1)
-            #expect(sys(159, 0, 0) == -1)  // setgroups: root's only
+            groups.storeBytes(of: UInt64(0), as: UInt64.self)
+            #expect(sys(158, 0, 0) == 3)  // getgroups: how many
+            #expect(sys(158, 2, addr(groups)) == -22)  // too little room
+            #expect(sys(158, 4, addr(groups)) == 3)
+            #expect((0..<3).map { groups.load(fromByteOffset: 4 * $0, as: UInt32.self) } == [2, 5, 5])
+            #expect(sys(159, 0, 0) == -1)  // setgroups: CAP_SETGID's only (EPERM)
+            #expect(sys(158, 0, 0) == 3)
             // capabilities: none for a non-root guest
             let hdr = b.buf(8)
             let data = b.buf(24)

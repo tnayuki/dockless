@@ -377,6 +377,14 @@ import Testing
         #expect(r.status == 0)
     }
 
+    // supplementary groups as the engine was given them (sorted, as Linux's setgroups keeps them), kept across fork
+    // and exec (sh's child grep, id)
+    @Test func supplementaryGroups() throws {
+        let sh = ["/bin/sh", "-c", "grep Groups /proc/self/status; id -G"]
+        #expect(try F.dockless(sh, options: ["--groups", "27,0,10"]).stdout == "Groups:\t0 10 27 \n0 10 27\n")
+        #expect(try F.dockless(sh).stdout == "Groups:\t\n0\n")
+    }
+
     // an eventfd, a timerfd and a memfd passed by SCM_RIGHTS stay what they were (an eventfd's 8-byte counter,
     // its original closed first); /proc names each as Linux does
     @Test func fdsStayWhatTheyAreThroughScmRights() throws {

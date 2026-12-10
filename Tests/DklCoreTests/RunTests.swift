@@ -13,7 +13,7 @@ import Testing
         let root = TestEnv.dir("root")
         Store.mkdirs("\(root)/etc")
         try "root:x:0:0::/root:/bin/sh\n33:x:55:55::/n:/bin/sh\nweb:x:33:34::/var/www:/bin/sh\n".write(toFile: "\(root)/etc/passwd", atomically: true, encoding: .utf8)
-        try "root:x:0:\nwww:x:50:\n".write(toFile: "\(root)/etc/group", atomically: true, encoding: .utf8)
+        try "root:x:0:root\nwww:x:50:\nops:x:60:root,web\nlog:x:70:web\n".write(toFile: "\(root)/etc/group", atomically: true, encoding: .utf8)
         #expect(try Run.lookupUser(root, "web") == (33, 34, "/var/www"))
         #expect(try Run.lookupUser(root, "web:www") == (33, 50, "/var/www"))
         #expect(try Run.lookupUser(root, "1234:5") == (1234, 5, nil))
@@ -24,6 +24,14 @@ import Testing
         #expect(throws: (any Error).self) { try Run.lookupUser(root, "nosuch") }
         #expect(throws: (any Error).self) { try Run.lookupUser(root, "web:nosuch") }
         #expect(throws: (any Error).self) { try Run.lookupUser(root, "1000:nosuch") }
+        // supplementary groups, as Docker gives them: the gid, the groups listing the user's name unless a group
+        // is named, then --group-add's (a gid, or a group's name; one none has an error, as runc's)
+        #expect(try Run.userGroups(root, "web", gid: 34) == [34, 60, 70])
+        #expect(try Run.userGroups(root, "33", gid: 34, extra: ["www", "9"]) == [34, 60, 70, 50, 9])  // (33: web's uid)
+        #expect(try Run.userGroups(root, "web:www", gid: 50) == [50])
+        #expect(try Run.userGroups(root, "root", gid: 0) == [0, 0, 60])
+        #expect(try Run.userGroups(root, "4242", gid: 0) == [0])
+        #expect(throws: (any Error).self) { try Run.userGroups(root, "web", gid: 34, extra: ["none"]) }
         // a working directory through a link is refused; one through plain directories is made
         symlink("/tmp", "\(root)/link")
         #expect(throws: (any Error).self) { try Run.workdir(root, "/link/x") }

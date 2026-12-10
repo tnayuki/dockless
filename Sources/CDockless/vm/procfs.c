@@ -222,9 +222,17 @@ static void stat_line(FILE *f, int pid, const char *comm, char state, int ppid, 
   fprintf(f, "%d (%.15s) %c %d %d %d 0 -1 4194304 0 0 0 0 0 0 0 0 20 0 %d 0 %llu %llu %llu 18446744073709551615 0 0 0 0 0 0 0 0 0 0 0 0 17 0 0 0 0 0 0 0 0 0 0 0 0 0 0\n",
           pid, comm, state, ppid, pgid, sid, nth, start_ns / 10000000, vsize, rss);
 }
-static void status_lines(FILE *f, int pid, int tid, const char *comm, char state, int ppid, const uint32_t *u, const uint32_t *g, uint64_t rss_kb, int nth) {
-  fprintf(f, "Name:\t%.15s\nState:\t%s\nTgid:\t%d\nPid:\t%d\nPPid:\t%d\nUid:\t%u\t%u\t%u\t%u\nGid:\t%u\t%u\t%u\t%u\nVmRSS:\t%llu kB\nThreads:\t%d\n",
-          comm, state == 'Z' ? "Z (zombie)" : state == 'T' ? "T (stopped)" : "S (sleeping)", pid, tid, ppid, u[0], u[1], u[2], u[3], g[0], g[1], g[2], g[3], rss_kb, nth);
+// (groups: the supplementary ones, as Linux lists them after Gid, each followed by a space; none for another
+// engine's process, which does not publish them)
+static void status_lines(FILE *f, int pid, int tid, const char *comm, char state, int ppid, const uint32_t *u, const uint32_t *g, const struct dkl_ids *groups, uint64_t rss_kb, int nth) {
+  fprintf(f, "Name:\t%.15s\nState:\t%s\nTgid:\t%d\nPid:\t%d\nPPid:\t%d\nUid:\t%u\t%u\t%u\t%u\nGid:\t%u\t%u\t%u\t%u\n",
+          comm, state == 'Z' ? "Z (zombie)" : state == 'T' ? "T (stopped)" : "S (sleeping)", pid, tid, ppid, u[0], u[1], u[2], u[3], g[0], g[1], g[2], g[3]);
+  if (groups) {
+    fputs("Groups:\t", f);
+    for (uint32_t k = 0; k < groups->ngroups; k++) fprintf(f, "%u ", groups->groups[k]);
+    fputc('\n', f);
+  }
+  fprintf(f, "VmRSS:\t%llu kB\nThreads:\t%d\n", rss_kb, nth);
 }
 // the files whose contents are the same for every process
 static int fixed_file(FILE *f, const char *name) {
@@ -419,7 +427,7 @@ static int peer_proc(const struct peer_view *v, const char *name, char *out, int
   else if (!strcmp(name, "statm")) fputs("0 0 0 0 0 0 0\n", f);
   else if (!strcmp(name, "status")) {  // (its fs ids not published: its effective ones, which they follow but by setfsuid)
     uint32_t u[4] = {v->uid[0], v->uid[1], v->uid[2], v->uid[1]}, g[4] = {v->gid[0], v->gid[1], v->gid[2], v->gid[1]};
-    status_lines(f, pid, pid, v->comm, v->state, v->ppid, u, g, 0, v->nth);
+    status_lines(f, pid, pid, v->comm, v->state, v->ppid, u, g, NULL, 0, v->nth);
     if (have) status_sig_caps(f, &st);
   }
   else if (!fixed_file(f, name)) { unlink(out); r = -2; }
@@ -542,7 +550,7 @@ int vm_proc(const char *guest, char *out, int follow, const char *dir) {
       struct dkl_ids id = u ? u->ids : p->ids;  // (the thread's own)
       pthread_mutex_unlock(&dkl_ids_mu);
       uint32_t uu[4] = {id.r_uid, id.e_uid, id.s_uid, id.fs_uid}, gg[4] = {id.r_gid, id.e_gid, id.s_gid, id.fs_gid};
-      status_lines(tf, pid, task_tid, tcomm, ts, ppid, uu, gg, u ? proc_rss_pages(p) * 4 : 0, nth);
+      status_lines(tf, pid, task_tid, tcomm, ts, ppid, uu, gg, &id, u ? proc_rss_pages(p) * 4 : 0, nth);
       struct thread_state s;
       if (u) thread_state_of(p, u, &s);
       else {  // (the ended first thread's, as it was)
@@ -628,7 +636,7 @@ int vm_proc(const char *guest, char *out, int follow, const char *dir) {
       struct dkl_ids id = thread ? thread->ids : p->ids;
       pthread_mutex_unlock(&dkl_ids_mu);
       uint32_t u[4] = {id.r_uid, id.e_uid, id.s_uid, id.fs_uid}, g[4] = {id.r_gid, id.e_gid, id.s_gid, id.fs_gid};
-      status_lines(f, pid, thread ? thread->tid : pid, comm, thread ? (p->stopped ? 'T' : 'S') : pstate, ppid, u, g, proc_rss_pages(p) * 4, nth);
+      status_lines(f, pid, thread ? thread->tid : pid, comm, thread ? (p->stopped ? 'T' : 'S') : pstate, ppid, u, g, &id, proc_rss_pages(p) * 4, nth);
       // its signals and capabilities: the first thread's (thread-self's: the calling thread's own; an ended
       // first thread's as they were)
       vtask_t *lead = thread ? thread : p->tasks;
