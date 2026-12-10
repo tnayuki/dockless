@@ -780,7 +780,12 @@ void sys_dispatch(ctx_t *c) {
         else so_new((int)r, (int)A0, type, (int)A2); }
       break; }
     case 200: case 203: { if (nnl && nl_index((int)A0) >= 0) { r = 0; break; }
-      struct sockaddr_storage ss; socklen_t dl; if ((r = sockaddr_l2d(PTR(A1), (socklen_t)A2, &ss, &dl))) break;
+      // the address read from the guest once: what is translated is what an abstract bind keeps (another
+      // thread may be changing it); zeros after it: a path is the bytes addrlen gives, ended there
+      uint8_t la[sizeof(struct sockaddr_storage) + 1] = {0};
+      socklen_t ln = A2 < sizeof la - 1 ? (socklen_t)A2 : (socklen_t)(sizeof la - 1);
+      memcpy(la, PTR(A1), ln);
+      struct sockaddr_storage ss; socklen_t dl; if ((r = sockaddr_l2d(la, ln, &ss, &dl))) break;
       if (nr == 200 && net_dir[0] && (ss.ss_family == AF_INET || ss.ss_family == AF_INET6)) { r = net_bind((int)A0, &ss, dl); break; }
       int wild = 0;  // (no virtual network: a wildcard moved to loopback, for /proc/net/tcp)
       if (nr == 200 && !net_dir[0]) {  // no virtual network: listening stays on loopback, never on the Mac's interfaces
@@ -792,7 +797,10 @@ void sys_dispatch(ctx_t *c) {
       int un = ss.ss_family == AF_UNIX && ((struct sockaddr_un *)&ss)->sun_path[0];  // a socket's file: SEQPACKET or not (seqpacket.c)
       const char *sun = un ? sun_host(&ss) : NULL;  // (its whole host path: sys/socket.c may have made it short)
       if (nr == 203 && un && (r = sp_connecting((int)A0, sun))) break;
-      r = R(nr == 200 ? bind((int)A0, (void *)&ss, dl) : connect((int)A0, (void *)&ss, dl));
+      int abstract = ln > 2 && *(uint16_t *)la == 1 && !la[2];  // an abstract name (socket.c)
+      if (nr == 200 && abstract) r = sockaddr_abs_bind((int)A0, la, ln, &ss, dl);
+      else r = R(nr == 200 ? bind((int)A0, (void *)&ss, dl) : connect((int)A0, (void *)&ss, dl));
+      if (nr == 203 && abstract && r == -2) r = -111;  // nothing bound to the name: Linux's ECONNREFUSED, not its file's ENOENT
       if (nr == 200 && !r && un) sp_bound((int)A0, sun);
       if (nr == 200 && !r && un && sun[0] == '/') owned_by_creator(sun, -1);  // (its file the binder's)
       if (nr == 200 && !r && !net_dir[0] && (ss.ss_family == AF_INET || ss.ss_family == AF_INET6)) net_asked((int)A0, wild);
@@ -823,6 +831,7 @@ void sys_dispatch(ctx_t *c) {
         struct msghdr mh = {.msg_name = to ? (void *)&ss : NULL, .msg_namelen = to ? dl : 0, .msg_iov = sys_io_iov, .msg_iovlen = sys_io_n};
         r = R(sendmsg((int)A0, &mh, msgf_l2d((int)A3)));
       } else r = R(sendto((int)A0, PTR(A1), A2, msgf_l2d((int)A3), to ? (void *)&ss : NULL, dl));
+      if (r == -2 && to && ss.ss_family == AF_UNIX && sockaddr_abs_is((struct sockaddr_un *)&ss)) r = -111;  // an abstract name nothing has: ECONNREFUSED
       break; }
     case 207: { if (A3 & 0x2000) { r = -11; break; }  // MSG_ERRQUEUE: nothing is ever queued there (no IP_RECVERR's errors, no SO_ZEROCOPY's completions)
       if (nnl && nl_index((int)A0) >= 0) { r = R(recv((int)A0, PTR(A1), A2, msgf_l2d((int)A3))); if (A4) { memset(PTR(A4), 0, 12); *(uint16_t *)PTR(A4) = 16; *(uint32_t *)PTR(A5) = 12; } break; }

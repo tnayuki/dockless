@@ -644,6 +644,81 @@ import Testing
         #expect(r.stdout == "bound exact\nconnect ok\n")
     }
 
+    // abstract names: a file each in dockless's private directory, the name again when read back; a
+    // listener in flight holding its name, its sender ended, and one dropped letting it go (as on Linux)
+    @Test func abstractUnixSockets() throws {
+        let r = try F.dockless(["/tmp/dockless-tests/abstract"])
+        #expect(
+            r.stdout
+                == "before listen EADDRINUSE\nconnect ok\nread hi\nname same\nsecond EADDRINUSE\npending none\ndup left EADDRINUSE\nafter close bound\nunbound ECONNREFUSED\ndropped bound\nunbound sendmsg ECONNREFUSED\n"
+        )
+        let f = try F.dockless(["/tmp/dockless-tests/abstract", "flight"])
+        #expect(
+            f.stdout
+                == "in flight EADDRINUSE\nreceived reached\nheld EADDRINUSE\nclosed bound\ntruncated 1 MSG_CTRUNC bound\nno control 1 MSG_CTRUNC bound\nunread EADDRINUSE\nreceiver closed bound\n"
+        )
+    }
+    // two engines on one root (docker exec's case): one's name is taken for the other, reached by it, and
+    // free for it once the socket is closed, the first engine still running
+    @Test func abstractUnixSocketsAcrossEngines() throws {
+        try F.ready.get()
+        let p = Process()
+        p.executableURL = URL(fileURLWithPath: F.binary)
+        p.arguments = ["run", F.root, "/tmp/dockless-tests/abstract", "serve"]
+        let out = Pipe()
+        p.standardOutput = out
+        p.standardError = FileHandle.nullDevice
+        try p.run()
+        defer {
+            if p.isRunning { p.terminate() }
+            p.waitUntilExit()
+        }
+        let h = out.fileHandleForReading
+        var seen = Data()
+        while !String(decoding: seen, as: UTF8.self).contains("listening") {
+            let d = h.availableData
+            if d.isEmpty { break }
+            seen += d
+        }
+        #expect(String(decoding: seen, as: UTF8.self) == "listening\n")
+        let r = try F.dockless(["/tmp/dockless-tests/abstract", "other"])
+        #expect(r.stdout == "in use EADDRINUSE\nread hi\npeer same\nafter close bound\n")
+    }
+    // bound sockets passed to another engine (SCM_RIGHTS), the first engine ended before they are
+    // received: in flight, a name is its socket's still; received, it is until the second engine closes
+    // it; dropped by a receive without room for it, it is free
+    @Test func abstractUnixSocketsPassedAcrossEngines() throws {
+        try F.ready.get()
+        let run = "/tmp/dkl-pass-\(getpid())"  // (a short host directory for the socket they meet at)
+        try FileManager.default.createDirectory(atPath: run, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(atPath: run) }
+        let p = Process()
+        p.executableURL = URL(fileURLWithPath: F.binary)
+        p.arguments = ["run", "-v", "\(run):/run/pass", F.root, "/tmp/dockless-tests/abstract", "pass-recv"]
+        let out = Pipe()
+        p.standardOutput = out
+        p.standardError = FileHandle.nullDevice
+        try p.run()
+        defer {
+            if p.isRunning { p.terminate() }
+            p.waitUntilExit()
+        }
+        let h = out.fileHandleForReading
+        var seen = Data()
+        while !String(decoding: seen, as: UTF8.self).contains("ready") {
+            let d = h.availableData
+            if d.isEmpty { break }
+            seen += d
+        }
+        let s = try F.dockless(["/tmp/dockless-tests/abstract", "pass-send"], options: ["-v", "\(run):/run/pass"])
+        #expect(s.status == 0 && s.stdout == "rebind EADDRINUSE\n")
+        FileManager.default.createFile(atPath: "\(run)/go", contents: nil)  // (pass-send's engine has ended)
+        seen += h.readDataToEndOfFile()
+        #expect(
+            String(decoding: seen, as: UTF8.self)
+                == "ready\nin flight EADDRINUSE\ndropped 1 MSG_CTRUNC bound\npassed EADDRINUSE\nreached yes\nafter close bound\n")
+    }
+
     @Test func guestBoundary() throws {
         let r = try F.dockless(["/tmp/dockless-tests/boundary"])
         #expect(

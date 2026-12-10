@@ -48,6 +48,297 @@ static int sun_short(const char *host, struct sockaddr_un *u) {
   return 0;
 }
 
+// Abstract names this engine's sockets are bound to: the socket file standing for each (a.<hash> in the
+// private directory), the name (for an address read back: getsockname, accept, recvfrom), the socket
+// (one of its host fds, and what fstat says it is) and the name's lock file (<file>.lk, the name in it),
+// open with a shared lock on it. A name is its socket's until the socket is closed everywhere, as on
+// Linux: the lock is held as long as its open file is, and that goes where the socket goes. Every
+// SCM_RIGHTS carrying the socket carries the lock file's descriptor too (after the guest's, taken off
+// again where it is received), so a socket in flight holds its name, the engine that sent it ended or
+// not, and lets it go when the kernel closes it (received without room for it, or never received). A
+// bind takes a name only when it gets the lock exclusively, nobody holding it, and its files go once
+// nobody holds it; binds and letting go are serialized across engines by one lock (abstract.lock in
+// the private directory), so a file going never lets another in between.
+#define NABS 256
+static struct abs_ent { char path[104]; uint8_t name[108]; socklen_t len; int sock, lock; dev_t dev; ino_t ino; } abs_ents[NABS];
+static pthread_mutex_t abs_lock = PTHREAD_MUTEX_INITIALIZER;
+// and the names this engine has turned into files (a connect, a sendto, a bind): what a peer's address
+// read back is, whoever bound it and whether it still is, the oldest giving way
+#define NSEEN 256
+static struct { char path[104]; uint8_t name[108]; socklen_t len; } abs_seen[NSEEN];
+static int abs_seen_next;
+static void abs_saw(const char *path, const char *name, socklen_t len) {
+  pthread_mutex_lock(&abs_lock);
+  int k = 0;
+  while (k < NSEEN && !(abs_seen[k].len && !strcmp(abs_seen[k].path, path))) k++;
+  if (k == NSEEN) { k = abs_seen_next; abs_seen_next = (abs_seen_next + 1) % NSEEN; }
+  strlcpy(abs_seen[k].path, path, sizeof abs_seen[k].path);
+  memcpy(abs_seen[k].name, name, len); abs_seen[k].len = len;
+  pthread_mutex_unlock(&abs_lock);
+}
+// the engines' one lock over binds and letting go (abs_lock held: this engine's threads one at a time)
+static int claim_fd = -1;
+static void abs_claim(void) {
+  if (claim_fd < 0) {
+    const char *dir = sys_private_dir();
+    char p[PATH_MAX];
+    if (!dir) return;
+    snprintf(p, sizeof p, "%s/abstract.lock", dir);
+    claim_fd = open(p, O_RDWR | O_CREAT | O_CLOEXEC, 0600);
+  }
+  if (claim_fd >= 0) while (flock(claim_fd, LOCK_EX) && errno == EINTR) {}
+}
+static void abs_unclaim(void) { if (claim_fd >= 0) flock(claim_fd, LOCK_UN); }
+static int abs_is(struct abs_ent *a, int fd) {
+  struct stat st;
+  return fd >= 0 && fd != a->lock && fd != claim_fd && !fstat(fd, &st) && st.st_dev == a->dev && st.st_ino == a->ino;
+}
+// another fd here that has the entry's socket (a dup, one SCM_RIGHTS made), but skip; -1: none
+static int abs_other(struct abs_ent *a, int skip) {
+  for (int fd = 0, top = getdtablesize(); fd < top; fd++)
+    if (fd != skip && abs_is(a, fd)) return fd;
+  return -1;
+}
+
+// a name's lock file l (path: the socket file's) let go here: its files gone too if nobody holds it
+// now, no socket, here or anywhere, nor one in flight (abs_lock held)
+static void abs_release(int l, const char *path) {
+  char lk[PATH_MAX];
+  snprintf(lk, sizeof lk, "%s.lk", path);
+  abs_claim();
+  if (l >= 0) close(l);
+  int t = open(lk, O_RDWR | O_CLOEXEC);
+  if (t >= 0) {
+    if (!flock(t, LOCK_EX | LOCK_NB)) { unlink(path); unlink(lk); }
+    close(t);
+  }
+  abs_unclaim();
+}
+static void abs_drop(struct abs_ent *a) {
+  abs_release(a->lock, a->path);
+  memset(a, 0, sizeof *a);
+  a->lock = -1;
+}
+
+// the engine ending (exit: the container, or an exec's engine, done): its holds go, the files too where
+// nobody else holds them (a socket sent on and not received yet holds its own), as a name goes with its
+// sockets on Linux (a container's root, and so its names' files, being new each time, they would
+// otherwise pile up)
+static void abs_atexit(void) {
+  if (pthread_mutex_trylock(&abs_lock)) return;  // (another thread mid-change: left as it is)
+  for (int k = 0; k < NABS; k++) if (abs_ents[k].len) abs_drop(&abs_ents[k]);
+  pthread_mutex_unlock(&abs_lock);
+}
+// and what engines killed (SIGKILL: no atexit) left: the names nobody holds, their files gone at an
+// engine's first bind or receipt of one
+static void abs_sweep(void) {
+  const char *dir = sys_private_dir();
+  DIR *d = dir ? opendir(dir) : NULL;
+  if (!d) return;
+  abs_claim();
+  for (struct dirent *e; (e = readdir(d));) {
+    size_t n = strlen(e->d_name);
+    if (strncmp(e->d_name, "a.", 2) || n < 6 || strcmp(e->d_name + n - 3, ".lk")) continue;
+    char lk[PATH_MAX];
+    snprintf(lk, sizeof lk, "%s/%s", dir, e->d_name);
+    int t = open(lk, O_RDWR | O_CLOEXEC);
+    if (t < 0) continue;
+    if (!flock(t, LOCK_EX | LOCK_NB)) { unlink(lk); lk[strlen(lk) - 3] = 0; unlink(lk); }
+    close(t);
+  }
+  abs_unclaim();
+  closedir(d);
+}
+static pthread_once_t abs_once = PTHREAD_ONCE_INIT;
+static void abs_atexit_set(void) {
+  pthread_mutex_lock(&abs_lock);
+  abs_sweep();
+  pthread_mutex_unlock(&abs_lock);
+  atexit(abs_atexit);
+}
+
+// bind fd to the abstract name la (len bytes) stands for, at its socket file ss: EADDRINUSE while a
+// socket here, in another engine or in flight has it
+int64_t sockaddr_abs_bind(int fd, const void *la, socklen_t len, struct sockaddr_storage *ss, socklen_t dl) {
+  if (len < 3 || len - 2 > sizeof abs_ents[0].name) return -22;  // (the name as sockaddr_l2d took it: 1 to 108 bytes)
+  pthread_once(&abs_once, abs_atexit_set);
+  const char *path = ((struct sockaddr_un *)ss)->sun_path;
+  char lk[PATH_MAX];
+  snprintf(lk, sizeof lk, "%s.lk", path);
+  pthread_mutex_lock(&abs_lock);
+  struct abs_ent *slot = NULL;
+  int64_t r = 0;
+  for (int k = 0; k < NABS; k++) {
+    struct abs_ent *a = &abs_ents[k];
+    if (a->len && !strcmp(a->path, path)) {
+      if (abs_is(a, a->sock) || (a->sock = abs_other(a, -1)) >= 0) { r = -98; goto out; }  // EADDRINUSE
+      abs_drop(a);  // (its socket closed here unseen: held still where it went, if anywhere)
+    }
+    if (!a->len && !slot) slot = a;
+  }
+  if (!slot) { r = -105; goto out; }  // ENOBUFS: as many names bound as this keeps
+  abs_claim();
+  int l = open(lk, O_RDWR | O_CREAT | O_CLOEXEC, 0600);
+  if (l < 0) { r = -lerr(errno); abs_unclaim(); goto out; }
+  if (flock(l, LOCK_EX | LOCK_NB)) { close(l); abs_unclaim(); r = -98; goto out; }  // held: another engine's, or in flight
+  unlink(path);  // what an engine gone left
+  struct stat st;
+  if (bind(fd, (void *)ss, dl) || fstat(fd, &st)) { r = -lerr(errno); unlink(lk); close(l); abs_unclaim(); goto out; }
+  memset(slot, 0, sizeof *slot);
+  strlcpy(slot->path, path, sizeof slot->path);
+  memcpy(slot->name, (const char *)la + 2, len - 2); slot->len = len - 2;
+  slot->sock = fd; slot->lock = l; slot->dev = st.st_dev; slot->ino = st.st_ino;
+  // the name in the lock file, for another engine's addresses read back (abs_name); the lock shared now,
+  // so wherever the socket goes holds it too
+  if (ftruncate(l, 0) || pwrite(l, slot->name, slot->len, 0) != (ssize_t)slot->len) DBG("abstract name %s: not written\n", path);
+  flock(l, LOCK_SH);
+  abs_unclaim();
+out:
+  pthread_mutex_unlock(&abs_lock);
+  return r;
+}
+
+// a socket's fd closing: the name it was bound to is this engine's no more, unless another fd here has
+// the socket (one sent on holds it with the lock file's descriptor that went with it). The fd is the
+// entry's own, or another of its socket (the one noted closed unseen meanwhile)
+void sockaddr_abs_forget(int fd) {
+  struct stat st;
+  int known = -1;
+  pthread_mutex_lock(&abs_lock);
+  for (int k = 0; k < NABS; k++) {
+    struct abs_ent *a = &abs_ents[k];
+    if (!a->len) continue;
+    if (a->sock != fd) {
+      if (known < 0) known = !fstat(fd, &st) && S_ISSOCK(st.st_mode);
+      if (!known || st.st_dev != a->dev || st.st_ino != a->ino) continue;
+    }
+    if ((a->sock = abs_other(a, fd)) >= 0) continue;
+    abs_drop(a);
+  }
+  pthread_mutex_unlock(&abs_lock);
+}
+
+// SCM_RIGHTS sending host fds h (n of them, room for cap): the lock files' descriptors of the abstract
+// names among them put after them, each once; how many there are now (-1: no room). (Every engine takes
+// them off again; a Mac program, through a socket mounted with -v, would get them as more descriptors
+// than were sent: one lock file each, which it may close.)
+int sockaddr_abs_send(int *h, int n, int cap) {
+  int m = n;
+  pthread_mutex_lock(&abs_lock);
+  for (int i = 0; i < n; i++)
+    for (int k = 0; k < NABS; k++) {
+      struct abs_ent *a = &abs_ents[k];
+      if (!a->len || a->lock < 0 || !abs_is(a, h[i])) continue;
+      int j = n;
+      while (j < m && h[j] != a->lock) j++;
+      if (j < m) continue;
+      if (m == cap) { m = -1; goto out; }
+      h[m++] = a->lock;
+    }
+out:
+  pthread_mutex_unlock(&abs_lock);
+  return m;
+}
+
+// whether a translated address is an abstract name's file (the private directory's a.<hash>)
+int sockaddr_abs_is(const struct sockaddr_un *u) {
+  const char *dir = sys_private_dir();
+  size_t dn = dir ? strlen(dir) : 0;
+  return dn && !strncmp(u->sun_path, dir, dn) && !strncmp(u->sun_path + dn, "/a.", 3);
+}
+// whether host fd h is an abstract name's lock file (what sockaddr_abs_send put in): its name (a.<hash>.lk)
+static int abs_lock_file(int h, char *base, size_t bn) {
+  struct stat st;
+  char p[PATH_MAX];
+  if (fstat(h, &st) || !S_ISREG(st.st_mode) || fcntl(h, F_GETPATH, p)) return 0;
+  const char *priv = sys_private_dir();  // (real already, as F_GETPATH says a path)
+  if (!priv) return 0;
+  size_t dn = strlen(priv), n = strlen(p);
+  if (strncmp(p, priv, dn) || strncmp(p + dn, "/a.", 3) || n < dn + 7 || strcmp(p + n - 3, ".lk") || strchr(p + dn + 1, '/')) return 0;
+  strlcpy(base, p + dn + 1, bn);
+  return 1;
+}
+
+// SCM_RIGHTS bringing host fds h (n): the lock files' descriptors taken off (what is left, the
+// guest's, is returned), each kept as its socket's hold here, the socket held here already or not
+// (one whose socket did not come: let go)
+int sockaddr_abs_received(int *h, int n) {
+  char lb[64][128];
+  int locks[64], nl = 0, m = 0;
+  for (int i = 0; i < n; i++) {
+    if (nl < 64 && abs_lock_file(h[i], lb[nl], sizeof lb[nl])) locks[nl++] = h[i];
+    else h[m++] = h[i];
+  }
+  if (!nl) return m;
+  pthread_once(&abs_once, abs_atexit_set);
+  pthread_mutex_lock(&abs_lock);
+  for (int i = 0; i < m; i++) {
+    struct sockaddr_un u;
+    socklen_t ul = sizeof u;
+    struct stat st;
+    memset(&u, 0, sizeof u);
+    if (getsockname(h[i], (void *)&u, &ul) || u.sun_family != AF_UNIX || !sockaddr_abs_is(&u) || fstat(h[i], &st)) continue;
+    const char *base = strrchr(u.sun_path, '/') + 1;
+    int j = 0;
+    while (j < nl && !(locks[j] >= 0 && !strncmp(lb[j], base, strlen(base)) && !strcmp(lb[j] + strlen(base), ".lk"))) j++;
+    if (j == nl) continue;
+    struct abs_ent *slot = NULL, *held = NULL;
+    for (int k = 0; k < NABS && !held; k++) {
+      struct abs_ent *a = &abs_ents[k];
+      if (a->len && a->dev == st.st_dev && a->ino == st.st_ino) held = a;
+      else if (!a->len && !slot) slot = a;
+    }
+    ssize_t got = slot && !held ? pread(locks[j], slot->name, sizeof slot->name, 0) : 0;
+    if (held && !abs_is(held, held->sock)) held->sock = h[i];  // (its own fd here closed unseen: this one now)
+    if (held || got <= 0) continue;  // (held here already: by its own descriptor, this one let go below)
+    strlcpy(slot->path, u.sun_path, sizeof slot->path);
+    slot->len = (socklen_t)got; slot->sock = h[i]; slot->lock = locks[j]; slot->dev = st.st_dev; slot->ino = st.st_ino;
+    fcntl(locks[j], F_SETFD, FD_CLOEXEC);
+    locks[j] = -1;
+  }
+  char dir[PATH_MAX];
+  const char *pd = sys_private_dir();
+  for (int j = 0; j < nl; j++)
+    if (locks[j] >= 0) {
+      snprintf(dir, sizeof dir, "%s/%s", pd ? pd : "", lb[j]);
+      dir[strlen(dir) - 3] = 0;
+      abs_release(locks[j], dir);
+    }
+  pthread_mutex_unlock(&abs_lock);
+  return m;
+}
+
+// an abstract socket's file: the Linux address it stands for, into la (its length; 0: path is none)
+static socklen_t abs_name(const char *path, uint8_t *la) {
+  socklen_t n = 0;
+  pthread_mutex_lock(&abs_lock);
+  for (int k = 0; k < NABS; k++)
+    if (abs_ents[k].len && !strcmp(abs_ents[k].path, path)) {
+      *(uint16_t *)la = 1; memcpy(la + 2, abs_ents[k].name, abs_ents[k].len); n = 2 + abs_ents[k].len;
+      break;
+    }
+  for (int k = 0; !n && k < NSEEN; k++)  // one this engine connected or sent to (its socket maybe closed since)
+    if (abs_seen[k].len && !strcmp(abs_seen[k].path, path)) {
+      *(uint16_t *)la = 1; memcpy(la + 2, abs_seen[k].name, abs_seen[k].len); n = 2 + abs_seen[k].len;
+    }
+  pthread_mutex_unlock(&abs_lock);
+  if (n) return n;
+  // another engine's (docker exec's) name: its lock file says it (an abstract name's file only)
+  struct sockaddr_un u = {0};
+  strlcpy(u.sun_path, path, sizeof u.sun_path);
+  if (!sockaddr_abs_is(&u)) return 0;
+  char lk[PATH_MAX];
+  snprintf(lk, sizeof lk, "%s.lk", path);
+  int l = open(lk, O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
+  if (l < 0) return 0;
+  ssize_t got = pread(l, la + 2, 108, 0);
+  close(l);
+  if (got <= 0) return 0;
+  *(uint16_t *)la = 1;
+  return 2 + (socklen_t)got;
+}
+
+
 int64_t sockaddr_l2d(const void *la, socklen_t len, struct sockaddr_storage *ss, socklen_t *dl) {
   // the address copied once, zeros after it: a path is the bytes len gives, ended there as Linux ends it
   // (not read on as a string past them), and another thread changing it meanwhile changes nothing here
@@ -74,6 +365,18 @@ int64_t sockaddr_l2d(const void *la, socklen_t len, struct sockaddr_storage *ss,
         if (e) return e;
       }
       len = sizeof *u; u->sun_len = len;
+    } else if (len > 2) {  // abstract: a name, not a file; the container's own, as a socket file in the private directory
+      if (len > 2 + 108) return -22;  // (Linux's sun_path)
+      uint64_t h = 1469598103934665603ull;  // FNV-1a of the container's root and the name (its bytes, NULs too)
+      for (const char *c = root; *c; c++) h = (h ^ (uint8_t)*c) * 1099511628211ull;
+      for (socklen_t i = 3; i < len; i++) h = (h ^ (uint8_t)p[i - 2]) * 1099511628211ull;
+      const char *dir = sys_private_dir();
+      if (!dir) return -2;
+      struct sockaddr_un *u = (void *)ss;
+      memset(u->sun_path, 0, sizeof u->sun_path);
+      if (snprintf(u->sun_path, sizeof u->sun_path, "%s/a.%016llx", dir, (unsigned long long)h) >= (int)sizeof u->sun_path) return -36;
+      abs_saw(u->sun_path, p, len - 2);
+      len = sizeof *u; u->sun_len = len;
     }
   }
   *dl = len;
@@ -82,6 +385,11 @@ int64_t sockaddr_l2d(const void *la, socklen_t len, struct sockaddr_storage *ss,
 void sockaddr_d2l(struct sockaddr_storage *ss, socklen_t dl, void *la, uint32_t *llen) {
   if (!la || !llen) return;
   struct sockaddr *s = (void *)ss;
+  if (s->sa_family == AF_UNIX && dl > 2) {  // an abstract socket's file: its name (before a file's guest path)
+    uint8_t ab[2 + 108];
+    socklen_t an = abs_name(((struct sockaddr_un *)ss)->sun_path, ab);
+    if (an) { uint32_t n = an < *llen ? an : *llen; memcpy(la, ab, n); *llen = an; return; }
+  }
   // a unix socket's file: its guest path, as Linux gives the one it was bound to (Darwin gives the host's)
   struct sockaddr_storage g;
   if (s->sa_family == AF_UNIX && dl > 2 && ((struct sockaddr_un *)ss)->sun_path[0]) {
@@ -198,6 +506,7 @@ static void rights_dropped(int fd, struct msghdr *m) {
     if (h->cmsg_level != SOL_SOCKET || h->cmsg_type != SCM_RIGHTS) continue;
     int *fds = (int *)CMSG_DATA(h), nf = (int)((h->cmsg_len - CMSG_LEN(0)) / 4);
     if (dkl_rights_hook) dkl_rights_hook(fd, NULL, fds, nf, 0);  // (here now: SO_PEERCRED's notes no longer keep theirs)
+    nf = sockaddr_abs_received(fds, nf);  // (abstract names' lock files: the engine's, let go)
     for (int k = 0; k < nf; k++) { efd_adopt(fds[k]); sys_close(fds[k]); }
     m->msg_flags |= MSG_CTRUNC;
   }
@@ -254,6 +563,10 @@ int64_t do_msg(int fd, struct lmsghdr *lm, int flags, int send) {
         int *fds = (int *)CMSG_DATA(h);
         for (size_t k = 0; k < dlen / 4; k++) if ((fds[k] = host_fd(fds[k])) < 0) return -9;
         efd_sending(fds, (int)(dlen / 4));  // (an eventfd's counter shared, for another engine it may reach: sys/event.c)
+        // the abstract names' lock files with their sockets (theirs, held in flight too)
+        int nf = sockaddr_abs_send(fds, (int)(dlen / 4), (int)((sizeof cbuf - o - CMSG_SPACE(0)) / 4));
+        if (nf < 0) return -105;
+        dlen = (size_t)nf * 4; h->cmsg_len = (socklen_t)CMSG_LEN(dlen);
       }
       o += CMSG_SPACE(dlen);
       p += (len + 7) & ~7ull;
@@ -271,6 +584,7 @@ int64_t do_msg(int fd, struct lmsghdr *lm, int flags, int send) {
   int64_t n;
   if (sp_is(fd)) n = send ? sp_sendmsg(fd, &m, msgf_l2d(flags)) : sp_recvmsg(fd, &m, msgf_l2d(flags));  // a message whole (seqpacket.c)
   else n = R(send ? sendmsg(fd, &m, msgf_l2d(flags)) : recvmsg(fd, &m, msgf_l2d(flags)));
+  if (send && n == -2 && lm->name && ss.ss_family == AF_UNIX && sockaddr_abs_is((struct sockaddr_un *)&ss)) n = -111;  // nothing bound to the name: ECONNREFUSED, as sendto has it
   if (n < 0) { RIGHTS(-1); return n; }
   #undef RIGHTS
   if (!send) {
@@ -281,6 +595,7 @@ int64_t do_msg(int fd, struct lmsghdr *lm, int flags, int send) {
         size_t dlen = h->cmsg_len - CMSG_LEN(0);
         int rights = h->cmsg_level == SOL_SOCKET && h->cmsg_type == SCM_RIGHTS;
         if (rights && dkl_rights_hook) dkl_rights_hook(fd, NULL, (int *)CMSG_DATA(h), (int)(dlen / 4), 0);  // here now, taken or not
+        if (rights) dlen = (size_t)sockaddr_abs_received((int *)CMSG_DATA(h), (int)(dlen / 4)) * 4;  // (abstract names' lock files: the engine's)
         if (o + 16 + dlen > lm->controllen) {
           // (dropped, the guest's buffer too small: received and closed, so an eventfd it was the last fd of is over)
           if (rights) for (size_t k = 0; k < dlen / 4; k++) { efd_adopt(((int *)CMSG_DATA(h))[k]); sys_close(((int *)CMSG_DATA(h))[k]); }
@@ -292,7 +607,7 @@ int64_t do_msg(int fd, struct lmsghdr *lm, int flags, int send) {
         // a SEQPACKET socket back; an eventfd or timerfd of this engine's back (its pipe: the same one still)
         for (int k = 0; k < nh; k++) { hs[k] = ((int *)CMSG_DATA(h))[k]; so_note(hs[k]); sp_adopt(hs[k]); refs[k] = sp_ref(hs[k]); efd_adopt(hs[k]); }
         if (rights && adopt((int *)CMSG_DATA(h), nh, (int *)CMSG_DATA(h))) {  // none taken: dropped, as a truncation
-          for (int k = 0; k < nh; k++) sp_forget_if(hs[k], refs[k]);  // (closed already: their numbers may be another's; what was noted of an eventfd went with the close)
+          for (int k = 0; k < nh; k++) { sp_forget_if(hs[k], refs[k]); sockaddr_abs_forget(hs[k]); }  // (closed already: their numbers may be another's; what was noted of an eventfd went with the close)
           m.msg_flags |= MSG_CTRUNC;
           continue;
         }

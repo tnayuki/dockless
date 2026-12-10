@@ -191,6 +191,11 @@ int64_t do_timerfd_settime(int fd, int flags, const int64_t *nvp, int64_t *old);
 int64_t do_timerfd_gettime(int fd, int64_t *cur);
 int64_t do_ioctl(int fd, unsigned long req, uint64_t arg);
 int64_t sockaddr_l2d(const void *la, socklen_t len, struct sockaddr_storage *ss, socklen_t *dl);
+int64_t sockaddr_abs_bind(int fd, const void *la, socklen_t len, struct sockaddr_storage *ss, socklen_t dl);
+void sockaddr_abs_forget(int fd);
+int sockaddr_abs_send(int *h, int n, int cap);  // SCM_RIGHTS sending host fds h: their abstract names' lock files added
+int sockaddr_abs_received(int *h, int n);       // SCM_RIGHTS bringing host fds h: those taken off again, kept
+int sockaddr_abs_is(const struct sockaddr_un *u);
 void sockaddr_d2l(struct sockaddr_storage *ss, socklen_t dl, void *la, uint32_t *llen);
 int64_t so_opt(int set, int fd, int lv, int o, void *v, uint32_t len, uint32_t *lenp);
 void so_new(int fd, int fam, int type, int proto);

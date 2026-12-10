@@ -44,6 +44,8 @@ void enter_sandbox(const char *root, const char *self) {
   const char *priv = sys_private_dir();
   if (!priv || !realpath(priv, rpriv)) strlcpy(rpriv, "/nonexistent", sizeof rpriv);
   sbpl_quote(qpriv, sizeof qpriv, rpriv);
+  char rabs[PATH_MAX + 4], qabs[2100];
+  snprintf(rabs, sizeof rabs, "%s/a.", rpriv); sbpl_quote(qabs, sizeof qabs, rabs);
   const char *net = sys_net_dir();
   if (!net || !net[0] || !realpath(net, rnet)) strlcpy(rnet, "/nonexistent", sizeof rnet);
   sbpl_quote(qnet, sizeof qnet, rnet);
@@ -62,8 +64,10 @@ void enter_sandbox(const char *root, const char *self) {
            // (dockless serve's docker.sock, ssh-agent)
            "(allow network-outbound (remote ip \"*:*\"))"
            "(allow network-bind (local ip \"localhost:*\"))(allow network-inbound (local ip \"localhost:*\"))"
-           "(allow network* (local unix-socket (subpath %s)) (remote unix-socket (subpath %s)))",
-           qself, qself2, qself, qself2, qself, qself2, qroot, qroot2, qpriv, qnet, qroot, qroot);
+           "(allow network* (local unix-socket (subpath %s)) (remote unix-socket (subpath %s)))"
+           // abstract unix sockets: files a.<hash> in the private directory (sys/socket.c)
+           "(allow network* (local unix-socket (prefix %s)) (remote unix-socket (prefix %s)))",
+           qself, qself2, qself, qself2, qself, qself2, qroot, qroot2, qpriv, qnet, qroot, qroot, qabs, qabs);
   if (pn < 0 || pn >= (int)sizeof prof) sandbox_fail("profile too long");
   // the files dockless's own stdin, stdout and stderr were opened on (a shell's redirections, often outside
   // the container): already open, but fstat on them still asks the sandbox

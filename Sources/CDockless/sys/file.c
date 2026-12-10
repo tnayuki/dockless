@@ -104,6 +104,7 @@ int64_t sys_close(int fd) {
   if (vfd_is(fd)) return vfd_close(fd);
   fd_closed(fd);
   sp_forget(fd);
+  sockaddr_abs_forget(fd);
   int ei = nefd ? efd_closing(fd) : -1;  // (an eventfd's or timerfd's: over once its pipe has no reader)
   int ni = nnl ? nl_index(fd) : -1; if (ni >= 0) { close(nls[ni].peer); nls[ni].fd = -1; }
   int64_t r = R(close(fd));
