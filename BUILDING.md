@@ -60,13 +60,18 @@ store of their own (`.test-data/api-home`) and use Docker's own CLI and compose 
 ## Compatibility and benchmarks
 
 ```sh
-make compat                    # the widely used images through docker and dockless serve, each pulled, checked and removed
+make compat                    # widely used official images, each with Docker Hub's own tests for it
 make compat IMAGES="redis php" # the ones whose name matches
 make bench                     # where time goes: scripts/bench
 ```
 
-Both build release first. `make compat` writes `.test-data/compat.md`, with what each image's check
-asked for that dockless lacks (docker inspect's `Dockless.Unsupported`): what to work on next.
+Both build release first. `make compat` runs docker-library/official-images's tests (`test/run.sh`, as
+Docker Hub's official images are checked; `scripts/fetch-official-images.sh` fetches them at one commit)
+through Docker's own CLI and a `dockless serve` of its own, and the permission probe against Docker's
+answers (`scripts/perms.sh`). `test/run.sh` needs bash 4 and GNU getopt (`brew install bash gnu-getopt`).
+It writes `.test-data/compat.md`: each image's tests passed and failed, and what its tests' containers
+asked for that dockless lacks (their `Dockless.Unsupported`, which `dockless serve --unsupported-log FILE`
+collects as each container goes): what to work on next.
 `DOCKLESS_UNIMPL=1` in an engine's environment puts the same record on its stderr, each thing once.
 `make bench` runs
 `scripts/bench/bench.c` (computation, system calls, files, threads, fork) and `fsbench.c` (the file
