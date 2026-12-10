@@ -441,7 +441,10 @@ extension API {
                 args: pl.args, env: pl.env, cwd: pl.cwd, interval: secs("Interval", 30), timeout: secs("Timeout", 30), startPeriod: secs("StartPeriod", 0),
                 startInterval: secs("StartInterval", 5), retries: max(1, (h["Retries"] as? Int) ?? 3))
         }
-        if c.hostConfig["AutoRemove"] as? Bool == true { spec.removeOnExit = [c.cdir, "\(dir)/containers/\(c.id).json", "\(netDir)/hosts.\(c.short)"] }
+        if c.hostConfig["AutoRemove"] as? Bool == true {
+            spec.removeOnExit = [c.cdir, "\(dir)/containers/\(c.id).json", "\(netDir)/hosts.\(c.short)"]
+            spec.unsupported = [Unsupported.file(c.cdir), c.image, c.name]
+        }
         spec.waitAttach = c.pendingAttach
         c.pendingAttach = 0  // those attaches are this run's
         c.startEpoch += 1
@@ -568,6 +571,7 @@ extension API {
         unlink("\(dir)/containers/\(c.id).json")
         unlink("\(netDir)/hosts.\(c.short)")
         unlink(c.socket)
+        Unsupported.archive(Unsupported.file(c.cdir), image: c.image, container: c.name)  // (serve --unsupported-log's)
         Store.removeContainer(c.short)
         if volumes { for v in c.hostConfig["DklAnonymousVolumes"] as? [String] ?? [] { removeVolume(v) } }  // named at create
         rewriteHostsAround(c)

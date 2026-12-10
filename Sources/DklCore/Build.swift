@@ -322,6 +322,7 @@ public enum Build {
             let r = try Run.spawnSelf(a, env: env, in: wd)
             let es = Unsupported.read(lacks)
             if !es.isEmpty { warn("dockless build:   unsupported here: \(Unsupported.summary(es))") }
+            Unsupported.archive(lacks, image: "(build)", container: "RUN")  // (serve --unsupported-log's)
             if r != 0 { throw Failure("RUN failed (exit \(r))") }
         }
 

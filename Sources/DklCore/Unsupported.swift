@@ -43,6 +43,25 @@ public enum Unsupported {
     // docker inspect's top-level "Dockless" (absent from Docker's: the docker CLI shows it as it is)
     static func inspect(_ path: String) -> [String: Any] { ["Unsupported": read(path).map(\.json)] }
 
+    // `dockless serve --unsupported-log FILE` (make compat's: tests that make and remove their own containers):
+    // the server, its containers' monitors and its builds keep FILE in the environment, and append there what a
+    // container asked for as it goes (removed, AutoRemove's end, a build's RUN): its lines, each after the image
+    // and the container ("image TAB container TAB kind TAB code TAB name TAB comm"). O_APPEND and a line a
+    // write: containers that go at once do not mix their lines.
+    static let logVariable = "DOCKLESS_UNSUPPORTED_LOG"
+    static func archive(_ path: String, image: String, container: String, to log: String? = nil) {
+        guard let p = log ?? getenv(logVariable).map({ String(cString: $0) }), !p.isEmpty else { return }
+        guard let s = try? String(contentsOfFile: path, encoding: .utf8), !s.isEmpty else { return }
+        let fd = open(p, O_WRONLY | O_APPEND | O_CREAT | O_CLOEXEC, 0o644)
+        guard fd >= 0 else { return }
+        defer { close(fd) }
+        let clean = { (v: String) in v.replacingOccurrences(of: "\t", with: " ").replacingOccurrences(of: "\n", with: " ") }
+        for line in s.split(separator: "\n") where line.split(separator: "\t", omittingEmptySubsequences: false).count >= 4 {
+            let b = Array("\(clean(image))\t\(clean(container))\t\(line)\n".utf8)
+            _ = b.withUnsafeBufferPointer { write(fd, $0.baseAddress, $0.count) }
+        }
+    }
+
     // `dockless unsupported [--json] CONTAINER`: what it asked for, from the store (no server needed), a
     // line each (kind, name or number, the processes); --json as docker inspect's Dockless.Unsupported
     public static func main(_ args: [String]) throws -> Int32 {

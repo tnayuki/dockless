@@ -23,6 +23,10 @@ public enum Serve {
                 guard let v = it.next(), let n = Double(v), n > 0 else { throw Failure("--idle needs a number of seconds") }
                 idle = n
             case "--launchd": launchd = true
+            case "--unsupported-log":  // (make compat's: Unsupported.archive)
+                guard let v = it.next(), !v.isEmpty else { throw Failure("--unsupported-log needs a path") }
+                let p = v.hasPrefix("/") ? v : FileManager.default.currentDirectoryPath + "/" + v
+                setenv(Unsupported.logVariable, p, 1)
             default: throw Failure("serve: unknown option \(a)")
             }
         }

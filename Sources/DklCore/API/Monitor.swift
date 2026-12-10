@@ -26,6 +26,7 @@ struct MonitorSpec: Codable {
     var tmpfs: [String] = []  // directories made empty before each run
     var probe: Probe?
     var removeOnExit: [String] = []  // AutoRemove: what goes when it has ended
+    var unsupported: [String]?  // AutoRemove's too: its record of what it lacked, its image and name (serve --unsupported-log)
     var exec = false
     var rootfs = ""  // a container's: what its processes leave behind is stopped when it ends
     var waitAttach = 0  // clients that attached before the start: the engine waits for them
@@ -251,6 +252,7 @@ final class Monitor: @unchecked Sendable {
                 Store.dropPathCache(root: spec.rootfs)
                 Store.dropSharedPids(root: spec.rootfs)
             }
+            if let u = spec.unsupported, u.count == 3 { Unsupported.archive(u[0], image: u[1], container: u[2]) }
             for p in spec.removeOnExit { Store.rmrf(p) }
         }
         // its watchers told all, outside the lock (one that does not read holds up nobody: cut off past 30 s)
