@@ -52,6 +52,7 @@
 #define SECBIT_NO_CAP_AMBIENT_RAISE 0x40
 #define SECBIT_ALL_BITS (SECBIT_NOROOT | SECBIT_NO_SETUID_FIXUP | SECBIT_KEEP_CAPS | SECBIT_NO_CAP_AMBIENT_RAISE)
 #define SECBIT_ALL_LOCKS (SECBIT_ALL_BITS << 1)
+#define CAPS (dkl_caps_cur ? dkl_caps_cur : sys_caps())  // the calling thread's capabilities
 #define ruid (IDS->r_uid)
 #define euid (IDS->e_uid)
 #define suid (IDS->s_uid)
@@ -175,6 +176,13 @@ void setid_truncated(const char *path);
 uint32_t guest_mode(const struct stat *st, const char *path, int fd);
 int set_mode(const char *path, int fd, mode_t m);
 void stat_d2l(const struct stat *s, struct lstat *l, const char *path, int fd);
+int sys_stat_at(int dirfd, const char *gp, int flags, struct lstat *out, int *special);  // newfstatat's (dispatch.c)
+int sys_readlink_at(int dirfd, const char *gp, char *out, size_t cap);  // readlinkat's (dispatch.c)
+int sys_host_ours(const char *host);  // the root's or a mount's (path.c)
+int64_t perm_gate(ctx_t *c);  // a call refused as Linux's permissions refuse it (perm.c)
+uint32_t sys_perm_gen(void);  // owners' and modes' generation, and the paths' (path.c)
+void sys_perm_changed(void);  // a chmod or a chown done
+int perm_moves(int nr);  // whether call nr may change what perm.c has cached (perm.c)
 int64_t do_getdents64(int fd, char *buf, size_t n);
 void fd_closed(int fd);
 int efd_index(int fd);

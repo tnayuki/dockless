@@ -103,8 +103,10 @@ static int setup_depth(mm_t *m, const char *path, char **argv, char **envp, uint
     }
     if (r == 1) r = -2;
   } else r = sys_exec_open(path, &fd, &mode, &fu, &fg, xflags);
+  int whole = !byfd && !(!depth && from_dir >= 0);  // (path the program's own, each directory on it searched)
   if (!depth) { from_fd = from_dir = -1; from_cloexec = from_nofollow = 0; }
   if (r) return r;
+  if ((r = perm_exec(whole ? path : NULL, mode, fu, fg))) { sys_fd_close(fd); return r; }  // (the caller's x: sys/perm.c)
   // a script: its interpreter, with the script's path in front of the arguments
   char head[256] = {0};
   ssize_t hn = sys_fd_pread(fd, head, sizeof head - 1, 0);

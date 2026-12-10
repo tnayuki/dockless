@@ -1,0 +1,667 @@
+#### 
+uid=0(root) gid=0(root) groups=0(root),0(root),1(bin),2(daemon),3(sys),4(adm),6(disk),10(wheel),11(floppy),20(dialout),26(tape),27(video)
+Groups:	0 0 1 2 3 4 6 10 11 20 26 27 
+CapPrm:	00000000a80425fb
+CapEff:	00000000a80425fb
+CapBnd:	00000000a80425fb
+== /t
+read-root600 ok
+read-root644 ok
+read-u1000_600 ok
+read-grp640 ok
+write-root644 ok
+write-root666 ok
+trunc-root644 ok
+truncate-root644 ok
+exec700 ok
+exec755 ok
+exec644 EACCES
+exec711 ok
+list-dir700 ok
+read-dir700-f ok
+list-dir711 ok
+read-dir711-f ok
+create-dir755 ok
+create-dir777 ok
+mkdir-dir755 ok
+rm-dir755-f ok
+symlink-dir755 ok
+mv-into-dir755 ok
+sticky-rm-rootfile ok
+sticky-rm-ufile ok
+chmod-root644 ok
+chmod-u1000_600 ok
+chown-u1000_600 ok
+chgrp-u1000_600 ok
+touch-d-root666 ok
+touch-now-root666 ok
+touch-now-root644 ok
+link-root600 ok
+sgid-file 2000 644
+sgid-dir 2000 2755
+== /w
+read-root600 ok
+read-root644 ok
+read-u1000_600 ok
+read-grp640 ok
+write-root644 ok
+write-root666 ok
+trunc-root644 ok
+truncate-root644 ok
+exec700 ok
+exec755 ok
+exec644 EACCES
+exec711 ok
+list-dir700 ok
+read-dir700-f ok
+list-dir711 ok
+read-dir711-f ok
+create-dir755 ok
+create-dir777 ok
+mkdir-dir755 ok
+rm-dir755-f ok
+symlink-dir755 ok
+mv-into-dir755 ok
+sticky-rm-rootfile ok
+sticky-rm-ufile ok
+chmod-root644 ok
+chmod-u1000_600 ok
+chown-u1000_600 ok
+chgrp-u1000_600 ok
+touch-d-root666 ok
+touch-now-root666 ok
+touch-now-root644 ok
+link-root600 ok
+sgid-file 2000 644
+sgid-dir 2000 2755
+#### --cap-drop DAC_OVERRIDE
+uid=0(root) gid=0(root) groups=0(root),0(root),1(bin),2(daemon),3(sys),4(adm),6(disk),10(wheel),11(floppy),20(dialout),26(tape),27(video)
+Groups:	0 0 1 2 3 4 6 10 11 20 26 27 
+CapPrm:	00000000a80425f9
+CapEff:	00000000a80425f9
+CapBnd:	00000000a80425f9
+== /t
+read-root600 ok
+read-root644 ok
+read-u1000_600 EACCES
+read-grp640 ok
+write-root644 ok
+write-root666 ok
+trunc-root644 ok
+truncate-root644 ok
+exec700 ok
+exec755 ok
+exec644 EACCES
+exec711 ok
+list-dir700 ok
+read-dir700-f ok
+list-dir711 ok
+read-dir711-f ok
+create-dir755 ok
+create-dir777 ok
+mkdir-dir755 ok
+rm-dir755-f ok
+symlink-dir755 ok
+mv-into-dir755 ok
+sticky-rm-rootfile ok
+sticky-rm-ufile ok
+chmod-root644 ok
+chmod-u1000_600 ok
+chown-u1000_600 ok
+chgrp-u1000_600 ok
+touch-d-root666 ok
+touch-now-root666 ok
+touch-now-root644 ok
+link-root600 ok
+sgid-file 2000 644
+sgid-dir 2000 2755
+== /w
+read-root600 ok
+read-root644 ok
+read-u1000_600 fail
+read-grp640 ok
+write-root644 ok
+write-root666 ok
+trunc-root644 ok
+truncate-root644 ok
+exec700 ok
+exec755 ok
+exec644 EACCES
+exec711 ok
+list-dir700 ok
+read-dir700-f ok
+list-dir711 ok
+read-dir711-f ok
+create-dir755 ok
+create-dir777 ok
+mkdir-dir755 ok
+rm-dir755-f ok
+symlink-dir755 ok
+mv-into-dir755 ok
+sticky-rm-rootfile ok
+sticky-rm-ufile ok
+chmod-root644 ok
+chmod-u1000_600 fail
+chown-u1000_600 fail
+chgrp-u1000_600 fail
+touch-d-root666 ok
+touch-now-root666 ok
+touch-now-root644 ok
+link-root600 ok
+sgid-file 2000 644
+sgid-dir 2000 2755
+#### --cap-drop DAC_OVERRIDE --cap-drop FOWNER --cap-drop CHOWN --cap-drop FSETID
+uid=0(root) gid=0(root) groups=0(root),0(root),1(bin),2(daemon),3(sys),4(adm),6(disk),10(wheel),11(floppy),20(dialout),26(tape),27(video)
+Groups:	0 0 1 2 3 4 6 10 11 20 26 27 
+CapPrm:	00000000a80425e0
+CapEff:	00000000a80425e0
+CapBnd:	00000000a80425e0
+== /t
+read-root600 ok
+read-root644 ok
+read-u1000_600 EACCES
+read-grp640 ok
+write-root644 ok
+write-root666 ok
+trunc-root644 ok
+truncate-root644 ok
+exec700 ok
+exec755 ok
+exec644 EACCES
+exec711 ok
+list-dir700 ok
+read-dir700-f ok
+list-dir711 ok
+read-dir711-f ok
+create-dir755 ok
+create-dir777 ok
+mkdir-dir755 ok
+rm-dir755-f ok
+symlink-dir755 ok
+mv-into-dir755 ok
+sticky-rm-rootfile ok
+sticky-rm-ufile ok
+chmod-root644 ok
+chmod-u1000_600 EPERM
+chown-u1000_600 EPERM
+chgrp-u1000_600 EPERM
+touch-d-root666 ok
+touch-now-root666 ok
+touch-now-root644 ok
+link-root600 ok
+sgid-file 2000 644
+sgid-dir 2000 2755
+== /w
+read-root600 ok
+read-root644 ok
+read-u1000_600 fail
+read-grp640 ok
+write-root644 ok
+write-root666 ok
+trunc-root644 ok
+truncate-root644 ok
+exec700 ok
+exec755 ok
+exec644 EACCES
+exec711 ok
+list-dir700 ok
+read-dir700-f ok
+list-dir711 ok
+read-dir711-f ok
+create-dir755 ok
+create-dir777 ok
+mkdir-dir755 ok
+rm-dir755-f ok
+symlink-dir755 ok
+mv-into-dir755 ok
+sticky-rm-rootfile ok
+sticky-rm-ufile ok
+chmod-root644 ok
+chmod-u1000_600 fail
+chown-u1000_600 fail
+chgrp-u1000_600 fail
+touch-d-root666 ok
+touch-now-root666 ok
+touch-now-root644 ok
+link-root600 ok
+sgid-file 0 644
+sgid-dir 0 755
+#### --cap-drop ALL
+uid=0(root) gid=0(root) groups=0(root),0(root),1(bin),2(daemon),3(sys),4(adm),6(disk),10(wheel),11(floppy),20(dialout),26(tape),27(video)
+Groups:	0 0 1 2 3 4 6 10 11 20 26 27 
+CapPrm:	0000000000000000
+CapEff:	0000000000000000
+CapBnd:	0000000000000000
+== /t
+read-root600 ok
+read-root644 ok
+read-u1000_600 EACCES
+read-grp640 ok
+write-root644 ok
+write-root666 ok
+trunc-root644 ok
+truncate-root644 ok
+exec700 ok
+exec755 ok
+exec644 EACCES
+exec711 ok
+list-dir700 ok
+read-dir700-f ok
+list-dir711 ok
+read-dir711-f ok
+create-dir755 ok
+create-dir777 ok
+mkdir-dir755 ok
+rm-dir755-f ok
+symlink-dir755 ok
+mv-into-dir755 ok
+sticky-rm-rootfile ok
+sticky-rm-ufile ok
+chmod-root644 ok
+chmod-u1000_600 EPERM
+chown-u1000_600 EPERM
+chgrp-u1000_600 EPERM
+touch-d-root666 ok
+touch-now-root666 ok
+touch-now-root644 ok
+link-root600 ok
+sgid-file 2000 644
+sgid-dir 2000 2755
+== /w
+read-root600 ok
+read-root644 ok
+read-u1000_600 fail
+read-grp640 ok
+write-root644 ok
+write-root666 ok
+trunc-root644 ok
+truncate-root644 ok
+exec700 ok
+exec755 ok
+exec644 EACCES
+exec711 ok
+list-dir700 ok
+read-dir700-f ok
+list-dir711 ok
+read-dir711-f ok
+create-dir755 ok
+create-dir777 ok
+mkdir-dir755 ok
+rm-dir755-f ok
+symlink-dir755 ok
+mv-into-dir755 ok
+sticky-rm-rootfile ok
+sticky-rm-ufile ok
+chmod-root644 ok
+chmod-u1000_600 fail
+chown-u1000_600 fail
+chgrp-u1000_600 fail
+touch-d-root666 ok
+touch-now-root666 ok
+touch-now-root644 ok
+link-root600 ok
+sgid-file 0 644
+sgid-dir 0 755
+#### --user 1000
+uid=1000(alice) gid=100(users) groups=100(users),100(users),2000(grp)
+Groups:	100 100 2000 
+CapPrm:	0000000000000000
+CapEff:	0000000000000000
+CapBnd:	00000000a80425fb
+== /t
+read-root600 EACCES
+read-root644 ok
+read-u1000_600 ok
+read-grp640 ok
+write-root644 EACCES
+write-root666 ok
+trunc-root644 EACCES
+truncate-root644 EACCES
+exec700 EACCES
+exec755 ok
+exec644 EACCES
+exec711 EACCES
+list-dir700 EACCES
+read-dir700-f EACCES
+list-dir711 EACCES
+read-dir711-f ok
+create-dir755 EACCES
+create-dir777 ok
+mkdir-dir755 EACCES
+rm-dir755-f EACCES
+symlink-dir755 EACCES
+mv-into-dir755 EACCES
+sticky-rm-rootfile EPERM
+sticky-rm-ufile ok
+chmod-root644 EPERM
+chmod-u1000_600 ok
+chown-u1000_600 EPERM
+chgrp-u1000_600 ok
+touch-d-root666 EPERM
+touch-now-root666 ok
+touch-now-root644 EACCES
+link-root600 EPERM
+sgid-file 2000 644
+sgid-dir 2000 2755
+#### --user alice
+uid=1000(alice) gid=100(users) groups=100(users),100(users),2000(grp)
+Groups:	100 100 2000 
+CapPrm:	0000000000000000
+CapEff:	0000000000000000
+CapBnd:	00000000a80425fb
+== /t
+read-root600 EACCES
+read-root644 ok
+read-u1000_600 ok
+read-grp640 ok
+write-root644 EACCES
+write-root666 ok
+trunc-root644 EACCES
+truncate-root644 EACCES
+exec700 EACCES
+exec755 ok
+exec644 EACCES
+exec711 EACCES
+list-dir700 EACCES
+read-dir700-f EACCES
+list-dir711 EACCES
+read-dir711-f ok
+create-dir755 EACCES
+create-dir777 ok
+mkdir-dir755 EACCES
+rm-dir755-f EACCES
+symlink-dir755 EACCES
+mv-into-dir755 EACCES
+sticky-rm-rootfile EPERM
+sticky-rm-ufile ok
+chmod-root644 EPERM
+chmod-u1000_600 ok
+chown-u1000_600 EPERM
+chgrp-u1000_600 ok
+touch-d-root666 EPERM
+touch-now-root666 ok
+touch-now-root644 EACCES
+link-root600 EPERM
+sgid-file 2000 644
+sgid-dir 2000 2755
+#### --user 1000:1000
+uid=1000(alice) gid=1000 groups=1000
+Groups:	1000 
+CapPrm:	0000000000000000
+CapEff:	0000000000000000
+CapBnd:	00000000a80425fb
+== /t
+read-root600 EACCES
+read-root644 ok
+read-u1000_600 ok
+read-grp640 EACCES
+write-root644 EACCES
+write-root666 ok
+trunc-root644 EACCES
+truncate-root644 EACCES
+exec700 EACCES
+exec755 ok
+exec644 EACCES
+exec711 EACCES
+list-dir700 EACCES
+read-dir700-f EACCES
+list-dir711 EACCES
+read-dir711-f ok
+create-dir755 EACCES
+create-dir777 ok
+mkdir-dir755 EACCES
+rm-dir755-f EACCES
+symlink-dir755 EACCES
+mv-into-dir755 EACCES
+sticky-rm-rootfile EPERM
+sticky-rm-ufile ok
+chmod-root644 EPERM
+chmod-u1000_600 ok
+chown-u1000_600 EPERM
+chgrp-u1000_600 EPERM
+touch-d-root666 EPERM
+touch-now-root666 ok
+touch-now-root644 EACCES
+link-root600 EPERM
+sgid-file 2000 644
+sgid-dir 2000 2755
+#### --user alice:grp
+uid=1000(alice) gid=2000(grp) groups=2000(grp)
+Groups:	2000 
+CapPrm:	0000000000000000
+CapEff:	0000000000000000
+CapBnd:	00000000a80425fb
+== /t
+read-root600 EACCES
+read-root644 ok
+read-u1000_600 ok
+read-grp640 ok
+write-root644 EACCES
+write-root666 ok
+trunc-root644 EACCES
+truncate-root644 EACCES
+exec700 EACCES
+exec755 ok
+exec644 EACCES
+exec711 EACCES
+list-dir700 EACCES
+read-dir700-f EACCES
+list-dir711 EACCES
+read-dir711-f ok
+create-dir755 EACCES
+create-dir777 ok
+mkdir-dir755 EACCES
+rm-dir755-f EACCES
+symlink-dir755 EACCES
+mv-into-dir755 EACCES
+sticky-rm-rootfile EPERM
+sticky-rm-ufile ok
+chmod-root644 EPERM
+chmod-u1000_600 ok
+chown-u1000_600 EPERM
+chgrp-u1000_600 ok
+touch-d-root666 EPERM
+touch-now-root666 ok
+touch-now-root644 EACCES
+link-root600 EPERM
+sgid-file 2000 644
+sgid-dir 2000 2755
+#### --user 1001 --group-add 2000
+uid=1001(bob) gid=1001(bob) groups=1001(bob),2000(grp)
+Groups:	1001 2000 
+CapPrm:	0000000000000000
+CapEff:	0000000000000000
+CapBnd:	00000000a80425fb
+== /t
+read-root600 EACCES
+read-root644 ok
+read-u1000_600 EACCES
+read-grp640 ok
+write-root644 EACCES
+write-root666 ok
+trunc-root644 EACCES
+truncate-root644 EACCES
+exec700 EACCES
+exec755 ok
+exec644 EACCES
+exec711 EACCES
+list-dir700 EACCES
+read-dir700-f EACCES
+list-dir711 EACCES
+read-dir711-f ok
+create-dir755 EACCES
+create-dir777 ok
+mkdir-dir755 EACCES
+rm-dir755-f EACCES
+symlink-dir755 EACCES
+mv-into-dir755 EACCES
+sticky-rm-rootfile EPERM
+sticky-rm-ufile EPERM
+chmod-root644 EPERM
+chmod-u1000_600 EPERM
+chown-u1000_600 EPERM
+chgrp-u1000_600 EPERM
+touch-d-root666 EPERM
+touch-now-root666 ok
+touch-now-root644 EACCES
+link-root600 EPERM
+sgid-file 2000 644
+sgid-dir 2000 2755
+#### --user bob --group-add grp
+uid=1001(bob) gid=1001(bob) groups=1001(bob),2000(grp)
+Groups:	1001 2000 
+CapPrm:	0000000000000000
+CapEff:	0000000000000000
+CapBnd:	00000000a80425fb
+== /t
+read-root600 EACCES
+read-root644 ok
+read-u1000_600 EACCES
+read-grp640 ok
+write-root644 EACCES
+write-root666 ok
+trunc-root644 EACCES
+truncate-root644 EACCES
+exec700 EACCES
+exec755 ok
+exec644 EACCES
+exec711 EACCES
+list-dir700 EACCES
+read-dir700-f EACCES
+list-dir711 EACCES
+read-dir711-f ok
+create-dir755 EACCES
+create-dir777 ok
+mkdir-dir755 EACCES
+rm-dir755-f EACCES
+symlink-dir755 EACCES
+mv-into-dir755 EACCES
+sticky-rm-rootfile EPERM
+sticky-rm-ufile EPERM
+chmod-root644 EPERM
+chmod-u1000_600 EPERM
+chown-u1000_600 EPERM
+chgrp-u1000_600 EPERM
+touch-d-root666 EPERM
+touch-now-root666 ok
+touch-now-root644 EACCES
+link-root600 EPERM
+sgid-file 2000 644
+sgid-dir 2000 2755
+#### --user 1000 --cap-add DAC_OVERRIDE
+uid=1000(alice) gid=100(users) groups=100(users),100(users),2000(grp)
+Groups:	100 100 2000 
+CapPrm:	0000000000000000
+CapEff:	0000000000000000
+CapBnd:	00000000a80425fb
+== /t
+read-root600 EACCES
+read-root644 ok
+read-u1000_600 ok
+read-grp640 ok
+write-root644 EACCES
+write-root666 ok
+trunc-root644 EACCES
+truncate-root644 EACCES
+exec700 EACCES
+exec755 ok
+exec644 EACCES
+exec711 EACCES
+list-dir700 EACCES
+read-dir700-f EACCES
+list-dir711 EACCES
+read-dir711-f ok
+create-dir755 EACCES
+create-dir777 ok
+mkdir-dir755 EACCES
+rm-dir755-f EACCES
+symlink-dir755 EACCES
+mv-into-dir755 EACCES
+sticky-rm-rootfile EPERM
+sticky-rm-ufile ok
+chmod-root644 EPERM
+chmod-u1000_600 ok
+chown-u1000_600 EPERM
+chgrp-u1000_600 ok
+touch-d-root666 EPERM
+touch-now-root666 ok
+touch-now-root644 EACCES
+link-root600 EPERM
+sgid-file 2000 644
+sgid-dir 2000 2755
+#### --user 0:2000 --cap-drop ALL --cap-add DAC_READ_SEARCH
+uid=0(root) gid=2000(grp) groups=2000(grp)
+Groups:	2000 
+CapPrm:	0000000000000004
+CapEff:	0000000000000004
+CapBnd:	0000000000000004
+== /t
+read-root600 ok
+read-root644 ok
+read-u1000_600 ok
+read-grp640 ok
+write-root644 ok
+write-root666 ok
+trunc-root644 ok
+truncate-root644 ok
+exec700 ok
+exec755 ok
+exec644 EACCES
+exec711 ok
+list-dir700 ok
+read-dir700-f ok
+list-dir711 ok
+read-dir711-f ok
+create-dir755 ok
+create-dir777 ok
+mkdir-dir755 ok
+rm-dir755-f ok
+symlink-dir755 ok
+mv-into-dir755 ok
+sticky-rm-rootfile ok
+sticky-rm-ufile ok
+chmod-root644 ok
+chmod-u1000_600 EPERM
+chown-u1000_600 EPERM
+chgrp-u1000_600 EPERM
+touch-d-root666 ok
+touch-now-root666 ok
+touch-now-root644 ok
+link-root600 ok
+sgid-file 2000 644
+sgid-dir 2000 2755
+== /w
+read-root600 ok
+read-root644 ok
+read-u1000_600 ok
+read-grp640 ok
+write-root644 ok
+write-root666 ok
+trunc-root644 ok
+truncate-root644 ok
+exec700 ok
+exec755 ok
+exec644 EACCES
+exec711 ok
+list-dir700 ok
+read-dir700-f ok
+list-dir711 ok
+read-dir711-f ok
+create-dir755 ok
+create-dir777 ok
+mkdir-dir755 ok
+rm-dir755-f ok
+symlink-dir755 ok
+mv-into-dir755 ok
+sticky-rm-rootfile ok
+sticky-rm-ufile ok
+chmod-root644 ok
+chmod-u1000_600 ok
+chown-u1000_600 EPERM
+chgrp-u1000_600 ok
+touch-d-root666 ok
+touch-now-root666 ok
+touch-now-root644 ok
+link-root600 ok
+sgid-file 2000 644
+sgid-dir 2000 2755

@@ -247,7 +247,12 @@ By design, or not without much more work:
 - More than about a hundred containers at once: macOS allows 128 VMs, shared with every other
   hypervisor user on the Mac.
 - Isolation you can rely on; namespaces, cgroups, mount, iptables, raw sockets, ptrace.
-- Real users: everything is your uid underneath; permissions between guest users are not enforced.
+- Real users underneath: every file is your uid's on the Mac. Inside, guest users' permissions are
+  judged as Linux judges them (owner, group and supplementary groups, mode bits, sticky and
+  set-group-ID directories, Docker's default capabilities with `--cap-add` and `--cap-drop`), a
+  bind mount's files by the owner and mode the container sees (yours show as root's); but a Mac
+  program, or anything outside dockless, is not held to them, and a directory's mode changed from
+  the Mac is seen by lookups only after the container's next chmod, chown, rename or removal.
 
 Not yet:
 
@@ -264,6 +269,9 @@ Not yet:
 - A lock on an image's file open to read does not see a lock on the same file once a write copied
   it into the container. `COPY --from` a
   stage or an image writes that tree out once per build.
+- `/proc/<pid>/status` of a process another engine runs (`docker exec`'s, seen from the container's
+  main process, or the other way round) has no `Groups:` line: the processes they share do not carry
+  their supplementary groups.
 - In the API: BuildKit itself (`docker buildx`, compose's bake); network and block I/O numbers in
   stats; networks keep names apart, not addresses (a container that knows another's address
   reaches it); events only while a server runs.

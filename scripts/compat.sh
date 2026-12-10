@@ -118,4 +118,20 @@ while IFS='|' read -r name image opts check expect; do
   docker rm -f "compat-$name" >/dev/null 2>&1  # (a timed-out run's)
   [ "${COMPAT_RM:-}" = 1 ] && docker rmi "$image" >/dev/null 2>&1
 done <<< "$CASES"
+# permissions: scripts/perms.sh's probe as several users and capabilities, against Docker's own answers
+# (scripts/perms/docker.txt, from Docker Engine on Linux)
+hit=1; if [ $# -gt 0 ]; then hit=0; for w in "$@"; do [[ perms == *$w* ]] && hit=1; done; fi
+if [ $hit = 1 ]; then
+  t0=$(date +%s)
+  DOCKER=$PWD/.test-data/tools/docker DOCKER_BUILDKIT=0 sh scripts/perms.sh > $TMPD/perms.txt 2>$TMPD/err.log
+  t1=$(date +%s)
+  if diff scripts/perms/docker.txt $TMPD/perms.txt > $TMPD/perms.diff; then
+    pass=$((pass + 1)); res=pass; note=""; echo "ok   perms"
+  else
+    fail=$((fail + 1)); res=fail; note="$(grep -c '^[<>]' $TMPD/perms.diff) lines differ from Docker's"; echo "FAIL perms: $note"
+    cp $TMPD/perms.diff .test-data/perms.diff
+  fi
+  printf '| perms | %s | - | %ss | %s |\n' "$res" $((t1 - t0)) "$note" >> "$OUT"
+  docker rmi dockless-perms >/dev/null 2>&1
+fi
 echo "$pass passed, $fail failed (table in $OUT)"

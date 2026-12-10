@@ -144,6 +144,11 @@ static inline int dkl_cap(const struct dkl_caps *c, int cap) { return (int)(((CA
 // e, s and fs)
 void ids_exec_caps(const struct dkl_ids *id, struct dkl_caps *c);
 struct dkl_caps *sys_caps(void);  // the container's first process's (its bounding set: sys_set_caps)
+// (sys/perm.c) exec's permission to run a program (path: each directory on the way searched; NULL for a
+// descriptor's) and chdir's (a path) or fchdir's (fd): 0, or -EACCES
+int perm_exec(const char *path, uint32_t mode, uint32_t uid, uint32_t gid);
+int perm_chdir(const char *path, int fd);
+int perm_watch(const char *path, uint32_t mask);  // inotify_add_watch's: read (0, or -EACCES)
 void ids_caps(const struct dkl_caps *c, uint64_t *eff, uint64_t *prm, uint64_t *inh);
 void ids_caps_bnd(const struct dkl_caps *c, uint64_t *nobnd, uint64_t *amb);  // (the bounding set's missing, the ambient)
 int64_t ids_capset(uint64_t eff, uint64_t prm, uint64_t inh);

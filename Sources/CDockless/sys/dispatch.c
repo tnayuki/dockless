@@ -156,6 +156,59 @@ static int64_t sys_prctl(const uint64_t *x) {
 #undef PTR
 }
 
+// newfstatat's answer (flags: AT_SYMLINK_NOFOLLOW, AT_EMPTY_PATH), the guest's view of the file into out: 0
+// or -errno. special (if given) is set for what is none of the container's files, the root's or a mount's
+// (dockless's /proc, the host's devices): no guest's permission applies to it (sys/perm.c)
+int sys_stat_at(int dirfd, const char *gp, int flags, struct lstat *out, int *special) {
+  struct stat s;
+  int rr, r;
+  char p1[4096];
+  if (special) *special = 0;
+  if (!gp[0] && (flags & 0x1000) && vfd_is(dirfd)) { vfd_lstat(dirfd, out); return 0; }  // (the image's: vf_call's answer)
+  int walked = 0;  // (in a mount: p1 found by the layers' lookup already)
+  if (sys_ov_on() && gp[0]) {
+    struct ovr o;
+    int ir = ov_at(dirfd, gp, !(flags & 0x100), &o);
+    if (ir < 0) return ir;
+    if (ir == 1 && o.host[0]) { strlcpy(p1, o.host, sizeof p1); walked = 1; }
+    if (ir == 0 && o.where != 1) { if (o.where == 2) idx_stat(o.e, out); return o.where == 2 ? 0 : -2; }
+    if (ir == 0) { snprintf(p1, sizeof p1, "%s%s", root, o.cl > 1 ? o.canon : ""); stat_d2l(&o.ust, out, p1, -1); ov_merged_stat(o.canon, o.cl, &o.ust, out); return 0; }
+  }
+  if (!gp[0] && (flags & 0x1000)) {
+    rr = fstat(dirfd, &s);
+    if (!rr && special && fcntl(dirfd, F_GETPATH, p1) >= 0) *special = !sys_host_ours(p1);
+  } else {
+    if (!walked && (r = at_path(dirfd, gp, p1, !(flags & 0x100)))) return r;
+    rr = fstatat(AT_FDCWD, p1, &s, NFA);  // (a followed link is resolved already)
+    if (special) *special = !sys_host_ours(p1);
+  }
+  if (rr < 0) return -lerr(errno);
+  if (!gp[0] && (flags & 0x1000)) stat_d2l(&s, out, NULL, dirfd); else stat_d2l(&s, out, p1, -1);
+  return 0;
+}
+
+// readlinkat's answer, the link gp's target into out (cap bytes at most, no NUL): its length, or -errno
+int sys_readlink_at(int dirfd, const char *gp, char *out, size_t cap) {
+  char p1[4096];
+  int walked = 0, r;  // (in a mount: p1 found by the layers' lookup already)
+  if (sys_ov_on()) {
+    struct ovr o;
+    int ir = ov_at(dirfd, gp, 0, &o);
+    if (ir < 0) return ir;
+    if (ir == 1 && o.host[0]) { strlcpy(p1, o.host, sizeof p1); walked = 1; }
+    if (ir == 0 && o.where == 0) return -2;
+    if (ir == 0 && o.where == 2) {
+      if (!S_ISLNK(idx_mode(o.e))) return -22;
+      size_t n; const char *t = idx_link(o.e, &n);
+      if (n > cap) n = cap;
+      memcpy(out, t, n); return (int)n;
+    }
+  }
+  if (!walked && (r = at_path(dirfd, gp, p1, 0))) return r;
+  ssize_t n = readlink_nfa(p1, out, cap);
+  return n < 0 ? -lerr(errno) : (int)n;
+}
+
 void sys_dispatch(ctx_t *c) {
   uint64_t *x = c->x;
   int64_t r = -38;
@@ -278,7 +331,8 @@ void sys_dispatch(ctx_t *c) {
       o[8] = 255; o[9] = sf.f_bsize; r = 0; break; }
     case 45: if (!(r = sys_resolve(PTR(A0), p1, 1)) && !(r = R(truncate_nfa(p1, (off_t)A1)))) setid_truncated(p1); break;
     case 46: r = R(ftruncate((int)A0, A1)); break;
-    case 48: case 439: {  // faccessat: X_OK from the mode bits (the sandbox treats an X_OK probe as an exec)
+    case 48: case 439: {  // faccessat: the guest's permissions judged already (sys/perm.c); here what is there, and
+      // X_OK from the mode bits (the sandbox treats an X_OK probe as an exec)
       int walked = 0;  // (in a mount: p1 found by the layers' lookup already)
       if (sys_ov_on()) {
         struct ovr o;
@@ -286,19 +340,7 @@ void sys_dispatch(ctx_t *c) {
         if (ir < 0) { r = ir; break; }
         if (ir == 1 && o.host[0]) { strlcpy(p1, o.host, sizeof p1); walked = 1; }
         if (ir == 0 && o.where == 0) { r = -2; break; }
-        if (ir == 0 && o.where == 2) {  // the image's: from its mode (writable too: a write copies it up)
-          // as which: the real ids, as access asks; with faccessat2's AT_EACCESS, the ones files are reached as
-          // (the fs ids, the effective ones' but by setfsuid). Root (0 among them) has all but an x no bit gives.
-          pthread_mutex_lock(&dkl_ids_mu);
-          int eff = nr == 439 && (A3 & 0x200);
-          uint32_t u = eff ? fsuid : ruid, g = eff ? fsgid : rgid;
-          pthread_mutex_unlock(&dkl_ids_mu);
-          struct lstat l; idx_stat(o.e, &l);
-          int want = (int)A2 & 7, have;
-          if (!u) have = 6 | ((S_ISDIR(l.mode) || (l.mode & 0111)) ? 1 : 0);
-          else have = (int)((u == l.uid ? l.mode >> 6 : g == l.gid ? l.mode >> 3 : l.mode) & 7);
-          r = (want & ~have) ? -13 : 0; break;
-        }
+        if (ir == 0 && o.where == 2) { r = 0; break; }  // the image's (writable too: a write copies it up)
       }
       if (!walked && (r = at_path((int)A0, PTR(A1), p1, 1))) break;
       int mode = (int)A2;
@@ -582,44 +624,15 @@ void sys_dispatch(ctx_t *c) {
         else { int fd = atoi((char *)PTR(A1) + 14); if (fcntl(fd, F_GETPATH, p2) < 0) { r = -2; break; } host_to_guest(p2, tgt, sizeof tgt); }
         size_t n = strlen(tgt); if (n > A3) n = A3; memcpy(PTR(A2), tgt, n); r = n; break;
       }
-      int walked = 0;  // (in a mount: p1 found by the layers' lookup already)
-      if (sys_ov_on()) {
-        struct ovr o;
-        int ir = ov_at((int)A0, PTR(A1), 0, &o);
-        if (ir < 0) { r = ir; break; }
-        if (ir == 1 && o.host[0]) { strlcpy(p1, o.host, sizeof p1); walked = 1; }
-        if (ir == 0 && o.where == 0) { r = -2; break; }
-        if (ir == 0 && o.where == 2) {
-          if (!S_ISLNK(idx_mode(o.e))) { r = -22; break; }
-          size_t n; const char *t = idx_link(o.e, &n);
-          if (n > A3) n = A3;
-          memcpy(PTR(A2), t, n); r = (int64_t)n; break;
-        }
-      }
-      if (!walked && (r = at_path((int)A0, PTR(A1), p1, 0))) break;
-      ssize_t n = readlink_nfa(p1, p2, sizeof p2 - 1);
-      if (n < 0) { r = R(-1); break; }
-      if ((size_t)n > A3) n = A3;
-      memcpy(PTR(A2), p2, n); r = n; break;
+      r = sys_readlink_at((int)A0, PTR(A1), p2, sizeof p2);
+      if (r < 0) break;
+      if ((uint64_t)r > A3) r = (int64_t)A3;
+      memcpy(PTR(A2), p2, (size_t)r); break;
     }
     case 79: { // newfstatat
-      struct stat s; int rr;
       const char *gp = PTR(A1);
-      if (!gp) { r = -14; break; }
-      int walked = 0;  // (in a mount: p1 found by the layers' lookup already)
-      if (sys_ov_on() && gp[0]) {
-        struct ovr o;
-        int ir = ov_at((int)A0, gp, !(A3 & 0x100), &o);
-        if (ir < 0) { r = ir; break; }
-        if (ir == 1 && o.host[0]) { strlcpy(p1, o.host, sizeof p1); walked = 1; }
-        if (ir == 0 && o.where != 1) { if (o.where == 2) idx_stat(o.e, PTR(A2)); r = o.where == 2 ? 0 : -2; break; }
-        if (ir == 0) { snprintf(p1, sizeof p1, "%s%s", root, o.cl > 1 ? o.canon : ""); stat_d2l(&o.ust, PTR(A2), p1, -1); ov_merged_stat(o.canon, o.cl, &o.ust, PTR(A2)); r = 0; break; }
-      }
-      if (!gp[0] && (A3 & 0x1000)) rr = fstat((int)A0, &s);
-      else { if (!walked && (r = at_path((int)A0, gp, p1, !(A3 & 0x100)))) break; rr = fstatat(AT_FDCWD, p1, &s, NFA); }  // (a followed link is resolved already)
-      if (rr < 0) { r = R(-1); break; }
-      if (!gp[0] && (A3 & 0x1000)) stat_d2l(&s, PTR(A2), NULL, (int)A0); else stat_d2l(&s, PTR(A2), p1, -1);
-      r = 0; break;
+      r = gp ? sys_stat_at((int)A0, gp, (int)A3, PTR(A2), NULL) : -14;
+      break;
     }
     case 80: { struct stat s; if (fstat((int)A0, &s) < 0) { r = R(-1); break; } stat_d2l(&s, PTR(A1), NULL, (int)A0); r = 0; break; }
     case 82: case 83: r = R(fsync((int)A0)); break;

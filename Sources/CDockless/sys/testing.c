@@ -8,6 +8,7 @@ void dkl_test_reset(const char *r, const char *private_dir) {
   dkl_test_net_reset();
   memset(&ids_global, 0, sizeof ids_global);
   memset(sys_caps(), 0, sizeof *sys_caps());
+  sys_perm_changed();  // (a new root: what perm.c remembers of another's paths goes)
   dkl_ids_cur = NULL;
   sys_set_hostname("");
   dkl_exe_guest[0] = 0;
@@ -38,6 +39,10 @@ void dkl_test_dc_unlink(void) {
 int64_t dkl_test_syscall(int nr, uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, uint64_t a5) {
   ctx_t c = {0};
   c.x[0] = a0; c.x[1] = a1; c.x[2] = a2; c.x[3] = a3; c.x[4] = a4; c.x[5] = a5; c.x[8] = (uint64_t)nr;
+  int64_t denied = perm_gate(&c);  // (as sys_dispatch_fds judges it first)
+  if (denied) return denied;
+  if (perm_moves(nr)) sys_perm_changed();
   sys_dispatch(&c);
+  if (perm_moves(nr)) sys_perm_changed();
   return (int64_t)c.x[0];
 }

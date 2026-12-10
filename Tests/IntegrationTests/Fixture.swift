@@ -17,6 +17,7 @@ enum Fixture {
             guard FileManager.default.isExecutableFile(atPath: binary) else { throw Failure("no dockless at \(binary): make (or set DOCKLESS)") }
             try FileManager.default.createDirectory(atPath: data, withIntermediateDirectories: true)
             try check(run("/bin/sh", ["\(repo)/scripts/fetch-rootfs.sh", root]), "fetching the rootfs")
+            chmod("\(root)/tmp", 0o1777)  // (as the image has it: the Mac's tar left the sticky bit out; any user's files go there)
             let out = "\(root)/tmp/dockless-tests"
             try FileManager.default.createDirectory(atPath: out, withIntermediateDirectories: true)
             let guest = "\(repo)/Tests/IntegrationTests/Guest"

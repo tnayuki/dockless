@@ -49,6 +49,7 @@ extension Engine {
 
         @Test func aNewFileOfANonRootGuestIsItsOwn() {
             let b = Box()
+            #expect(sys(53, atFdcwd, b.c("/"), 0o777) == 0)  // (a directory anyone may write: the root's own is root's)
             sys_set_ids("1000:1000:1000:1000:1000:1000")
             let fd = b.open("/mine", rdwr | creat)
             sys_close(fd)
@@ -66,6 +67,7 @@ extension Engine {
         // file it binds
         @Test func aNewFileIsItsMakersInAnyModeOrDirectory() {
             let b = Box()
+            #expect(sys(53, atFdcwd, b.c("/"), 0o777) == 0)  // (a directory the user may write: permissions are judged)
             #expect(sys(34, atFdcwd, b.c("/sg"), 0o777) == 0)
             #expect(sys(54, atFdcwd, b.c("/sg"), 0, 2000, 0) == 0 && sys(53, atFdcwd, b.c("/sg"), 0o2777) == 0)
             sys_set_ids("1000:1000:1000:1000:1000:1000")
@@ -90,6 +92,12 @@ extension Engine {
             let y = b.open("/sg/y", rdwr | creat, 0o2755)
             sys_close(y)
             #expect(b.stat("/sg/y")?.mode == UInt32(S_IFREG) | 0o2755)
+            sys_set_ids("1000:1000:1000:1000:1000:1000")
+            sys_set_groups("2000")  // (a member by a supplementary group: kept too)
+            let v = b.open("/sg/v", rdwr | creat, 0o2755)
+            sys_close(v)
+            sys_set_groups("")
+            #expect(b.stat("/sg/v")?.mode == UInt32(S_IFREG) | 0o2755)
             sys_set_ids("0:0:0:0:0:0")
             let z = b.open("/sg/z", rdwr | creat, 0o2755)
             sys_close(z)
@@ -266,6 +274,7 @@ extension Engine {
             #expect(sys(53, atFdcwd, b.c("/f"), 0o6755) == 0)
             #expect(sys(54, atFdcwd, b.c("/f"), 0, 0, 0) == 0 && b.stat("/f")?.mode == UInt32(S_IFREG) | 0o755)
             // a file a non-root guest creates setuid stays so: recording its owner is no chown
+            #expect(sys(53, atFdcwd, b.c("/"), 0o777) == 0)  // (where it may make one)
             #expect(sys(147, 1000, 1000, 0) == 0)
             let was = sys(166, 0o22)  // umask
             #expect(b.open("/g", 0o101, 0o4755) >= 0)  // O_CREAT | O_WRONLY

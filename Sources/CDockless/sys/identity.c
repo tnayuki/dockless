@@ -14,9 +14,8 @@ static uint32_t guest_mode_m(const struct stat *st, const char *path, int fd, in
 // guest identities (see below); in a VM each process has its own set (dkl_ids_cur)
 struct dkl_ids ids_global;
 __thread struct dkl_ids *dkl_ids_cur;
-static struct dkl_caps caps_global;  // (sys/ without a VM: the one thread's)
+static struct dkl_caps caps_global;  // (sys/ without a VM: the one thread's; CAPS in sys.h)
 __thread struct dkl_caps *dkl_caps_cur;
-#define CAPS (dkl_caps_cur ? dkl_caps_cur : &caps_global)
 struct dkl_ids *sys_ids(void) { return &ids_global; }
 static struct dkl_pflags pflags_global;
 __thread struct dkl_pflags *dkl_pflags_cur;
@@ -450,19 +449,22 @@ void owned_by_creator_asked(const char *path, int fd, int asked) {
   // no attribute on a file its owner may not write)
   if (!(path ? lstat(path, &st) : fstat(fd, &st)) && !S_ISLNK(st.st_mode) && needs_record(st.st_mode & 07777, S_ISDIR(st.st_mode)))
     set_mode(path, fd, st.st_mode & 07777);
-  pthread_mutex_lock(&dkl_ids_mu);  // (the fs ids, as Linux gives a new file: one state of them)
-  uint32_t u = fsuid, g = fsgid;
+  pthread_mutex_lock(&dkl_ids_mu);  // (the fs ids, as Linux gives a new file: one state of them; its groups)
+  uint32_t u = fsuid, g = fsgid, ng = IDS->ngroups, groups[DKL_NGROUPS];
+  memcpy(groups, IDS->groups, ng * sizeof *groups);
   pthread_mutex_unlock(&dkl_ids_mu);
   int in_sgid;
   uint32_t own_g = g;
   g = new_group(path, fd, g, &in_sgid);
+  int member = g == own_g;  // (in_group_p: the fs gid, or a supplementary group)
+  for (uint32_t k = 0; k < ng && !member; k++) member = groups[k] == g;
   if (u || g) record_owner(path, fd, u, g, &st);
   if (!in_sgid || (path ? lstat(path, &st) : fstat(fd, &st)) || S_ISLNK(st.st_mode)) return;
   uint32_t m = guest_mode(&st, path, fd);
   // a directory: set-group-ID too; a group-executable set-group-ID file of a group the caller is not in:
   // that bit taken, unless CAP_FSETID (mode_strip_sgid; else the directory's group a program could take)
   if (S_ISDIR(st.st_mode)) set_mode(path, fd, (mode_t)(m | S_ISGID));
-  else if (((asked < 0 ? m : (uint32_t)asked) & (S_ISGID | S_IXGRP)) == (S_ISGID | S_IXGRP) && (m & S_ISGID) && g != own_g && !dkl_cap(CAPS, CAP_FSETID))
+  else if (((asked < 0 ? m : (uint32_t)asked) & (S_ISGID | S_IXGRP)) == (S_ISGID | S_IXGRP) && (m & S_ISGID) && !member && !dkl_cap(CAPS, CAP_FSETID))
     set_mode(path, fd, (mode_t)(m & 07777 & ~S_ISGID));
 }
 

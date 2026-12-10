@@ -81,3 +81,28 @@ import Testing
         #expect(Store.beneath(root, "link") == "\(root)/link")  // the last component itself may be one
     }
 }
+
+@Suite(.serialized) struct ContainerDevTests {
+    init() { _ = TestEnv.home }
+
+    // /dev and /dev/pts made 0755; a container from before has them so once, a guest's later 0700 kept
+    @Test func devModesOnceNotAtEachStart() throws {
+        let image = "\(Store.home)/i/\(TestEnv.image("unit/devmodes:1"))"
+        let (id, root) = try Store.createContainer(image: image, id: nil)
+        defer { Store.removeContainer(id) }
+        func mode(_ d: String) -> mode_t {
+            var st = stat()
+            return lstat("\(root)\(d)", &st) == 0 ? st.st_mode & 0o7777 : 0
+        }
+        #expect(mode("/dev") == 0o755 && mode("/dev/pts") == 0o755)
+        chmod("\(root)/dev", 0o700)
+        Store.devModesOnce(root)
+        #expect(mode("/dev") == 0o700)  // (the guest's)
+        unlink("\(Store.containerDir(id))/dev-modes")  // (one made before the marker)
+        Store.devModesOnce(root)
+        #expect(mode("/dev") == 0o755)
+        chmod("\(root)/dev", 0o700)
+        Store.devModesOnce(root)
+        #expect(mode("/dev") == 0o700)
+    }
+}

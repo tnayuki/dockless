@@ -15,6 +15,7 @@ extension API {
     // lock held: the engine's arguments for c's main process, or for an exec in it
     static func launch(_ c: Ctr, exec e: Exec? = nil) throws -> Launch {
         var l = Launch()
+        Store.devModesOnce(c.rootfs)
         let user = e?.user ?? (c.config["User"] as? String).flatMap { $0.isEmpty ? nil : $0 }
         var uid = 0
         var gid = 0

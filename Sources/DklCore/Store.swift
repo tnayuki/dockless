@@ -410,8 +410,25 @@ public enum Store {
         chmod("\(tmp)/dev/mqueue", 0o1777)
         mkdirs("\(tmp)/dev/pts")
         chmod("\(tmp)/dev/pts", 0o755)
+        FileManager.default.createFile(atPath: "\(cdir)/dev-modes", contents: nil)  // (devModesOnce: none to change later)
         if rename(tmp, rootfs) != 0 { throw Failure("\(rootfs): \(String(cString: strerror(errno)))") }
         return (id, rootfs)
+    }
+
+    // /dev and /dev/pts 0755, as Docker's (a container made before 0.2.4 has them 0700)
+    static func devModes(_ rootfs: String) {
+        for d in ["/dev", "/dev/pts"] {
+            var st = stat()
+            if lstat("\(rootfs)\(d)", &st) == 0 && (st.st_mode & S_IFMT) == S_IFDIR && st.st_mode & 0o777 == 0o700 { chmod("\(rootfs)\(d)", 0o755) }
+        }
+    }
+    // a container made before 0.2.4: its /dev and /dev/pts given Docker's modes once (a marker
+    // beside its root says so), what its processes change them to after that left as they made it
+    static func devModesOnce(_ rootfs: String) {
+        let mark = "\((rootfs as NSString).deletingLastPathComponent)/dev-modes"
+        if exists(mark) { return }
+        devModes(rootfs)
+        FileManager.default.createFile(atPath: mark, contents: nil)
     }
 
     public static func removeContainer(_ id: String) {

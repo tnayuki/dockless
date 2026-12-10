@@ -129,6 +129,7 @@ int64_t ino_add(proc_t *p, int fd, const char *guest, uint32_t mask) {
   char host[4096], real[PATH_MAX];
   int r = sys_resolve(guest, host, !(mask & IN_DONT_FOLLOW));
   if (r) return r;
+  if ((r = perm_watch(guest, mask))) return r;  // (the guest's read, as Linux's inode_permission asks)
   struct stat st;
   if (stat(host, &st)) return -2;
   if ((mask & IN_ONLYDIR) && !S_ISDIR(st.st_mode)) return -20;

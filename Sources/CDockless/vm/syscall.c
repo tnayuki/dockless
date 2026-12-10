@@ -897,12 +897,16 @@ int vm_syscall(vtask_t *t) {
     }
     case 49: case 50: {  // chdir, fchdir
       char h[4096], g[4096];
-      if (nr == 49) { int e = sys_chdir_path((char *)gx(a[0]), h, g); if (e) { r = e; break; } }
-      else {
+      if (nr == 49) {
+        int e = perm_chdir((char *)gx(a[0]), -1);  // (searchable, and each directory on the way: sys/perm.c)
+        if (!e) e = sys_chdir_path((char *)gx(a[0]), h, g);
+        if (e) { r = e; break; }
+      } else {
         pthread_mutex_lock(&proc_lock); int hf = fd_host(p, (int)a[0]); pthread_mutex_unlock(&proc_lock);
         struct stat st;
         if (hf < 0 || sys_fd_path(hf, h) < 0 || sys_fd_fstat(hf, &st)) { r = -9; break; }
         if (!S_ISDIR(st.st_mode)) { r = -20; break; }
+        if ((r = perm_chdir(NULL, hf))) break;
         sys_fd_place(hf, h, g, sizeof g);  // (a directory's descriptor: the place it was opened through)
       }
       strlcpy(p->cwd, h, sizeof p->cwd);

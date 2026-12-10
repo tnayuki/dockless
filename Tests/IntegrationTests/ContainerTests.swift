@@ -391,6 +391,31 @@ import Testing
         #expect(try F.dockless(sh).stdout == "Groups:\t\n0\n")
     }
 
+    // a user's permissions where only the VM looks (exec, chdir) and in a bind mount (its files as the guest
+    // sees them: the Mac user's are root's), as Linux judges them; root without CAP_DAC_OVERRIDE the bits only
+    @Test func permissionsOfAUser() throws {
+        let dir = "\(F.data)/perm-mount"
+        try? FileManager.default.removeItem(atPath: dir)
+        try FileManager.default.createDirectory(atPath: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(atPath: dir) }
+        try "host\n".write(toFile: "\(dir)/f", atomically: true, encoding: .utf8)
+        chmod(dir, 0o755)
+        chmod("\(dir)/f", 0o644)
+        let setup =
+            "rm -rf /tmp/pt; mkdir -p /tmp/pt/d700; chmod 700 /tmp/pt/d700; printf '#!/bin/sh\\necho ran\\n' > /tmp/pt/x700; chmod 700 /tmp/pt/x700;"
+            + " cp /tmp/pt/x700 /tmp/pt/x755; chmod 755 /tmp/pt/x755; cp /tmp/pt/x700 /tmp/pt/mine; chown 1000 /tmp/pt/mine; echo s > /tmp/pt/s600; chmod 600 /tmp/pt/s600"
+        _ = try F.dockless(["/bin/sh", "-c", setup])
+        let probe =
+            "for c in '/tmp/pt/x700' '/tmp/pt/x755' '/tmp/pt/mine' 'cd /tmp/pt/d700' 'cat /mnt/f' 'echo w >> /mnt/f' 'cat /tmp/pt/s600'; do"
+            + " if (eval \"$c\") >/dev/null 2>&1; then echo \"$c ok\"; else echo \"$c no\"; fi; done"
+        let user = try F.dockless(["/bin/sh", "-c", probe], options: ["--ids", "1000:1000:1000:1000:1000:1000", "-v", "\(dir):/mnt"])
+        #expect(
+            user.stdout == "/tmp/pt/x700 no\n/tmp/pt/x755 ok\n/tmp/pt/mine ok\ncd /tmp/pt/d700 no\ncat /mnt/f ok\necho w >> /mnt/f no\ncat /tmp/pt/s600 no\n")
+        let root = try F.dockless(["/bin/sh", "-c", probe], options: ["--caps", "a80425f9", "-v", "\(dir):/mnt"])  // (Docker's, DAC_OVERRIDE dropped)
+        #expect(root.stdout == "/tmp/pt/x700 ok\n/tmp/pt/x755 ok\n/tmp/pt/mine no\ncd /tmp/pt/d700 ok\ncat /mnt/f ok\necho w >> /mnt/f ok\ncat /tmp/pt/s600 ok\n")
+        _ = try F.dockless(["/bin/rm", "-rf", "/tmp/pt"])
+    }
+
     // an eventfd, a timerfd and a memfd passed by SCM_RIGHTS stay what they were (an eventfd's 8-byte counter,
     // its original closed first); /proc names each as Linux does
     @Test func fdsStayWhatTheyAreThroughScmRights() throws {

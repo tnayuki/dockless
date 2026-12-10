@@ -528,7 +528,16 @@ static int vf_call(ctx_t *c, uint8_t mask) {
 }
 
 // sys_dispatch, for a call whose fd arguments (bit k of mask: x[k]) vm/ has made host fds
+static void dispatch_fds(ctx_t *c, uint8_t mask);
 void sys_dispatch_fds(ctx_t *c, uint8_t mask) {
+  int64_t denied = perm_gate(c);  // (the guest's permissions: perm.c)
+  if (denied) { c->x[0] = (uint64_t)denied; return; }
+  int nr = (int)c->x[8], moves = perm_moves(nr);
+  if (moves) sys_perm_changed();  // (before and after: nothing searchable cached meanwhile is kept)
+  dispatch_fds(c, mask);
+  if (moves) sys_perm_changed();
+}
+static void dispatch_fds(ctx_t *c, uint8_t mask) {
   if (!sys_ov_on() || !mask) { sys_dispatch(c); ov_settle(); return; }
   int how = vf_call(c, mask);
   if (how == 0) { ov_settle(); return; }

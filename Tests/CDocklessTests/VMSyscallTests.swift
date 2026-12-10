@@ -604,6 +604,24 @@ extension Engine {
             #expect(g.call(195, UInt64(id), 0, 0) == 0)
         }
 
+        // a watch is a read: one the user may not read, or behind a directory it may not search, refused
+        @Test func inotifyWatchesWhatTheUserMayRead() {
+            let b = Box()
+            b.file("/mine", "x", mode: 0o644)
+            b.file("/secret", "x", mode: 0o600)
+            b.dir("/closed")
+            b.file("/closed/f", "x", mode: 0o644)
+            #expect(sys(53, atFdcwd, b.c("/"), 0o755) == 0 && sys(53, atFdcwd, b.c("/closed"), 0o700) == 0)
+            let g = GuestProcess(b)
+            #expect(g.call(149, 1000, 1000, 1000) == 0 && g.call(147, 1000, 1000, 1000) == 0)  // setresgid, setresuid: root left
+            let fd = g.call(26, 0)
+            #expect(fd >= 0)
+            #expect(g.call(27, UInt64(fd), g.string("/mine"), 0x2) >= 1)
+            #expect(g.call(27, UInt64(fd), g.string("/secret"), 0x2) == -13)
+            #expect(g.call(27, UInt64(fd), g.string("/closed/f"), 0x2) == -13)
+            #expect(g.call(27, 77, g.string("/secret"), 0x2) == -22)  // (not an inotify fd: that first, as Linux's)
+        }
+
         @Test func inotifyWatchesAndForgets() {
             let b = Box()
             let g = GuestProcess(b)

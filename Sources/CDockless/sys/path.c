@@ -82,6 +82,15 @@ static int dc_has(uint64_t h) {
 }
 static void dc_put(uint64_t h, uint32_t gen) { __atomic_store_n(&dcache[h & (DC_SIZE - 1)], dc_word(h, gen), __ATOMIC_RELEASE); }
 void sys_dc_invalidate(void) { __atomic_add_fetch(&dc_gen, 1, __ATOMIC_ACQ_REL); }
+// the generation of owners and modes (sys/perm.c's cache of searchable directories): the second word of the
+// same shared page, every engine on the root seeing a chmod or a chown of another's; with the path's
+// generation, which a rename or a removal moves
+static uint32_t perm_gen_local = 1;
+uint32_t sys_perm_gen(void) {
+  uint32_t *g = dcg == &dc_gen_local ? &perm_gen_local : dcg + 1;
+  return __atomic_load_n(g, __ATOMIC_ACQUIRE) * 0x10001u + __atomic_load_n(&dc_gen, __ATOMIC_ACQUIRE);
+}
+void sys_perm_changed(void) { __atomic_add_fetch(dcg == &dc_gen_local ? &perm_gen_local : dcg + 1, 1, __ATOMIC_ACQ_REL); }
 // tests only (dockless_testing.h): no mounts and no cache, as before the first sys_init (the shared
 // generation a cache mapped stays mapped; dkl_test_dc_unlink removes its name)
 void dkl_test_path_reset(void) {
@@ -401,6 +410,12 @@ int sys_fd_guest(int h, char *out, size_t n) {
 int sys_path_plain(const char *g) {
   return strcmp(g, "/proc") && strncmp(g, "/proc/", 6) && strcmp(g, "/dev") && strncmp(g, "/dev/", 5) && strcmp(g, "/sys") &&
          strncmp(g, "/sys/", 5) && strcmp(g, "/etc/hosts") && strcmp(g, "/etc/resolv.conf");
+}
+
+// whether a host path is the container's: under its root or in a mount (not dockless's /proc, a host device)
+int sys_host_ours(const char *host) {
+  for (int i = 0; i < nmnt; i++) if (under(host, mnts[i].host)) return 1;
+  return !strncmp(host, root, rootlen) && (host[rootlen] == '/' || host[rootlen] == 0);
 }
 
 // whether a mount's place is guest path g (canonical) itself
