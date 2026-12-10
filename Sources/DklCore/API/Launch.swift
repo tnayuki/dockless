@@ -61,6 +61,13 @@ extension API {
         a += ["--unsupported", Unsupported.file(c.cdir)]  // what it lacks, the container's and its execs' together
         if e == nil { for p in c.ports where p.proto == "tcp" { a += ["-p", "\(p.guest):\(p.host)"] } }
         for m in try mounts(c) { a += ["-v", m] }
+        // the x86-64 runner (make fex) for an amd64 container's engines only: an x86-64 program in an arm64
+        // one is ENOEXEC, as on an arm64 Linux host with no emulation registered (Docker Desktop's runs it, as
+        // binfmt_misc is its whole VM's, not a container's)
+        if c.hostConfig["DklArch"] as? String == "amd64" {
+            guard let x = Store.amd64Runner else { throw APIError(500, Store.noRunner) }
+            a += ["--amd64", x]
+        }
         if let lw = c.lower { a += ["--lower", lw] }  // an image of layers under the container's own root
         // its seccomp profile (--security-opt seccomp=FILE), as one BPF program on its first process, and on an
         // exec's, as runc's on each (none by default: dockless puts on no profile of its own, unlike Docker)

@@ -88,6 +88,20 @@ final class FakeRegistry: @unchecked Sendable {
         return try! Data(contentsOf: URL(fileURLWithPath: out))
     }
 
+    @Test func platformsAsDockerWritesThem() {
+        #expect(Registry.arch(platform: "linux/amd64") == "amd64" && Registry.arch(platform: "linux/x86_64") == "amd64" && Registry.arch(platform: "linux/amd64/v1") == "amd64")
+        #expect(Registry.arch(platform: "linux/arm64") == "arm64" && Registry.arch(platform: "linux/arm64/v8") == "arm64" && Registry.arch(platform: "Linux/AArch64") == "arm64")
+        #expect(Registry.arch(platform: "linux/arm/v7") == nil && Registry.arch(platform: "linux/amd64/v3") == nil && Registry.arch(platform: "windows/amd64") == nil)
+        #expect(Registry.arch(platform: "linux") == nil && Registry.arch(platform: "linux/s390x") == nil)
+        // an image's config (a manifest pulled directly): amd64 of v1 or none said; arm64 whatever its variant
+        func config(_ j: [String: String]) -> Data { try! JSONSerialization.data(withJSONObject: j) }
+        let all = ["arm64", "amd64"]
+        #expect((try? Registry.checkArch(config(["os": "linux", "architecture": "amd64"]), all)) != nil)
+        #expect((try? Registry.checkArch(config(["os": "linux", "architecture": "amd64", "variant": "v1"]), all)) != nil)
+        #expect((try? Registry.checkArch(config(["os": "linux", "architecture": "amd64", "variant": "v3"]), all)) == nil)
+        #expect((try? Registry.checkArch(config(["os": "linux", "architecture": "arm64", "variant": "v8.2"]), all)) != nil)
+    }
+
     @Test func descriptorSizes() {
         #expect(Registry.size(["size": 12]) == 12 && Registry.size(["size": -1]) == nil && Registry.size(nil) == nil)
     }
@@ -142,7 +156,70 @@ final class FakeRegistry: @unchecked Sendable {
         #expect(!(((try? FileManager.default.contentsOfDirectory(atPath: "\(Store.home)/pins")) ?? []).contains { $0.contains("-pull.") }))  // (the pull's own: gone with it)
         #expect(Store.imageDir("\(ref):1.0") == "\(Store.home)/i/\(id)")
         #expect(try Registry.image("\(ref):1.0") == "\(Store.home)/i/\(id)")  // there already: no pull
-        #expect(throws: (any Error).self) { try Registry.pull("\(ref):amd64-only") }
+        #expect(throws: (any Error).self) { try Registry.pull("\(ref):amd64-only") }  // (its config says arm64)
+        #expect(throws: (any Error).self) { try Registry.pull("\(ref):1.0", arch: "amd64") }  // (the amd64 manifest is not there)
+        // an amd64 image: picked when it is the only one, or when asked for; refused when arm64 is asked for
+        let config64 = try JSONSerialization.data(withJSONObject: [
+            "architecture": "amd64", "os": "linux", "config": ["Cmd": ["sh"]], "rootfs": ["type": "layers", "diff_ids": [diff]],
+        ])
+        let cfg64 = reg.blob(repo, config64)
+        let manifest64 = try JSONSerialization.data(withJSONObject: [
+            "schemaVersion": 2, "mediaType": "application/vnd.oci.image.manifest.v1+json",
+            "config": ["mediaType": "application/vnd.oci.image.config.v1+json", "digest": cfg64, "size": config64.count],
+            "layers": [["mediaType": "application/vnd.oci.image.layer.v1.tar+gzip", "digest": layerDigest, "size": l1.count]],
+        ])
+        let m64 = "sha256:" + Store.sha256(manifest64)
+        reg.routes["/v2/\(repo)/manifests/\(m64)"] = ("application/vnd.oci.image.manifest.v1+json", manifest64)
+        reg.routes["/v2/\(repo)/manifests/x86"] = (
+            "application/vnd.oci.image.index.v1+json",
+            try JSONSerialization.data(withJSONObject: [
+                "manifests": [
+                    ["digest": m64, "size": manifest64.count, "platform": ["os": "linux", "architecture": "amd64"]],
+                    ["digest": "sha256:" + String(repeating: "d", count: 64), "size": 10, "platform": ["os": "linux", "architecture": "amd64", "variant": "v3"]],
+                ]
+            ])
+        )
+        reg.routes["/v2/\(repo)/manifests/x86-single"] = ("application/vnd.oci.image.manifest.v1+json", manifest64)
+        let id64 = try Registry.pull("\(ref):x86")
+        #expect(id64 == String(cfg64.dropFirst(7)) && Store.arch(ofImage: "\(Store.home)/i/\(id64)") == "amd64")
+        #expect(throws: (any Error).self) { try Registry.pull("\(ref):x86", arch: "arm64") }
+        #expect(throws: (any Error).self) { try Registry.pull("\(ref):x86-single", arch: "arm64") }
+        #expect(try Registry.pull("\(ref):x86-single", arch: "amd64") == id64)
+        #expect(Store.arch(ofImage: "\(Store.home)/i/\(id)") == "arm64")
+        // arm64 whatever its variant says (v8.2 here), not passed over for amd64
+        reg.routes["/v2/\(repo)/manifests/v82"] = (
+            "application/vnd.oci.image.index.v1+json",
+            try JSONSerialization.data(withJSONObject: [
+                "manifests": [
+                    ["digest": m64, "size": manifest64.count, "platform": ["os": "linux", "architecture": "amd64"]],
+                    ["digest": mDigest, "size": manifest.count, "platform": ["os": "linux", "architecture": "arm64", "variant": "v8.2"]],
+                ]
+            ])
+        )
+        #expect(try Registry.pull("\(ref):v82") == id)
+        // one tag, both platforms pulled, as containerd's store keeps them: the tag names each platform's
+        // image (arm64's by default), each found for its platform with no pull; a tag copied has both
+        reg.routes["/v2/\(repo)/manifests/both"] = reg.routes["/v2/\(repo)/manifests/v82"]
+        #expect(try Registry.pull("\(ref):both", arch: "amd64") == id64)
+        #expect(try Registry.pull("\(ref):both") == id)
+        #expect(Store.imageDir("\(ref):both") == "\(Store.home)/i/\(id)")
+        #expect(Store.imageDir("\(ref):both", arch: "arm64") == "\(Store.home)/i/\(id)")
+        #expect(Store.imageDir("\(ref):both", arch: "amd64") == "\(Store.home)/i/\(id64)")
+        let hits = reg.hits.count
+        #expect(try Registry.image("\(ref):both", arch: "amd64") == "\(Store.home)/i/\(id64)" && reg.hits.count == hits)
+        #expect(Store.copyRef("\(ref):both", to: "\(ref):both2") && Store.imageDir("\(ref):both2", arch: "amd64") == "\(Store.home)/i/\(id64)")
+        #expect(Store.refImages(Store.refPath("\(ref):both2")) == ["arm64": id, "amd64": id64])
+        // docker rmi of a tag as it was looked at (arm64's only, amd64's pulled under it since): that one goes
+        #expect(Store.copyRef("\(ref):both", to: "\(ref):both3"))
+        Store.untag("\(ref):both3", ["arm64": id])
+        #expect(Store.refImages(Store.refPath("\(ref):both3")) == ["amd64": id64])
+        Store.untag("\(ref):both3", ["amd64": id64])
+        #expect(!Store.exists(Store.refPath("\(ref):both3")))
+        // a build's (one image) replaces them all
+        Store.setRef("\(ref):both2", id)
+        #expect(Store.refImages(Store.refPath("\(ref):both2")) == ["arm64": id] && Store.imageDir("\(ref):both2", arch: "amd64") == nil)
+        #expect(Store.removeImage("\(ref):x86") && Store.imageDir("\(ref):x86-single") == nil)  // (one image, both its names)
+        #expect(Store.refImages(Store.refPath("\(ref):both")) == ["arm64": id])  // (a tag keeps its other platforms)
         #expect(throws: (any Error).self) { try Registry.pull("\(ref)@\(wrong)") }
         #expect(throws: (any Error).self) { try Registry.pull("\(ref):missing") }
         // the same image again: its layers are not fetched twice

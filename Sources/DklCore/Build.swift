@@ -280,7 +280,7 @@ public enum Build {
                 if let lw = stages[s].lower { return (try Builder.chainRoot(lw, in: dir), stages[s].key) }
                 return (stages[s].root, stages[s].key)  // (nothing in it: an empty scratch stage)
             }
-            let idir = try Registry.image(from)
+            let idir = try Registry.image(from, arch: "arm64")  // (builds are arm64 ones)
             guard let lw = Store.lower(ofImage: idir) else { return (Builder.emptyRoot(in: dir), (idir as NSString).lastPathComponent) }
             return (try Builder.chainRoot(lw, in: dir), (idir as NSString).lastPathComponent)
         }
@@ -858,7 +858,7 @@ public enum Build {
             } else {
                 st.name = name?.lowercased() ?? ""
                 st.root = "\(dir)/\(stages.count)"
-                let idir = try Registry.image(image)
+                let idir = try Registry.image(image, arch: "arm64")  // (builds are arm64 ones)
                 // the stage over the image's chain, found and pinned in one hold of the lock (an image removed
                 // meanwhile is swept either before, and found gone, or after the pin)
                 try Store.withLayersLock(exclusive: false) {

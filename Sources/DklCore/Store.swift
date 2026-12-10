@@ -1,7 +1,7 @@
 // What dockless keeps on disk, under ~/.dockless (or $DOCKLESS_HOME), kept short because unix socket paths
 // inside a container become host paths, and macOS caps those at 104 bytes:
 //   blobs/sha256/<hex>   layers and configs as fetched (a layer goes once read in)
-//   refs/<ref>           the image id (config digest) a reference resolved to
+//   refs/<ref>           the image (config digest) a reference names, one per platform pulled under it
 //   i/<id>/config.json   an image's config, and chain beside it (its top chain's ID; empty: no layers)
 //   c/<id>/rootfs        a container's root filesystem: what it changed, over its image's chain (lower)
 //   b/                   builds under way, and the build cache
@@ -166,8 +166,12 @@ public enum Store {
     }
 
     // ---- images
-    // a ref file: the image id, then the reference as it was given (for names the API reports; files
-    // from before that hold the id alone)
+    // A ref file: the image id the reference names by default, then the reference as it was given (for
+    // names the API reports; files from before that hold the id alone), then, as containerd's image
+    // store keeps a tag, the image of each platform pulled under it, a line each ("amd64 <id>"; a file
+    // without such lines names one image, of its own platform). The default is this Mac's platform's
+    // (arm64) when the reference has one.
+    static func refPath(_ ref: String) -> String { "\(home)/refs/\(Ref(ref).key)" }
     static func refID(_ path: String) -> String {
         String(((try? String(contentsOfFile: path, encoding: .utf8)) ?? "").split(separator: "\n").first ?? "").trimmingCharacters(in: .whitespaces)
     }
@@ -215,29 +219,117 @@ public enum Store {
         return out
     }
 
-    static func setRef(_ ref: String, _ id: String) {
+    // the images a ref file names, by architecture (those still here)
+    static func refImages(_ path: String) -> [String: String] {
+        let l = ((try? String(contentsOfFile: path, encoding: .utf8)) ?? "").split(separator: "\n").map(String.init)
+        var out: [String: String] = [:]
+        for line in l.dropFirst(2) {
+            let p = line.split(separator: " ").map(String.init)
+            if p.count == 2, isID(p[1]), isImage("\(home)/i/\(p[1])") { out[p[0]] = p[1] }
+        }
+        if out.isEmpty, let id = l.first, isID(id), isImage("\(home)/i/\(id)") { out[arch(ofImage: "\(home)/i/\(id)")] = id }
+        return out
+    }
+    // a reference naming these images (none: the reference goes)
+    static func writeRef(_ ref: String, _ images: [String: String]) {
+        let path = refPath(ref)
+        guard let def = images["arm64"] ?? images.keys.sorted().first.flatMap({ images[$0] }) else {
+            unlink(path)
+            return
+        }
         mkdirs("\(home)/refs")
-        try? "\(id)\n\(ref)\n".write(toFile: "\(home)/refs/\(Ref(ref).key)", atomically: true, encoding: .utf8)
+        let lines = images.keys.sorted().map { "\($0) \(images[$0]!)\n" }.joined()
+        try? "\(def)\n\(ref)\n\(lines)".write(toFile: path, atomically: true, encoding: .utf8)
+    }
+    // (references are read, changed and written in one hold of locks/refs, never taken twice: a build's
+    // pull is another process, and two pulls of one tag for two platforms each add theirs)
+    // the reference names this image alone (a build, docker tag of an image by its id)
+    static func setRef(_ ref: String, _ id: String) {
+        withLock("refs") { writeRef(ref, [arch(ofImage: "\(home)/i/\(id)"): id]) }
+    }
+    // a pull's: the platform's image under the reference, the other platforms' pulled under it kept
+    static func setRef(_ ref: String, _ id: String, arch: String) {
+        withLock("refs") {
+            var images = refImages(refPath(ref))
+            images[arch] = id
+            writeRef(ref, images)
+        }
+    }
+    // docker tag of a reference: its every platform's image under the new one too; false: no such one
+    static func copyRef(_ from: String, to: String) -> Bool {
+        withLock("refs") {
+            let images = refImages(refPath(from))
+            guard !images.isEmpty else { return false }
+            writeRef(to, images)
+            return true
+        }
+    }
+    // these platforms' images out of a reference (docker image rm --platform), the others kept
+    // docker rmi of a reference: the platforms' images it named when looked at (gone) no more under it, in
+    // one hold of the lock: a platform a pull put under it since, or one another image took, stays
+    static func untag(_ ref: String, _ gone: [String: String]) {
+        withLock("refs") {
+            let path = refPath(ref)
+            let images = refImages(path).filter { gone[$0.key] != $0.value }
+            writeRef(refName(path) ?? ref, images)
+        }
+    }
+    // the image a reference (or an id) names for an architecture, if it has one
+    static func imageDir(_ ref: String, arch: String) -> String? {
+        if let id = refImages(refPath(ref))[arch] { return "\(home)/i/\(id)" }
+        if exists(refPath(ref)) { return nil }  // (a reference without that platform)
+        guard let d = imageDir(ref), self.arch(ofImage: d) == arch else { return nil }  // an id
+        return d
     }
 
-    // an image goes with every reference that resolves to it
-    public static func removeImage(_ ref: String) -> Bool {
-        guard let dir = imageDir(ref) else { return false }
-        let id = (dir as NSString).lastPathComponent
-        for r in (try? FileManager.default.contentsOfDirectory(atPath: "\(home)/refs")) ?? [] where !r.hasPrefix(".") {
-            if refID("\(home)/refs/\(r)") == id { unlink("\(home)/refs/\(r)") }
-        }
-        // gone, and its chains and layers swept, in one hold of the lock alone: a container being created
-        // either finds the image whole and names its chain, or finds no image
+    // A reference's images go (a tag's: every platform's), each with every reference to it; an id's,
+    // that image. Whether one is in use or named otherwise is the caller's to judge (the API's DELETE).
+    // The ids gone.
+    @discardableResult public static func removeImages(_ ref: String) -> [String] {
+        let images = refImages(refPath(ref))
+        let ids = images.isEmpty ? (imageDir(ref).map { [($0 as NSString).lastPathComponent] } ?? []) : Array(Set(images.values)).sorted()
+        guard !ids.isEmpty else { return [] }
+        dropRefs(to: Set(ids))
+        // gone, and their chains and layers swept, in one hold of the lock alone: a container being created
+        // either finds an image whole and names its chain, or finds no image
         withLayersLock(exclusive: true) {
-            rmrf(dir)
+            for id in ids { rmrf("\(home)/i/\(id)") }
             sweepLayersLocked()
         }
-        return true
+        return ids
+    }
+    public static func removeImage(_ ref: String) -> Bool { !removeImages(ref).isEmpty }
+    // every reference's entries for these images go; a reference left with none goes
+    static func dropRefs(to ids: Set<String>) { withLock("refs") { dropRefsLocked(to: ids) } }
+    static func dropRefsLocked(to ids: Set<String>) {
+        for f in (try? FileManager.default.contentsOfDirectory(atPath: "\(home)/refs")) ?? [] where !f.hasPrefix(".") {
+            let path = "\(home)/refs/\(f)"
+            guard let name = refName(path) else {  // (from before names were kept: the id alone)
+                if ids.contains(refID(path)) { unlink(path) }
+                continue
+            }
+            let images = refImages(path)
+            let kept = images.filter { !ids.contains($0.value) }
+            if kept.count != images.count || (images.isEmpty && ids.contains(refID(path))) { writeRef(name, kept) }
+        }
     }
 
     // ---- images as layers
     // the chain an image's containers read as their lower layer (nil: the image has no layers)
+    // the image's architecture, as its config says (arm64 or amd64; arm64 when it does not say)
+    public static func arch(ofImage dir: String) -> String {
+        let data = FileManager.default.contents(atPath: "\(dir)/config.json") ?? Data()
+        return ((try? JSONSerialization.jsonObject(with: data)) as? [String: Any])?["architecture"] as? String ?? "arm64"
+    }
+    // the x86-64 runner, which the engine runs x86-64 programs with: dkl-amd64 beside dockless (the release's, in
+    // the cask's staged directory, the symlink on PATH resolved; make fex's in bin/), so always the one built with
+    // it; nil when none
+    static let noRunner = "linux/amd64 images run with FEX's JIT, dkl-amd64 beside dockless (a build from source: make fex)"
+    public static var amd64Runner: String? { runner(beside: Run.selfPath) }
+    static func runner(beside exe: String) -> String? {
+        let r = "\((exe as NSString).deletingLastPathComponent)/dkl-amd64"
+        return FileManager.default.isExecutableFile(atPath: r) ? r : nil
+    }
     static func lower(ofImage dir: String) -> String? {
         let id = ((try? String(contentsOfFile: "\(dir)/chain", encoding: .utf8)) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
         return isID(id) ? "\(home)/chains/\(id)" : nil

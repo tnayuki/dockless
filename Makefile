@@ -40,11 +40,11 @@ coverage:
 	@$(SWIFT) test $(SWIFT_CONFIGURATION) --enable-code-coverage --skip IntegrationTests
 	@scripts/coverage.sh
 
-# the x86-64 runner (FEX's JIT), for linux/amd64 images: built with zig into ~/.dockless/fex/dkl-amd64
-# ($DOCKLESS_HOME/fex), FEX's sources in .build/fex
+# the x86-64 runner (FEX's JIT), for linux/amd64 images: built with zig into bin/dkl-amd64, beside
+# bin/dockless (which finds it there), FEX's sources in .build/fex
 .PHONY: fex
 fex:
-	@scripts/build-fex.sh
+	@scripts/build-fex.sh bin
 
 # dockless on Linux programs; needs zig, and network access once for an Alpine rootfs (in .test-data)
 .PHONY: integration
@@ -74,6 +74,8 @@ install: release
 	@install -d "$(INSTALL_BIN)"
 	@install -m 755 bin/dockless "$(INSTALL_BIN)/dockless"
 	@echo "installed $(INSTALL_BIN)/dockless"
+	@if [ -f bin/dkl-amd64 ]; then install -m 755 bin/dkl-amd64 "$(INSTALL_BIN)/dkl-amd64" && \
+	  echo "installed $(INSTALL_BIN)/dkl-amd64"; else echo "no bin/dkl-amd64 (make fex): linux/amd64 images will not run"; fi
 
 .PHONY: fmt
 fmt:

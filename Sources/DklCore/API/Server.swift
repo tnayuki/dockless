@@ -363,7 +363,20 @@ extension API {
     static func create(_ r: Request) throws -> (String, [String]) {
         var b = r.json
         guard let image = b["Image"] as? String, !image.isEmpty else { throw APIError(400, "Config cannot be empty in order to create a container") }
-        guard let iid = imageID(image) else { throw APIError(404, "No such image: \(image)") }
+        // the image, and its architecture: for a platform asked for, the tag's if it is of that one, else
+        // the one a pull for it left (the tag moved to another's since); none means the client is to pull it
+        let iid: String
+        let arch: String
+        if let pl = r.q("platform"), !pl.isEmpty {
+            guard let want = Registry.arch(platform: pl) else { throw APIError(400, "dockless runs linux/arm64 and linux/amd64 images (asked for \(pl))") }
+            let ref = image.hasPrefix("sha256:") ? String(image.dropFirst(7)) : image  // (an id, as imageID takes one)
+            guard let d = Store.imageDir(ref, arch: want) else { throw APIError(404, "No such image: \(image) (for \(pl))") }
+            (iid, arch) = ((d as NSString).lastPathComponent, want)
+        } else {
+            guard let id = imageID(image) else { throw APIError(404, "No such image: \(image)") }
+            (iid, arch) = (id, Store.arch(ofImage: "\(Store.home)/i/\(id)"))
+        }
+        if arch == "amd64" && Store.amd64Runner == nil { throw APIError(500, Store.noRunner) }
         var hc = b.removeValue(forKey: "HostConfig") as? [String: Any] ?? [:]
         if let json = seccompJSON(hc) { _ = try seccompProgram(json, hc) }  // (a profile Docker refuses: refused at the create, as Docker's)
         let nc = b.removeValue(forKey: "NetworkingConfig") as? [String: Any] ?? [:]
@@ -442,6 +455,7 @@ extension API {
             }
         }
         if !links.isEmpty { hc["DklLinks"] = links }
+        hc["DklArch"] = arch
         let c = Ctr(id: id, name: name, image: image, imageID: "sha256:\(iid)", config: cfg, hostConfig: hc)
 
         // networks: the mode's, and every endpoint asked for; another container's (container:NAME) shares its address

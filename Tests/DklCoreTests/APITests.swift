@@ -258,6 +258,10 @@ enum Wire {
         let inspect = Wire.call("GET", "/images/unit/img:2/json").json
         #expect(inspect["Id"] as? String == "sha256:\(id)" && inspect["Architecture"] as? String == "arm64")
         #expect(Wire.call("GET", "/images/sha256:\(id)/json").status == 200)
+        // --platform: that platform's image under the name (none of amd64 here), a platform dockless has none of a 400
+        #expect(Wire.call("GET", "/images/unit/img:2/json?platform=linux/arm64").json["Id"] as? String == "sha256:\(id)")
+        #expect(Wire.call("GET", "/images/unit/img:2/json?platform=\(Wire.q(#"{"os":"linux","architecture":"amd64"}"#))").status == 404)
+        #expect(Wire.call("GET", "/images/unit/img:2/json?platform=linux/s390x").status == 400)
         #expect(Wire.call("GET", "/images/\(id.prefix(10))/history").list.count == 1)
         #expect(Wire.call("GET", "/images/none:1/json").status == 404)
         #expect(Wire.call("POST", "/images/unit/img:2/tag?repo=unit/other&tag=3").status == 201)
@@ -269,7 +273,7 @@ enum Wire {
         #expect(gone.contains { $0["Deleted"] as? String == "sha256:\(id)" })
         #expect(Wire.call("DELETE", "/images/unit/img:2").status == 404)
         #expect(Wire.call("POST", "/images/create").status == 400)
-        #expect(Wire.call("POST", "/images/create?fromImage=x&platform=linux/amd64").status == 400)
+        #expect(Wire.call("POST", "/images/create?fromImage=x&platform=linux/s390x").status == 400)
         #expect(Wire.call("POST", "/images/prune").status == 200)
         #expect(API.familiar("docker.io/library/redis:7") == "redis:7" && API.familiar("ghcr.io/o/r@sha256:abc") == "ghcr.io/o/r@sha256:abc")
     }

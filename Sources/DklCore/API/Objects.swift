@@ -74,7 +74,8 @@ extension API {
         let name = r.registry == "registry-1.docker.io" ? (r.repo.hasPrefix("library/") ? String(r.repo.dropFirst(8)) : r.repo) : "\(r.registry)/\(r.repo)"
         return r.tag.hasPrefix("sha256:") ? "\(name)@\(r.tag)" : "\(name):\(r.tag)"
     }
-    // the store's references by image id, as Docker names them
+    // the store's references by image id, as Docker names them: a tag on each platform's image under it,
+    // as docker images lists a tag of containerd's store once per platform
     static func imageRefs() -> [String: [String]] {
         var out: [String: [String]] = [:]
         let d = "\(Store.home)/refs"
@@ -82,7 +83,7 @@ extension API {
             let id = Store.refID("\(d)/\(f)")
             guard Store.isID(id) else { continue }
             if let n = Store.refName("\(d)/\(f)") {
-                out[id, default: []].append(familiar(n))
+                for i in Set(Store.refImages("\(d)/\(f)").values) { out[i, default: []].append(familiar(n)) }
             } else if f.hasPrefix("registry-1.docker.io_library_") {  // from before names were kept: library/NAME_TAG
                 let rest = f.dropFirst("registry-1.docker.io_library_".count)
                 if let u = rest.lastIndex(of: "_") { out[id, default: []].append("\(rest[..<u]):\(rest[rest.index(after: u)...])") }
@@ -125,7 +126,8 @@ extension API {
         let cfg = imageConfigJSON(id)
         return [
             "Id": "sha256:\(id)", "RepoTags": refs, "RepoDigests": [String](), "Parent": "", "Comment": "", "Created": cfg["created"] as? String ?? now(),
-            "DockerVersion": "", "Author": cfg["author"] as? String ?? "", "Config": cfg["config"] ?? [String: Any](), "Architecture": "arm64", "Os": "linux",
+            "DockerVersion": "", "Author": cfg["author"] as? String ?? "", "Config": cfg["config"] ?? [String: Any](), "Architecture": cfg["architecture"] as? String ?? "arm64",
+            "Os": "linux",
             "Size": imageSize(id), "GraphDriver": ["Name": "dockless", "Data": [String: String]()],
             "RootFS": ["Type": "layers", "Layers": (cfg["rootfs"] as? [String: Any])?["diff_ids"] ?? [String]()], "Metadata": ["LastTagTime": now()],
         ]

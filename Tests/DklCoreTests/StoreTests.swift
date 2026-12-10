@@ -106,3 +106,23 @@ import Testing
         #expect(mode("/dev") == 0o700)
     }
 }
+
+@Suite(.serialized) struct Amd64RunnerTests {
+    init() { _ = TestEnv.home }
+
+    // the x86-64 runner is the one beside dockless (the cask's staged directory, bin/), never the store's
+    @Test func runnerBesideDockless() throws {
+        let fex = "\(Store.home)/fex"
+        let staged = "\(Store.home)/staged"
+        Store.mkdirs(fex)
+        Store.mkdirs(staged)
+        defer {
+            try? FileManager.default.removeItem(atPath: fex)
+            try? FileManager.default.removeItem(atPath: staged)
+        }
+        FileManager.default.createFile(atPath: "\(fex)/dkl-amd64", contents: Data(), attributes: [.posixPermissions: 0o755])
+        #expect(Store.runner(beside: "\(staged)/dockless") == nil)
+        FileManager.default.createFile(atPath: "\(staged)/dkl-amd64", contents: Data(), attributes: [.posixPermissions: 0o755])
+        #expect(Store.runner(beside: "\(staged)/dockless") == "\(staged)/dkl-amd64")
+    }
+}

@@ -10,11 +10,10 @@ enum Fixture {
     // in from it with it unpacked, which the tests running meanwhile on root would make differ
     static let pristine = "\(data)/rootfs-pristine"
     static let binary = ProcessInfo.processInfo.environment["DOCKLESS"] ?? "\(repo)/bin/dockless"
-    // the x86-64 runner (make fex): $DOCKLESS_AMD64, else where make fex puts it ($DOCKLESS_HOME/fex/dkl-amd64,
-    // ~/.dockless/fex/dkl-amd64); nil when not built
+    // the x86-64 runner (make fex): $DOCKLESS_AMD64, else the one beside the dockless tested (bin/dkl-amd64, where
+    // make fex puts it); nil when not built
     static let amd64: String? = {
-        let env = ProcessInfo.processInfo.environment
-        let r = env["DOCKLESS_AMD64"] ?? "\(env["DOCKLESS_HOME"] ?? "\(NSHomeDirectory())/.dockless")/fex/dkl-amd64"
+        let r = ProcessInfo.processInfo.environment["DOCKLESS_AMD64"] ?? "\((binary as NSString).deletingLastPathComponent)/dkl-amd64"
         return FileManager.default.isExecutableFile(atPath: r) ? r : nil
     }()
 

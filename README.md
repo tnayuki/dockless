@@ -44,7 +44,10 @@ Nothing to boot, nothing to size in advance, and a stopped container's memory is
 dockless is an early prototype, for development. A runtime with a real Linux kernel in a VM
 ([Related work](#related-work)) is the one to choose when you need:
 
-- **amd64 images.** Only linux/arm64 runs.
+- **amd64 images that start many programs, or JIT code of their own.** linux/amd64 images run with
+  [FEX](https://fex-emu.com), their computation at about native speed, but each program they start
+  costs some 50 ms more, and a runtime that compiles code as it runs is much slower (the JVM's
+  `javac -help` takes 8–17 s, against 0.8 s in the image's arm64 one).
 - **A real Linux kernel**: privileged containers, namespaces, cgroups, iptables, FUSE, ptrace,
   io_uring.
 - **Isolation you can rely on.** dockless keeps containers in ([Security](#security)), but is no kernel:
@@ -86,12 +89,24 @@ docker compose up -d && docker compose logs -f
 docker build -t app .
 ```
 
-- Images come from any OCI registry, linux/arm64 only (layers gzip- or zstd-compressed), into
-  `~/.dockless` (`$DOCKLESS_HOME`): each layer's files once (`layers/`), the tree up to each layer as a
-  table (`chains/`), and containers, each a directory of what it changed over its image. The path is kept
-  short because a container's unix sockets become host paths, which macOS caps at 104 bytes. The
-  store's format changed in 0.3: images dockless 0.2 pulled or built are not read (nor listed), so
-  pull or build them again; a pull writes the image's layers anew in place of 0.2's.
+- Images come from any OCI registry, linux/arm64 and linux/amd64 ones (layers gzip- or
+  zstd-compressed), into `~/.dockless` (`$DOCKLESS_HOME`): each layer's files once (`layers/`), the
+  tree up to each layer as a table (`chains/`), and containers, each a directory of what it changed
+  over its image. The path is kept short because a container's unix sockets become host paths, which
+  macOS caps at 104 bytes. The store's format changed in 0.3: images dockless 0.2 pulled, built or
+  committed are not read (nor listed), and neither are the containers made of them: pull or build them
+  again (an image made by `docker commit` or `docker build` has to be made again); a pull writes the
+  image's layers anew in place of 0.2's.
+- linux/amd64 images run with `--platform linux/amd64`, or when an image has no arm64 one: their x86-64
+  programs run with FEX's JIT (FEXCore), dockless itself their kernel. The runner, `dkl-amd64`, comes
+  with dockless, beside it (a build from source makes it with `make fex`; `scripts/fex/*.patch` are
+  what dockless changes in FEX). A container sees nothing of FEX: the engine loads the runner from the
+  Mac for an amd64 container's x86-64 programs (only theirs: an x86-64 program in an arm64 container is
+  an exec format error, as on an arm64 Linux host), and answers their system calls as x86-64 Linux does
+  (`uname` says x86_64). Their threads run in x86's memory order (the Mac's TSO mode). A set-ID x86-64
+  program runs as its caller (as binfmt_misc without its C flag runs one). Builds are arm64 ones. As in
+  Docker's containerd image store, a tag keeps the image of each platform pulled under it:
+  `docker images` lists it once for each, and `--platform` picks one (arm64 when none is asked for).
 - `-v HOST:GUEST` shows a Mac directory or a single file at GUEST (`:ro` makes writes fail with
   EROFS); a named volume is a directory in `~/.dockless/volumes`, which starts as a copy of what the
   container has where it is mounted. Both are the Mac's own files, not a copy.
@@ -254,13 +269,13 @@ the memory and the file sharing above come from. The command is `dockless`; the 
 - WSL 1 and gVisor also answer Linux system calls without a Linux kernel: in Windows's kernel, and
   in a user-space kernel on Linux.
 - Docker Desktop, OrbStack, colima and Apple's `container` run a real Linux kernel in a VM:
-  everything a kernel has, amd64 too, for a VM's start, memory and file sharing.
+  everything a kernel has, for a VM's start, memory and file sharing.
 
 ## What it cannot do
 
 By design, or not without much more work:
 
-- x86_64 binaries; a process whose memory is spread over more than 512 GB of its address space.
+- 32-bit x86 programs; a process whose memory is spread over more than 512 GB of its address space.
 - More than about a hundred containers at once: macOS allows 128 VMs, shared with every other
   hypervisor user on the Mac.
 - Isolation you can rely on; namespaces, cgroups, mount, iptables, raw sockets, ptrace.
@@ -298,7 +313,7 @@ Not yet:
 With Xcode's Swift 6 toolchain:
 
 ```sh
-make release && make install   # bin/dockless, signed with the hypervisor entitlement, into /usr/local/bin (DEST_DIR=... elsewhere)
+make release && make install   # bin/dockless, signed with the hypervisor entitlement (and make fex's bin/dkl-amd64), into /usr/local/bin (DEST_DIR=... elsewhere)
 dockless service install            # then the docker context, as above; brew install docker docker-compose for the CLI
 ```
 
@@ -306,6 +321,7 @@ dockless service install            # then the docker context, as above; brew in
 make               # bin/dockless (debug)
 make test          # unit tests (the server, builds, pulls, the engine without a VM)
 make integration   # dockless on Linux programs, and Docker's own CLI and compose on dockless serve; needs zig
+make fex           # bin/dkl-amd64, the x86-64 runner for linux/amd64 images (make install takes it too); needs zig, cmake and ninja
 ```
 
 [BUILDING.md](BUILDING.md) has the rest: configurations, coverage, compatibility and benchmarks,

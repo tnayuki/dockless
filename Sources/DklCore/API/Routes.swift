@@ -133,13 +133,17 @@ extension API {
         if m == "POST" && p.count == 2 && p[1] == "create" {
             guard var from = r.q("fromImage"), !from.isEmpty else { throw APIError(400, "importing images (fromSrc) is not supported") }
             if let t = r.q("tag"), !t.isEmpty { from += t.hasPrefix("sha256:") ? "@\(t)" : ":\(t)" }
-            if let pl = r.q("platform"), !pl.isEmpty, !pl.hasPrefix("linux/arm64") { throw APIError(400, "dockless runs linux/arm64 images only (asked for \(pl))") }
+            var arch: String? = nil
+            if let pl = r.q("platform"), !pl.isEmpty {
+                guard let a = Registry.arch(platform: pl) else { throw APIError(400, "dockless runs linux/arm64 and linux/amd64 images (asked for \(pl))") }
+                arch = a
+            }
             conn.startChunked()
             conn.chunkJSON(["status": "Pulling from \(familiar(from).split(separator: ":").first ?? "")", "id": Store.Ref(from).tag])
             pullLock.lock()
             defer { pullLock.unlock() }
             do {
-                let id = try Registry.pull(from)
+                let id = try Registry.pull(from, arch: arch)
                 conn.chunkJSON(["status": "Digest: sha256:\(id)"])
                 conn.chunkJSON(["status": "Status: Downloaded newer image for \(familiar(from))"])
                 lock.lock()
@@ -161,7 +165,13 @@ extension API {
         let name = (action.isEmpty ? p[1...] : p[1..<(p.count - 1)]).joined(separator: "/")
         switch (m, action) {
         case ("GET", "json"):
-            guard let id = imageID(name) else { throw APIError(404, "No such image: \(name)") }
+            guard var id = imageID(name) else { throw APIError(404, "No such image: \(name)") }
+            if let pl = r.q("platform"), !pl.isEmpty {  // docker image inspect --platform: that platform's image under the name
+                let a = try platformArch(pl)
+                let ref = name.hasPrefix("sha256:") ? String(name.dropFirst(7)) : name
+                guard let d = Store.imageDir(ref, arch: a) else { throw APIError(404, "No such image: \(name) (for linux/\(a))") }
+                id = (d as NSString).lastPathComponent
+            }
             conn.json(200, imageInspect(id, imageRefs()[id] ?? []))
         case ("GET", "history"):
             guard let id = imageID(name) else { throw APIError(404, "No such image: \(name)") }
@@ -170,25 +180,56 @@ extension API {
             guard let id = imageID(name) else { throw APIError(404, "No such image: \(name)") }
             guard let repo = r.q("repo"), !repo.isEmpty else { throw APIError(400, "repository name required") }
             let t = r.q("tag").flatMap { $0.isEmpty ? nil : $0 } ?? "latest"
-            Store.setRef("\(repo):\(t)", id)
+            if !Store.copyRef(name, to: "\(repo):\(t)") { Store.setRef("\(repo):\(t)", id) }  // (a tag: its every platform)
             conn.respond(201)
         case ("DELETE", ""):
             guard let id = imageID(name) else { throw APIError(404, "No such image: \(name)") }
+            // by a name: its images, every platform's (or those platforms= selects: docker image rm
+            // --platform), which go once nothing else names them; by an id, that one
+            let byName = !name.hasPrefix("sha256:") && !id.hasPrefix(name)
+            let images = Store.refImages(Store.refPath(name))
+            var archs: [String]? = nil
+            if let ps = r.query["platforms"], !ps.isEmpty {
+                archs = try ps.map(platformArch)
+            }
+            let ids: [String]
+            if byName, let archs {
+                ids = Array(Set(archs.compactMap { images[$0] })).sorted()
+                if ids.isEmpty { throw APIError(404, "No such image: \(name) (for that platform)") }
+            } else if let archs, !archs.contains(Store.arch(ofImage: "\(Store.home)/i/\(id)")) {
+                throw APIError(404, "No such image: \(name) (for that platform)")
+            } else {
+                ids = byName ? Array(Set(images.values)).sorted() : [id]
+            }
+            let refs = imageRefs()
+            let named = byName ? ids.filter { (refs[$0] ?? []).count <= 1 } : ids  // (those it is the only name of)
             lock.lock()
-            let users = containers.values.filter { $0.imageID == "sha256:\(id)" }
+            let users = containers.values.filter { c in named.contains { c.imageID == "sha256:\($0)" } }
             lock.unlock()
             if let u = users.first, !r.flag("force") { throw APIError(409, "conflict: unable to delete \(name) - image is being used by container \(u.short)") }
-            let refs = imageRefs()[id] ?? []
-            if !name.hasPrefix("sha256:") && !id.hasPrefix(name) && refs.count > 1 {  // one of its names: that goes, the image stays
-                unlink("\(Store.home)/refs/\(Store.Ref(name).key)")
-                conn.json(200, [["Untagged": familiar(name)]])
+            // the name goes (some platforms of it only: the rest stay under it)
+            let whole = !byName || archs == nil || images.keys.allSatisfy { archs!.contains($0) }
+            // (what it named when looked at: a platform a pull adds meanwhile stays under it)
+            if byName { Store.untag(name, whole ? images : images.filter { archs!.contains($0.key) }) }
+            if byName && named.isEmpty {  // one of its names: that goes, the images stay
+                conn.json(200, whole ? [["Untagged": familiar(name)]] : [])
                 return true
             }
-            _ = Store.removeImage(id)
-            conn.json(200, refs.map { ["Untagged": $0] } + [["Deleted": "sha256:\(id)"]])
+            var out: [[String: Any]] = byName ? (whole ? [["Untagged": familiar(name)]] : []) : (refs[id] ?? []).map { ["Untagged": $0] }
+            for i in named where Store.removeImage(i) { out.append(["Deleted": "sha256:\(i)"]) }
+            conn.json(200, out)
         default: throw APIError(404, "page not found: \(m) \(r.path)")
         }
         return true
+    }
+
+    // a platform the API names (an OCI platform as JSON, {"os":"linux","architecture":"amd64"}, or
+    // linux/amd64) as one of Registry.arches: 400 for one dockless has no images of
+    static func platformArch(_ p: String) throws -> String {
+        let j = (try? JSONSerialization.jsonObject(with: Data(p.utf8))) as? [String: Any]
+        let s = j.map { ["\($0["os"] ?? "")", "\($0["architecture"] ?? "")", $0["variant"] as? String].compactMap { $0 }.joined(separator: "/") } ?? p
+        guard let a = Registry.arch(platform: s) else { throw APIError(400, "dockless has no images of platform \(p)") }
+        return a
     }
 
     // The zeros a tar lacks after its last entry, when only they are missing: the docker CLI, given a

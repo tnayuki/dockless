@@ -1,16 +1,16 @@
 #!/bin/sh
-# Build the x86-64 runner for linux/amd64 images, on the Mac: scripts/build-fex.sh [DIR] (default:
-# $DOCKLESS_HOME/fex, else ~/.dockless/fex). dkl-amd64 (scripts/fex/runner): FEX's JIT (FEXCore) and a
+# Build the x86-64 runner for linux/amd64 images, on the Mac: scripts/build-fex.sh [DIR] (default: bin, beside
+# bin/dockless, which finds it there; make fex). dkl-amd64 (scripts/fex/runner): FEX's JIT (FEXCore) and a
 # loader, the engine the x86-64 programs' kernel; static (zig's musl and libc++), with dockless's
-# changes for that (scripts/fex/musl-libcxx.patch). The engine loads it from the Mac (--amd64): a
-# container never sees it.
+# changes for that (scripts/fex/musl-libcxx.patch) and for its safe points (safepoints.patch). The engine
+# loads it from the Mac (--amd64): a container never sees it.
 # Needs zig, cmake, ninja, python3 and git; the sources (some 600 MB) are kept in .build/fex.
 set -eu
 TAG=FEX-2612
 COMMIT=76adaa0f69d5534cd4d6978983d3a165ae39242c
 HERE=$(cd "$(dirname "$0")" && pwd)
 ROOT=$(dirname "$HERE")
-DIR=${1:-${DOCKLESS_HOME:-$HOME/.dockless}/fex}
+DIR=${1:-$ROOT/bin}
 WORK=$ROOT/.build/fex
 SRC=$WORK/src
 OUT=$WORK/build-$TAG

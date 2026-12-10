@@ -38,6 +38,30 @@ jobs:
         # postflight steps strip Gatekeeper's quarantine on the user's machine.
         run: make release
 
+      - name: zig, cmake and ninja for the x86-64 runner
+        # zig the version the runner is built and tested with (its musl and libc++ go into it), checked
+        # against ziglang.org's sha256
+        run: |
+          set -euo pipefail
+          zig=zig-aarch64-macos-0.17.1
+          curl -fsSL -o "$RUNNER_TEMP/$zig.tar.xz" "https://ziglang.org/download/0.17.1/$zig.tar.xz"
+          echo "75f1bc7a1e9852f17ec9a0c1895f767c4ec56d46bc8a834920eece1d0359dd8d  $RUNNER_TEMP/$zig.tar.xz" | shasum -a 256 -c -
+          tar -xJf "$RUNNER_TEMP/$zig.tar.xz" -C "$RUNNER_TEMP"
+          echo "$RUNNER_TEMP/$zig" >> "$GITHUB_PATH"
+          command -v cmake >/dev/null && command -v ninja >/dev/null || brew install cmake ninja
+
+      - name: FEX's sources and build, from an earlier run
+        uses: actions/cache@v4
+        with:
+          path: .build/fex
+          # FEX's libraries change with these only; the runner itself is built again every run
+          key: fex-${{ hashFiles('scripts/build-fex.sh', 'scripts/fex/*.patch', 'scripts/fex/*.cmake') }}
+
+      - name: The x86-64 runner
+        # dkl-amd64 (scripts/build-fex.sh): a Linux program the engine loads, not the Mac's, so not signed;
+        # the cask's dockless finds it beside itself
+        run: scripts/build-fex.sh bin
+
       - name: The tag names this version
         if: ${{ startsWith(github.ref, 'refs/tags/v') }}
         run: |

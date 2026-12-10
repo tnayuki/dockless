@@ -14,6 +14,20 @@ public enum Registry {
     static let maxDoc = 16 << 20  // manifests, configs, tokens
     static let maxBlob: UInt64 = 8 << 30  // one layer
 
+    // the architectures dockless runs, in the order an index's are preferred: arm64 natively, amd64 with
+    // FEX (CDockless's vm/elf.c, scripts/build-fex.sh)
+    public static let arches = ["arm64", "amd64"]
+    // a platform as Docker writes it (linux/amd64, linux/arm64/v8, linux/x86_64) as one of arches, or nil
+    public static func arch(platform p: String) -> String? {
+        let parts = p.lowercased().split(separator: "/").map(String.init)
+        guard parts.count >= 2, parts[0] == "linux" else { return nil }
+        switch parts[1] {
+        case "arm64", "aarch64": return parts.count == 2 || parts[2] == "v8" ? "arm64" : nil
+        case "amd64", "x86_64": return parts.count == 2 || parts[2] == "v1" ? "amd64" : nil  // (v1: the baseline; v2 and up need more of the CPU than FEX may give)
+        default: return nil
+        }
+    }
+
     // ---- HTTP: one GET at a time, synchronously, into memory or a file
     final class Get: NSObject, URLSessionDataDelegate, @unchecked Sendable {
         enum Sink {
@@ -251,7 +265,7 @@ public enum Registry {
     }
 
     @discardableResult
-    public static func pull(_ refstr: String) throws -> String {
+    public static func pull(_ refstr: String, arch want: String? = nil) throws -> String {
         sweep()
         let ref = Store.Ref(refstr)
         let c = Client(ref)
@@ -261,15 +275,22 @@ public enum Registry {
             throw Failure("\(refstr): manifest digest mismatch")
         }
         guard var m = try? JSONSerialization.jsonObject(with: g.body) as? [String: Any] else { throw Failure("\(refstr): unreadable manifest") }
-        if let list = m["manifests"] as? [[String: Any]] {  // an index: pick linux/arm64
-            let entry = list.first { e in
-                let p = e["platform"] as? [String: Any]
-                return p?["os"] as? String == "linux" && p?["architecture"] as? String == "arm64"
-            }
+        var allowed = want.map { [$0] } ?? arches  // what the image's config may say it is
+        if let list = m["manifests"] as? [[String: Any]] {  // an index: the architecture asked for, else arm64, else amd64
+            let entry = allowed.lazy.compactMap { a in
+                list.first { e in
+                    let p = e["platform"] as? [String: Any]
+                    let v = p?["variant"] as? String ?? ""
+                    // arm64 whatever its variant, as before amd64 was; amd64's v2 and later need CPU features
+                    // FEX may not give
+                    return p?["os"] as? String == "linux" && p?["architecture"] as? String == a && (a == "arm64" || v.isEmpty || v == "v1")
+                }
+            }.first
             let pick = entry?["digest"] as? String
             guard let pick else {
-                throw Failure("\(refstr) has no linux/arm64 image; dockless runs arm64 images only (run this one with a VM-based runtime)")
+                throw Failure("\(refstr) has no linux/\(want ?? "arm64 or linux/amd64") image")
             }
+            allowed = [((entry?["platform"] as? [String: Any])?["architecture"] as? String) ?? ""]
             guard Store.validDigest(pick) else { throw Failure("\(refstr): bad manifest digest") }
             g = try c.get("\(ref.base)/v2/\(ref.repo)/manifests/\(pick)", accept: acceptAny, limit: Registry.size(entry))
             guard g.status == 200 else { throw Failure("\(refstr): manifest request failed (HTTP \(g.status))") }
@@ -291,24 +312,42 @@ public enum Registry {
         // one pull of an image at a time (a build's pull is another process: its config's blob is the same
         // file), and one that waited finds it there
         try Store.withLock(id) {
-            guard !Store.isImage(dir) else { return }  // (0.1's, an unpacked tree, is replaced)
+            if Store.isImage(dir) {  // here already: still the architecture the pull is for
+                try checkArch(FileManager.default.contents(atPath: "\(dir)/config.json") ?? Data(), allowed)
+                return
+            }  // (0.1's, an unpacked tree, is replaced)
             if digests.isEmpty {  // no layers: an empty chain
                 let cfgBlob = try c.blob(cfg, size: Registry.size(cfgDesc))
                 defer { unlink(cfgBlob) }
-                _ = try Store.registerLayers(chain: nil, config: try Data(contentsOf: URL(fileURLWithPath: cfgBlob)), tag: nil)
+                let data = try Data(contentsOf: URL(fileURLWithPath: cfgBlob))
+                try checkArch(data, allowed)
+                _ = try Store.registerLayers(chain: nil, config: data, tag: nil)
             } else {
-                try pullLayers(c, dir: dir, cfg: cfg, cfgSize: Registry.size(cfgDesc), digests: digests.map { $0! }, sizes: sizes)
+                try pullLayers(c, dir: dir, cfg: cfg, cfgSize: Registry.size(cfgDesc), digests: digests.map { $0! }, sizes: sizes, arches: allowed)
             }
         }
-        Store.setRef(refstr, id)
+        Store.setRef(refstr, id, arch: Store.arch(ofImage: dir))  // (the platform's reference too)
         return id
     }
 
     // the image as layers (Layers, CDockless's sys/index.c): each layer read once as it is, its files'
     // contents kept at layers/<diffID>, the tree up to it at chains/<chainID>; layers whose chain is
     // here already (a base another image has) are neither fetched nor read
-    static func pullLayers(_ c: Client, dir: String, cfg: String, cfgSize: UInt64?, digests: [String], sizes: [UInt64?]) throws {
+    // an image's config says it is linux and one of these architectures; amd64 of v1 or none said, as a
+    // manifest list's entry is picked (a manifest pulled directly, by its digest or a tag naming it, too)
+    static func checkArch(_ config: Data, _ allowed: [String]) throws {
+        let j = (try? JSONSerialization.jsonObject(with: config)) as? [String: Any] ?? [:]
+        let a = j["architecture"] as? String ?? ""
+        let v = j["variant"] as? String ?? ""
+        let said = "\(j["os"] as? String ?? "linux")/\(a)" + (v.isEmpty ? "" : "/\(v)")
+        guard j["os"] as? String ?? "linux" == "linux", allowed.contains(a), a != "amd64" || v.isEmpty || arch(platform: said) != nil else {
+            throw Failure("the image is \(said), not \(allowed.map { "linux/\($0)" }.joined(separator: " or "))")
+        }
+    }
+
+    static func pullLayers(_ c: Client, dir: String, cfg: String, cfgSize: UInt64?, digests: [String], sizes: [UInt64?], arches: [String] = Registry.arches) throws {
         let cfgBlob = try c.blob(cfg, size: cfgSize)
+        if let data = FileManager.default.contents(atPath: cfgBlob) { try checkArch(data, arches) }
         guard let data = FileManager.default.contents(atPath: cfgBlob), let j = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
             let diffs = ((j["rootfs"] as? [String: Any])?["diff_ids"] as? [Any])?.compactMap({ $0 as? String }), diffs.count == digests.count,
             diffs.allSatisfy(Store.validDigest)
@@ -347,10 +386,13 @@ public enum Registry {
     }
 
     // the image's directory, pulled first if it is not here
-    static func image(_ ref: String) throws -> String {
-        if let d = Store.imageDir(ref) { return d }
-        try pull(ref)
-        guard let d = Store.imageDir(ref) else { throw Failure("\(ref): no such image") }
+    static func image(_ ref: String, arch: String? = nil) throws -> String {
+        // the tag's image, or, for an architecture, the one a pull for it left (the tag maybe moved to
+        // another's since): none to pull then
+        if let d = arch.map({ Store.imageDir(ref, arch: $0) }) ?? Store.imageDir(ref) { return d }
+        // the image the pull checked, not what the tag names now (another pull may have moved it)
+        let d = "\(Store.home)/i/\(try pull(ref, arch: arch))"
+        guard Store.isImage(d) else { throw Failure("\(ref): no such image") }
         return d
     }
 }
