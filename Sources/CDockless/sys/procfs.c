@@ -237,7 +237,11 @@ int proc_path(const char *guest, char *out, int follow) {
                         mem / 1024, mem / 2048, mem / 2048);
   } else if (!rest && !strcmp(name, "cpuinfo")) {
     int n = 1; size_t l = sizeof n; sysctlbyname("hw.ncpu", &n, &l, NULL, 0);
-    if (OPEN()) for (int k = 0; k < n; k++) fprintf(f, "processor\t: %d\nBogoMIPS\t: 48.00\nFeatures\t: fp asimd aes pmull sha1 sha2 crc32 atomics\nCPU implementer\t: 0x61\n\n", k);
+    // (an x86-64 program's: the CPU FEX shows it, as its runner put it, each processor a core of one package)
+    if (OPEN() && sys_x86 && dkl_x86_cpuinfo[0])
+      for (int k = 0; k < n; k++)
+        fprintf(f, "processor\t: %d\n%sphysical id\t: 0\nsiblings\t: %d\ncore id\t\t: %d\ncpu cores\t: %d\napicid\t\t: %d\n\n", k, dkl_x86_cpuinfo, n, k, n, k);
+    else if (f) for (int k = 0; k < n; k++) fprintf(f, "processor\t: %d\nBogoMIPS\t: 48.00\nFeatures\t: fp asimd aes pmull sha1 sha2 crc32 atomics\nCPU implementer\t: 0x61\n\n", k);
   } else if (!rest && !strcmp(name, "stat")) {  // glibc counts the cpuN lines for get_nprocs
     int n = 1; size_t l = sizeof n; sysctlbyname("hw.ncpu", &n, &l, NULL, 0);
     if (OPEN()) { fprintf(f, "cpu  0 0 0 0 0 0 0 0 0 0\n"); for (int k = 0; k < n; k++) fprintf(f, "cpu%d 0 0 0 0 0 0 0 0 0 0\n", k); fprintf(f, "btime %ld\n", (long)boot_time()); }

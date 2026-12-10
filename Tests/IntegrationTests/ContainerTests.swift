@@ -656,6 +656,41 @@ import Testing
         #expect(accepted.n == 4)
     }
 
+    // an x86-64 program, with the runner (make fex: FEX's JIT, the engine its kernel); without it, ENOEXEC
+    @Test(.enabled(if: Fixture.amd64 != nil, "the x86-64 runner is not built: make fex")) func x86ProgramsRunWithFEX() throws {
+        let fex = ["--amd64", F.amd64!]
+        let r = try F.dockless(["/tmp/dockless-tests/x86"], options: fex)
+        let lines = r.stdout.split(separator: "\n")
+        #expect(r.status == 0 && lines == ["x86_64 200000 /tmp/dockless-tests/x86", "child renamed", "child viafd"])
+        // signals while it runs in the JIT (at its safe points), its state kept; faults to its handler, or
+        // the end of it by the signal
+        let a = try F.dockless(["/tmp/dockless-tests/x86", "async"], options: fex)
+        #expect(a.status == 0 && a.stdout == "spin 1\nticks 1 kept 1 1 1 1\nsegv 1\nucontext 1 1 1\n")
+        let d = try F.dockless(["/tmp/dockless-tests/x86", "async", "die"], options: fex)
+        #expect(d.status == 139 && d.stdout == "spin 1\nticks 1 kept 1 1 1 1\nsegv 1\nucontext 1 1 1\n")
+        let sc = try F.dockless(["/tmp/dockless-tests/x86", "seccomp"], options: fex)
+        #expect(sc.stdout == "exec getppid -1 42\nseccomp 0 getppid -1 42 poll -1 43 brk -1 44 thread 1 child 7\n")
+        let ci = try F.dockless(["/tmp/dockless-tests/x86", "cpuinfo"], options: fex)
+        #expect(ci.stdout == "cpuinfo 1\n")
+        let smc = try F.dockless(["/tmp/dockless-tests/x86", "smc"], options: fex)
+        #expect(smc.stdout == "smc 1 1 1 1 1\n")
+        // x86-64's calls arm64 has not, each as Linux answers it
+        let l = try F.dockless(["/bin/sh", "-c", "rm -rf /tmp/x86dents; /tmp/dockless-tests/x86 legacy; rm -rf /tmp/x86dents"], options: fex)
+        #expect(
+            l.stdout
+                == "poll 0 1 1\nselect 0 0\nalarm 5 pause -1 1\ntime 1\nepoll -1 1 1 1\ngetdents 0 22 20\nutime 1 1\nmknod 0 1\n")
+        // a setuid x86-64 program runs as the caller (as binfmt_misc without its C flag has it)
+        let s = try F.dockless(
+            ["/bin/sh", "-c", "cp /tmp/dockless-tests/x86 /tmp/dockless-tests/x86-root && chmod 4755 /tmp/dockless-tests/x86-root"], options: fex)
+        #expect(s.status == 0)
+        let u = try F.dockless(["/tmp/dockless-tests/x86-root", "ids"], options: fex + ["--ids", "1000:1000:1000:1000:1000:1000"])
+        #expect(u.stdout == "r=1000 e=1000\n")
+    }
+    @Test func x86ProgramsWithoutFEX() throws {
+        let r = try F.dockless(["/tmp/dockless-tests/x86"])
+        #expect(r.status == 127 && r.stderr.contains("Exec format error"))
+    }
+
     // O_RDONLY|O_TRUNC on a read-only mount: EROFS for a regular file, as Linux has it (truncation writes),
     // the file kept
     @Test func truncateOnReadOnlyMount() throws {

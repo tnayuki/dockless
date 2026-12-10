@@ -1,0 +1,203 @@
+dockless's changes to FEX (FEX-2612): what a static build with zig takes (musl and libc++, not glibc
+and libstdc++ as FEX is usually built with), and one fix. Not FEX's own, nor sent to it.
+
+- FileUtils.cpp: musl's getdents64 takes a struct dirent *, so the system call itself.
+- fextl/functional.h: libc++'s std::function assignment is not noexcept; a nothrow-movable callable
+  of one pointer is stored without allocating all the same, which is what the check is for.
+- Filesystem.h, FEXServer/ProcessPipe.cpp: libc++'s create_directories says false for a path ending
+  in /, though it made the directories.
+- SignalScopeGuards.h: checking that the caller holds a lock by locking it again works with glibc,
+  which says EDEADLK; musl waits for ever. Only with glibc.
+- Utils/Threads.cpp: a guest thread is detached twice as it leaves, maybe while another joins it;
+  glibc says EINVAL to both, musl crashes. With musl, a thread is detached once, and not both
+  detached and joined; a thread joining itself, EDEADLK with glibc, is refused, not left waiting.
+- Syscalls.cpp (the fix): an execveat of a descriptor that is close-on-exec reruns FEX with the file
+  in FEX_EXECVEFD, which the next FEX reads as binfmt_misc's preserve-argv0 layout and drops the
+  first argument of: that is the filename, so the caller's argv[0] has to stay. It was dropped.
+
+diff --git a/FEXCore/Source/Utils/FileUtils.cpp b/FEXCore/Source/Utils/FileUtils.cpp
+index d3e62ca..f88561b 100644
+--- a/FEXCore/Source/Utils/FileUtils.cpp
++++ b/FEXCore/Source/Utils/FileUtils.cpp
+@@ -9,6 +9,7 @@
+ #include <dirent.h>
+ #include <fcntl.h>
+ #include <unistd.h>
++#include <sys/syscall.h>
+ #else
+ #include <windows.h>
+ #include <winnt.h>
+@@ -58,7 +59,7 @@ static bool RecursiveRemoveDirectory(int parent_fd, const char* Directory) {
+   }
+ 
+   while (true) {
+-    ssize_t read = getdents64(dir_fd, dirent_buffer, dirent_size);
++    ssize_t read = ::syscall(SYS_getdents64, dir_fd, dirent_buffer, dirent_size);  // (musl has no getdents64 of this type)
+ 
+     if (read == -1) {
+       if (errno == EINVAL) {
+@@ -151,7 +152,7 @@ FEX_DEFAULT_VISIBILITY void WalkDirectory(std::string_view Directory,
+   }
+ 
+   while (true) {
+-    ssize_t read = getdents64(dir_fd, dirent_buffer, dirent_size);
++    ssize_t read = ::syscall(SYS_getdents64, dir_fd, dirent_buffer, dirent_size);  // (musl has no getdents64 of this type)
+ 
+     if (read == -1) {
+       if (errno == EINVAL) {
+diff --git a/FEXCore/include/FEXCore/Utils/SignalScopeGuards.h b/FEXCore/include/FEXCore/Utils/SignalScopeGuards.h
+index 9616a6e..4aeaa2a 100644
+--- a/FEXCore/include/FEXCore/Utils/SignalScopeGuards.h
++++ b/FEXCore/include/FEXCore/Utils/SignalScopeGuards.h
+@@ -50,8 +50,10 @@ public:
+ 
+   // Asserts that the mutex isn't exclusively owned by the calling thread.
+   void check_lock_owned_by_self() {
++#ifdef __GLIBC__  // (glibc says EDEADLK to a second lock by its owner; musl waits for ever)
+     const auto Result = pthread_mutex_lock(&Mutex);
+     LOGMAN_THROW_A_FMT(Result == EDEADLK, "User of unique lock must have already locked mutex as write!");
++#endif
+   }
+ 
+ private:
+@@ -98,8 +100,10 @@ public:
+ 
+   // Asserts that the rwlock isn't exclusively owned by the calling thread.
+   void check_lock_owned_by_self_as_write() {
++#ifdef __GLIBC__  // (glibc says EDEADLK to a second write lock by its owner; musl waits for ever)
+     const auto Result = pthread_rwlock_wrlock(&Mutex);
+     LOGMAN_THROW_A_FMT(Result == EDEADLK, "User of rwlock must have already locked mutex as write!");
++#endif
+   }
+ 
+   // Initialize the internal pthread object to its default initializer state.
+diff --git a/FEXCore/include/FEXCore/fextl/functional.h b/FEXCore/include/FEXCore/fextl/functional.h
+index 8e8ed65..dd0f6dd 100644
+--- a/FEXCore/include/FEXCore/fextl/functional.h
++++ b/FEXCore/include/FEXCore/fextl/functional.h
+@@ -52,9 +52,16 @@ public:
+ 
+       // Third, assign the result to std::function, ensuring it's indeed
+       // allocation-free by checking for nothrow-constructibility
++#ifdef _LIBCPP_VERSION
++      // (libc++'s assignment is not noexcept, but a nothrow-movable callable of one pointer is kept in
++      // the std::function itself, without allocating)
++      static_assert(sizeof(wrapped_lambda) == sizeof(void*) && std::is_nothrow_move_constructible_v<decltype(wrapped_lambda)>,
++                    "fextl::move_only_function: the wrapper would not fit in libc++'s std::function");
++#else
+       static_assert(noexcept(internal = std::move(wrapped_lambda)), "This implementation of std::function "
+                                                                     "does not support implementing "
+                                                                     "fextl::move_only_function");
++#endif
+       internal = std::move(wrapped_lambda);
+ 
+       // Finally, if a destructor must be called, generate a pointer to its destructor
+diff --git a/FEXHeaderUtils/FEXHeaderUtils/Filesystem.h b/FEXHeaderUtils/FEXHeaderUtils/Filesystem.h
+index b00cc58..99666ac 100644
+--- a/FEXHeaderUtils/FEXHeaderUtils/Filesystem.h
++++ b/FEXHeaderUtils/FEXHeaderUtils/Filesystem.h
+@@ -347,7 +347,7 @@ inline CreateDirectoryResult CreateDirectory(const fextl::string& Path) {
+ 
+ inline bool CreateDirectories(const fextl::string& Path) {
+   std::error_code ec;
+-  return std::filesystem::exists(Path, ec) || std::filesystem::create_directories(Path, ec);
++  return std::filesystem::exists(Path, ec) || std::filesystem::create_directories(Path, ec) || std::filesystem::is_directory(Path, ec);  // (libc++: false for a path ending in /)
+ }
+ 
+ inline fextl::string GetFilename(const fextl::string& Path) {
+diff --git a/Source/Tools/FEXServer/ProcessPipe.cpp b/Source/Tools/FEXServer/ProcessPipe.cpp
+index 4d909be..5c59de6 100644
+--- a/Source/Tools/FEXServer/ProcessPipe.cpp
++++ b/Source/Tools/FEXServer/ProcessPipe.cpp
+@@ -128,7 +128,8 @@ bool InitializeServerPipe() {
+   std::error_code ec {};
+   if (!std::filesystem::exists(ServerFolder, ec)) {
+     // Doesn't exist, create the the folder as a user convenience
+-    if (!std::filesystem::create_directories(ServerFolder, ec)) {
++    // (libc++ says false for a path ending in /, though it made the directories)
++    if (!std::filesystem::create_directories(ServerFolder, ec) && !std::filesystem::is_directory(ServerFolder, ec)) {
+       LogMan::Msg::EFmt("Couldn't create server pipe folder at: {}", ServerFolder);
+       return false;
+     }
+diff --git a/Source/Tools/LinuxEmulation/LinuxSyscalls/Syscalls.cpp b/Source/Tools/LinuxEmulation/LinuxSyscalls/Syscalls.cpp
+index a7a432b..759b073 100644
+--- a/Source/Tools/LinuxEmulation/LinuxSyscalls/Syscalls.cpp
++++ b/Source/Tools/LinuxEmulation/LinuxSyscalls/Syscalls.cpp
+@@ -441,7 +441,8 @@ uint64_t ExecveHandler(FEXCore::Core::CpuStateFrame* Frame, const char* pathname
+     if (*OldArgv) {
+       // The direct fallback uses the executable path as argv[0]. An FD-backed load uses the
+       // binfmt preserve-argv0 layout, so the caller-supplied argv[0] has to stay in the vector.
+-      if (!NeedsLoaderFD) {
++      // (an FD exec, FEX_EXECVEFD, is FD-backed too: the loader erases the filename, not argv[0])
++      if (!NeedsLoaderFD && !IsFDExec) {
+         ++OldArgv;
+       }
+       while (*OldArgv) {
+diff --git a/Source/Tools/LinuxEmulation/LinuxSyscalls/Utils/Threads.cpp b/Source/Tools/LinuxEmulation/LinuxSyscalls/Utils/Threads.cpp
+index 8b9c259..6f9573a 100644
+--- a/Source/Tools/LinuxEmulation/LinuxSyscalls/Utils/Threads.cpp
++++ b/Source/Tools/LinuxEmulation/LinuxSyscalls/Utils/Threads.cpp
+@@ -7,6 +7,7 @@
+ #include <FEXCore/Utils/LongJump.h>
+ #include <FEXCore/Utils/Threads.h>
+ #include <FEXHeaderUtils/Syscalls.h>
++#include <mutex>
+ #include <sys/resource.h>
+ 
+ namespace FEX::LinuxEmulation::Threads {
+@@ -246,6 +247,7 @@ namespace PThreads {
+       return false;
+     }
+ 
++#ifdef __GLIBC__
+     bool join(void** ret) override {
+       return pthread_join(Thread, ret) == 0;
+     }
+@@ -253,6 +255,35 @@ namespace PThreads {
+     bool detach() override {
+       return pthread_detach(Thread) == 0;
+     }
++#else
++    // A thread is detached as it leaves (twice: HandleThreadDeletion, then InitializeThread), while
++    // another may be joining it: glibc says EINVAL to a second detach and to a join of a detached
++    // thread, musl crashes. Once is enough, and the first of a join and a detach decides: a joiner
++    // reaps the thread, which then is not detached; a thread detached is not joined. A thread joining
++    // itself (EDEADLK from glibc) would wait for ever with musl.
++    bool join(void** ret) override {
++      if (pthread_equal(Thread, pthread_self())) {
++        return false;
++      }
++      {
++        std::lock_guard lk {JoinLock};
++        if (Detached) {
++          return false;
++        }
++        Joining = true;
++      }
++      return pthread_join(Thread, ret) == 0;
++    }
++
++    bool detach() override {
++      std::lock_guard lk {JoinLock};
++      if (Joining || Detached) {
++        return true;
++      }
++      Detached = true;
++      return pthread_detach(Thread) == 0;
++    }
++#endif
+ 
+     bool IsSelf() override {
+       auto self = pthread_self();
+@@ -312,6 +343,11 @@ namespace PThreads {
+     FEXCore::UncheckedLongJump::JumpBuf* _exit_resolver {};
+     FEX::HLE::ThreadStateObject* ThreadObject {};
+     uint32_t Status {};
++#ifndef __GLIBC__
++    std::mutex JoinLock;
++    bool Joining {};
++    bool Detached {};
++#endif
+   };
+ 
+   void* InitializeThread(void* Ptr) {

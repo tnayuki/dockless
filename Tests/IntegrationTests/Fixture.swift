@@ -10,6 +10,13 @@ enum Fixture {
     // in from it with it unpacked, which the tests running meanwhile on root would make differ
     static let pristine = "\(data)/rootfs-pristine"
     static let binary = ProcessInfo.processInfo.environment["DOCKLESS"] ?? "\(repo)/bin/dockless"
+    // the x86-64 runner (make fex): $DOCKLESS_AMD64, else where make fex puts it ($DOCKLESS_HOME/fex/dkl-amd64,
+    // ~/.dockless/fex/dkl-amd64); nil when not built
+    static let amd64: String? = {
+        let env = ProcessInfo.processInfo.environment
+        let r = env["DOCKLESS_AMD64"] ?? "\(env["DOCKLESS_HOME"] ?? "\(NSHomeDirectory())/.dockless")/fex/dkl-amd64"
+        return FileManager.default.isExecutableFile(atPath: r) ? r : nil
+    }()
 
     // fetched and built once per test process; a failure here is every test's
     static let ready: Result<Void, Error> = {
@@ -55,6 +62,7 @@ enum Fixture {
                 try elf.write(to: URL(fileURLWithPath: "\(out)/\(name)"))
                 chmod("\(out)/\(name)", 0o755)
             }
+            try check(run(zig, ["cc", "-O2", "-target", "x86_64-linux-musl", "-static", "-o", "\(out)/x86", "\(guest)/x86.c"]), "building x86")
             try? FileManager.default.removeItem(atPath: pristine)
             try check(run("/bin/cp", ["-c", "-R", root, pristine]), "cloning the root")
             return .success(())

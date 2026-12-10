@@ -264,6 +264,15 @@ int deliver(vtask_t *t, int restart) {
   uint64_t handler = p->act[sig].handler, flags = p->act[sig].flags, restorer = p->act[sig].restorer, amask = p->act[sig].mask;
   int guest = (*mark & SIGBIT(sig)) != 0;
   *mark &= ~SIGBIT(sig);
+  // an x86-64 program's fault (the runner's arm64 code's: FEX's JIT, or its page that asks for a safe
+  // point): the runner's whatever the program's disposition, which only it can tell apart (x4: whether
+  // the program has a handler for it)
+  int x86_handled = handler > 1;
+  if (p->x86_upcall && t->fault_sig == sig && (sig == 11 || sig == 7 || sig == 4 || sig == 8 || sig == 5)) {
+    handler = p->x86_upcall;
+    flags &= ~0x80000000ull;  // (SA_RESETHAND the runner's to do, for a fault it gives the program)
+    amask = 0;
+  }
   if (handler == 1 || (handler == 0 && (default_ignored(sig) || guest))) { pthread_mutex_unlock(&proc_lock); return 0; }
   if (handler == 0 && (STOPSIGS & SIGBIT(sig))) {  // default: the process stops (not init, nor an orphaned group by a terminal's stop)
     // (init: the container's pid 1; an exec's first process, numbered after it with --shared-pids, stops as any)
@@ -281,6 +290,16 @@ int deliver(vtask_t *t, int restart) {
     proc_exit_locked(p, sig);
     pthread_mutex_unlock(&proc_lock);
     return 1;
+  }
+  // an x86-64 program's handler: its runner's entry instead (x0 the signal, x1 siginfo, x2 the ucontext,
+  // x3 whether the call it interrupted is to run again, SA_RESTART's), on the runner's own stack; the
+  // runner builds the x86-64 frame (scripts/fex/runner) and restarts the call itself
+  int x86_restart = 0;
+  if (p->x86_upcall) {
+    x86_restart = restart && (flags & 0x10000000);
+    handler = p->x86_upcall;
+    flags &= ~(0x10000000ull | 0x08000000ull | 0x04000000ull);  // (no restart, altstack or restorer here)
+    restart = 0;
   }
   uint64_t old = t->in_suspend ? t->suspend_mask : t->blocked;
   t->in_suspend = 0;
@@ -321,6 +340,8 @@ int deliver(vtask_t *t, int restart) {
   hv_vcpu_set_reg(t->vcpu, HV_REG_X0, sig);
   hv_vcpu_set_reg(t->vcpu, HV_REG_X1, sp);
   hv_vcpu_set_reg(t->vcpu, HV_REG_X2, sp + 128);
+  hv_vcpu_set_reg(t->vcpu, HV_REG_X3, (uint64_t)x86_restart);
+  hv_vcpu_set_reg(t->vcpu, HV_REG_X4, (uint64_t)x86_handled);
   hv_vcpu_set_reg(t->vcpu, HV_REG_X30, (flags & 0x04000000) ? restorer : TRAMP_VA);
   hv_vcpu_set_sys_reg(t->vcpu, HV_SYS_REG_SP_EL0, sp);
   hv_vcpu_set_sys_reg(t->vcpu, HV_SYS_REG_ELR_EL1, handler);

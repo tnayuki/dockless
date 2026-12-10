@@ -433,6 +433,35 @@ int vm_syscall(vtask_t *t) {
   mm_t *m = t->mm;
   proc_t *p = t->proc;
   uint64_t *a = c->x;
+  int x86 = 0;
+  uint64_t x86_orig[6];
+  memcpy(x86_orig, a, sizeof x86_orig);
+  uint64_t x86_nr = a[8] - DKL_X86;  // (an x86-64 call's own number, before x86_call makes it arm64's)
+  // (the numbers past DKL_X86 are the runner's alone: an arm64 program's call of one is no x86-64 call, but
+  // an ordinary one, its seccomp filter judging it, and ENOSYS)
+  int is_x86 = p->x86 && a[8] >= DKL_X86 && a[8] < DKL_X86 + 512;
+  // seccomp on an x86-64 program's call as it made it (x86-64's arch, its number, its arguments, x6 its RIP),
+  // asked by its runner before the runner does anything of it (a call it makes of another, one it answers
+  // itself): 1 to make it, else its answer (an ERRNO's, a TRAP's); a kill ends the thread or the process here.
+  // What the runner then hands over (DKL_X86 + a number) is the kernel's own work, no filter's
+  if (p->x86 && a[8] >= DKL_X86 + 512 && a[8] < DKL_X86 + 1024) {
+    int64_t sr = 1;
+    if (t->sc_mode) {
+      int s = seccomp_entry(t, AUDIT_ARCH_X86_64, (int)(a[8] - DKL_X86 - 512), x86_orig, a[6], &sr);
+      if (s >= 2) return s - 1;
+      if (s == 0) sr = 1;
+    }
+    t->last_nr = -1;
+    c->x[0] = (uint64_t)sr;
+    hv_vcpu_set_reg(t->vcpu, HV_REG_X0, (uint64_t)sr);
+    return 0;
+  }
+  if (is_x86 && x86_call(a, &x86) < 0) {  // an x86-64 program's (vm/x86.c)
+    unsupported_note(U_AMD64_SYSCALL, (int64_t)x86_nr, 0);  // (one it has no answer for: recorded, sys/unsupported.c)
+    t->last_nr = -1;
+    hv_vcpu_set_reg(t->vcpu, HV_REG_X0, (uint64_t)-38);  // ENOSYS (Linux's)
+    return 0;
+  }
   int nr = (int)a[8];
   int64_t r;
   dkl_uname26 = (t->persona & 0x0020000) != 0;  // (uname's release as personality's UNAME26 has it: sys/dispatch.c)
@@ -440,7 +469,10 @@ int vm_syscall(vtask_t *t) {
   t->last_nr = nr; t->in_call = 1;
   DBG("vm sys %d (%llx, %llx, %llx, %llx) tid %d\n", nr, a[0], a[1], a[2], a[3], t->tid);
   int masked = 0, filtered = 0;  // (filtered: a result a seccomp filter gave, an EINTR too: never the call made again)
-  if (t->sc_mode) {  // seccomp (vm/seccomp.c): judged before anything of it is done (its mask not yet taken too)
+  // seccomp (vm/seccomp.c): judged before anything of it is done (its mask not yet taken too; an x86-64 call's
+  // above; the runner's own, the kernel's work for it, never: as FEX's on Linux, which filters the program's calls
+  // only)
+  if (t->sc_mode && !is_x86 && !p->x86) {
     int sc = seccomp_entry(t, AUDIT_ARCH_AARCH64, nr, a, c->pc, &r);
     if (sc >= 2) return sc - 1;
     if (sc == 1) { filtered = 1; goto call_done; }
@@ -473,8 +505,50 @@ int vm_syscall(vtask_t *t) {
       pthread_mutex_lock(&proc_lock); p->exiting = 1; proc_exit_locked(p, ((int)a[0] & 255) << 8); pthread_mutex_unlock(&proc_lock);
       return 2;
     case 167:  // prctl: PR_SET_PDEATHSIG and PR_GET_PDEATHSIG, the thread's; PR_GET_SECCOMP and PR_SET_SECCOMP
-      // (vm/seccomp.c); the rest in sys/
+      // (vm/seccomp.c); the memory model (Asahi Linux's, which FEX asks for) and the x86-64 runner's; the rest in sys/
       if ((int)a[0] == 21 || (int)a[0] == 22) { r = seccomp_prctl(t, (int)a[0], a[1], a[2]); break; }
+      if (a[0] == 0x6d4d444c) { r = t->tso; break; }  // PR_GET_MEM_MODEL: 0 default, 1 TSO
+      if (a[0] == 0x444b4c58) { p->x86_upcall = a[1]; r = 0; break; }  // 'DKLX': the x86-64 runner's signal entry
+      if (a[0] == 0x444b4c59 && p->x86_upcall) {  // 'DKLY': the runner's /proc/cpuinfo lines (FEX's CPU), the engine's for every x86-64 process
+        char buf[sizeof dkl_x86_cpuinfo];
+        size_t n = a[2] < sizeof buf - 1 ? a[2] : sizeof buf - 1;
+        if (user_read(m, a[1], buf, n)) { r = -EFAULT; break; }
+        buf[n] = 0;
+        pthread_mutex_lock(&proc_lock); strlcpy(dkl_x86_cpuinfo, buf, sizeof dkl_x86_cpuinfo); pthread_mutex_unlock(&proc_lock);
+        r = 0;
+        break;
+      }
+      // 'DKLM', 'DKLA': the runner's view of a page, for its code pages (written only through a fault it takes):
+      // the protection of the area at a1 (PROT_*, 0x100 if MAP_SHARED), ENOMEM if none; and a shared one's
+      // views in this address space, each page's address with its protection in its low bits, into a2 (a3 at most)
+      if ((a[0] == 0x444b4c4d || a[0] == 0x444b4c41) && p->x86_upcall) {
+        uint64_t va = a[1] & ~0xfffULL, views[16];
+        int n = 0;
+        pthread_mutex_lock(&m->lock);
+        vma_t *v = vma_find(m, va);
+        if (!v) r = -ENOMEM;
+        else if (a[0] == 0x444b4c4d) r = v->prot | (v->flags & MAP_SHARED ? 0x100 : 0);
+        else if (!v->obj) { views[n++] = va | (uint64_t)v->prot; r = 0; }
+        else {
+          uint64_t off = v->obj_off + (va - v->start);
+          for (vma_t *w = m->vmas; w && n < 16; w = w->next)
+            if (w->obj == v->obj && off >= w->obj_off && off < w->obj_off + (w->end - w->start)) views[n++] = (w->start + (off - w->obj_off)) | (uint64_t)w->prot;
+          r = 0;
+        }
+        pthread_mutex_unlock(&m->lock);
+        if (a[0] == 0x444b4c41 && !r) {
+          if ((uint64_t)n > a[3]) n = (int)a[3];
+          r = user_write(m, a[2], views, (size_t)n * 8) ? -EFAULT : n;
+        }
+        break;
+      }
+      if (a[0] == 0x4d4d444c) {                         // PR_SET_MEM_MODEL
+        if (a[1] > 1) { r = -EINVAL; break; }
+        // (the task's only once the vCPU took it: a mode it lacks is neither reported nor set again later)
+        r = hv_vcpu_set_sys_reg(t->vcpu, HV_SYS_REG_ACTLR_EL1, a[1] ? 2 : 0) == HV_SUCCESS ? 0 : -EINVAL;
+        if (!r) t->tso = (int)a[1];
+        break;
+      }
       if (a[0] == 1) {
         if (a[1] > 64) { r = -EINVAL; break; }
         pthread_mutex_lock(&proc_lock);
@@ -1149,6 +1223,7 @@ int vm_syscall(vtask_t *t) {
         sys_pollfds = hpf;
       }
       dkl_cwd = p->cwd;
+      sys_x86 = p->x86_upcall != 0;
       dkl_gcwd = p->gcwd;
       // a buffer the host kernel will write: registered under proc_lock before it is made writable, so a
       // fork either sees it (and copies the chunk for the child) or runs first (and the prefault then
@@ -1316,6 +1391,7 @@ call_done:
   if (r < 0) DBG("vm sys %d tid %d -> %lld\n", nr, t->tid, r);
   if (vm_log && r == -14) fprintf(stderr, "[dockless] tid %d: call %d (%llx, %llx, %llx, %llx) -> EFAULT\n", t->tid, nr, c->x[0], c->x[1], c->x[2], c->x[3]);
   if (vm_log && r < 0 && (nr == 134 || nr == 132 || nr == 135)) fprintf(stderr, "[dockless] tid %d: call %d (%llx, %llx, %llx) -> %lld pc %llx lr %llx\n", t->tid, nr, a[0], a[1], a[2], r, c->pc, c->x[30]);
+  if (x86) r = x86_post(x86, m, x86_orig, r);  // (x86-64's results and structures)
   hv_vcpu_set_reg(t->vcpu, HV_REG_X0, (uint64_t)r);
   c->x[0] = (uint64_t)r;  // (read by nothing else: where tests, which have no vCPU, find the result)
   t->restartable = r != -4 || filtered ? 0 : never_restarted(nr, a) ? 2 : 1;  // (a filter's EINTR: never)

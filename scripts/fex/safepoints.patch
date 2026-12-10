@@ -1,0 +1,15 @@
+--- a/FEXCore/Source/Interface/Core/JIT/BranchOps.cpp	2026-12-10 14:53:28
++++ b/FEXCore/Source/Interface/Core/JIT/BranchOps.cpp	2026-12-10 14:53:40
+@@ -249,6 +249,12 @@
+   auto Op = IROp->C<IR::IROp_CondJump>();
+ 
+   auto TrueTargetLabel = JumpTarget(Op->TrueBlock);
++
++  // dockless: a backward conditional branch is a safe point too, as an unconditional one is (a loop
++  // that turns by one would otherwise never reach one)
++  if (TrueTargetLabel->Backward.Location) {
++    EmitSuspendInterruptCheck();
++  }
+ 
+   if (Op->FromNZCV) {
+     b_OrRestart(MapCC(Op->Cond), TrueTargetLabel);

@@ -27,3 +27,4 @@ extern int sandbox_check(pid_t pid, const char *operation, int type, ...);  // l
 
 // shared between this module's files
 void enter_sandbox(const char *root, const char *self);
+extern int dkl_amd64_runner;  // the x86-64 runner (vm/elf.c), open before the sandbox; -1: none

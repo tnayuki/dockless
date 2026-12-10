@@ -64,10 +64,44 @@ static int load_elf_fd(mm_t *m, int fd, uint64_t want_base, image_t *im, char *i
 // whether the last setup_exec on this thread took its program's set-ID bits (exec runs on the task's thread)
 static __thread int exec_setid;
 int exec_took_setid(void) { return exec_setid; }
+static __thread int exec_runner;
+int exec_ran_runner(void) { return exec_runner; }
 
+int dkl_amd64_runner = -1;
+static __thread int by_runner;  // (the next setup_depth: the runner's file, not path's)
 // how execveat asked for the next exec on this thread (exec_first; exec runs on the task's own thread)
 static __thread int from_fd = -1, from_dir = -1, from_cloexec, from_nofollow;
 void exec_first(int fd, int dir, int cloexec, int nofollow) { from_fd = fd; from_dir = dir; from_cloexec = cloexec; from_nofollow = nofollow; }
+
+// an x86-64 program's file, open, for FEX (AT_EXECFD), and where in the new stack its number goes
+static __thread int pass_fd = -1;
+static __thread uint64_t pass_slot;
+
+// after exec's descriptors closed: the x86-64 program's file a descriptor of the new program, its
+// number in AT_EXECFD (binfmt_misc's 'O'); proc_lock held
+int exec_passing(void) { return pass_fd >= 0; }
+void exec_pass_drop(void) { if (pass_fd >= 0) sys_fd_close(pass_fd); pass_fd = -1; }
+// whether p's table will have a number (1 and up) for it once exec's descriptors are closed; before
+// exec commits, proc_lock held
+int exec_pass_room(proc_t *p) {
+  files_t *f = p->files;
+  if (!f || f->n < FD_MAX) return 1;
+  for (int g = 1; g < f->n && g < FD_MAX; g++) if (f->host[g] < 0 || f->cloexec[g]) return 1;  // (numbers FD_MAX and up are no slots)
+  return 0;
+}
+void exec_pass_fd(proc_t *p, mm_t *m) {
+  if (pass_fd < 0) return;
+  // (an image's file the process already has open is the same handle, sys_exec_open_fd's reference to
+  // it one more than the process's tables count: let go once they hold it)
+  int held = pass_fd < HREF_MAX && hrefs[pass_fd] > 0;
+  int g = fd_install(p, pass_fd, 1, 0);  // (not 0: FEX takes AT_EXECFD 0 for none)
+  if (g < 0) sys_fd_close(pass_fd);
+  else {
+    *(uint64_t *)WA(m, pass_slot) = (uint64_t)g;
+    if (held) sys_fd_close(pass_fd);
+  }
+  pass_fd = -1;
+}
 
 // ran (when given): the program loaded, a script's interpreter for a script, as /proc/<pid>/exe names it
 static int setup_depth(mm_t *m, const char *path, char **argv, char **envp, uint64_t *entry, uint64_t *sp_out, int depth, struct dkl_ids *ids,
@@ -82,7 +116,10 @@ static int setup_depth(mm_t *m, const char *path, char **argv, char **envp, uint
   // interpreter nothing to open)
   int byfd = !depth && from_fd >= 0, name_goes = !depth && from_cloexec, r;
   int xflags = 1 | (!depth && from_nofollow ? 2 : 0);
-  if (byfd) r = sys_exec_open_fd(from_fd, &fd, &mode, &fu, &fg);
+  int runner = depth && by_runner;
+  by_runner = 0;
+  if (runner) r = sys_exec_open_fd(dkl_amd64_runner, &fd, &mode, &fu, &fg);
+  else if (byfd) r = sys_exec_open_fd(from_fd, &fd, &mode, &fu, &fg);
   else if (!depth && from_dir >= 0) {
     // the name looked up from the directory held itself, as Linux does (sys_exec_open_below); where it
     // cannot be (one of the image's directories, whose identity here is its path; a link, "..", a mount
@@ -130,6 +167,31 @@ static int setup_depth(mm_t *m, const char *path, char **argv, char **envp, uint
     free(nv);
     return r;
   }
+  // an x86-64 program: the runner (dkl-amd64, FEX's JIT: --amd64) runs it, as binfmt_misc (flags POF) would
+  // have Linux run it: the file open for it (AT_EXECFD), argv the runner, the path, the original argv[0]
+  // (AT_FLAGS_PRESERVE_ARGV0), the rest; the program's own path its /proc/self/exe. The runner is the
+  // Mac's, never the image's: loaded from the descriptor run.c opened. Without it, ENOEXEC, as Linux's
+  // for a program it has no binfmt for
+  if (hn >= 20 && !memcmp(head, "\177ELF", 4) && *(uint16_t *)(head + 18) == 62) {
+    if (dkl_amd64_runner < 0) { sys_fd_close(fd); return -ENOEXEC; }
+    if (depth >= 4 || pass_fd >= 0) { sys_fd_close(fd); return -40; }
+    int argc = 0;
+    while (argv[argc]) argc++;
+    char **nv = calloc(argc + 4, sizeof *nv);
+    int k = 0;
+    nv[k++] = "dkl-amd64";
+    nv[k++] = (char *)path;
+    nv[k++] = argc ? argv[0] : (char *)path;
+    for (int i = 1; i < argc; i++) nv[k++] = argv[i];
+    if (ran && sys_fd_guest(fd, ran, rn) < 0) strlcpy(ran, path, rn);  // (/proc/self/exe the program's, not the runner's)
+    pass_fd = fd;
+    by_runner = 1;
+    r = setup_depth(m, path, nv, envp, entry, sp_out, depth + 1, ids, NULL, 0);
+    by_runner = 0;
+    free(nv);
+    if (r) { sys_fd_close(fd); pass_fd = -1; }
+    return r;
+  }
   // a setuid or setgid program runs as its owner (as Linux, not a script: its interpreter is what runs;
   // setgid only with group execute, and neither once no_new_privs is set); the saved ids follow the
   // effective ones
@@ -152,7 +214,9 @@ static int setup_depth(mm_t *m, const char *path, char **argv, char **envp, uint
   vma_add(m, TRAMP_VA, TRAMP_VA + PG, PROT_READ | PROT_EXEC, MAP_PRIVATE, -1, 0, 0);
   vma_find(m, TRAMP_VA)->tramp = 1;
   load_gnu_stack = -1;
-  r = load_elf_fd(m, fd, 0xAAAAAAAA0000ull, &exe, interp, sizeof interp);
+  exec_runner = runner;
+  r = load_elf_fd(m, fd, runner ? 0xB00000000000ull : 0xAAAAAAAA0000ull, &exe, interp, sizeof interp);
+  if (runner && m->mmap_top > (1ull << 47)) m->mmap_top = 1ull << 47;  // (mappings asked anywhere: x86-64's, below its top)  // (the x86-64 runner above x86-64's addresses)
   sys_fd_close(fd);
   if (r) return r;
   // the stack executable as Linux makes it: PT_GNU_STACK's X; without one, personality's READ_IMPLIES_EXEC
@@ -196,13 +260,18 @@ static int setup_depth(mm_t *m, const char *path, char **argv, char **envp, uint
   uint64_t rndp = PUSH(rnd, 16);
   uint64_t platform = PUSH("aarch64", 8);
   sp &= ~15ull;
-  uint64_t aux[] = {3, exe.phdr, 4, sizeof(phdr_t), 5, (uint64_t)exe.phnum, 6, PG, 7, interp[0] ? ld.bias : 0, 8, 0, 9, exe.entry,
+  // (FEX for an x86-64 program: AT_FLAGS_PRESERVE_ARGV0, and AT_EXECFD, its number set by exec_pass_fd;
+  // otherwise that entry is AT_IGNORE)
+  int passing = depth && pass_fd >= 0;
+  uint64_t aux[] = {3, exe.phdr, 4, sizeof(phdr_t), 5, (uint64_t)exe.phnum, 6, PG, 7, interp[0] ? ld.bias : 0, 8, (uint64_t)passing, 9, exe.entry,
                     11, ids->r_uid, 12, ids->e_uid, 13, ids->r_gid, 14, ids->e_gid, 15, platform,
                     16, (1 << 0) | (1 << 1) | (1 << 3) | (1 << 4) | (1 << 5) | (1 << 6) | (1 << 7) | (1 << 8),
-                    17, 100, 23, ids->e_uid != ids->r_uid || ids->e_gid != ids->r_gid, 25, rndp, 26, 0, 31, execfn, 0, 0};
+                    17, 100, 23, ids->e_uid != ids->r_uid || ids->e_gid != ids->r_gid, 25, rndp, 26, 0, 31, execfn,
+                    passing ? 2 : 1, 0, 0, 0};
   size_t words = 1 + (argc + 1) + (envc + 1) + sizeof aux / 8;
   if (words & 1) sp -= 8;
   PUSH(aux, sizeof aux);
+  if (passing) pass_slot = sp + sizeof aux - 3 * 8;  // (the AT_EXECFD entry's value)
   PUSH(eptr, (envc + 1) * 8);
   PUSH(aptr, (argc + 1) * 8);
   uint64_t a = argc;

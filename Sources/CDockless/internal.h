@@ -23,6 +23,8 @@ extern int dkl_debug;
 
 // A guest address space is mirrored at a host window (vm/memory.c), 1 GB region by region: gx() turns a guest
 // address of the process the current thread serves into the host address of the same byte.
+extern __thread int sys_x86;               // vm/: the calling process an x86-64 program's (its runner's)
+extern char dkl_x86_cpuinfo[4096];         // the x86-64 CPU's /proc/cpuinfo lines for one processor (the runner's)
 extern __thread const char *dkl_cwd;  // the current process's working directory (host path)
 extern __thread const char *dkl_gcwd;  // the same, its guest path
 uint64_t vm_gx(uint64_t a);

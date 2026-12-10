@@ -40,6 +40,12 @@ coverage:
 	@$(SWIFT) test $(SWIFT_CONFIGURATION) --enable-code-coverage --skip IntegrationTests
 	@scripts/coverage.sh
 
+# the x86-64 runner (FEX's JIT), for linux/amd64 images: built with zig into ~/.dockless/fex/dkl-amd64
+# ($DOCKLESS_HOME/fex), FEX's sources in .build/fex
+.PHONY: fex
+fex:
+	@scripts/build-fex.sh
+
 # dockless on Linux programs; needs zig, and network access once for an Alpine rootfs (in .test-data)
 .PHONY: integration
 integration: dockless

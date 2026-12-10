@@ -12,6 +12,8 @@ __thread struct pollfd *sys_pollfds;  // set by vm/ around a ppoll
 __thread struct iovec *sys_io_iov;     // set by vm/ around a read or write (internal.h)
 __thread int sys_io_n;
 __thread int sys_poll_now;
+__thread int sys_x86;
+char dkl_x86_cpuinfo[4096];
 __thread int sys_poll_timed;
 __thread int64_t sys_poll_ts[2];
 
@@ -146,6 +148,7 @@ static int64_t sys_prctl(const uint64_t *x) {
       return 0;
     }
     case 0x59616d61: case 0x53564d41: return 0;  // PR_SET_PTRACER (Yama), PR_SET_VMA (an anonymous mapping's name)
+    case 66: return -22;  // PR_GET_MDWE: the answer above, not recorded (a probe: FEX's JIT asks it for each code buffer)
   }
   unsupported_note(U_PRCTL, o, 0);  // (recorded if Linux has it: sys/unsupported.c)
   return -22;

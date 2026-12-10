@@ -18,6 +18,21 @@ make BUILD_CONFIGURATION=release
 else can create VMs. Warnings fail the build (`WARNINGS_AS_ERRORS=false` to see them only); there
 are no dependencies beyond the SDK.
 
+## FEX
+
+```sh
+make fex            # the x86-64 runner into ~/.dockless/fex/dkl-amd64: what linux/amd64 images run with
+```
+
+`scripts/build-fex.sh` builds [FEX](https://github.com/FEX-Emu/FEX) at a pinned tag on the Mac, with
+zig as the cross compiler (musl and libc++, static: nothing needed of an image), cmake and ninja; its
+sources go to `.build/fex`. With FEX's libraries it builds `dkl-amd64` (`scripts/fex/runner`): FEXCore's
+JIT and a loader, whose system calls go to the engine as x86-64 ones (`vm/x86.c`). That is all it puts
+in `~/.dockless/fex`, nothing else there touched.
+`scripts/fex/musl-libcxx.patch` is what dockless changes in FEX to build that way (FEX is usually
+built with glibc and libstdc++), and one fix; the patch says why, hunk by hunk. The integration tests
+run x86-64 programs with it when it is there (`$DOCKLESS_AMD64` for another place).
+
 ## Test
 
 ```sh

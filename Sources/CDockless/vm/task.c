@@ -124,6 +124,7 @@ static void vcpu_setup(vtask_t *t) {
   uint64_t sctlr = 1 | (1 << 2) | (1 << 3) | (1 << 4) | (1 << 12) | (1 << 14) | (1 << 15) | (1 << 16) | (1 << 18) | (1 << 26) |
                    (1 << 11) | (1 << 20) | (1 << 22) | (1 << 23) | (1 << 28) | (1 << 29);
   HV(hv_vcpu_set_sys_reg(c, HV_SYS_REG_SCTLR_EL1, sctlr));
+  if (t->tso) HV(hv_vcpu_set_sys_reg(c, HV_SYS_REG_ACTLR_EL1, 2));
 }
 
 // A VM has at most 64 vCPUs, and one runs only on the thread that made it, so a task gives its vCPU
@@ -436,7 +437,7 @@ static void task_run(vtask_t *t) {
         pthread_mutex_unlock(&t->mm->lock);
         kill_sig = 11;
         t->fault_sig = 11; t->fault_code = fv ? 2 : 1; t->fault_addr = far;  // SEGV_ACCERR, SEGV_MAPERR
-        if (vm_log || t->proc->act[11].handler <= 1) fprintf(stderr, "dockless: pid %d: segmentation fault at %#llx (pc %#llx, esr %#llx)\n", t->proc->pid, far, elr, esr);
+        if (vm_log || (t->proc->act[11].handler <= 1 && !t->proc->x86_upcall)) fprintf(stderr, "dockless: pid %d: segmentation fault at %#llx (pc %#llx, esr %#llx)\n", t->proc->pid, far, elr, esr);
       }
     } else if (ec == 0x18 && (esr & 1) && ((esr >> 20) & 3) == 3 && !((esr >> 14) & 7) && !((esr >> 10) & 15)) {
       // MRS of an ID register, which Linux emulates for EL0: the vCPU's own value
@@ -452,13 +453,16 @@ static void task_run(vtask_t *t) {
       if (!fault_in(t->mm, elr, 0)) insn = *(uint32_t *)WA(t->mm, elr);
       kill_sig = 4;
       t->fault_sig = 4; t->fault_code = 1; t->fault_addr = elr;  // ILL_ILLOPC
-      if (vm_log || t->proc->act[4].handler <= 1) fprintf(stderr, "dockless: pid %d: exception class %#x at %#llx (esr %#llx, instruction %08x)\n", t->proc->pid, ec, elr, esr, insn);
+      if (vm_log || (t->proc->act[4].handler <= 1 && !t->proc->x86_upcall)) fprintf(stderr, "dockless: pid %d: exception class %#x at %#llx (esr %#llx, instruction %08x)\n", t->proc->pid, ec, elr, esr, insn);
     }
     if (kill_sig) {  // a synchronous signal: to its handler if there is one, else the process ends
       pthread_mutex_lock(&proc_lock);
       proc_t *p = t->proc;
       uint64_t h = p->act[kill_sig].handler;
-      if (h > 1 && !(t->blocked & SIGBIT(kill_sig))) {
+      // (an x86-64 program's: the runner's always, unblocked as Linux forces a fault's signal; it tells the
+      // program's own faults from its safe points, and blocked from not by the mask it is given)
+      if (p->x86_upcall) t->blocked &= ~SIGBIT(kill_sig);
+      if ((h > 1 || p->x86_upcall) && !(t->blocked & SIGBIT(kill_sig))) {
         t->pending |= SIGBIT(kill_sig);
         pthread_mutex_unlock(&proc_lock);
       } else {
@@ -559,10 +563,12 @@ int vm_start(const char *path, char **argv, char **envp) {
   int r = setup_exec(m, path, argv, envp, &entry, &sp, &p->ids, ran, sizeof ran);
   if (r) { fprintf(stderr, "dockless: %s: %s\n", path, strerror(r == -2 ? ENOENT : r == -13 ? EACCES : r == -8 ? ENOEXEC : r == -40 ? ELOOP : -r)); return 127; }
   exe_canon(p->cwd, p->gcwd, ran, sizeof ran);
+  p->x86 = exec_ran_runner();
   regs_t *start = calloc(1, sizeof *start);
   start->sp = sp; start->pc = entry;
   pthread_mutex_lock(&proc_lock);
   proc_set_args_cwd(p, p->cwd, p->gcwd, ran, path, argv, envp);
+  exec_pass_fd(p, m);
   p->start_ns = mono_ns();
   vtask_t *t = task_new(p, m, start);  // m's first reference stays with the process
   t->tid = p->pid;
