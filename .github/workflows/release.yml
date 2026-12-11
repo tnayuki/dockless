@@ -62,6 +62,11 @@ jobs:
         # the cask's dockless finds it beside itself
         run: scripts/build-fex.sh bin
 
+      - name: docker-init
+        # tini (scripts/build-init.sh), what docker run --init runs a container's command under: a Linux
+        # program, not signed; the cask's dockless finds it beside itself, as it finds dkl-amd64
+        run: scripts/build-init.sh bin
+
       - name: The tag names this version
         if: ${{ startsWith(github.ref, 'refs/tags/v') }}
         run: |
@@ -73,16 +78,17 @@ jobs:
           fi
 
       - name: Zip
-        # ditto keeps the signature and its entitlements as they are. dockless, dkl-amd64, LICENSE,
-        # NOTICE and LICENSES/ at the archive's top, no directory around them: the cask's
+        # ditto keeps the signature and its entitlements as they are. dockless, dkl-amd64, docker-init,
+        # LICENSE, NOTICE and LICENSES/ at the archive's top, no directory around them: the cask's
         # `binary "dockless"` and its postflight name {{staged_path}}/dockless, and dockless finds
-        # dkl-amd64 beside it.
+        # dkl-amd64 and docker-init beside it.
         run: |
           set -euo pipefail
           stage="$RUNNER_TEMP/dockless.zip.d"
           rm -rf "$stage" && mkdir "$stage"
           /usr/bin/ditto bin/dockless "$stage/dockless"
           /usr/bin/ditto bin/dkl-amd64 "$stage/dkl-amd64"
+          /usr/bin/ditto bin/docker-init "$stage/docker-init"
           cp -R LICENSE NOTICE LICENSES "$stage/"
           /usr/bin/codesign --verify --strict "$stage/dockless"
           /usr/bin/ditto -c -k --sequesterRsrc "$stage" dockless.zip

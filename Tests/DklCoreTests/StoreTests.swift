@@ -124,5 +124,9 @@ import Testing
         #expect(Store.runner(beside: "\(staged)/dockless") == nil)
         FileManager.default.createFile(atPath: "\(staged)/dkl-amd64", contents: Data(), attributes: [.posixPermissions: 0o755])
         #expect(Store.runner(beside: "\(staged)/dockless") == "\(staged)/dkl-amd64")
+        // docker-init (--init's) found the same way, by its own name
+        #expect(Store.runner(beside: "\(staged)/dockless", "docker-init") == nil)
+        FileManager.default.createFile(atPath: "\(staged)/docker-init", contents: Data(), attributes: [.posixPermissions: 0o755])
+        #expect(Store.runner(beside: "\(staged)/dockless", "docker-init") == "\(staged)/docker-init")
     }
 }

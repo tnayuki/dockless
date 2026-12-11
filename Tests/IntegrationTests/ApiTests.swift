@@ -499,6 +499,58 @@ import Testing
         #expect(frames.filter { $0.0 == 1 }.map { $0.1 }.joined() == "0=0x20000 1=0x1 2=0x1 null-r=0x20000 null-w=0x20001\nfile=0x20000 dir=0x24000 path=0x200000\n", "\(frames)")
     }
 
+    // HostConfig.Init (docker run --init): docker-init (tini, make init's) the first process, read-only at /sbin/docker-init,
+    // the command its child, which it reaps the orphans of (issue #6's program; the same on Docker); the command as it
+    // was given in inspect, the exit a signal's as tini passes it on
+    // (with make integration's bin/docker-init beside the dockless tested: not a DOCKLESS elsewhere without one)
+    @Test(.enabled(if: FileManager.default.isExecutableFile(atPath: ((Fixture.binary as NSString).deletingLastPathComponent as NSString).appendingPathComponent("docker-init"))))
+    func initReapsOrphans() throws {
+        let server = try Self.startServer()
+        defer {
+            for n in ["init", "noinit", "initterm", "initexec"] { _ = try? Self.call("DELETE", "/containers/\(n)?force=1") }
+            Self.stopServer(server)
+        }
+        try Self.alpine()
+        let bind = "\(Fixture.root)/tmp/dockless-tests/orphan:/orphan:ro"
+        for (name, initGiven) in [("init", true), ("noinit", false)] {
+            let body: [String: Any] = ["Image": "alpine:3.22", "Cmd": ["/orphan"], "HostConfig": ["Binds": [bind], "Init": initGiven]]
+            #expect(try Self.call("POST", "/containers/create?name=\(name)", body).status == 201)
+            #expect(try Self.call("POST", "/containers/\(name)/start").status == 204)
+            #expect(try Self.json("POST", "/containers/\(name)/wait")["StatusCode"] as? Int == 0)
+        }
+        #expect(Self.text(try Self.call("GET", "/containers/init/logs?stdout=1").body) == "PID 1: docker-init\norphan: gone\n")
+        #expect(Self.text(try Self.call("GET", "/containers/noinit/logs?stdout=1").body) == "PID 1: orphan\norphan: state=Z ppid=1\n")
+        let ins = try Self.json("GET", "/containers/init/json")
+        #expect(ins["Path"] as? String == "/orphan")
+        #expect((ins["HostConfig"] as? [String: Any])?["Init"] as? Bool == true)
+        let body: [String: Any] = [
+            "Image": "alpine:3.22", "Cmd": ["sh", "-c", "ls -l /sbin/docker-init; cat /proc/1/cmdline | tr '\\0' ' '; echo; kill -TERM $$"], "HostConfig": ["Init": true],
+        ]
+        #expect(try Self.call("POST", "/containers/create?name=initterm", body).status == 201)
+        #expect(try Self.call("POST", "/containers/initterm/start").status == 204)
+        #expect(try Self.json("POST", "/containers/initterm/wait")["StatusCode"] as? Int == 143)
+        let out = Self.text(try Self.call("GET", "/containers/initterm/logs?stdout=1").body)
+        #expect(
+            out.hasPrefix("-rwxr-xr-x")
+                && out.hasSuffix(" /sbin/docker-init\n/sbin/docker-init -- sh -c ls -l /sbin/docker-init; cat /proc/1/cmdline | tr '\\0' ' '; echo; kill -TERM $$ \n"), "\(out)")
+        #expect(try Self.json("GET", "/info")["InitBinary"] as? String == "docker-init")
+        // an exec's engine sees it there too, as the container's mounts
+        // and a health check's, from its first run (made with it)
+        let ns = 1_000_000_000
+        let sleeper: [String: Any] = [
+            "Image": "alpine:3.22", "Cmd": ["sleep", "30"], "HostConfig": ["Init": true],
+            "Healthcheck": ["Test": ["CMD", "/sbin/docker-init", "--version"], "Interval": ns, "StartInterval": ns, "Retries": 1],
+        ]
+        #expect(try Self.call("POST", "/containers/create?name=initexec", sleeper).status == 201)
+        #expect(try Self.call("POST", "/containers/initexec/start").status == 204)
+        let eid = try Self.json("POST", "/containers/initexec/exec", ["Cmd": ["/sbin/docker-init", "--version"], "AttachStdout": true])["Id"] as? String ?? ""
+        let frames = try Self.hijack("/exec/\(eid)/start", ["Detach": false, "Tty": false], stdin: "")
+        #expect(frames.filter { $0.0 == 1 }.map { $0.1 }.joined() == "tini version 0.19.0 - git.de40ad0\n", "\(frames)")
+        func health() throws -> String? { ((try Self.json("GET", "/containers/initexec/json")["State"] as? [String: Any])?["Health"] as? [String: Any])?["Status"] as? String }
+        for _ in 0..<100 where try health() == "starting" { usleep(100_000) }
+        #expect(try health() == "healthy")
+    }
+
     @Test func seccompProfile() throws {
         let server = try Self.startServer()
         defer {

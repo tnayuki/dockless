@@ -126,7 +126,7 @@ int dkl_exec(const dkl_options *o, const char *path, char *const argv[]) {
 int dkl_main(int argc, char **argv) {
   int i = 2;
   dkl_options o = {0};
-  static const char *pubs[32], *mnts[32];
+  static const char *pubs[32], *mnts[64];  // (mnts: sys.h's MAXMNT)
   static char *envs[4096];  // an image's environment and every -e: none is dropped
   int nenv = 0;
   for (;;) {
@@ -177,7 +177,7 @@ int dkl_main(int argc, char **argv) {
     else if (!strcmp(a, "--hosts")) { if (sys_net_hosts(v)) { fprintf(stderr, "dockless: --hosts %s: a file name in the --net directory\n", v); return 2; } }
     else if (!strcmp(a, "--publish") || !strcmp(a, "-p")) { if (o.npublish < 32) pubs[o.npublish++] = v; }
     else if (!strcmp(a, "--env") || !strcmp(a, "-e")) { if (nenv == 4096) { fprintf(stderr, "dockless: more than 4096 environment variables\n"); return 2; } envs[nenv++] = (char *)v; }
-    else if (!strcmp(a, "--volume") || !strcmp(a, "-v")) { if (o.nmounts < 32) mnts[o.nmounts++] = v; }
+    else if (!strcmp(a, "--volume") || !strcmp(a, "-v")) { if (o.nmounts == 64) { fprintf(stderr, "dockless: more than 64 mounts\n"); return 2; } mnts[o.nmounts++] = v; }
     else break;
     i += 2;
   }

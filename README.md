@@ -111,6 +111,10 @@ docker build -t app .
   program runs as its caller (as binfmt_misc without its C flag runs one). Builds are arm64 ones. As in
   Docker's containerd image store, a tag keeps the image of each platform pulled under it:
   `docker images` lists it once for each, and `--platform` picks one (arm64 when none is asked for).
+- `--init` (compose's `init: true`) runs the command under `docker-init` as Docker does: tini, at the
+  version Docker's is, read-only at `/sbin/docker-init` as the container's first process, which reaps
+  the orphans that end up under it. It comes with dockless, beside it (a build from source makes it
+  with `make init`).
 - `-v HOST:GUEST` shows a Mac directory or a single file at GUEST (`:ro` makes writes fail with
   EROFS); a named volume is a directory in `~/.dockless/volumes`, which starts as a copy of what the
   container has where it is mounted. Both are the Mac's own files, not a copy.
@@ -316,7 +320,7 @@ Not yet:
 With Xcode's Swift 6 toolchain:
 
 ```sh
-make release && make install   # bin/dockless, signed with the hypervisor entitlement (and make fex's bin/dkl-amd64), into /usr/local/bin (DEST_DIR=... elsewhere)
+make release && make install   # bin/dockless, signed with the hypervisor entitlement (and make fex's bin/dkl-amd64, make init's bin/docker-init), into /usr/local/bin (DEST_DIR=... elsewhere)
 dockless service install            # then the docker context, as above; brew install docker docker-compose for the CLI
 ```
 
@@ -325,6 +329,7 @@ make               # bin/dockless (debug)
 make test          # unit tests (the server, builds, pulls, the engine without a VM)
 make integration   # dockless on Linux programs, and Docker's own CLI and compose on dockless serve; needs zig
 make fex           # bin/dkl-amd64, the x86-64 runner for linux/amd64 images (make install takes it too); needs zig, cmake and ninja
+make init          # bin/docker-init, what --init runs a container's command under (make install takes it too); needs zig
 ```
 
 [BUILDING.md](BUILDING.md) has the rest: configurations, coverage, compatibility and benchmarks,
@@ -333,5 +338,5 @@ installing, formatting, debugging.
 ## License
 
 [Apache License 2.0](LICENSE). dockless includes Zstandard's decompressor (BSD,
-`Sources/CZstd`), and the x86-64 runner FEX and the libraries built into it; [NOTICE](NOTICE)
+`Sources/CZstd`), the x86-64 runner FEX and the libraries built into it, and `--init`'s tini; [NOTICE](NOTICE)
 lists them, [LICENSES/](LICENSES) has their texts, and the release's dockless.zip carries all three.

@@ -18,6 +18,17 @@ make BUILD_CONFIGURATION=release
 else can create VMs. Warnings fail the build (`WARNINGS_AS_ERRORS=false` to see them only); there
 are no dependencies beyond the SDK.
 
+## docker-init
+
+```sh
+make init           # docker run --init's init into bin/docker-init, beside bin/dockless
+```
+
+`scripts/build-init.sh` builds [tini](https://github.com/krallin/tini) at the tag and commit Docker's
+`docker-init` is (`tini version 0.19.0 - git.de40ad0`), with zig for aarch64-linux-musl, static; its
+sources go to `.build/tini`. As with the x86-64 runner, dockless looks for it beside itself only, and
+`make install` installs it with dockless. `make integration` builds it, for its `--init` test.
+
 ## FEX
 
 ```sh

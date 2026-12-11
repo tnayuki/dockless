@@ -326,10 +326,13 @@ public enum Store {
     // it; nil when none
     static let noRunner = "linux/amd64 images run with FEX's JIT, dkl-amd64 beside dockless (a build from source: make fex)"
     public static var amd64Runner: String? { runner(beside: Run.selfPath) }
-    static func runner(beside exe: String) -> String? {
-        let r = "\((exe as NSString).deletingLastPathComponent)/dkl-amd64"
+    static func runner(beside exe: String, _ name: String = "dkl-amd64") -> String? {
+        let r = "\((exe as NSString).deletingLastPathComponent)/\(name)"
         return FileManager.default.isExecutableFile(atPath: r) ? r : nil
     }
+    // docker-init (tini), which docker run --init runs the container's command under, found as the runner is
+    static let noInit = "--init runs the command under docker-init, beside dockless (a build from source: make init)"
+    static var initBinary: String? { runner(beside: Run.selfPath, "docker-init") }
     static func lower(ofImage dir: String) -> String? {
         let id = ((try? String(contentsOfFile: "\(dir)/chain", encoding: .utf8)) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
         return isID(id) ? "\(home)/chains/\(id)" : nil

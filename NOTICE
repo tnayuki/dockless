@@ -74,3 +74,18 @@ libc++, libc++abi and libunwind (LLVM, as zig 0.17.1 carries them)
 zig's compiler_rt (zig 0.17.1)
   Copyright (c) Zig contributors
   MIT: LICENSES/zig.txt
+
+--------------------------------------------------------------------------------
+docker-init (docker run --init's init, scripts/build-init.sh)
+
+Built from tini at tag v0.19.0 (commit de40ad007797e0dcd8b7126f27bb87401d224240),
+the version Docker's docker-init is, with zig 0.17.1 for aarch64-linux-musl,
+linked statically. It includes:
+
+tini (https://github.com/krallin/tini)
+  Copyright (c) 2015 Thomas Orozco <thomas@orozco.fr>
+  MIT: LICENSES/tini.txt
+
+musl libc (as zig 0.17.1 carries it)
+  Copyright © 2005-2020 Rich Felker, et al.
+  MIT: LICENSES/musl.txt

@@ -61,7 +61,7 @@
 #define sgid (IDS->s_gid)
 #define fsuid (IDS->fs_uid)
 #define fsgid (IDS->fs_gid)
-#define MAXMNT 32
+#define MAXMNT 64  // (run.c's -v limit: --init's besides a container's own)
 #define DC_SIZE 8192
 #define dc_gen (*dcg)
 #define NFA AT_SYMLINK_NOFOLLOW_ANY

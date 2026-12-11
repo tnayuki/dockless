@@ -46,9 +46,15 @@ coverage:
 fex:
 	@scripts/build-fex.sh bin
 
+# docker-init, the init docker run --init runs a container's command under: tini, built with zig into
+# bin/docker-init, beside bin/dockless (which finds it there), its sources in .build/tini
+.PHONY: init
+init:
+	@scripts/build-init.sh bin
+
 # dockless on Linux programs; needs zig, and network access once for an Alpine rootfs (in .test-data)
 .PHONY: integration
-integration: dockless
+integration: dockless init
 	@DOCKLESS="$${DOCKLESS:-$(CURDIR)/bin/dockless}" $(SWIFT) test $(SWIFT_CONFIGURATION) --filter IntegrationTests
 
 .PHONY: verify
@@ -81,6 +87,8 @@ install: release
 	@echo "installed $(INSTALL_BIN)/dockless"
 	@if [ -f bin/dkl-amd64 ]; then install -m 755 bin/dkl-amd64 "$(INSTALL_BIN)/dkl-amd64" && \
 	  echo "installed $(INSTALL_BIN)/dkl-amd64"; else echo "no bin/dkl-amd64 (make fex): linux/amd64 images will not run"; fi
+	@if [ -f bin/docker-init ]; then install -m 755 bin/docker-init "$(INSTALL_BIN)/docker-init" && \
+	  echo "installed $(INSTALL_BIN)/docker-init"; else echo "no bin/docker-init (make init): --init will not run"; fi
 
 .PHONY: fmt
 fmt:

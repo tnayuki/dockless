@@ -47,9 +47,11 @@ extension API {
         // its pid namespace: the container's engine makes it, an exec joins it; a healthcheck (an Exec of no id,
         // made with the run it is for) too. Not a container whose engine did not make one: one started by a
         // dockless before the namespace, still running after the server's upgrade (its exec is on its own, as then).
+        var runningOptions: ArraySlice<String>?
         if let e = e {
             let running = (try? Data(contentsOf: URL(fileURLWithPath: c.specPath))).flatMap { try? JSONDecoder().decode(MonitorSpec.self, from: $0) }
             let options = running?.args.prefix { $0 != c.rootfs }  // (the engine's: the guest's command comes after the root)
+            runningOptions = options
             if e.id.isEmpty || options?.contains("--shared-pids") == true { a.append("--join-pids") }
         } else {
             a.append("--shared-pids")
@@ -62,6 +64,22 @@ extension API {
         a += try ulimits(c.hostConfig)  // (an exec's too, as runc gives an exec the container's)
         if e == nil { for p in c.ports where p.proto == "tcp" { a += ["-p", "\(p.guest):\(p.host)"] } }
         for m in try mounts(c) { a += ["-v", m] }
+        // HostConfig.Init (--init): the container's first process docker-init (tini), read-only at /sbin/docker-init as
+        // Docker puts it there (an exec's engine too, which sees the container's mounts), the command its child (not an
+        // exec's: Docker's runs beside it, as here). A mount of the container's own there is the one seen, as on Docker.
+        // An exec's only if the container's engine has it: not one a dockless before --init started, running on (a health
+        // check's, made with the run it is for, as that run's); an exec's with none beside dockless now (one since removed)
+        // has none, rather than no exec at all
+        let initGiven =
+            c.hostConfig["Init"] as? Bool == true
+            && (e == nil || e?.id.isEmpty == true || runningOptions?.contains { $0.hasSuffix(":/sbin/docker-init:ro") } == true)
+        if initGiven {
+            if let x = Store.initBinary {
+                a += ["-v", "\(x):/sbin/docker-init:ro"]
+            } else if e == nil || e?.id.isEmpty == true {
+                throw APIError(500, Store.noInit)
+            }
+        }
         // the x86-64 runner (make fex) for an amd64 container's engines only: an x86-64 program in an arm64
         // one is ENOEXEC, as on an arm64 Linux host with no emulation registered (Docker Desktop's runs it, as
         // binfmt_misc is its whole VM's, not a container's)
@@ -84,7 +102,7 @@ extension API {
         } else {
             let argv = (c.config["Entrypoint"] as? [String] ?? []) + (c.config["Cmd"] as? [String] ?? [])
             guard !argv.isEmpty else { throw APIError(400, "no command specified") }
-            a += argv
+            a += (initGiven ? ["/sbin/docker-init", "--"] : []) + argv  // (e nil here: the container's first process)
         }
         l.args = a
         return l

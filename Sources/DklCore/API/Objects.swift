@@ -164,7 +164,7 @@ extension API {
             "Plugins": ["Volume": ["local"], "Network": ["bridge", "host", "null"], "Log": ["json-file"]], "MemoryLimit": false, "SwapLimit": false,
             "IndexServerAddress": "https://index.docker.io/v1/", "RegistryConfig": ["IndexConfigs": [String: Any](), "InsecureRegistryCIDRs": [String]()],
             "Runtimes": ["dockless": ["path": Run.selfPath]], "DefaultRuntime": "dockless", "Swarm": ["LocalNodeState": "inactive"], "LiveRestoreEnabled": false,
-            "SystemTime": now(), "Isolation": "", "InitBinary": "", "ProductLicense": "", "Warnings": [String](),
+            "SystemTime": now(), "Isolation": "", "InitBinary": "docker-init", "InitCommit": ["ID": "de40ad0"], "ProductLicense": "", "Warnings": [String](),
         ]
     }
 }
