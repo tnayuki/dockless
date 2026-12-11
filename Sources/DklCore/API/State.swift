@@ -20,6 +20,7 @@ enum API {
     nonisolated(unsafe) static var networks: [String: Network] = [:]  // by id
     nonisolated(unsafe) static var subscribers: [Subscriber] = []
     nonisolated(unsafe) static var clients = 0  // connections open (the server is idle at none)
+    nonisolated(unsafe) static var busy = 0  // requests being answered, streams and attaches till they end
     nonisolated(unsafe) static var lastClient = Date()
 
     static func now() -> String { iso(Date()) }

@@ -76,6 +76,8 @@ docker context use dockless
 For `docker compose`, Docker looks for the plugin where Homebrew puts it once
 `~/.docker/config.json` says `"cliPluginsExtraDirs": ["/opt/homebrew/lib/docker/cli-plugins"]`.
 
+`brew upgrade` needs nothing more: a server running from the old version ends once it is answering no
+request, and launchd starts the new one on the next connection (running containers go on).
 `dockless service uninstall` takes the launchd job away again; `brew uninstall --cask --zap dockless`
 removes `~/.dockless` too. To build it yourself instead, see [Build from source](#build-from-source).
 

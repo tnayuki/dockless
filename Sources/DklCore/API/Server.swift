@@ -8,7 +8,11 @@ public enum Serve {
 
     // `dockless serve [--socket PATH] [--idle SECONDS] [--launchd]`: --idle ends the server once no client
     // has been connected for that long (containers go on: their monitors keep them); --launchd takes
-    // the listening socket launchd made (`dockless service install`) and is idle after 10 seconds unless told
+    // the listening socket launchd made (`dockless service install`) and is idle after 10 seconds unless told.
+    // A launchd server whose program is replaced (brew upgrade, a new build) ends once no request is being
+    // answered, clients connected or not (an idle keep-alive connection kept one going for days), for launchd
+    // to start the new one on the next connection: it would go on with the old code, and with an upgrade's
+    // staged directory gone, no dkl-amd64 beside it
     public static func main(_ argv: [String]) throws -> Int32 {
         var sock = "\(Store.home)/docker.sock"
         var idle: Double?
@@ -55,14 +59,18 @@ public enum Serve {
             fd = try listen(sock)
             warn("dockless serve: listening on \(sock)\n  export DOCKER_HOST=unix://\(sock)")
         }
-        if let idle {
+        let program = launchd ? programStamp() : nil
+        if idle != nil || program != nil {
             Thread.detachNewThread {
                 while true {
                     sleep(1)
+                    let now = program != nil ? programStamp() : nil
+                    let replaced = now != nil && now != program  // (none there: an upgrade halfway, not yet)
                     API.lock.lock()
-                    let quiet = API.clients == 0 && Date().timeIntervalSince(API.lastClient) >= idle
+                    let quiet = idle.map { API.clients == 0 && Date().timeIntervalSince(API.lastClient) >= $0 } ?? false
+                    if replaced && API.busy == 0 { warn("dockless serve: \(Run.selfPath) is a new program; ending for launchd to start it") }
+                    if quiet || (replaced && API.busy == 0) { exit(0) }  // launchd starts the next one on the next connection (held: no request begins meanwhile)
                     API.lock.unlock()
-                    if quiet { exit(0) }  // launchd starts the next one on the next connection
                 }
             }
         }
@@ -84,6 +92,14 @@ public enum Serve {
                 API.lock.unlock()
             }
         }
+    }
+
+    // this program's file as it is now (the symlink it was run by followed again): device, inode, size,
+    // modification time; nil when there is none
+    static func programStamp() -> [Int]? {
+        var st = stat()
+        guard stat(Run.selfPath, &st) == 0 else { return nil }
+        return [Int(st.st_dev), Int(st.st_ino), Int(st.st_size), st.st_mtimespec.tv_sec, st.st_mtimespec.tv_nsec]
     }
 
     // a socket of the user's alone at path (it runs anything as them); a stale one taken over, a live
@@ -113,7 +129,22 @@ public enum Serve {
 
 extension API {
     static func serveConnection(_ conn: Conn) {
-        while let req = conn.readRequest() {
+        // busy from a request's first line (a build context's upload too) to its answer's end
+        var counted = false
+        func done() {
+            guard counted else { return }
+            lock.lock()
+            busy -= 1
+            lock.unlock()
+            counted = false
+        }
+        while let req = conn.readRequest(begun: {
+            lock.lock()
+            busy += 1
+            lock.unlock()
+            counted = true
+        }) {
+            defer { done() }
             if let l = ProcessInfo.processInfo.environment["DOCKLESS_API_LOG"] {  // 1: to stderr; a path: to that file
                 let line = "dockless serve: \(req.method) \(req.rawPath)"
                 if l.hasPrefix("/"), let h = FileHandle(forWritingAtPath: l) ?? (FileManager.default.createFile(atPath: l, contents: nil) ? FileHandle(forWritingAtPath: l) : nil) {
@@ -132,6 +163,7 @@ extension API {
                 conn.error(APIError(500, "\(error)"))
             }
         }
+        done()  // (a request cut off halfway)
         conn.closed = true
     }
 

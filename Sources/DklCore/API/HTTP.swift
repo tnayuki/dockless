@@ -150,8 +150,10 @@ final class Conn: @unchecked Sendable {
         return d
     }
 
-    func readRequest() -> Request? {
+    // begun: called once the request's first line is in (its headers and body still to come)
+    func readRequest(begun: () -> Void = {}) -> Request? {
         guard let line = readLine(), !line.isEmpty else { return nil }
+        begun()
         let parts = line.split(separator: " ")
         guard parts.count >= 2 else { return nil }
         var r = Request()
