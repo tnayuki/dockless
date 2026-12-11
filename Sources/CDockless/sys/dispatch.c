@@ -612,6 +612,14 @@ void sys_dispatch(ctx_t *c) {
         r = R(sys_poll_until(&w, 1, to));
         if (r > 0) r = 0;
       } else r = R(ms == 0 ? poll(pf, (nfds_t)A1, 0) : sys_poll_until(pf, (nfds_t)A1, to));
+      // a device the Mac does not poll (/dev/null, /dev/zero: POLLNVAL, an open fd all the same) is always
+      // ready, as Linux has one without a poll of its own (Erlang's tty takes POLLNVAL on its stdin, a
+      // container's /dev/null, for "Bad input fd")
+      for (nfds_t k = 0; r > 0 && k < (nfds_t)A1; k++)
+        if ((pf[k].revents & POLLNVAL) && pf[k].fd >= 0 && fcntl(pf[k].fd, F_GETFD) != -1) {
+          pf[k].revents = (short)(pf[k].events & (POLLIN | POLLOUT | POLLRDNORM | POLLWRNORM));
+          if (!pf[k].revents) r--;
+        }
       for (int i = 0; i < nv; i++) {
         struct pollfd *q = &pf[vat[2 * i]];
         q->fd = vat[2 * i + 1];

@@ -556,6 +556,16 @@ import Testing
                 + "v6 taken by v6 peer [::1]:other local [::1]:port; client's peer [::1]:port\ntcp6 listed\n", "\(r.stderr)")
     }
 
+    // what has no poll of its own (/dev/null, /dev/zero, a regular file, a directory): epoll_ctl refuses it,
+    // poll has it ready for what is asked, as on Linux (checked on 6.8). A container's stdin with nothing
+    // attached is /dev/null; Erlang took the Mac's POLLNVAL on it for "Bad input fd in erts_poll()!"
+    @Test func pollOfWhatHasNoPoll() throws {
+        let r = try F.dockless(["/tmp/dockless-tests/devpoll"])
+        let ready = "epoll_ctl=EPERM poll=2 in=1 inout=5\n"
+        #expect(
+            r.stdout == "/dev/null  \(ready)/dev/zero  \(ready)file       \(ready)dir        \(ready)pipe       epoll_ctl=ok\n", "\(r.stderr)")
+    }
+
     // /proc/net/tcp in another engine of the container (docker exec): testcontainers' wait.ForListeningPort
     // greps it for the port, and the listener goes away with its engine
     @Test func procNetTcpFromAnotherEngine() throws {

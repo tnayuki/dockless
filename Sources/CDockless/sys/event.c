@@ -345,6 +345,13 @@ int64_t do_epoll_ctl(int ep, int op, int fd, struct lepoll_event *ev) {
     kevent(ep, &k[1], 1, NULL, 0, NULL);
     return 0;
   }
+  // what Linux cannot watch, it refuses (EPERM): a regular file or a directory (an image's too), a device
+  // without a poll of its own (/dev/null; the Mac's kqueue says EINVAL); a program falls back to poll
+  // for it then, as Erlang does for a container's stdin
+  struct stat st;
+  if (vfd_is(fd)) return -1;
+  if (!fstat(fd, &st) && (S_ISREG(st.st_mode) || S_ISDIR(st.st_mode))) return -1;
+  int chr = !fstat(fd, &st) && S_ISCHR(st.st_mode);
   uint32_t e = ev->events;
   unsigned short extra = ((e & EPOLLET) ? EV_CLEAR : 0) | ((e & EPOLLONESHOT) ? EV_ONESHOT : 0);
   void *ud = (void *)ev->data;
@@ -363,7 +370,8 @@ int64_t do_epoll_ctl(int ep, int op, int fd, struct lepoll_event *ev) {
   // EV_RECEIPT: every change answers in got (a delete of nothing too) rather than stopping the rest
   int r = kevent(ep, m, nm, got, nm, NULL);
   if (r < 0) return R(-1);
-  for (int i = 0; i < r; i++) if ((got[i].flags & EV_ERROR) && got[i].data && !(got[i].flags & EV_DELETE)) return -lerr((int)got[i].data);
+  for (int i = 0; i < r; i++)
+    if ((got[i].flags & EV_ERROR) && got[i].data && !(got[i].flags & EV_DELETE)) return chr && got[i].data == EINVAL ? -1 : -lerr((int)got[i].data);
   return 0;
 }
 
