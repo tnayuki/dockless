@@ -1,4 +1,5 @@
-# Files of every owner and mode the permission probe (probe.sh) needs, in the image's own layers
+# Files of every owner and mode the permission probe (probe.sh) needs, symbolic links to some of them, in the
+# image's own layers
 FROM public.ecr.aws/docker/library/alpine:3.22
 RUN set -e; mkdir /t; cd /t; \
     echo secret > root600; chmod 600 root600; \
@@ -16,5 +17,7 @@ RUN set -e; mkdir /t; cd /t; \
     echo r > sticky/rootfile; chmod 666 sticky/rootfile; echo u > sticky/ufile; chown 1000:1000 sticky/ufile; chmod 666 sticky/ufile; \
     chmod 1777 sticky; \
     chown 0:2000 sgid; chmod 2777 sgid; \
+    ln -s root600 lnk-root600; ln -s dir700/f lnk-dir700-f; ln -s dir700 lnk-dir700; ln -s dir711 lnk-dir711; \
+    ln -s ../root644 sticky/rlink; ln -s ../root644 sticky/ulink; chown -h 1000:1000 sticky/ulink; \
     addgroup -g 2000 grp; adduser -D -u 1000 -G users alice; addgroup alice grp; adduser -D -u 1001 bob
 COPY probe.sh /probe.sh

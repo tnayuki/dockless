@@ -254,6 +254,7 @@ static int mount_aliased(const char *host) {
   return n > 1;
 }
 int sys_mount_aliased(const char *host) { return nmnt > 1 && mount_aliased(host); }
+int sys_mount_alias_any(void) { return mount_alias_any; }
 // Without the layers, the place the path just resolved to host path host is at, in a directory mounted
 // twice: the mount the walk went into, by the walk itself (its links and ".." as they were taken); 0 if
 // it ended in none (or host is not below it)

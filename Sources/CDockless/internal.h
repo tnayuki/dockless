@@ -116,6 +116,7 @@ int sys_fd_marks(int h);  // the status flags its place's mark is in (hidden fro
 int64_t sys_fioasync(int h, int on);  // FIOASYNC, its int copied by the VM (sys/file.c)
 int sys_fd_setfl(int h, int want);  // the guest's F_SETFL (host flags): a place's mark kept, unless O_APPEND is asked for
 int sys_mount_aliased(const char *host);
+int sys_mount_alias_any(void);  // two mounts with one host directory, or one in another's
 int sys_resolved_place(const char *host, char *out, size_t n);  // without the layers: the place the last lookup reached
 int sys_fd_dir_path(const char *guest, char *out, size_t n);  // /dev/fd/N/name as a path below the descriptor's directory: 1; 0: not one; -ENOTDIR, -EBADF
 int sys_exec_open(const char *guest, int *fd, uint32_t *mode, uint32_t *uid, uint32_t *gid, int flags);  // 1: executable; 2: no link last

@@ -37,6 +37,15 @@ touch-d-root666 ok
 touch-now-root666 ok
 touch-now-root644 ok
 link-root600 ok
+read-lnk-root600 ok
+read-lnk-dir700-f ok
+list-lnk-dir700 ok
+read-lnk-dir711-f ok
+readlink-lnk-dir700-f ok
+sticky-follow-rlink ok
+sticky-follow-ulink EACCES
+lchown-lnk-root600 ok
+lchown-sticky-ulink ok
 sgid-file 2000 644
 sgid-dir 2000 2755
 == /w
@@ -72,6 +81,15 @@ touch-d-root666 ok
 touch-now-root666 ok
 touch-now-root644 ok
 link-root600 ok
+read-lnk-root600 ok
+read-lnk-dir700-f ok
+list-lnk-dir700 ok
+read-lnk-dir711-f ok
+readlink-lnk-dir700-f ok
+sticky-follow-rlink ok
+sticky-follow-ulink EACCES
+lchown-lnk-root600 ok
+lchown-sticky-ulink ok
 sgid-file 2000 644
 sgid-dir 2000 2755
 #### --cap-drop DAC_OVERRIDE
@@ -113,6 +131,15 @@ touch-d-root666 ok
 touch-now-root666 ok
 touch-now-root644 ok
 link-root600 ok
+read-lnk-root600 ok
+read-lnk-dir700-f ok
+list-lnk-dir700 ok
+read-lnk-dir711-f ok
+readlink-lnk-dir700-f ok
+sticky-follow-rlink ok
+sticky-follow-ulink EACCES
+lchown-lnk-root600 ok
+lchown-sticky-ulink ok
 sgid-file 2000 644
 sgid-dir 2000 2755
 == /w
@@ -148,6 +175,15 @@ touch-d-root666 ok
 touch-now-root666 ok
 touch-now-root644 ok
 link-root600 ok
+read-lnk-root600 ok
+read-lnk-dir700-f ok
+list-lnk-dir700 ok
+read-lnk-dir711-f ok
+readlink-lnk-dir700-f ok
+sticky-follow-rlink ok
+sticky-follow-ulink EACCES
+lchown-lnk-root600 ok
+lchown-sticky-ulink ok
 sgid-file 2000 644
 sgid-dir 2000 2755
 #### --cap-drop DAC_OVERRIDE --cap-drop FOWNER --cap-drop CHOWN --cap-drop FSETID
@@ -189,6 +225,15 @@ touch-d-root666 ok
 touch-now-root666 ok
 touch-now-root644 ok
 link-root600 ok
+read-lnk-root600 ok
+read-lnk-dir700-f ok
+list-lnk-dir700 ok
+read-lnk-dir711-f ok
+readlink-lnk-dir700-f ok
+sticky-follow-rlink ok
+sticky-follow-ulink EACCES
+lchown-lnk-root600 EPERM
+lchown-sticky-ulink EPERM
 sgid-file 2000 644
 sgid-dir 2000 2755
 == /w
@@ -224,6 +269,15 @@ touch-d-root666 ok
 touch-now-root666 ok
 touch-now-root644 ok
 link-root600 ok
+read-lnk-root600 ok
+read-lnk-dir700-f ok
+list-lnk-dir700 ok
+read-lnk-dir711-f ok
+readlink-lnk-dir700-f ok
+sticky-follow-rlink ok
+sticky-follow-ulink ok
+lchown-lnk-root600 EPERM
+lchown-sticky-ulink EPERM
 sgid-file 0 644
 sgid-dir 0 755
 #### --cap-drop ALL
@@ -265,6 +319,15 @@ touch-d-root666 ok
 touch-now-root666 ok
 touch-now-root644 ok
 link-root600 ok
+read-lnk-root600 ok
+read-lnk-dir700-f ok
+list-lnk-dir700 ok
+read-lnk-dir711-f ok
+readlink-lnk-dir700-f ok
+sticky-follow-rlink ok
+sticky-follow-ulink EACCES
+lchown-lnk-root600 EPERM
+lchown-sticky-ulink EPERM
 sgid-file 2000 644
 sgid-dir 2000 2755
 == /w
@@ -300,6 +363,15 @@ touch-d-root666 ok
 touch-now-root666 ok
 touch-now-root644 ok
 link-root600 ok
+read-lnk-root600 ok
+read-lnk-dir700-f ok
+list-lnk-dir700 ok
+read-lnk-dir711-f ok
+readlink-lnk-dir700-f ok
+sticky-follow-rlink ok
+sticky-follow-ulink ok
+lchown-lnk-root600 EPERM
+lchown-sticky-ulink EPERM
 sgid-file 0 644
 sgid-dir 0 755
 #### --user 1000
@@ -341,6 +413,15 @@ touch-d-root666 EPERM
 touch-now-root666 ok
 touch-now-root644 EACCES
 link-root600 EPERM
+read-lnk-root600 EACCES
+read-lnk-dir700-f EACCES
+list-lnk-dir700 EACCES
+read-lnk-dir711-f ok
+readlink-lnk-dir700-f ok
+sticky-follow-rlink ok
+sticky-follow-ulink ok
+lchown-lnk-root600 EPERM
+lchown-sticky-ulink EPERM
 sgid-file 2000 644
 sgid-dir 2000 2755
 #### --user alice
@@ -382,6 +463,15 @@ touch-d-root666 EPERM
 touch-now-root666 ok
 touch-now-root644 EACCES
 link-root600 EPERM
+read-lnk-root600 EACCES
+read-lnk-dir700-f EACCES
+list-lnk-dir700 EACCES
+read-lnk-dir711-f ok
+readlink-lnk-dir700-f ok
+sticky-follow-rlink ok
+sticky-follow-ulink ok
+lchown-lnk-root600 EPERM
+lchown-sticky-ulink EPERM
 sgid-file 2000 644
 sgid-dir 2000 2755
 #### --user 1000:1000
@@ -423,6 +513,15 @@ touch-d-root666 EPERM
 touch-now-root666 ok
 touch-now-root644 EACCES
 link-root600 EPERM
+read-lnk-root600 EACCES
+read-lnk-dir700-f EACCES
+list-lnk-dir700 EACCES
+read-lnk-dir711-f ok
+readlink-lnk-dir700-f ok
+sticky-follow-rlink ok
+sticky-follow-ulink ok
+lchown-lnk-root600 EPERM
+lchown-sticky-ulink EPERM
 sgid-file 2000 644
 sgid-dir 2000 2755
 #### --user alice:grp
@@ -464,6 +563,15 @@ touch-d-root666 EPERM
 touch-now-root666 ok
 touch-now-root644 EACCES
 link-root600 EPERM
+read-lnk-root600 EACCES
+read-lnk-dir700-f EACCES
+list-lnk-dir700 EACCES
+read-lnk-dir711-f ok
+readlink-lnk-dir700-f ok
+sticky-follow-rlink ok
+sticky-follow-ulink ok
+lchown-lnk-root600 EPERM
+lchown-sticky-ulink EPERM
 sgid-file 2000 644
 sgid-dir 2000 2755
 #### --user 1001 --group-add 2000
@@ -505,6 +613,15 @@ touch-d-root666 EPERM
 touch-now-root666 ok
 touch-now-root644 EACCES
 link-root600 EPERM
+read-lnk-root600 EACCES
+read-lnk-dir700-f EACCES
+list-lnk-dir700 EACCES
+read-lnk-dir711-f ok
+readlink-lnk-dir700-f ok
+sticky-follow-rlink ok
+sticky-follow-ulink EACCES
+lchown-lnk-root600 EPERM
+lchown-sticky-ulink EPERM
 sgid-file 2000 644
 sgid-dir 2000 2755
 #### --user bob --group-add grp
@@ -546,6 +663,15 @@ touch-d-root666 EPERM
 touch-now-root666 ok
 touch-now-root644 EACCES
 link-root600 EPERM
+read-lnk-root600 EACCES
+read-lnk-dir700-f EACCES
+list-lnk-dir700 EACCES
+read-lnk-dir711-f ok
+readlink-lnk-dir700-f ok
+sticky-follow-rlink ok
+sticky-follow-ulink EACCES
+lchown-lnk-root600 EPERM
+lchown-sticky-ulink EPERM
 sgid-file 2000 644
 sgid-dir 2000 2755
 #### --user 1000 --cap-add DAC_OVERRIDE
@@ -587,6 +713,15 @@ touch-d-root666 EPERM
 touch-now-root666 ok
 touch-now-root644 EACCES
 link-root600 EPERM
+read-lnk-root600 EACCES
+read-lnk-dir700-f EACCES
+list-lnk-dir700 EACCES
+read-lnk-dir711-f ok
+readlink-lnk-dir700-f ok
+sticky-follow-rlink ok
+sticky-follow-ulink ok
+lchown-lnk-root600 EPERM
+lchown-sticky-ulink EPERM
 sgid-file 2000 644
 sgid-dir 2000 2755
 #### --user 0:2000 --cap-drop ALL --cap-add DAC_READ_SEARCH
@@ -628,6 +763,15 @@ touch-d-root666 ok
 touch-now-root666 ok
 touch-now-root644 ok
 link-root600 ok
+read-lnk-root600 ok
+read-lnk-dir700-f ok
+list-lnk-dir700 ok
+read-lnk-dir711-f ok
+readlink-lnk-dir700-f ok
+sticky-follow-rlink ok
+sticky-follow-ulink EACCES
+lchown-lnk-root600 EPERM
+lchown-sticky-ulink EPERM
 sgid-file 2000 644
 sgid-dir 2000 2755
 == /w
@@ -663,5 +807,14 @@ touch-d-root666 ok
 touch-now-root666 ok
 touch-now-root644 ok
 link-root600 ok
+read-lnk-root600 ok
+read-lnk-dir700-f ok
+list-lnk-dir700 ok
+read-lnk-dir711-f ok
+readlink-lnk-dir700-f ok
+sticky-follow-rlink ok
+sticky-follow-ulink ok
+lchown-lnk-root600 EPERM
+lchown-sticky-ulink EPERM
 sgid-file 2000 644
 sgid-dir 2000 2755

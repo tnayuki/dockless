@@ -43,10 +43,14 @@ static int may(const struct who *w, const struct lstat *l, int mask) {
 }
 static int owner_or(const struct who *w, const struct lstat *l) { return w->u == l->uid || has(w, C_FOWNER); }
 
-// Lookups found searchable, remembered: one word per entry, a hash of who looked (ids and groups) and the
-// path gone through, mixed with the generation of owners, modes and paths (sys_perm_gen: a chmod, a
-// chown, a rename or a removal, in any engine on the root, starts a new one). An entry says every directory
-// up to and including that prefix is searchable; from the working directory, those from there on only.
+// Lookups found searchable, remembered: one word per entry, a hash of who looked (ids, groups, and whether
+// a capability searches for it) and the path gone through, mixed with the generation of owners, modes and
+// paths (sys_perm_gen: a chmod, a chown, a rename, a removal, a symlink or a link, in any engine on the root,
+// starts a new one). An entry says every directory up to and including that prefix is searchable, and whether
+// the last one is sticky and world-writable (fs.protected_symlinks'); from the working directory, those from
+// there on only. A last component found no symbolic link (or, for a caller a capability searches for, none
+// there) has an entry too: it becomes one only by a symlink, a link or a rename. One a capability searches for
+// has entries of its own: its lookups' last components alone, and their directories' kinds.
 // (A change made on the Mac to a bind mount's directory is not seen until the next one.)
 #define PC_SIZE 4096
 static uint64_t pcache[PC_SIZE];
@@ -54,32 +58,86 @@ static uint64_t fnv(uint64_t h, const void *s, size_t n) {
   for (size_t i = 0; i < n; i++) h = (h ^ ((const uint8_t *)s)[i]) * 1099511628211ull;
   return h;
 }
+// (entries other than a prefix's hash a tag with a NUL in it, which no path has, before their names)
 static uint64_t pc_word(uint64_t h, uint32_t gen) { return (h ^ ((uint64_t)gen * 0x9E3779B97F4A7C15ull)) | 1; }
-static int pc_has(uint64_t h, uint32_t gen) { return __atomic_load_n(&pcache[h & (PC_SIZE - 1)], __ATOMIC_ACQUIRE) == pc_word(h, gen); }
-static void pc_put(uint64_t h, uint32_t gen) { __atomic_store_n(&pcache[h & (PC_SIZE - 1)], pc_word(h, gen), __ATOMIC_RELEASE); }
+// 0: not remembered, 1: a directory, 2: a sticky world-writable one
+static int pc_get(uint64_t h, uint32_t gen) {
+  uint64_t v = __atomic_load_n(&pcache[h & (PC_SIZE - 1)], __ATOMIC_ACQUIRE), w = pc_word(h, gen);
+  return v == w ? 1 : v == (w ^ 2) ? 2 : 0;
+}
+static void pc_put(uint64_t h, uint32_t gen, int kind) { __atomic_store_n(&pcache[h & (PC_SIZE - 1)], pc_word(h, gen) ^ (kind == 2 ? 2 : 0), __ATOMIC_RELEASE); }
+static int dir_kind(const struct lstat *d) { return (d->mode & (S_ISVTX | S_IWOTH)) == (S_ISVTX | S_IWOTH) ? 2 : 1; }
 
-// p's component from start to end a symbolic link: p rewritten to the link's target followed by what came
-// after it (an absolute target: from the root; else from the link's directory): 1, or 0 (none, or too long:
-// the call's to report)
-static int expand(int dirfd, char *p, size_t end, size_t start) {
-  char t[4096], q[4096];
-  char c = p[end];
-  p[end] = 0;
-  int n = sys_readlink_at(dirfd, p, t, sizeof t - 1);
-  p[end] = c;
-  if (n <= 0) return 0;
-  t[n] = 0;
+// fs.protected_symlinks (Docker's hosts have it), as Linux's may_follow_link: a trailing link (a lookup's last
+// component, followed, or one its target ends in) in a sticky world-writable directory followed only by its
+// owner, or where the directory's owner owns it too; no capability lets anyone else through (EACCES). A link
+// on the way is not judged, as on Linux. p[0..s) the link's directory (s 0: the lookup's start).
+static int follow_ok(const struct who *w, int dirfd, char *p, size_t s, const struct lstat *link) {
+  if (w->u == link->uid) return 0;
+  struct lstat d;
+  int sp, r;
+  char c = p[s];
+  p[s] = 0;
+  r = s ? sys_stat_at(dirfd, p, 0, &d, &sp) : dirfd == -100 ? sys_stat_at(-100, ".", 0, &d, &sp) : sys_stat_at(dirfd, "", 0x1000, &d, &sp);
+  p[s] = c;
+  if (r || sp || dir_kind(&d) != 2 || d.uid == link->uid) return 0;
+  return -13;
+}
+
+// Trailing links followed, remembered with their targets by the lookups' hash (who followed, the path): a
+// link's target never changes, and the link goes only by a removal or a rename, its owner by a chown, each a
+// new generation (one replaced on the Mac in a bind mount, as a directory changed there, is seen at the next).
+// Targets of up to 200 bytes.
+#define LC_SIZE 1024
+static struct { uint64_t word; char t[200]; } lcache[LC_SIZE];
+static pthread_mutex_t lc_mu = PTHREAD_MUTEX_INITIALIZER;
+static int lc_get(uint64_t h, uint32_t gen, char *t) {
+  pthread_mutex_lock(&lc_mu);
+  int hit = lcache[h & (LC_SIZE - 1)].word == pc_word(h, gen);
+  if (hit) strlcpy(t, lcache[h & (LC_SIZE - 1)].t, sizeof lcache[0].t);
+  pthread_mutex_unlock(&lc_mu);
+  return hit;
+}
+static void lc_put(uint64_t h, uint32_t gen, const char *t) {
+  if (strlen(t) >= sizeof lcache[0].t) return;
+  pthread_mutex_lock(&lc_mu);
+  lcache[h & (LC_SIZE - 1)].word = pc_word(h, gen);
+  strlcpy(lcache[h & (LC_SIZE - 1)].t, t, sizeof lcache[0].t);
+  pthread_mutex_unlock(&lc_mu);
+}
+
+// p's component from start to end a symbolic link whose target is t: p rewritten to t followed by what came
+// after it (an absolute target: from the root; else from the link's directory): 1, or 0 (too long: the call's)
+static int splice(char *p, size_t end, size_t start, const char *t) {
+  char q[4096];
   int w = t[0] == '/' ? snprintf(q, sizeof q, "%s%s", t, p + end)
                       : snprintf(q, sizeof q, "%.*s%s%s", (int)start, p, t, p + end);
   if (w < 0 || (size_t)w >= sizeof q) return 0;
   memcpy(p, q, (size_t)w + 1);
   return 1;
 }
+// p's component from start to end a symbolic link: p rewritten to its target, as splice does (its target
+// into t, if given): 1, or 0 (none, or too long: the call's to report)
+static int expand(int dirfd, char *p, size_t end, size_t start, char *t_out) {
+  char t[4096];
+  char c = p[end];
+  p[end] = 0;
+  int n = sys_readlink_at(dirfd, p, t, sizeof t - 1);
+  p[end] = c;
+  if (n <= 0) return 0;
+  t[n] = 0;
+  if (t_out) strlcpy(t_out, t, 4096);
+  return splice(p, end, start, t);
+}
 // One pass of search_ok's on p: 0 (each directory searchable, or a lookup failing: the call's), -EACCES,
-// or 1 (a symbolic link on the way, or the last component one that is followed: p rewritten, to look again)
+// or 1 (a symbolic link on the way, or the last component one that is followed: p rewritten, to look again).
+// A trailing link in a sticky world-writable directory: protected_symlinks' (follow_ok).
 static int search_pass(const struct who *w, int dirfd, char *p, int follow) {
   size_t n = strlen(p);
   while (n > 1 && p[n - 1] == '/') { p[--n] = 0; follow = 1; }  // ("a/b/": b the last, followed)
+  // (searching for it: CAP_DAC_OVERRIDE, CAP_DAC_READ_SEARCH; their lookups have their trailing links alone to judge)
+  int searched = has(w, C_DAC_OVERRIDE) || has(w, C_DAC_READ_SEARCH);
+  if (searched && !follow) return 0;
   size_t ends[256];  // the prefixes gone through: p[0..ends[k]), each a directory
   int ne = 0;
   for (size_t i = 1; i < n && ne < 256; i++) {
@@ -89,22 +147,60 @@ static int search_pass(const struct who *w, int dirfd, char *p, int follow) {
     if (i - s == 1 && p[s] == '.') continue;  // (".": the directory already searched)
     ends[ne++] = i;
   }
-  // (remembered for a lookup from the root, or from a working directory whose guest path is known)
-  int cache = p[0] == '/' || (dirfd == -100 && dkl_gcwd && dkl_gcwd[0] == '/');
+  // (remembered for a lookup from the root, from a working directory whose guest path is known, or from a
+  // directory's descriptor: a host one's by its inode, whose removal or renaming is a new generation (not where
+  // mounts share a directory, its inode then at two places), an image's by its path, which only a rename moves)
+  struct stat ds;
+  char vc[4096];
+  int byfd = p[0] != '/' && dirfd != -100 && dirfd >= 0 && dirfd < VFD_BASE && !sys_mount_alias_any() && !fstat(dirfd, &ds) && S_ISDIR(ds.st_mode);
+  int byvfd = p[0] != '/' && dirfd >= VFD_BASE && vfd_is_dir(dirfd) && !vfd_canon(dirfd, vc) && vc[0] == '/';
+  int cache = p[0] == '/' || (dirfd == -100 && dkl_gcwd && dkl_gcwd[0] == '/') || byfd || byvfd;
   uint32_t gen = cache ? sys_perm_gen() : 0;
   uint64_t h0 = fnv(1469598103934665603ull, &w->u, sizeof w->u), hs[256];
-  h0 = fnv(fnv(h0, &w->g, sizeof w->g), w->groups, w->n * sizeof *w->groups);
-  if (cache && p[0] != '/') h0 = fnv(fnv(h0, "rel:", 4), dkl_gcwd, strlen(dkl_gcwd));
-  for (int k = 0; k < ne; k++) hs[k] = fnv(k ? hs[k - 1] : h0, p + (k ? ends[k - 1] : 0), ends[k] - (k ? ends[k - 1] : 0));
-  int from = -1;  // the first prefix still to look at (-1: the start's own directory too)
-  for (int k = ne - 1; cache && k >= -1 && from < 0; k--) if (pc_has(k < 0 ? h0 : hs[k], gen)) from = k + 1;
+  h0 = fnv(fnv(fnv(h0, &w->g, sizeof w->g), w->groups, w->n * sizeof *w->groups), &searched, sizeof searched);
+  if (byfd) h0 = fnv(fnv(fnv(h0, "fd:", 3), &ds.st_dev, sizeof ds.st_dev), &ds.st_ino, sizeof ds.st_ino);
+  else if (byvfd) h0 = fnv(fnv(h0, "vfd:", 4), vc, strlen(vc));
+  else if (cache && p[0] != '/') h0 = fnv(fnv(h0, "rel:", 4), dkl_gcwd, strlen(dkl_gcwd));
   struct lstat l;
   int sp, r;
+  char t[4096];
+  if (searched) {  // the last component alone, and its directory's kind
+    size_t s = n;
+    while (s > 0 && p[s - 1] != '/') s--;
+    uint64_t hd = fnv(fnv(h0, "\0dir", 4), p, s), hl = fnv(fnv(hd, "\0leaf", 5), p + s, n - s);
+    if (cache && pc_get(hl, gen)) return 0;
+    if (cache && lc_get(hl, gen, t)) return splice(p, n, s, t);
+    r = sys_stat_at(dirfd, p, 0x100, &l, &sp);
+    if (r == -2 || r == -20 || (!r && !sp && !S_ISLNK(l.mode))) {  // (none there, or no link: it becomes one only by a symlink, a link or a rename)
+      if (cache) pc_put(hl, gen, 1);
+      return 0;
+    }
+    if (r || sp) return 0;
+    int kd = cache ? pc_get(hd, gen) : 0;
+    if (!kd) {
+      struct lstat d;
+      char c = p[s];
+      p[s] = 0;
+      r = s ? sys_stat_at(dirfd, p, 0, &d, &sp) : dirfd == -100 ? sys_stat_at(-100, ".", 0, &d, &sp) : sys_stat_at(dirfd, "", 0x1000, &d, &sp);
+      p[s] = c;
+      if (r || sp) return 0;
+      kd = dir_kind(&d);
+      if (cache) pc_put(hd, gen, kd);
+    }
+    if (kd == 2 && (r = follow_ok(w, dirfd, p, s, &l))) return r;
+    if (!expand(dirfd, p, n, s, t)) return 0;
+    if (cache) lc_put(hl, gen, t);
+    return 1;
+  }
+  for (int k = 0; k < ne; k++) hs[k] = fnv(k ? hs[k - 1] : h0, p + (k ? ends[k - 1] : 0), ends[k] - (k ? ends[k - 1] : 0));
+  int from = -1, kind = 0;  // the first prefix still to look at (-1: the start's own directory too); the kind of the last one looked at
+  for (int k = ne - 1; cache && k >= -1 && from < 0; k--) if ((kind = pc_get(k < 0 ? h0 : hs[k], gen))) from = k + 1;
   if (from < 0) {
     r = p[0] == '/' ? sys_stat_at(-100, "/", 0, &l, &sp) : dirfd == -100 ? sys_stat_at(-100, ".", 0, &l, &sp) : sys_stat_at(dirfd, "", 0x1000, &l, &sp);
     if (r || sp || !S_ISDIR(l.mode)) return 0;
     if ((r = may(w, &l, 1))) return r;
-    if (cache) pc_put(h0, gen);
+    kind = dir_kind(&l);
+    if (cache) pc_put(h0, gen, kind);
     from = 0;
   }
   // (each prefix looked at as it is, not followed: a link on the way has its target's directories searched)
@@ -115,34 +211,49 @@ static int search_pass(const struct who *w, int dirfd, char *p, int follow) {
     r = sys_stat_at(dirfd, p, 0x100, &l, &sp);
     p[ends[k]] = '/';
     if (r || sp) return 0;
-    if (S_ISLNK(l.mode)) return expand(dirfd, p, ends[k], s);
+    if (S_ISLNK(l.mode)) return expand(dirfd, p, ends[k], s, NULL);
     if (!S_ISDIR(l.mode)) return 0;
     if ((r = may(w, &l, 1))) return r;
-    if (cache) pc_put(hs[k], gen);
+    kind = dir_kind(&l);
+    if (cache) pc_put(hs[k], gen, kind);
   }
   if (!follow) return 0;
+  // the last component, followed: a link is protected_symlinks', and its target looked up again (the chain's
+  // last link judged too); one found no link remembered, and one let through with its target
   size_t s = n;
   while (s > 0 && p[s - 1] != '/') s--;
-  if (sys_stat_at(dirfd, p, 0x100, &l, &sp) || sp || !S_ISLNK(l.mode)) return 0;
-  return expand(dirfd, p, n, s);
+  uint64_t hl = cache ? fnv(fnv(ne ? hs[ne - 1] : h0, "\0leaf", 5), p + s, n - s) : 0;
+  if (cache && pc_get(hl, gen)) return 0;
+  if (cache && lc_get(hl, gen, t)) return splice(p, n, s, t);
+  if (sys_stat_at(dirfd, p, 0x100, &l, &sp) || sp) return 0;
+  if (!S_ISLNK(l.mode)) {
+    if (cache) pc_put(hl, gen, 1);
+    return 0;
+  }
+  if (kind == 2 && (r = follow_ok(w, dirfd, p, s, &l))) return r;
+  if (!expand(dirfd, p, n, s, t)) return 0;
+  if (cache) lc_put(hl, gen, t);
+  return 1;
 }
 // Every directory a lookup of gp from dirfd goes through, searchable (x) by w: 0, or -EACCES. Symbolic links
 // on the way followed as Linux's walk does (the last component's too, if follow), their targets' directories
-// searched too. A lookup that fails on the way is the call's to report (0 here); so is a special file's
-// (dockless's /proc), and a 41st link's (ELOOP).
+// searched too, the trailing ones protected_symlinks'. A lookup that fails on the way is the call's to report
+// (0 here); so is a special file's (dockless's /proc), and a 41st link's (ELOOP).
 static int search_ok(const struct who *w, int dirfd, const char *gp, int follow) {
-  if (has(w, C_DAC_OVERRIDE) || has(w, C_DAC_READ_SEARCH) || !gp[0]) return 0;
+  if (!gp[0]) return 0;
   char p[4096];
-  if (strlcpy(p, gp, sizeof p) >= sizeof p) return 0;
+  size_t n = strlcpy(p, gp, sizeof p);
+  if (n >= sizeof p) return 0;
+  if (n > 1 && p[n - 1] == '/') follow = 1;  // ("a/": a followed, and its target, the whole chain, as Linux's)
   for (int links = 0; links <= 40; links++) {
     int r = search_pass(w, dirfd, p, follow);
     if (r <= 0) return r;
   }
   return 0;
 }
-// whether call nr may change what is remembered above (an owner, a mode, a path): chmod, chown, rename,
-// unlink and rmdir
-int perm_moves(int nr) { return nr == 35 || nr == 38 || nr == 276 || (nr >= 52 && nr <= 55); }
+// whether call nr may change what is remembered above (an owner, a mode, a path, a link where there was none):
+// chmod, chown, rename, unlink and rmdir, symlink and link
+int perm_moves(int nr) { return nr == 35 || nr == 36 || nr == 37 || nr == 38 || nr == 276 || (nr >= 52 && nr <= 55); }
 // the directory gp's last component is in (followed), into l: 0, or -errno
 static int parent_stat(int dirfd, const char *gp, struct lstat *l, int *sp) {
   char p[4096];
@@ -197,29 +308,41 @@ int64_t perm_gate(ctx_t *c) {
   struct who w;
   int access = nr == 48 || nr == 439;
   who_now(&w, access && !(nr == 439 && (x[3] & 0x200)));  // (access: the real ids, AT_EACCESS the fs ones)
-  // root's usual capabilities (CHOWN, DAC_OVERRIDE, FOWNER, FSETID): nothing to refuse
-  if (!access && (w.caps & 0x1b) == 0x1b) return 0;
 #define GP(v) ((const char *)gx(v))
   struct lstat l, d;
-  int sp, r;
+  int sp, r = 0;
+  // the lookups: each directory searched, each link followed as protected_symlinks lets it (root's too)
+  int fd_only = nr == 52 || nr == 55 || (nr == 54 && !GP(x[1])[0] && (x[4] & 0x1000));
   switch (nr) {
     case 5: case 6: case 8: case 9: case 11: case 12: case 14: case 15: case 43:  // (the l- ones: the link's own)
-      return x[0] ? search_ok(&w, -100, GP(x[0]), nr != 6 && nr != 9 && nr != 12 && nr != 15) : 0;
-    case 78: return x[1] ? search_ok(&w, (int)x[0], GP(x[1]), 0) : 0;
-    case 79: return x[1] ? search_ok(&w, (int)x[0], GP(x[1]), !(x[3] & 0x100)) : 0;
-    case 291: return x[1] ? search_ok(&w, (int)x[0], GP(x[1]), !(x[2] & 0x100)) : 0;
-    case 33: case 34: return (r = search_ok(&w, (int)x[0], GP(x[1]), 0)) ? r : create_ok(&w, (int)x[0], GP(x[1]));
-    case 36: return (r = search_ok(&w, (int)x[1], GP(x[2]), 0)) ? r : create_ok(&w, (int)x[1], GP(x[2]));
-    case 35: return (r = search_ok(&w, (int)x[0], GP(x[1]), 0)) ? r : (r = delete_ok(&w, (int)x[0], GP(x[1]), NULL, &l)) > 0 ? 0 : r;
+      r = x[0] ? search_ok(&w, -100, GP(x[0]), nr != 6 && nr != 9 && nr != 12 && nr != 15) : 0; break;
+    case 78: r = x[1] ? search_ok(&w, (int)x[0], GP(x[1]), 0) : 0; break;
+    case 79: r = x[1] ? search_ok(&w, (int)x[0], GP(x[1]), !(x[3] & 0x100)) : 0; break;
+    case 291: r = x[1] ? search_ok(&w, (int)x[0], GP(x[1]), !(x[2] & 0x100)) : 0; break;
+    case 33: case 34: case 35: r = search_ok(&w, (int)x[0], GP(x[1]), 0); break;
+    case 36: r = search_ok(&w, (int)x[1], GP(x[2]), 0); break;
+    case 37: r = search_ok(&w, (int)x[0], GP(x[1]), (x[4] & 0x400) != 0); if (!r) r = search_ok(&w, (int)x[2], GP(x[3]), 0); break;
+    case 38: case 276: r = search_ok(&w, (int)x[0], GP(x[1]), 0); if (!r) r = search_ok(&w, (int)x[2], GP(x[3]), 0); break;
+    case 45: r = search_ok(&w, -100, GP(x[0]), 1); break;
+    case 48: case 439: r = search_ok(&w, (int)x[0], GP(x[1]), !((nr == 439 ? (int)x[3] : 0) & 0x100)); break;
+    case 52: case 53: case 54: case 55: r = fd_only ? 0 : search_ok(&w, (int)x[0], GP(x[1]), nr != 54 || !(x[4] & 0x100)); break;
+    case 56: r = search_ok(&w, (int)x[0], GP(x[1]), !(x[2] & 0100000) && (x[2] & 0300) != 0300); break;
+    case 88: r = x[1] ? search_ok(&w, (int)x[0], GP(x[1]), !(x[3] & 0x100)) : 0; break;
+  }
+  if (r) return r;
+  // root's usual capabilities (CHOWN, DAC_OVERRIDE, FOWNER, FSETID): nothing more to refuse
+  if (!access && (w.caps & 0x1b) == 0x1b) return 0;
+  switch (nr) {
+    case 33: case 34: return create_ok(&w, (int)x[0], GP(x[1]));
+    case 36: return create_ok(&w, (int)x[1], GP(x[2]));
+    case 35: return (r = delete_ok(&w, (int)x[0], GP(x[1]), NULL, &l)) > 0 ? 0 : r;
     case 37: {  // linkat: the source as protected_hardlinks has it, then a new entry
-      if ((r = search_ok(&w, (int)x[0], GP(x[1]), (x[4] & 0x400) != 0)) || (r = search_ok(&w, (int)x[2], GP(x[3]), 0))) return r;
       if (sys_stat_at((int)x[0], GP(x[1]), (x[4] & 0x400) ? 0 : 0x100, &l, &sp) || sp) return 0;
       if (!sys_stat_at((int)x[2], GP(x[3]), 0x100, &d, &sp)) return 0;  // (there already: EEXIST)
       return (r = link_ok(&w, &l)) ? r : create_ok(&w, (int)x[2], GP(x[3]));
     }
     case 38: case 276: {  // renameat: the old entry deleted, the new one made (or replaced); a directory
       // moved to another one, itself writable (its "..")
-      if ((r = search_ok(&w, (int)x[0], GP(x[1]), 0)) || (r = search_ok(&w, (int)x[2], GP(x[3]), 0))) return r;
       struct lstat od, nd, nl;
       if ((r = delete_ok(&w, (int)x[0], GP(x[1]), &od, &l))) return r > 0 ? 0 : r;
       r = delete_ok(&w, (int)x[2], GP(x[3]), &nd, &nl);
@@ -232,18 +355,14 @@ int64_t perm_gate(ctx_t *c) {
       return 0;
     }
     case 45:  // truncate: write
-      if ((r = search_ok(&w, -100, GP(x[0]), 1))) return r;
       return sys_stat_at(-100, GP(x[0]), 0, &l, &sp) || sp || S_ISDIR(l.mode) ? 0 : may(&w, &l, 2);
     case 48: case 439: {  // faccessat: R_OK, W_OK, X_OK as the ids access asks by (F_OK: the lookup only)
       int dfd = (int)x[0], fl = nr == 439 ? (int)x[3] : 0;
-      if ((r = search_ok(&w, dfd, GP(x[1]), !(fl & 0x100)))) return r;
       if (sys_stat_at(dfd, GP(x[1]), (fl & 0x100) | (fl & 0x1000), &l, &sp) || sp) return 0;
       return may(&w, &l, (int)x[2] & 7);
     }
     case 52: case 53: case 54: case 55: {  // chmod, chown: the owner's (CAP_FOWNER), chown's CAP_CHOWN's
-      int fd_only = nr == 52 || nr == 55 || (nr == 54 && !GP(x[1])[0] && (x[4] & 0x1000));
       int dfd = (int)x[0];
-      if (!fd_only && (r = search_ok(&w, dfd, GP(x[1]), nr != 54 || !(x[4] & 0x100)))) return r;
       if (fd_only ? sys_stat_at(dfd, "", 0x1000, &l, &sp) : sys_stat_at(dfd, GP(x[1]), nr == 54 ? (int)(x[4] & 0x100) : 0, &l, &sp)) return 0;
       if (sp) return 0;
       if (nr == 52 || nr == 53) {
@@ -261,7 +380,6 @@ int64_t perm_gate(ctx_t *c) {
     case 56: {  // openat: what the file is opened for (O_TRUNC writes), or (O_CREAT) a new entry
       int dfd = (int)x[0], fl = (int)x[2];
       const char *gp = GP(x[1]);
-      if ((r = search_ok(&w, dfd, gp, !(fl & 0100000) && (fl & 0300) != 0300))) return r;
       if (fl & 010000000) return 0;  // O_PATH: none
       int excl = (fl & 0300) == 0300;
       r = sys_stat_at(dfd, gp, (fl & 0100000) || excl ? 0x100 : 0, &l, &sp);
@@ -274,7 +392,6 @@ int64_t perm_gate(ctx_t *c) {
     }
     case 88: {  // utimensat: now (both UTIME_NOW, or no times) the owner's or a writer's; other times the owner's
       int dfd = (int)x[0], fl = (int)x[3];
-      if (x[1] && (r = search_ok(&w, dfd, GP(x[1]), !(fl & 0x100)))) return r;
       if (x[1] ? sys_stat_at(dfd, GP(x[1]), fl & 0x100, &l, &sp) : sys_stat_at(dfd, "", 0x1000, &l, &sp)) return 0;
       if (sp || owner_or(&w, &l)) return 0;
       const int64_t *t = x[2] ? (const int64_t *)gx(x[2]) : NULL;
@@ -293,9 +410,8 @@ int64_t perm_gate(ctx_t *c) {
 int perm_watch(const char *path, uint32_t mask) {
   struct who w;
   who_now(&w, 0);
-  if ((w.caps & 0x1b) == 0x1b) return 0;
   int follow = !(mask & 0x02000000), sp, r = search_ok(&w, -100, path, follow);
-  if (r) return r;
+  if (r || (w.caps & 0x1b) == 0x1b) return r;
   struct lstat l;
   return sys_stat_at(-100, path, follow ? 0 : 0x100, &l, &sp) || sp ? 0 : may(&w, &l, 4);
 }

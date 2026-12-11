@@ -153,6 +153,56 @@ extension Engine {
             #expect(opens(b, "/d777/dir/../d777/ok", rdonly) == -13)  // (through /d700 before its "..")
         }
 
+        // fs.protected_symlinks: a trailing link in a sticky world-writable directory followed by its owner only (or
+        // where the directory's owner owns it), root with every capability refused too, a link to it as well; a link
+        // on the way, or elsewhere, anyone's
+        @Test func linksInStickyDirectoriesTheirOwnersOnly() {
+            let b = Box()
+            tree(b)
+            for (t, l) in [("/f644", "/sticky/rl"), ("/f644", "/sticky/ul"), ("/sticky", "/sticky/ud"), ("/f644", "/d777/ul"), ("/sticky/ul", "/d777/chain")] {
+                #expect(sys(36, b.c(t), atFdcwd, b.c(l)) == 0)
+            }
+            for l in ["/sticky/ul", "/sticky/ud", "/d777/ul"] { #expect(sys(54, atFdcwd, b.c(l), 1000, 1000, 0x100) == 0) }
+            #expect(opens(b, "/sticky/rl", rdonly) == 0)  // (the directory's owner's)
+            #expect(opens(b, "/sticky/ul", rdonly) == -13)
+            #expect(opens(b, "/sticky/ud/r", rdonly) == 0)  // (a link on the way: not judged)
+            #expect(opens(b, "/sticky/ud", rdonly | directory) == -13)
+            #expect(opens(b, "/d777/chain", rdonly) == -13)  // (the chain's trailing link)
+            #expect(opens(b, "/d777/chain", rdonly) == -13)  // (again: nothing remembered lets it through)
+            #expect(sys(36, b.c("/sticky/ud"), atFdcwd, b.c("/d777/dchain")) == 0)
+            #expect(opens(b, "/d777/dchain/", rdonly | 0o100000) == -13)  // (O_NOFOLLOW, but "/": the chain followed)
+            let dir = b.open("/sticky", rdonly | directory)
+            defer { sys_close(dir) }
+            for _ in 0..<2 {  // (from a descriptor, twice: the second remembered)
+                #expect(sys(56, reg(dir), b.c("ul"), 0) == -13)
+                let f = sys(56, reg(dir), b.c("rl"), 0)
+                #expect(f >= 0)
+                if f >= 0 { sys_close(Int32(f)) }
+            }
+            // a link followed once, then another's: what was remembered of it gone with the chown
+            #expect(opens(b, "/sticky/rl", rdonly) == 0)
+            #expect(sys(54, atFdcwd, b.c("/sticky/rl"), 1000, 1000, 0x100) == 0)
+            #expect(opens(b, "/sticky/rl", rdonly) == -13)
+            #expect(sys(56, reg(dir), b.c("rl"), 0) == -13)
+            #expect(sys(54, atFdcwd, b.c("/sticky/rl"), 0, 0, 0x100) == 0)
+            // none there, then another's link made there: judged anew (a symlink is a new generation)
+            #expect(opens(b, "/sticky/later", rdonly) == -2)
+            sys_set_ids("1000:1000:1000:1000:1000:1000")
+            #expect(sys(36, b.c("/f644"), atFdcwd, b.c("/sticky/later")) == 0)
+            sys_set_ids("0:0:0:0:0:0")
+            #expect(opens(b, "/sticky/later", rdonly) == -13)
+            #expect(sys(79, atFdcwd, b.c("/sticky/ul"), addr(b.buf(128)), 0) == -13)
+            #expect(sys(79, atFdcwd, b.c("/sticky/ul"), addr(b.buf(128)), 0x100) == 0)  // (not followed)
+            #expect(opens(b, "/d777/ul", rdonly) == 0)
+            sys_set_ids("1000:1000:1000:1000:1000:1000")
+            #expect(opens(b, "/sticky/ul", rdonly) == 0)  // (its own)
+            #expect(opens(b, "/sticky/rl", rdonly) == 0)
+            sys_set_ids("1001:1001:1001:1001:1001:1001")
+            defer { sys_set_ids("0:0:0:0:0:0") }
+            #expect(opens(b, "/sticky/ul", rdonly) == -13)
+            #expect(opens(b, "/sticky/rl", rdonly) == 0)
+        }
+
         // access asks as the real ids (root's capabilities its permitted ones), AT_EACCESS as the fs ones
         @Test func accessAsksAsTheRealIds() {
             let b = Box()

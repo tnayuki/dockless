@@ -52,6 +52,17 @@ for d in /t /w; do
   t touch-now-root666 touch $d/root666
   t touch-now-root644 touch $d/root644
   t link-root600 ln $d/root600 $d/dir777/hard
+  # symbolic links: followed to their targets, whose directories are searched; in a sticky directory followed
+  # by their owner's only (fs.protected_symlinks); a link's own owner (chown -h)
+  t read-lnk-root600 cat $d/lnk-root600
+  t read-lnk-dir700-f cat $d/lnk-dir700-f
+  t list-lnk-dir700 ls $d/lnk-dir700/
+  t read-lnk-dir711-f cat $d/lnk-dir711/f
+  t readlink-lnk-dir700-f readlink $d/lnk-dir700-f
+  t sticky-follow-rlink cat $d/sticky/rlink
+  t sticky-follow-ulink cat $d/sticky/ulink
+  t lchown-lnk-root600 chown -h 1001 $d/lnk-root600
+  t lchown-sticky-ulink chown -h 1001 $d/sticky/ulink
   touch $d/sgid/file 2>/dev/null && echo "sgid-file $(stat -c '%g %a' $d/sgid/file)"
   mkdir $d/sgid/sub 2>/dev/null && echo "sgid-dir $(stat -c '%g %a' $d/sgid/sub)"
 done
