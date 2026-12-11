@@ -62,6 +62,7 @@ store of their own (`.test-data/api-home`) and use Docker's own CLI and compose 
 ```sh
 make compat                    # widely used official images, each with Docker Hub's own tests for it
 make compat IMAGES="redis php" # the ones whose name matches
+make compat-amd64              # their linux/amd64 images, on FEX (make fex first)
 make bench                     # where time goes: scripts/bench
 ```
 
@@ -72,6 +73,9 @@ answers (`scripts/perms.sh`). `test/run.sh` needs bash 4 and GNU getopt (`brew i
 It writes `.test-data/compat.md`: each image's tests passed and failed, and what its tests' containers
 asked for that dockless lacks (their `Dockless.Unsupported`, which `dockless serve --unsupported-log FILE`
 collects as each container goes): what to work on next.
+`make compat-amd64` runs the same tests on the images' linux/amd64 builds, their x86-64 programs on
+`make fex`'s runner, with longer waits; a test that builds an image is not run there (dockless builds
+arm64 images alone), and the table shows both runs side by side.
 `DOCKLESS_UNIMPL=1` in an engine's environment puts the same record on its stderr, each thing once.
 `make bench` runs
 `scripts/bench/bench.c` (computation, system calls, files, threads, fork) and `fsbench.c` (the file

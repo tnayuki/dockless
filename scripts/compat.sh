@@ -8,9 +8,11 @@
 #
 #   make compat                 all of them (a release build)
 #   make compat IMAGES="redis php"  the ones whose name matches; scripts/compat.sh runs it directly
+#   make compat-amd64           their linux/amd64 images (scripts/compat.sh --amd64; make fex first)
 #   COMPAT_PULL=1               pull again what the store has (a tag moved since)
 #   COMPAT_RM=1                 remove each image once checked (one on disk at a time)
-#   TIMEOUT=900                 seconds an image's tests may take, all of them
+#   TIMEOUT=600, TRIES=30       seconds a test may take; retry.sh's tries (amd64: 1800 and 90)
+#   TESTS="postgres-basics"     only those of the images' tests (their rows then of those alone)
 #   make compat-clean           the store gone (scripts/compat.sh --clean)
 #
 # The server is one of its own, on a socket of its own and that store (DOCKLESS_HOME), never another
@@ -28,7 +30,14 @@ cd "$(dirname "$0")/.."
 DOCKLESS=${DOCKLESS:-$PWD/bin/dockless}
 L=public.ecr.aws/docker/library
 OUT=.test-data/compat.md
-TIMEOUT=${TIMEOUT:-900}
+# --amd64 (make compat-amd64): the same images' linux/amd64 ones, their x86-64 programs on FEX's JIT (the
+# runner beside $DOCKLESS: make fex's bin/dkl-amd64); slower, so longer waits. Each run keeps its rows
+# (.test-data/compat-ARCH.tsv) and the table shows both.
+ARCH=arm64
+[ "${1:-}" = --amd64 ] && { ARCH=amd64; shift; }
+if [ $ARCH = amd64 ]; then TIMEOUT=${TIMEOUT:-1800}; TRIES=${TRIES:-90}; SLEEP=5
+else TIMEOUT=${TIMEOUT:-600}; TRIES=${TRIES:-30}; SLEEP=2; fi
+ROWS=.test-data/compat-$ARCH.tsv
 mkdir -p .test-data
 # the images' store: one for every checkout whose store has this format (the source's markers of it),
 # shared by their runs one at a time, so an image is pulled once whichever checkout runs
@@ -56,6 +65,9 @@ if [ -z "$BASH4" ] || [ -z "$GETOPT" ]; then
   exit 1
 fi
 mkdir -p "$DOCKLESS_HOME"
+if [ $ARCH = amd64 ] && [ ! -x "$(dirname "$DOCKLESS")/dkl-amd64" ]; then  # (the runner: beside dockless)
+  echo "compat: --amd64 needs the x86-64 runner beside $DOCKLESS: make fex" >&2; exit 1
+fi
 TMPD=$(mktemp -d)
 sh scripts/fetch-docker-tools.sh .test-data/tools
 export DOCKER_CONFIG=$PWD/.test-data/tools/config
@@ -80,13 +92,24 @@ export DOCKER_HOST=unix://$TMPD/d.sock
 # (the tests' docker too: Docker's own CLI, with the legacy builder, BuildKit's builder container mounting
 # what dockless does not; retry.sh's tries and sleep for its calls that give none, POSTGRES_TEST_* for
 # postgres's: longer waits than Docker's, on a Mac busy with other things. mysql's and mariadb's 30 tries are
-# their tests' own: the images run one at a time.)
+# their tests' own, their sleep this run's: 5 seconds on amd64, mysql's start on FEX taking past 30 x 2.)
 # (and wc as GNU's counts: macOS's pads them, memcached-basics's expected answer with them)
 mkdir -p $TMPD/gnu
 printf '#!/bin/sh\n/usr/bin/wc "$@" | sed -E "s/^ +//; s/ +/ /g"\n' > $TMPD/gnu/wc
 chmod +x $TMPD/gnu/wc
 export PATH=$PWD/.test-data/tools:$TMPD/gnu:$GETOPT:$PATH DOCKER_BUILDKIT=0
-export tries=${TRIES:-30} sleep=2 POSTGRES_TEST_TRIES=${TRIES:-30} POSTGRES_TEST_SLEEP=2
+export tries=$TRIES sleep=$SLEEP POSTGRES_TEST_TRIES=$TRIES POSTGRES_TEST_SLEEP=$SLEEP
+# amd64: every pull and run linux/amd64's; a docker build (dockless builds arm64 images alone) refused and
+# noted (BUILT), its test not dockless's to pass: not applicable
+BUILT=$TMPD/built
+if [ $ARCH = amd64 ]; then
+  export DOCKER_DEFAULT_PLATFORM=linux/amd64 COMPAT_BUILT=$BUILT
+  mkdir -p $TMPD/amd64
+  printf '#!/bin/sh\nif [ "$1" = build ]; then echo build >> "$COMPAT_BUILT"; echo "compat: no docker build for amd64" >&2; exit 1; fi\nexec %s "$@"\n' \
+    "$PWD/.test-data/tools/docker" > $TMPD/amd64/docker
+  chmod +x $TMPD/amd64/docker
+  export PATH=$TMPD/amd64:$PATH
+fi
 
 # the images, each with official-images's tests for it (test/config.sh's: run.sh picks them by the
 # repository's name, the registry's path aside)
@@ -114,16 +137,22 @@ $L/rust:alpine
 $L/tomcat:jre21
 "
 # images the tests run or build from themselves, by Docker Hub's names: from ECR's mirror, named so
-HELPERS="alpine:3.22 busybox:latest debian:trixie-slim python:3.14-alpine buildpack-deps:trixie-curl docker:dind"
+HELPERS="alpine:3.22 busybox:latest debian:trixie-slim python:3.14-alpine buildpack-deps:trixie-curl"
+# tests outside what dockless takes on, not run: listed in the row as out of scope, neither passed nor failed
+# (docker-registry-push-pull: Docker itself in a --privileged docker:dind, pushing to the registry)
+OUT_OF_SCOPE="docker-registry-push-pull"
 
-pull() {  # the image $1 in the store: pulled unless it is there (COMPAT_PULL=1: pulled again)
-  { [ "${COMPAT_PULL:-}" = 1 ] || ! docker image inspect "$1" >/dev/null 2>&1; } || return 0
-  docker pull -q "$1" > $TMPD/pull.log 2>&1
+pull() {  # the image $1 (this run's platform's) in the store: pulled unless it is there (COMPAT_PULL=1: again)
+  { [ "${COMPAT_PULL:-}" = 1 ] || ! docker image inspect --platform linux/$ARCH "$1" >/dev/null 2>&1; } || return 0
+  docker pull -q --platform linux/$ARCH "$1" > $TMPD/pull.log 2>&1
 }
 for h in $HELPERS; do
-  docker image inspect "$h" >/dev/null 2>&1 && [ "${COMPAT_PULL:-}" != 1 ] && continue
+  docker image inspect --platform linux/$ARCH "$h" >/dev/null 2>&1 && [ "${COMPAT_PULL:-}" != 1 ] && continue
   { pull "$L/$h" && docker tag "$L/$h" "$h"; } || echo "compat: $h: $(tail -1 $TMPD/pull.log)" >&2
 done
+# an image's tests, as run.sh picks them (run.sh itself up to its choice, then the names)
+sed -n '1,/check for zero tests/p' $OI/test/run.sh > $TMPD/tests.sh
+printf '\techo "${tests[*]}"\ndone\n' >> $TMPD/tests.sh
 
 # what the containers that went since byte $1 of the server's log asked for that dockless lacks (its lines:
 # image, container, kind, code, name, process): each kind and name (or number) once, with the processes
@@ -134,64 +163,87 @@ lacks_since() {
   } END { for (i = 1; i <= n; i++) printf "%s (%s)%s", label[i], procs[i], (i < n ? "; " : "") }' | tr '|' '/'
 }
 
+# a row each (ROWS, tab-separated): name, result (pass, fail; pull: its failure), passed/run, not run (not
+# applicable; out of scope), unsupported, failed; written as each image is done, in place of its last
+row() {
+  printf '%s\t%s\t%s\t%s\t%s\t%s\n' "$@" | tr '|' '/' > $TMPD/row
+  if [ -f $ROWS ]; then awk -F '\t' -v n="$1" '$1 != n' $ROWS >> $TMPD/row; fi
+  mv $TMPD/row $ROWS
+}
 pass=0 fail=0
-printf '| image | result | pull | tests | passed | unsupported | failed |\n| --- | --- | --- | --- | --- | --- | --- |\n' > "$OUT"
 for image in $IMAGES_LIST; do
   name=${image##*/}; name=${name%%:*}
   if [ $# -gt 0 ]; then hit=0; for w in "$@"; do [[ $name == *$w* ]] && hit=1; done; [ $hit = 1 ] || continue; fi
-  t0=$(date +%s)
   if ! pull "$image"; then
     fail=$((fail + 1)); echo "FAIL $name (pull)"
-    printf '| %s | fail | - | - | - | - | pull: %s |\n' "$name" "$(tail -1 $TMPD/pull.log | tr '|' '/')" >> "$OUT"
+    row "$name" "pull: $(tail -1 $TMPD/pull.log)" - - - -
     continue
   fi
-  t1=$(date +%s)
   at=0; [ -f "$LACKS" ] && at=$(wc -c < "$LACKS" | tr -d ' ')
-  timeout "$TIMEOUT" $BASH4 $OI/test/run.sh "$image" > $TMPD/run.log 2> $TMPD/err.log
-  t2=$(date +%s)
-  # (run.sh's line for each test: its name, its place, then passed, failed or skipping; none after it, the
-  # test cut short by TIMEOUT, and the tests after it not run)
-  results=$(grep -E "^	'[^']+' \[[0-9]+/[0-9]+\]\.\.\." $TMPD/run.log | sed -E "s/^	'([^']+)' \[[0-9]+\/[0-9]+\]\.\.\.([a-z]*).*/\1 \2/")
-  total=$(grep -oE "^	'[^']+' \[[0-9]+/[0-9]+\]" $TMPD/run.log | head -1 | sed -E 's/.*\/([0-9]+)\]/\1/')
-  ok=$(echo "$results" | grep -c ' passed$')
-  ran=$(echo "$results" | grep -c .)
-  failed=$(echo "$results" | awk 'NF && $2 != "passed" { printf "%s%s", s, $1 ($2 == "" ? " (timed out)" : $2 == "skipping" ? " (skipped)" : ""); s = ", " }')
-  [ -n "$total" ] && [ "$ran" -lt "$total" ] && failed="$failed${failed:+, }$((total - ran)) not run (timed out)"
-  if [ -z "$total" ]; then
-    failed="run.sh: $(grep -v '^testing' $TMPD/run.log | head -1 | cut -c1-80)"
-    [ $((t2 - t1)) -ge "$TIMEOUT" ] && failed="timed out"
-  fi
-  if [ -n "$total" ] && [ "$ok" = "$total" ]; then
-    pass=$((pass + 1)); res=pass; echo "ok   $name ($ok/$total)"
-  else
-    fail=$((fail + 1)); res=fail; echo "FAIL $name ($ok/${total:-?}): $failed"
-    cat $TMPD/run.log $TMPD/err.log > .test-data/compat-$name.log
-  fi
-  # (what a run cut short left: its containers, and the server's log of them with them)
-  docker ps -aq --filter "ancestor=$image" | xargs docker rm -f >/dev/null 2>&1
-  # (and the images its tests built, librarytest/*: made again by each run)
-  # (by name: dockless's reference filter takes no wildcards)
+  # each test by itself (run.sh -t), TIMEOUT seconds each: passed, failed, timed out, or (amd64) not
+  # applicable, the test having asked for a docker build
+  : > .test-data/compat-$name-$ARCH.log
+  ok=0 ran=0 failed= nas=
+  for t in $($BASH4 $TMPD/tests.sh -c "$PWD/$OI/test/config.sh" "$image" 2>/dev/null | tail -1); do
+    if [ -n "${TESTS:-}" ] && [[ " $TESTS " != *" $t "* ]]; then continue; fi
+    if [[ " $OUT_OF_SCOPE " == *" $t "* ]]; then nas="$nas${nas:+, }$t (out of scope)"; continue; fi
+    rm -f "$BUILT"
+    # (run.sh's line for the test on stdout, the test's own stderr apart: it would come between)
+    timeout "$TIMEOUT" $BASH4 $OI/test/run.sh -t "$t" "$image" > $TMPD/run.log 2> $TMPD/err.log
+    r=$(grep -oE "^	'[^']+' \[[0-9]+/[0-9]+\]\.\.\.[a-z]*" $TMPD/run.log | sed -E 's/.*\.\.\.//')
+    cat $TMPD/run.log $TMPD/err.log >> .test-data/compat-$name-$ARCH.log
+    # (what a test cut short left: its containers, any image's, the server being this run's own)
+    docker ps -aq | xargs docker rm -f >/dev/null 2>&1
+    if [ -s "$BUILT" ] && [ "$r" != passed ]; then nas="$nas${nas:+, }$t"; continue; fi
+    ran=$((ran + 1))
+    case "$r" in
+      passed) ok=$((ok + 1)) ;;
+      '') failed="$failed${failed:+, }$t (timed out)" ;;
+      *) failed="$failed${failed:+, }$t" ;;
+    esac
+  done
+  # (the images its tests built, librarytest/*: made again by each run; by name, dockless's reference
+  # filter taking no wildcards)
   docker images --format '{{.Repository}}:{{.Tag}}' | grep '^librarytest/' | xargs docker rmi -f >/dev/null 2>&1
   lacks=$(lacks_since "$at")
+  notrun=${nas:+, not run: $nas}
+  if [ $ran -gt 0 ] && [ $ok = $ran ]; then
+    pass=$((pass + 1)); res=pass; echo "ok   $name ($ok/$ran$notrun)"
+  else
+    fail=$((fail + 1)); res=fail; echo "FAIL $name ($ok/$ran$notrun): $failed"
+  fi
   [ -n "$lacks" ] && echo "     unsupported: $lacks"
-  printf '| %s | %s | %ss | %ss | %s/%s | %s | %s |\n' "$name" "$res" $((t1 - t0)) $((t2 - t1)) "$ok" "${total:-?}" \
-    "$lacks" "$(echo "$failed" | tr '|' '/')" >> "$OUT"
+  row "$name" $res "$ok/$ran" "$nas" "$lacks" "$failed"
   [ "${COMPAT_RM:-}" = 1 ] && docker rmi "$image" >/dev/null 2>&1
 done
 # permissions: scripts/perms.sh's probe as several users and capabilities, against Docker's own answers
-# (scripts/perms/docker.txt, from Docker Engine on Linux)
+# (scripts/perms/docker.txt, from Docker Engine on Linux); arm64's (it builds its image)
 hit=1; if [ $# -gt 0 ]; then hit=0; for w in "$@"; do [[ perms == *$w* ]] && hit=1; done; fi
-if [ $hit = 1 ]; then
-  t0=$(date +%s)
+if [ $hit = 1 ] && [ $ARCH = arm64 ]; then
   DOCKER=$PWD/.test-data/tools/docker sh scripts/perms.sh > $TMPD/perms.txt 2>$TMPD/err.log
-  t1=$(date +%s)
   if diff scripts/perms/docker.txt $TMPD/perms.txt > $TMPD/perms.diff; then
     pass=$((pass + 1)); res=pass; note=""; echo "ok   perms"
   else
     fail=$((fail + 1)); res=fail; note="$(grep -c '^[<>]' $TMPD/perms.diff) lines differ from Docker's"; echo "FAIL perms: $note"
     cp $TMPD/perms.diff .test-data/perms.diff
   fi
-  printf '| perms | %s | - | %ss | - | - | %s |\n' "$res" $((t1 - t0)) "$note" >> "$OUT"
+  row perms $res - - - "$note"
   docker rmi dockless-perms >/dev/null 2>&1
 fi
-echo "$pass passed, $fail failed (table in $OUT)"
+
+# the table: arm64's and amd64's side by side, as their last runs left them (passed of those run; not run:
+# out of scope, either's, and amd64's tests that build), the images in the list's order, perms last
+{
+  echo '| image | arm64 | amd64 | not run | arm64 failed | amd64 failed | arm64 unsupported | amd64 unsupported |'
+  echo '| --- | --- | --- | --- | --- | --- | --- | --- |'
+  for n in $(for i in $IMAGES_LIST; do n=${i##*/}; echo ${n%%:*}; done) perms; do
+    a=$(awk -F '\t' -v n=$n '$1 == n' .test-data/compat-arm64.tsv 2>/dev/null)
+    b=$(awk -F '\t' -v n=$n '$1 == n' .test-data/compat-amd64.tsv 2>/dev/null)
+    [ -z "$a$b" ] && continue
+    f() { echo "$1" | awk -F '\t' -v k=$2 '{ v = $k } k == 3 && $2 ~ /^pull/ { v = $2 } k == 3 && $1 == "perms" { v = $2 } END { print (v == "" ? "-" : v) }'; }
+    nr=$(f "$b" 4); [ "$nr" = - ] && nr=$(f "$a" 4)
+    printf '| %s | %s | %s | %s | %s | %s | %s | %s |\n' $n "$(f "$a" 3)" "$(f "$b" 3)" "$nr" \
+      "$(f "$a" 6)" "$(f "$b" 6)" "$(f "$a" 5)" "$(f "$b" 5)"
+  done
+} > "$OUT"
+echo "$pass passed, $fail failed ($ARCH; table in $OUT)"

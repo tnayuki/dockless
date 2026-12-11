@@ -59,6 +59,11 @@ verify: all test integration
 compat: release
 	@DOCKLESS="$(CURDIR)/bin/dockless" scripts/compat.sh $(IMAGES)
 
+# the same, their linux/amd64 images on FEX's JIT (make fex's runner, bin/dkl-amd64)
+.PHONY: compat-amd64
+compat-amd64: release
+	@DOCKLESS="$(CURDIR)/bin/dockless" scripts/compat.sh --amd64 $(IMAGES)
+
 # the compatibility run's store of images, this checkout's store format's, gone
 .PHONY: compat-clean
 compat-clean:
