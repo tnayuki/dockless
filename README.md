@@ -13,7 +13,7 @@ docker build -t app .                 # DOCKER_BUILDKIT=0 in front if buildx is 
 
 ## Why
 
-|                                                    | dockless       | Docker Desktop |
+|                                                    | dockless  | Docker Desktop |
 | -------------------------------------------------- | --------- | -------------- |
 | `docker run --rm alpine true`                      | 0.20 s    | 0.21 s         |
 | the same, with nothing running before              | 0.3–0.6 s | 6–7 s          |
@@ -139,9 +139,9 @@ heredocs, `COPY --from`/`--chown`/`--chmod`/`--parents`/`--exclude`, `.dockerign
 --mount` with `type=cache` (kept between builds), `type=bind`, `type=secret` (from `docker build
 --secret`; never in the image or the cache) and `type=tmpfs`. Each step's result is a layer of what
 it changed, kept in a cache keyed by the steps before it and, for copies, the files' contents;
-`docker builder prune` empties the cache. Clients that
-want BuildKit itself (`docker buildx`, compose's bake) are given the classic builder:
-`DOCKER_BUILDKIT=0` and `COMPOSE_BAKE=false` say so where a client does not fall back on its own.
+`docker builder prune` empties the cache. Clients that want BuildKit itself (`docker buildx`,
+compose's bake) are given the classic builder: `DOCKER_BUILDKIT=0` and `COMPOSE_BAKE=false` say so
+where a client does not fall back on its own.
 Compose's classic builder never sends a `dockerfile_inline`: it builds the context's Dockerfile
 instead, so put the inline one in a file.
 
@@ -247,9 +247,9 @@ the memory and the file sharing above come from. The command is `dockless`; the 
   or changing its metadata, copies it into the container's directory first; removing one leaves a
   whiteout. A build step's changes become a layer the same way back: its directory as a tar.
 - **Lookups.** Outside the image's table (a container's own files, mounts) resolving a path costs a
-  readlink per component; in a root only dockless changes (a
-  container's, a build stage's) directories proven to be no symlink are remembered until anything is
-  removed or renamed (in any engine on that root), and whether a file carries dockless's attributes is
+  readlink per component; in a root only dockless changes (a container's, a build stage's)
+  directories proven to be no symlink are remembered until anything is removed or renamed (in any
+  engine on that root), and whether a file carries dockless's attributes is
   remembered against its ctime. A guest that swaps an ancestor directory away and back in the instant
   a file's attributes are listed can have that file show the Mac's owner and mode until its ctime
   changes; nothing outside the root is reachable that way.
@@ -301,8 +301,7 @@ Not yet:
   writing through one shared file offset at the same moment can have a write reach the mapping at
   the other's offset.
 - A lock on an image's file open to read does not see a lock on the same file once a write copied
-  it into the container. `COPY --from` a
-  stage or an image writes that tree out once per build.
+  it into the container. `COPY --from` a stage or an image writes that tree out once per build.
 - `/proc/<pid>/status` of a process another engine runs (`docker exec`'s, seen from the container's
   main process, or the other way round) has no `Groups:` line: the processes they share do not carry
   their supplementary groups.
