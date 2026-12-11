@@ -311,7 +311,7 @@ extension Engine {
             #expect(g.call(25, 5, 1) == 0)
             #expect(g.call(25, 0, 0, 10) == 10)  // F_DUPFD
             #expect(g.call(25, 0, 1030, 0) == 2)  // F_DUPFD_CLOEXEC
-            #expect(g.call(25, 0, 3) == 0)  // F_GETFL, through to sys/
+            #expect(g.call(25, 0, 3) == 0o400000)  // F_GETFL, through to sys/: O_RDONLY, O_LARGEFILE (a file)
             #expect(g.call(25, 77, 1) == -9)
             #expect(g.call(25, 77, 0, 0) == -9)
             #expect(g.call(24, 0, 0, 0) == -22)

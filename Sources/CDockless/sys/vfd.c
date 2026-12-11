@@ -72,7 +72,11 @@ int vfd_open(const struct ovr *o, int lflags) {
   struct vfile *v = calloc(1, sizeof *v);
   if (!v) return -12;
   v->refs = 1; v->e = o->e; v->dir = o->where == 1 ? S_ISDIR(o->ust.st_mode) : S_ISDIR(idx_mode(o->e));
-  v->lflags = lflags & (3 | 02000 | 04000 | 040000 | 0100000 | 0400000 | 010000000); v->cloexec = (lflags & 02000000) != 0; v->host = -1; v->lockfd = -1; v->upfd = -1; v->seen = ov_gen();
+  v->lflags = lflags & (3 | 02000 | 04000 | 040000 | 0100000 | 0400000 | 010000000);
+  // O_LARGEFILE, a 64-bit Linux's on every open; O_PATH's keeps O_DIRECTORY and O_NOFOLLOW alone
+  if (lflags & 010000000) v->lflags &= 040000 | 0100000 | 010000000;
+  else v->lflags |= 0400000;
+  v->cloexec = (lflags & 02000000) != 0; v->host = -1; v->lockfd = -1; v->upfd = -1; v->seen = ov_gen();
   pthread_mutex_init(&v->mu, NULL);
   v->canon = strdup(o->canon);
   os_unfair_lock_lock(&vf_lock);

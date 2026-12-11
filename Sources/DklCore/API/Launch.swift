@@ -211,8 +211,8 @@ extension API {
                 posix_spawn_file_actions_adddup2(&fa, p[0], 0)
                 close_after.append(p[0])
                 ch.stdin = p[1]
-            } else {
-                posix_spawn_file_actions_addopen(&fa, 0, "/dev/null", O_RDONLY, 0)
+            } else {  // /dev/null: read and write for a container's first process, read for an exec's (as Docker's)
+                posix_spawn_file_actions_addopen(&fa, 0, "/dev/null", control ? O_RDWR : O_RDONLY, 0)
             }
             for (fd, stream) in [(Int32(1), UInt8(1)), (2, 2)] {
                 var p: [Int32] = [0, 0]

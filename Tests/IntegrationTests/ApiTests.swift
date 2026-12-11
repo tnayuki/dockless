@@ -477,6 +477,28 @@ import Testing
     // --security-opt seccomp=FILE: the profile on the container's processes and an exec's, as Docker on arm64 Linux
     // answers secprof.c's calls under secprof.json (each rule's errno, its tests of the arguments, its includes and
     // excludes, KILL_PROCESS); a profile Docker refuses, refused at the create; unconfined (and none): no filter
+    // stdin with none given (no -i): /dev/null, read and write for the container's process and read only for an
+    // exec's, as Docker 29's on Linux (O_LARGEFILE: opened by its path); stdout and stderr pipes; the image's
+    // file, directory and O_PATH descriptor (O_LARGEFILE, O_PATH's aside)
+    @Test func stdinWithoutInput() throws {
+        let server = try Self.startServer()
+        defer {
+            _ = try? Self.call("DELETE", "/containers/flags?force=1")
+            Self.stopServer(server)
+        }
+        try Self.alpine()
+        let bind = "\(Fixture.root)/tmp/dockless-tests/stdflags:/stdflags:ro"
+        let body: [String: Any] = ["Image": "alpine:3.22", "Cmd": ["sh", "-c", "/stdflags; sleep 30"], "HostConfig": ["Binds": [bind]]]
+        #expect(try Self.call("POST", "/containers/create?name=flags", body).status == 201)
+        #expect(try Self.call("POST", "/containers/flags/start").status == 204)
+        func logs() throws -> String { Self.text(try Self.call("GET", "/containers/flags/logs?stdout=1").body) }
+        for _ in 0..<100 where try !logs().contains("path=") { usleep(50_000) }
+        #expect(try logs() == "0=0x20002 1=0x1 2=0x1 null-r=0x20000 null-w=0x20001\nfile=0x20000 dir=0x24000 path=0x200000\n")
+        let eid = try Self.json("POST", "/containers/flags/exec", ["Cmd": ["/stdflags"], "AttachStdout": true, "AttachStderr": true])["Id"] as? String ?? ""
+        let frames = try Self.hijack("/exec/\(eid)/start", ["Detach": false, "Tty": false], stdin: "")
+        #expect(frames.filter { $0.0 == 1 }.map { $0.1 }.joined() == "0=0x20000 1=0x1 2=0x1 null-r=0x20000 null-w=0x20001\nfile=0x20000 dir=0x24000 path=0x200000\n", "\(frames)")
+    }
+
     @Test func seccompProfile() throws {
         let server = try Self.startServer()
         defer {

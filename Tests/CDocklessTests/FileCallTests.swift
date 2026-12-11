@@ -522,9 +522,9 @@ extension Engine {
             let b = Box()
             let fd = b.open("/f", rdwr | creat)
             defer { sys_close(fd) }
-            #expect(sys(25, reg(fd), 3) == 2)  // F_GETFL: O_RDWR
+            #expect(sys(25, reg(fd), 3) == 2 | 0o400000)  // F_GETFL: O_RDWR, O_LARGEFILE
             #expect(sys(25, reg(fd), 4, 0o4000 | 0o2000) == 0)  // F_SETFL: O_NONBLOCK | O_APPEND
-            #expect(sys(25, reg(fd), 3) == 2 | 0o4000 | 0o2000)
+            #expect(sys(25, reg(fd), 3) == 2 | 0o4000 | 0o2000 | 0o400000)
             #expect(sys(25, reg(fd), 2, 1) == 0)  // F_SETFD
             #expect(sys(25, reg(fd), 1) == 1)
             let dup = Int32(sys(25, reg(fd), 0, 100))  // F_DUPFD

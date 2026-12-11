@@ -1,6 +1,15 @@
 // The hooks vm/ gives this layer, its setup, and sys_dispatch: every call vm/ passes on.
 #include "sys.h"
 
+// O_LARGEFILE (arm64's 0400000), which a 64-bit Linux's open gives every file it opens, in F_GETFL: a file, a
+// directory, a device by its path (/dev/null a container's stdin) have it; a pipe, a socket and the terminal a
+// container is given (opened as runc opens it) not
+static int largefile(int fd) {
+  struct stat st;
+  if (fstat(fd, &st)) return 0;
+  return S_ISREG(st.st_mode) || S_ISDIR(st.st_mode) || S_ISBLK(st.st_mode) || (S_ISCHR(st.st_mode) && !isatty(fd)) ? 0400000 : 0;
+}
+
 __thread char dkl_call_name[256];  // (internal.h)
 __thread int dkl_call_name_set;
 int (*dkl_proc_hook)(const char *guest, char *out, int follow, const char *dir);  // vm/procfs.c: a VM's processes
@@ -293,7 +302,7 @@ void sys_dispatch(ctx_t *c) {
         case 8: r = R(fcntl(fd, F_SETOWN, (int)A2)); break;   // F_SETOWN
         case 9: r = R(fcntl(fd, F_GETOWN)); break;            // F_GETOWN
         case 2: r = R(fcntl(fd, F_SETFD, (int)A2)); break;
-        case 3: r = fcntl(fd, F_GETFL); r = r < 0 ? R(-1) : oflags_d2l((int)r & ~sys_fd_marks(fd)); break;  // (a place's mark: not the guest's)
+        case 3: r = fcntl(fd, F_GETFL); r = r < 0 ? R(-1) : oflags_d2l((int)r & ~sys_fd_marks(fd)) | largefile(fd); break;  // (a place's mark: not the guest's)
         case 4: r = R(sys_fd_setfl(fd, oflags_l2d((int)A2) & (O_APPEND | O_NONBLOCK))); break;  // (a place's mark kept)
         case 5: case 6: case 7: case 36: case 37: case 38: {  // record locks; open-file-description ones as POSIX ones
           // Linux: short type, short whence, off_t start, off_t len, pid_t pid; types RD 0, WR 1, UN 2
