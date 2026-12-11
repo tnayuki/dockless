@@ -1149,6 +1149,20 @@ import Testing
         )
     }
 
+    // a bind mount's place through the image's links, followed inside the container as Docker follows them
+    // (alpine's /var/run is ../run): the file there, and at the link's path too
+    @Test func aMountsPlaceThroughALink() throws {
+        let dir = "\(F.data)/linkmount-\(getpid())"
+        try? FileManager.default.removeItem(atPath: dir)
+        try FileManager.default.createDirectory(atPath: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(atPath: dir) }
+        try "here\n".write(toFile: "\(dir)/f", atomically: true, encoding: .utf8)
+        let r = try F.dockless(
+            ["/bin/sh", "-c", "cat /run/dkl-f /var/run/dkl-f /run/dkl-d/f; test -L /var/run && echo link"],
+            options: ["-v", "\(dir)/f:/var/run/dkl-f:ro", "-v", "\(dir):/var/run/dkl-d"])
+        #expect(r.stdout == "here\nhere\nhere\nlink\n", "\(r.stderr)")
+    }
+
     // unix sockets at guest paths of 34 and 104 bytes, whose host paths are past Darwin's 104 under this
     // store: bind, connect, a datagram sent by its path, and getsockname and getpeername giving back the guest
     // path (Docker's, the same)

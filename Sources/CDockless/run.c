@@ -51,6 +51,12 @@ int dkl_exec(const dkl_options *o, const char *path, char *const argv[]) {
     char *opt = strchr(g, ':'); int ro = 0;
     if (opt) { *opt++ = 0; ro = !strcmp(opt, "ro"); }
     if (g[0] != '/' || strstr(g, "/..")) { fprintf(stderr, "dockless: -v %s: GUEST must be an absolute path\n", o->mounts[k]); return -22; }
+    // its place as Docker finds it: the links on the way the image's, followed inside the container (debian's
+    // /sbin/docker-init, --init's, is /usr/sbin/docker-init), the mounts made before it in effect
+    char gc[PATH_MAX];
+    // (sys_mount's table holds a guest path under 1024 bytes: one longer through a link, refused)
+    if (sys_guest_canon(g, gc, sizeof gc) || strlen(gc) >= 1024) { fprintf(stderr, "dockless: -v %s: its place cannot be found\n", o->mounts[k]); return -22; }
+    g = gc;
     struct stat hs;
     if (stat(spec, &hs)) { char cmd[2200]; snprintf(cmd, sizeof cmd, "mkdir -p '%s'", spec); if (system(cmd) || stat(spec, &hs)) { fprintf(stderr, "dockless: -v %s: %s\n", o->mounts[k], strerror(errno)); return -2; } }
     if (!realpath(spec, host)) return -2;
