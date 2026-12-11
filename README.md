@@ -328,3 +328,9 @@ make fex           # bin/dkl-amd64, the x86-64 runner for linux/amd64 images (ma
 
 [BUILDING.md](BUILDING.md) has the rest: configurations, coverage, compatibility and benchmarks,
 installing, formatting, debugging.
+
+## License
+
+[Apache License 2.0](LICENSE). dockless includes Zstandard's decompressor (BSD,
+`Sources/CZstd`), and the x86-64 runner FEX and the libraries built into it; [NOTICE](NOTICE)
+lists them, [LICENSES/](LICENSES) has their texts, and the release's dockless.zip carries all three.

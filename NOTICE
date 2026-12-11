@@ -1,0 +1,76 @@
+dockless
+Copyright 2026 Toru Nayuki
+
+Licensed under the Apache License, Version 2.0 (LICENSE).
+
+dockless includes third-party software, each part under its own license. The
+full texts are in LICENSES/, one file per part, as each part's sources at the
+version built carry them.
+
+--------------------------------------------------------------------------------
+dockless (the binary)
+
+Zstandard 1.5.7 (https://github.com/facebook/zstd): its decompressor, vendored
+in Sources/CZstd, with the xxHash it carries (lib/common/xxhash.*).
+  Copyright (c) Meta Platforms, Inc. and affiliates. All rights reserved.
+  xxHash: Copyright (c) Yann Collet - Meta Platforms, Inc
+  BSD-3-Clause: LICENSES/zstd.txt
+
+--------------------------------------------------------------------------------
+dkl-amd64 (the x86-64 runner, scripts/build-fex.sh)
+
+Built from FEX at tag FEX-2612 (commit 76adaa0f69d5534cd4d6978983d3a165ae39242c)
+with zig 0.17.1 for aarch64-linux-musl, linked statically. It includes:
+
+FEX and FEXCore (https://github.com/FEX-Emu/FEX)
+  Copyright (c) 2019 Ryan Houdek
+  MIT: LICENSES/FEX.txt
+
+VIXL (FEX's External/vixl, 6561d40: its utility header)
+  Copyright 2015, VIXL authors
+  BSD-3-Clause: LICENSES/vixl.txt
+
+{fmt} (FEX's External/fmt, c07e2aa)
+  Copyright (c) 2012 - present, Victor Zverovich and {fmt} contributors
+  MIT: LICENSES/fmt.txt
+
+xxHash (FEX's External/xxhash, e626a72)
+  Copyright (c) 2012-2021 Yann Collet
+  BSD-2-Clause: LICENSES/xxhash.txt
+
+range-v3 (FEX's External/range-v3, ca1388f)
+  Boost Software License 1.0, with the notices of the parts it adapts:
+  LICENSES/range-v3.txt
+
+unordered_dense (FEX's External/unordered_dense, 3234af2)
+  Copyright (c) 2022 Martin Leitner-Ankerl
+  MIT: LICENSES/unordered_dense.txt
+
+rpmalloc (FEX's External/rpmalloc, ed22744)
+  Public domain (Unlicense), or the permissive license beside it:
+  LICENSES/rpmalloc.txt
+
+tiny-json (FEX's External/tiny-json)
+  Copyright (c) 2018 Rafa Garcia
+  MIT: LICENSES/tiny-json.txt
+
+Cephes (FEX's External/cephes)
+  Copyright Stephen L. Moshier
+  BSD: LICENSES/cephes.txt
+
+Berkeley SoftFloat Release 3e (FEX's External/SoftFloat-3e)
+  Copyright 2011, 2012, 2013, 2014, 2015, 2016, 2017, 2018 The Regents of the
+  University of California. All rights reserved.
+  BSD-3-Clause: LICENSES/SoftFloat-3e.txt
+
+musl libc (as zig 0.17.1 carries it)
+  Copyright © 2005-2020 Rich Felker, et al.
+  MIT: LICENSES/musl.txt
+
+libc++, libc++abi and libunwind (LLVM, as zig 0.17.1 carries them)
+  Apache-2.0 WITH LLVM-exception: LICENSES/libcxx.txt, LICENSES/libcxxabi.txt,
+  LICENSES/libunwind.txt
+
+zig's compiler_rt (zig 0.17.1)
+  Copyright (c) Zig contributors
+  MIT: LICENSES/zig.txt

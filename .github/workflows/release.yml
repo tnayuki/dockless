@@ -73,8 +73,19 @@ jobs:
           fi
 
       - name: Zip
-        # ditto keeps the signature and its entitlements as they are.
-        run: /usr/bin/ditto -c -k --sequesterRsrc bin/dockless dockless.zip
+        # ditto keeps the signature and its entitlements as they are. dockless, dkl-amd64, LICENSE,
+        # NOTICE and LICENSES/ at the archive's top, no directory around them: the cask's
+        # `binary "dockless"` and its postflight name {{staged_path}}/dockless, and dockless finds
+        # dkl-amd64 beside it.
+        run: |
+          set -euo pipefail
+          stage="$RUNNER_TEMP/dockless.zip.d"
+          rm -rf "$stage" && mkdir "$stage"
+          /usr/bin/ditto bin/dockless "$stage/dockless"
+          /usr/bin/ditto bin/dkl-amd64 "$stage/dkl-amd64"
+          cp -R LICENSE NOTICE LICENSES "$stage/"
+          /usr/bin/codesign --verify --strict "$stage/dockless"
+          /usr/bin/ditto -c -k --sequesterRsrc "$stage" dockless.zip
 
       - name: Publish the tag's Release
         if: ${{ startsWith(github.ref, 'refs/tags/v') }}
