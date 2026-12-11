@@ -288,9 +288,9 @@ extension API {
     }
     static func readLog(_ path: String) -> [(stream: UInt8, ns: UInt64, data: Data)] { parseLog(FileManager.default.contents(atPath: path) ?? Data()).records }
     // the log's whole records from offset on, read a piece at a time (4 MB, or a record's length if more),
-    // each to visit (false: stop there); the offset past the last one visited
+    // each to visit (false: stop there), none at or past `to`; the offset past the last one visited
     @discardableResult
-    static func eachLogRecord(_ path: String, from: UInt64 = 0, visit: (UInt8, UInt64, Data) -> Bool) -> UInt64 {
+    static func eachLogRecord(_ path: String, from: UInt64 = 0, to: UInt64 = .max, visit: (UInt8, UInt64, Data) -> Bool) -> UInt64 {
         let fd = open(path, O_RDONLY | O_CLOEXEC)
         guard fd >= 0 else { return from }
         defer { close(fd) }
@@ -304,6 +304,7 @@ extension API {
             buf += piece[0..<n]
             var i = 0
             while i + 13 <= buf.count {
+                if off + UInt64(i) >= to { return off + UInt64(i) }
                 let ns = buf[(i + 1)..<(i + 9)].reduce(UInt64(0)) { $0 << 8 | UInt64($1) }
                 let len = Int(buf[(i + 9)..<(i + 13)].reduce(UInt32(0)) { $0 << 8 | UInt32($1) })
                 guard i + 13 + len <= buf.count else {

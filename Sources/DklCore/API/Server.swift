@@ -687,10 +687,10 @@ extension API {
         // nothing held but the lines not ended yet. Only a record's own bytes looked at, and a line not ended
         // yet grown in place: a long one (output with no newline, megabytes of it) costs its length, not its
         // length squared. Those not ended at the log's end come last, oldest first. The offset read to
-        func eachLine(_ visit: (UInt8, UInt64, Data) -> Bool) -> UInt64 {
+        func eachLine(to: UInt64 = .max, _ visit: (UInt8, UInt64, Data) -> Bool) -> UInt64 {
             var partial: [UInt8: (UInt64, Data)] = [:]  // per stream: a line not ended yet (a pipe read is not a line)
             var going = true
-            let end = eachLogRecord(c.log) { s, ns, d in
+            let end = eachLogRecord(c.log, to: to) { s, ns, d in
                 guard s == 1 ? wantOut : wantErr else { return true }
                 let t = Double(ns) / 1e9
                 if (since > 0 && t < since) || (until > 0 && t > until) { return true }
@@ -715,11 +715,13 @@ extension API {
             for (s, p) in partial.sorted(by: { $0.value.0 < $1.value.0 }) where going { going = visit(s, p.0, p.1) }
             return end
         }
-        // --tail: the lines counted first, then all but the last n skipped
+        // --tail: the lines counted first, then all but the last n skipped; the lines sent those counted
+        // (what the log gained in between left to follow, as Docker's tail is the log's end when asked)
         var skip = 0
+        var counted = UInt64.max
         if let t = r.q("tail"), t != "all", let n = Int(t) {
             var total = 0
-            _ = eachLine { _, _, _ in
+            counted = eachLine { _, _, _ in
                 total += 1
                 return true
             }
@@ -741,7 +743,7 @@ extension API {
             return out.count < 1 << 20 || flush()
         }
         var n = 0
-        var offset = eachLine { s, ns, d in
+        var offset = eachLine(to: counted) { s, ns, d in
             n += 1
             return n <= skip || send(s, ns, d)
         }
