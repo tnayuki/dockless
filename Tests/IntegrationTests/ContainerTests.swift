@@ -566,6 +566,16 @@ import Testing
             r.stdout == "/dev/null  \(ready)/dev/zero  \(ready)file       \(ready)dir        \(ready)pipe       epoll_ctl=ok\n", "\(r.stderr)")
     }
 
+    // poll with one descriptor in more than one entry (asked for twice, or a dup of it): each entry answered
+    // for what it asked, as on Linux (checked on 6.8); the Mac's poll answered only the last such entry
+    @Test func pollOfOneDescriptorTwice() throws {
+        let r = try F.dockless(["/tmp/dockless-tests/polldup"])
+        #expect(
+            r.stdout
+                == "read twice   poll=2 1 1\nwrite twice  poll=1 4 0\ndup          poll=3 1 1 4\nfile twice   poll=2 1 5\n"
+                + "none ready   poll=0 0 0\nnot open     poll=3 20 20 1\nnegative     poll=1 0 0 1\n", "\(r.stderr)")
+    }
+
     // /proc/net/tcp in another engine of the container (docker exec): testcontainers' wait.ForListeningPort
     // greps it for the port, and the listener goes away with its engine
     @Test func procNetTcpFromAnotherEngine() throws {

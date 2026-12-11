@@ -80,6 +80,42 @@ static int never_ready(void) {
   return fd;
 }
 
+// the host's poll of pf (n entries; now: no wait, else until to): the Mac's answers only the last entry of
+// a descriptor given more than once (one asked for twice, or two of the guest's that are one host fd),
+// leaving the others 0, where Linux answers each. One entry each, then, asking for all its entries ask
+// for, and each entry given what it asked for of that (and what is always told: an error, a hangup, a
+// descriptor not open); the count, of the entries answered, as Linux counts. -1 and errno as poll's.
+static int poll_each(struct pollfd *pf, nfds_t n, int now, const int64_t *to) {
+  int dup = 0;
+  for (nfds_t k = 1; !dup && k < n; k++)
+    for (nfds_t j = 0; !dup && j < k; j++) dup = pf[k].fd >= 0 && pf[j].fd == pf[k].fd;
+  if (!dup) return now ? poll(pf, n, 0) : sys_poll_until(pf, (unsigned)n, to);
+  struct pollfd *u = malloc(n * sizeof *u);
+  int *at = malloc(n * sizeof *at);
+  if (!u || !at) { free(u); free(at); errno = ENOMEM; return -1; }
+  nfds_t nu = 0;
+  for (nfds_t k = 0; k < n; k++) {
+    nfds_t j = 0;
+    while (j < nu && u[j].fd != pf[k].fd) j++;
+    if (j == nu) u[nu++] = (struct pollfd){pf[k].fd, 0, 0};
+    u[j].events |= pf[k].events;
+    at[k] = (int)j;
+  }
+  int r = now ? poll(u, nu, 0) : sys_poll_until(u, (unsigned)nu, to);
+  if (r >= 0) {
+    r = 0;
+    for (nfds_t k = 0; k < n; k++) {
+      pf[k].revents = pf[k].fd < 0 ? 0 : (short)(u[at[k]].revents & (pf[k].events | POLLERR | POLLHUP | POLLNVAL));
+      r += pf[k].revents != 0;
+    }
+  }
+  int e = errno;
+  free(u);
+  free(at);
+  errno = e;
+  return r;
+}
+
 // MSG_FASTOPEN on a TCP socket not connected: its connect first, as this call's (the data then sent on the
 // connection; no cookie, no SYN carrying it). 0: go on and send; else what the call returns
 static int64_t fastopen(ctx_t *c, int fd, int flags, uint64_t addr, uint64_t len, int *done) {
@@ -611,7 +647,7 @@ void sys_dispatch(ctx_t *c) {
         struct pollfd w = {nv_fd, POLLIN, 0};
         r = R(sys_poll_until(&w, 1, to));
         if (r > 0) r = 0;
-      } else r = R(ms == 0 ? poll(pf, (nfds_t)A1, 0) : sys_poll_until(pf, (nfds_t)A1, to));
+      } else r = R(poll_each(pf, (nfds_t)A1, ms == 0, to));
       // a device the Mac does not poll (/dev/null, /dev/zero: POLLNVAL, an open fd all the same) is always
       // ready, as Linux has one without a poll of its own (Erlang's tty takes POLLNVAL on its stdin, a
       // container's /dev/null, for "Bad input fd")
