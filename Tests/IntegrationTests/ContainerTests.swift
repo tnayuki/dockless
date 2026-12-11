@@ -1135,6 +1135,20 @@ import Testing
         )
     }
 
+    // a child's SIGCHLD (Docker's, the same): kept while blocked, ignored by default though it is, and sent once the
+    // child can be waited for, whether it exited or was killed, with a thread of its own or more (a WNOHANG wait it
+    // sets off finds it, as tini's does); a blocked signal ignored, by default or SIG_IGN, pending till unblocked, no
+    // EINTR for a thread that does not block it nor for a ppoll whose mask lets it through (dropped there), a handled
+    // one unblocked with it run at once, and pid 1's from its child still dropped as it comes
+    @Test func aChildsEndAsItsParentIsTold() throws {
+        let r = try F.dockless(["/tmp/dockless-tests/reaped"], timeout: 60)
+        #expect(
+            r.stdout
+                == "exited       sig=17 reaped=1 status=3\nkilled       sig=17 reaped=1 status=143\nkilled-mt    sig=17 reaped=1 status=143\n"
+                + "exited-mt    sig=17 reaped=1 status=3\nblocked-ignored urg=1 usr1=1 unblocked=0\nignored-worker read=1 kept=0\nppoll-ignored r=0 kept=0\nunblocked-both handler=1\npid1-term kept=1 alive\n"
+        )
+    }
+
     // unix sockets at guest paths of 34 and 104 bytes, whose host paths are past Darwin's 104 under this
     // store: bind, connect, a datagram sent by its path, and getsockname and getpeername giving back the guest
     // path (Docker's, the same)

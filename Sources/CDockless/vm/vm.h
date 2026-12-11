@@ -421,6 +421,8 @@ uint64_t deliverable(vtask_t *t);
 void wake_waiters(void);
 void kick(vtask_t *t);
 int dropped(proc_t *p, int sig);
+uint64_t sig_unignored(proc_t *p, uint64_t d);  // d without the signals p ignores now
+void drop_ignored_locked(vtask_t *t);
 void signal_task_locked(vtask_t *t, int sig);
 void signal_proc_locked(proc_t *p, int sig);
 void signal_task_from(vtask_t *t, int sig, const struct sinfo *si);  // (si: what it carries; NULL none, SI_USER from outside)

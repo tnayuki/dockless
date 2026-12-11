@@ -318,6 +318,12 @@ static struct sinfo child_si(const proc_t *c) {
   struct sinfo si = {sig ? ((st & 0x80) ? 3 : 2) : 1, c->pid, (int32_t)c->ids.r_uid, sig ? sig : (st >> 8) & 0xff, 0};
   return si;
 }
+// its parent sent its exit signal (SIGCHLD), as Linux's exit_notify sends it: once it can be waited for, its
+// threads all ended (one killed, exit_group's caller, may end after it has become a zombie): a WNOHANG wait the
+// signal sets off finds it (tini's for its child, else waiting its next second out) (proc_lock held)
+static void parent_told(proc_t *p) {
+  if (p->parent && p->exit_signal) { struct sinfo si = child_si(p); signal_proc_from(p->parent, p->exit_signal, &si); }
+}
 // the process is gone: wake its parent, hand its children to init (proc_lock held)
 void proc_exit_locked(proc_t *p, int status) {
   if (p->zombie || p->exiting > 1) return;
@@ -336,14 +342,14 @@ void proc_exit_locked(proc_t *p, int status) {
   for (int i = 0; i < MAXPROC; i++)
     if (procs[i] && procs[i]->parent == p) {
       procs[i]->parent = reaper;
-      if (reaper && procs[i]->zombie && !procs[i]->reaped && procs[i]->exit_signal) { struct sinfo si = child_si(procs[i]); signal_proc_from(reaper, procs[i]->exit_signal, &si); }  // (one already ended: its new parent told)
+      if (reaper && procs[i]->zombie && !procs[i]->ntasks && !procs[i]->reaped && procs[i]->exit_signal) { struct sinfo si = child_si(procs[i]); signal_proc_from(reaper, procs[i]->exit_signal, &si); }  // (one already ended: its new parent told)
       procs[i]->parent_tid = procs[i]->parent && procs[i]->parent->tasks ? procs[i]->parent->tasks->tid : 0;  // (init's thread that took it)
       peer_publish(procs[i]);
     }
   p->zombie = 1;
   peer_publish(p);
   if (p->vfork_waiting) p->vfork_waiting = 0;
-  if (p->parent && p->exit_signal) { struct sinfo si = child_si(p); signal_proc_from(p->parent, p->exit_signal, &si); }
+  if (!p->ntasks) parent_told(p);  // (else when its last thread has ended: task_done)
   if (p == init_proc) container_status = status;
   pthread_cond_broadcast(&proc_cond);
 }
@@ -371,6 +377,7 @@ static void task_done(vtask_t *t) {
   }
   seccomp_drop(t);
   if (--p->ntasks == 0 && !p->zombie) proc_exit_locked(p, p->exiting ? p->status : 0);
+  else if (!p->ntasks) parent_told(p);  // (a zombie already: now one to be waited for)
   else if (!p->zombie) { pdeath_locked(p, t->tid); peer_publish(p); }  // (a thread's end: the children it made)
   pthread_cond_broadcast(&proc_cond);  // a waiter may have seen the zombie with this task still counted
   pthread_mutex_unlock(&proc_lock);

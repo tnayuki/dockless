@@ -10,7 +10,25 @@ static int default_ignored(int sig) { return sig == 17 || sig == 18 || sig == 23
 static uint64_t pending_now(vtask_t *t) { return (t->pending | t->proc->pending) & ~(t->blocked & ~UNBLOCKABLE); }
 // what interrupts a task's wait: a signal it can take, or its process being stopped while the task
 // still runs (the bit of signal 64 stands for that; deliver() looks at the signals themselves)
-uint64_t deliverable(vtask_t *t) { return pending_now(t) | (t->proc->stopped && !t->in_stop ? SIGBIT(64) : 0); }
+// still, not one ignored now (kept as another thread blocks it): deliver() drops it on the way, as Linux's
+// get_signal does, and an interrupted wait goes on
+uint64_t sig_unignored(proc_t *p, uint64_t d) {
+  for (uint64_t r = d; r; r &= r - 1) {
+    int sig = __builtin_ctzll(r) + 1;
+    if (dropped(p, sig)) d &= ~SIGBIT(sig);
+  }
+  return d;
+}
+// those a call's own mask (ppoll's, pselect's, epoll_pwait's) unblocked, ignored: taken and dropped before it
+// is put back, as Linux's get_signal takes them on the call's way out (proc_lock held)
+void drop_ignored_locked(vtask_t *t) {
+  uint64_t d = pending_now(t), keep = sig_unignored(t->proc, d);
+  for (uint64_t r = d & ~keep; r; r &= r - 1) {
+    int sig = __builtin_ctzll(r) + 1;
+    while (pending_now(t) & SIGBIT(sig)) sig_take_locked(t, sig);
+  }
+}
+uint64_t deliverable(vtask_t *t) { return sig_unignored(t->proc, pending_now(t)) | (t->proc->stopped && !t->in_stop ? SIGBIT(64) : 0); }
 
 void wake_waiters(void) {
   pthread_cond_broadcast(&proc_cond);
@@ -109,6 +127,17 @@ int dropped(proc_t *p, int sig) {
   uint64_t h = p->act[sig].handler;
   return h == 1 || (h == 0 && default_ignored(sig));
 }
+// one the thread it is sent to blocks is kept, ignored or not, as Linux's sig_ignored keeps it (its handler may
+// change before it is unblocked; sigtimedwait, signalfd's read take it): a process's, its first thread's (the
+// task Linux's kill and a child's end send it to), the one it had if that thread has ended
+static int blocked_at(proc_t *p, vtask_t *t, int sig) {
+  if (!t) {
+    if (p->leader_gone) return (p->leader_blocked & SIGBIT(sig)) != 0;
+    t = p->tasks;
+    for (vtask_t *o = p->tasks; o; o = o->next) if (o->tid == p->pid) t = o;
+  }
+  return t && (t->blocked & SIGBIT(sig));
+}
 // a signal sent while one of it is pending: a standard one's first kept (Linux coalesces them), a real-time one's
 // queued after it (up to 1024 of it, as many as Linux's RLIMIT_SIGPENDING would let one sender queue here)
 static void si_keep(struct sinfo *at, struct rtq *q, uint64_t pending, int sig, const struct sinfo *si) {
@@ -162,7 +191,7 @@ void sig_ssi(uint8_t *o, int sig, const struct sinfo *s) {
 }
 void signal_task_from(vtask_t *t, int sig, const struct sinfo *si) {
   job_control(t->proc, sig);
-  if (!sfd_wants(t->proc, sig) && dropped(t->proc, sig)) return;
+  if (!sfd_wants(t->proc, sig) && !blocked_at(t->proc, t, sig) && dropped(t->proc, sig)) return;
   si_keep(&t->si[sig], &t->rtq[sig >= 32 ? sig - 32 : 0], t->pending, sig, si);
   t->pending |= SIGBIT(sig);
   if (!(t->blocked & SIGBIT(sig)) || sig == 9) kick(t);  // (one it blocks ends no wait of its: signalfd's and sigtimedwait's see it as woken)
@@ -171,7 +200,12 @@ void signal_task_from(vtask_t *t, int sig, const struct sinfo *si) {
 void signal_proc_from(proc_t *p, int sig, const struct sinfo *si) {
   if (p->zombie) return;
   job_control(p, sig);
-  if (!sfd_wants(p, sig) && dropped(p, sig)) return;
+  if (!sfd_wants(p, sig) && dropped(p, sig)) {
+    // ignored: kept only as the thread it is sent to blocks it and so does every other; one that does not would
+    // take it and drop it at once (Linux wakes it for that: get_signal drops it, its wait restarts, no EINTR)
+    if (!blocked_at(p, NULL, sig)) return;
+    for (vtask_t *t = p->tasks; t; t = t->next) if (!(t->blocked & SIGBIT(sig))) return;
+  }
   si_keep(&p->si[sig], &p->rtq[sig >= 32 ? sig - 32 : 0], p->pending, sig, si);
   p->pending |= SIGBIT(sig);
   for (vtask_t *t = p->tasks; t; t = t->next) if (!(t->blocked & SIGBIT(sig)) || sig == 9) { kick(t); break; }
@@ -252,6 +286,7 @@ _Static_assert(__builtin_offsetof(struct sigframe, fp) % 16 == 0, "fpsimd alignm
 // run a pending signal's handler (or its default action) before the task goes back to EL0;
 // 1 when the process ends, 2 when it has just stopped (the caller waits, then looks again)
 int deliver(vtask_t *t, int restart) {
+again:
   pthread_mutex_lock(&proc_lock);
   proc_t *p = t->proc;
   uint64_t d = pending_now(t);
@@ -273,7 +308,9 @@ int deliver(vtask_t *t, int restart) {
     flags &= ~0x80000000ull;  // (SA_RESETHAND the runner's to do, for a fault it gives the program)
     amask = 0;
   }
-  if (handler == 1 || (handler == 0 && (default_ignored(sig) || guest))) { pthread_mutex_unlock(&proc_lock); return 0; }
+  // dropped: and the next looked at, as Linux's get_signal goes on (one ignored kept while blocked, unblocked with
+  // a handled one after it: that one's handler runs now, not at the next exit)
+  if (handler == 1 || (handler == 0 && (default_ignored(sig) || guest))) { pthread_mutex_unlock(&proc_lock); goto again; }
   if (handler == 0 && (STOPSIGS & SIGBIT(sig))) {  // default: the process stops (not init, nor an orphaned group by a terminal's stop)
     // (init: the container's pid 1; an exec's first process, numbered after it with --shared-pids, stops as any)
     if (!(p == init_proc && p->pid == 1) && (sig == 19 || !pgrp_orphaned(p->pgid))) {

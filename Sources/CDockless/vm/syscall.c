@@ -494,6 +494,7 @@ int vm_syscall(vtask_t *t) {
       pthread_mutex_lock(&proc_lock);
       t->suspend_mask = t->blocked; t->in_suspend = 1;
       t->blocked = set & ~UNBLOCKABLE;
+      drop_ignored_locked(t);  // (those its mask lets through, ignored: gone now, as Linux's)
       pthread_mutex_unlock(&proc_lock);
       masked = 1;
     }
@@ -777,7 +778,7 @@ int vm_syscall(vtask_t *t) {
       if (sig < 1 || sig > 64 || ((sig == 9 || sig == 19) && a[1])) { r = -EINVAL; break; }
       pthread_mutex_lock(&proc_lock);
       if (a[2]) memcpy((void *)gx(a[2]), &p->act[sig], 32);
-      if (a[1]) { memcpy(&p->act[sig], (void *)gx(a[1]), 32); if (dropped(p, sig)) { p->pending &= ~SIGBIT(sig); p->guest_sent &= ~SIGBIT(sig); for (vtask_t *o = p->tasks; o; o = o->next) { o->pending &= ~SIGBIT(sig); o->guest_sent &= ~SIGBIT(sig); } } }
+      if (a[1]) { memcpy(&p->act[sig], (void *)gx(a[1]), 32); if (dropped(p, sig)) { int q = sig >= 32 ? sig - 32 : 0; p->pending &= ~SIGBIT(sig); p->guest_sent &= ~SIGBIT(sig); if (sig >= 32) p->rtq[q].n = 0; for (vtask_t *o = p->tasks; o; o = o->next) { o->pending &= ~SIGBIT(sig); o->guest_sent &= ~SIGBIT(sig); if (sig >= 32) o->rtq[q].n = 0; } } }  // (a real-time one's queue too)
       pthread_mutex_unlock(&proc_lock);
       r = 0; break;
     }
@@ -799,6 +800,7 @@ int vm_syscall(vtask_t *t) {
       pthread_mutex_lock(&proc_lock);
       t->suspend_mask = t->blocked; t->in_suspend = 1;
       t->blocked = set & ~UNBLOCKABLE;
+      drop_ignored_locked(t);  // (those its mask lets through, ignored: gone now, as Linux's)
       if (!deliverable(t) && !t->dead) { pthread_mutex_unlock(&proc_lock); park(t); pthread_mutex_lock(&proc_lock); }
       while (!deliverable(t) && !t->dead) pthread_cond_wait(&proc_cond, &proc_lock);
       pthread_mutex_unlock(&proc_lock);
@@ -1311,6 +1313,11 @@ int vm_syscall(vtask_t *t) {
       if (parked) {
         uint64_t pend = (__atomic_load_n(&t->pending, __ATOMIC_RELAXED) | __atomic_load_n(&t->proc->pending, __ATOMIC_RELAXED)) &
                         ~(__atomic_load_n(&t->blocked, __ATOMIC_RELAXED) & ~UNBLOCKABLE);
+        if (pend) {  // (not by one ignored: the actions read under the lock rt_sigaction changes them under)
+          pthread_mutex_lock(&proc_lock);
+          pend = sig_unignored(t->proc, pend);
+          pthread_mutex_unlock(&proc_lock);
+        }
         interrupted = pend || __atomic_load_n(&t->dead, __ATOMIC_RELAXED);
       }
       // ppoll's timeout, as it was read: what is left of it written back after (the clock read for it only)
@@ -1403,6 +1410,7 @@ int vm_syscall(vtask_t *t) {
 call_done:
   if (masked) {
     pthread_mutex_lock(&proc_lock);
+    drop_ignored_locked(t);  // (those the call's mask let through, ignored: gone, as on Linux)
     if (!(r == -4 && deliverable(t))) { t->blocked = t->suspend_mask; t->in_suspend = 0; }
     pthread_mutex_unlock(&proc_lock);
   }

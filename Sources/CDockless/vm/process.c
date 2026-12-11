@@ -500,11 +500,12 @@ static int init_shielded(proc_t *q, vtask_t *to, int sig) {
     by = q->tasks;
     for (vtask_t *t = q->tasks; t; t = t->next) if (t->tid == q->pid) by = t;
   }
-  if (q->act[sig].handler == 0 && !(by && (by->blocked & SIGBIT(sig)))) return 1;
+  int blocked = by && (by->blocked & SIGBIT(sig));
+  if (q->act[sig].handler == 0 && !blocked) return 1;
   // queued (handled now, or blocked): the guest's, dropped as it comes if unhandled by then, as Linux's
-  // init does. Not marked if not to be queued at all (ignored), nor if pending already: one the host
-  // sent, which it coalesces with, stays the host's.
-  if (dropped(q, sig)) return 0;
+  // init does. Not marked if not to be queued at all (ignored, and not blocked: one blocked is kept, ignored
+  // or not), nor if pending already: one the host sent, which it coalesces with, stays the host's.
+  if (dropped(q, sig) && !blocked) return 0;
   if (to && !(to->pending & SIGBIT(sig))) to->guest_sent |= SIGBIT(sig);
   if (!to && !(q->pending & SIGBIT(sig))) q->guest_sent |= SIGBIT(sig);
   return 0;
