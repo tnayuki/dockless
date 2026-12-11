@@ -12,6 +12,7 @@
 #include <string.h>
 #include <sys/mman.h>
 #include <sys/resource.h>
+#include <sys/shm.h>
 #include <sys/syscall.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -32,6 +33,56 @@ static long vmlck(void) {
   while (f && fgets(l, sizeof l, f)) sscanf(l, "VmLck: %ld kB", &kb);
   if (f) fclose(f);
   return kb;
+}
+// after mlockall(MCL_FUTURE), new memory locked as it comes: past RLIMIT_MEMLOCK (8 MB) mmap, mremap and shmat
+// are EAGAIN and brk stays where it was (CAP_IPC_LOCK: no limit); MAP_LOCKED's the same without mlockall; an
+// unlocked area grown stays unlocked, one locked in part is two areas, not one to grow (EFAULT)
+static long mapped(void *p) { return p == MAP_FAILED ? -errno : 0; }
+static void future(const char *who) {
+  const size_t M = 1 << 20;
+  char *u = mmap(NULL, M, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);  // (before: not locked)
+  long all = e(mlockall(MCL_FUTURE));
+  long l0 = vmlck();
+  u = mremap(u, M, 2 * M, MREMAP_MAYMOVE);  // (grown: not locked either, as the area it grew from)
+  long ul = vmlck() - l0;
+  munmap(u, 2 * M);
+  char *a = mmap(NULL, 4 * M, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+  long ma = mapped(a);
+  char *b = mmap(NULL, 6 * M, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+  long mb = mapped(b);
+  if (b != MAP_FAILED) munmap(b, 6 * M);
+  char *c = mremap(a, 4 * M, 6 * M, MREMAP_MAYMOVE);
+  long rc = mapped(c);
+  if (c == MAP_FAILED) c = a;
+  char *d = mremap(c, 6 * M, 12 * M, MREMAP_MAYMOVE);
+  long rd = mapped(d);
+  size_t clen = d == MAP_FAILED ? (rc ? 4 : 6) * M : 12 * M;
+  if (d != MAP_FAILED) c = d;
+  long cur = syscall(SYS_brk, 0);
+  long big = syscall(SYS_brk, cur + 4 * M) != cur;
+  syscall(SYS_brk, cur);
+  long small = syscall(SYS_brk, cur + 65536) != cur;
+  syscall(SYS_brk, cur);
+  int id = shmget(IPC_PRIVATE, 4 * M, IPC_CREAT | 0600);
+  void *s = shmat(id, NULL, 0);
+  long sa = mapped(s);
+  if (s != MAP_FAILED) shmdt(s);
+  shmctl(id, IPC_RMID, NULL);
+  long ua = e(munlockall());
+  munmap(c, clen);
+  char *l = mmap(NULL, 16 * M, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_LOCKED, -1, 0);
+  long ml = mapped(l);
+  if (l != MAP_FAILED) munmap(l, 16 * M);
+  char *k = mmap(NULL, M, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_LOCKED, -1, 0);
+  long mk = mapped(k);
+  long lk = vmlck();
+  if (k != MAP_FAILED) munmap(k, M);
+  char *x = mmap(NULL, M, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+  mlock(x, 65536);
+  long part = mapped(mremap(x, M, 2 * M, MREMAP_MAYMOVE));  // (locked in part: two areas, EFAULT)
+  munmap(x, M);
+  printf("%s future=%ld unlocked-grown=%ld mmap-4M=%ld mmap-6M=%ld mremap-6M=%ld mremap-12M=%ld brk-4M=%ld brk-64k=%ld shmat-4M=%ld munlockall=%ld "
+         "MAP_LOCKED-16M=%ld MAP_LOCKED-1M=%ld vmlck=%ld mremap-part-locked=%ld\n", who, all, ul, ma, mb, rc, rd, big, small, sa, ua, ml, mk, lk, part);
 }
 static void mlocks(const char *who) {
   char *p = mmap(NULL, 1 << 20, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
@@ -76,6 +127,7 @@ static void mlocks(const char *who) {
   long lua = vmlck();
   printf("%s mlockall=%ld all=%ld future-1M=%ld fork=%ld 0=%ld onfault=%ld munlockall=%ld vmlck=%ld\n", who, all, lall, lnew - lgone, kid, none, onfault, ua, lua);
   munmap(p, 1 << 20);
+  future(who);
 }
 
 int main(int argc, char **argv) {

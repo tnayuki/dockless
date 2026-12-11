@@ -41,19 +41,23 @@ int64_t do_shmat(vtask_t *t, int id, uint64_t addr, int flags) {
   if (id < 0 || id >= MAXSEGS || !segs[id].used) { pthread_mutex_unlock(&proc_lock); return -EINVAL; }
   sobj_t *o = segs[id].obj;
   uint64_t len = (segs[id].size + CH - 1) & ~(CH - 1);
-  segs[id].lpid = t->proc->pid;
+  uint64_t size = PG_ROUND(segs[id].size);
   sobj_get(o);
   pthread_mutex_unlock(&proc_lock);
   mm_t *m = t->mm;
-  pthread_mutex_lock(&m->lock);
+  uint64_t lim = lock_with_limit(t, m, 0, 0);
   if (addr) addr = (flags & 020000) ? addr & ~(CH - 1) : addr;  // SHM_RND
   if (addr & (CH - 1)) { pthread_mutex_unlock(&m->lock); sobj_put(o); return -EINVAL; }
   if (!addr) { addr = vma_gap(m, len + CH); addr = (addr + CH - 1) & ~(CH - 1); }
   if (!addr) { pthread_mutex_unlock(&m->lock); sobj_put(o); return -12; }
+  if (m->lock_future && !lock_room(m, lim, size)) { pthread_mutex_unlock(&m->lock); sobj_put(o); return -11; }  // (EAGAIN: MCL_FUTURE)
   vma_add(m, addr, addr + len, (flags & 010000) ? PROT_READ : PROT_READ | PROT_WRITE, MAP_SHARED, -1, 0, 0);
   vma_t *v = vma_find(m, addr);
   v->obj = o; v->obj_off = 0;
   pthread_mutex_unlock(&m->lock);
+  pthread_mutex_lock(&proc_lock);
+  if (segs[id].used && segs[id].obj == o) segs[id].lpid = t->proc->pid;  // (attached: the last to, as Linux's shm_lprid; the segment still this one)
+  pthread_mutex_unlock(&proc_lock);
   return addr;
 }
 

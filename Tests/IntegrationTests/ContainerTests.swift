@@ -1203,7 +1203,8 @@ import Testing
 
     // resource limits as Docker's (Docker 29 on Linux, the same, its default capabilities): the ones a container
     // starts with, /proc/self/limits; setrlimit's and prlimit64's checks; a fork's and an exec's; RLIMIT_NOFILE as
-    // descriptors meet it; the mlock family against RLIMIT_MEMLOCK and VmLck, as root and as another uid
+    // descriptors meet it; the mlock family against RLIMIT_MEMLOCK and VmLck, as root and as another uid; memory locked
+    // as it is mapped (MCL_FUTURE, MAP_LOCKED) against it too: mmap, mremap, brk and shmat
     @Test func resourceLimitsAndLocking() throws {
         let r = try F.dockless(["/tmp/dockless-tests/rlimits"], options: ["--caps", "a80425fb"], timeout: 60)
         #expect(
@@ -1222,10 +1223,13 @@ import Testing
                 + "root mlock=0 vmlck=64 again=0 vmlck=64 munlock=0 vmlck=0 mlock2=0 vmlck=4 bad=-22\n"
                 + "root len0=0 nowhere=-12 munlock-nowhere=-12 16M=-12 mlockall-16M=-12 vmlck=0\n"
                 + "root mlockall=0 all=1 future-1M=1024 fork=0 0=-22 onfault=-22 munlockall=0 vmlck=0\n"
+                + "root future=0 unlocked-grown=0 mmap-4M=0 mmap-6M=-11 mremap-6M=0 mremap-12M=-11 brk-4M=0 brk-64k=1 shmat-4M=-11 munlockall=0 MAP_LOCKED-16M=-11 MAP_LOCKED-1M=0 vmlck=1024 mremap-part-locked=-14\n"
                 + "user prlimit parent: as root=0 as 1000=-1; same=0 hard-down=0 hard-up=-1\n"
                 + "user mlock=0 vmlck=64 again=0 vmlck=64 munlock=0 vmlck=0 mlock2=0 vmlck=4 bad=-22\n"
                 + "user len0=0 nowhere=-12 munlock-nowhere=-12 16M=-12 mlockall-16M=-12 vmlck=0\n"
-                + "user mlockall=0 all=1 future-1M=1024 fork=0 0=-22 onfault=-22 munlockall=0 vmlck=0\n")
+                + "user mlockall=0 all=1 future-1M=1024 fork=0 0=-22 onfault=-22 munlockall=0 vmlck=0\n"
+                + "user future=0 unlocked-grown=0 mmap-4M=0 mmap-6M=-11 mremap-6M=0 mremap-12M=-11 brk-4M=0 brk-64k=1 shmat-4M=-11 munlockall=0 MAP_LOCKED-16M=-11 MAP_LOCKED-1M=0 vmlck=1024 mremap-part-locked=-14\n"
+        )
     }
 
     // with CAP_SYS_RESOURCE and CAP_IPC_LOCK (--cap-add): a hard limit raised again, memory locked past
@@ -1235,6 +1239,10 @@ import Testing
         #expect(r.stdout.contains("hard down=0 up=0 now 8 4096\n"))
         #expect(r.stdout.contains("root len0=0 nowhere=-12 munlock-nowhere=-12 16M=0 mlockall-16M=0 "))
         #expect(r.stdout.contains("user len0=0 nowhere=-12 munlock-nowhere=-12 16M=-12 mlockall-16M=-12 vmlck=0\n"))
+        #expect(
+            r.stdout.contains(
+                "root future=0 unlocked-grown=0 mmap-4M=0 mmap-6M=0 mremap-6M=0 mremap-12M=0 brk-4M=1 brk-64k=1 shmat-4M=0 munlockall=0 MAP_LOCKED-16M=0 MAP_LOCKED-1M=0 vmlck=1024 mremap-part-locked=-14\n"
+            ))
         let u = try F.dockless(
             ["/tmp/dockless-tests/rlimits"], options: ["--caps", "a80425fb", "--ulimit", "nofile=2048:8192", "--ulimit", "memlock=-1:-1"], timeout: 60)
         #expect(u.stdout.contains("nofile 2048 8192\nmemlock inf inf\n"))

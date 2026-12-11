@@ -216,12 +216,12 @@ int64_t vm_mremap(mm_t *m, uint64_t old, uint64_t olen, uint64_t nlen, int flags
   if (v->obj || (v->flags & 3) == MAP_SHARED) return -ENOMEM;
   // the range may run on through areas a growth in place added: anonymous ones alike, end to end
   for (vma_t *w = v; old + olen > w->end; w = w->next)
-    if (!w->next || w->next->start != w->end || w->fd >= 0 || w->next->fd >= 0 || w->next->obj || w->next->prot != w->prot || w->next->flags != w->flags) return -EFAULT;
+    if (!w->next || w->next->start != w->end || w->fd >= 0 || w->next->fd >= 0 || w->next->obj || w->next->prot != w->prot || w->next->flags != w->flags || w->next->locked != w->locked) return -EFAULT;  // (locked and not: two areas, as Linux's)
   if (!(flags & FIXED) && nlen <= olen) {
     if (nlen < olen) { vma_cut(m, old + nlen, old + olen); unmap_range(m, old + nlen, old + olen); }
     return old;
   }
-  int prot = v->prot, vflags = v->flags, locked = v->locked;  // (locked: the new pages too, as Linux's VM_LOCKED goes with the area)
+  int prot = v->prot, vflags = v->flags, locked = v->locked;  // (locked or not: the new pages as the area, as Linux's VM_LOCKED goes with it, MCL_FUTURE's or not)
   uint64_t off = v->off + (old - v->start), filesz = v->filesz > old - v->start ? v->filesz - (old - v->start) : 0;
   int fd = v->fd >= 0 ? sys_fd_dup(v->fd) : -1;  // v goes with the old range
   uint64_t r;
@@ -230,7 +230,7 @@ int64_t vm_mremap(mm_t *m, uint64_t old, uint64_t olen, uint64_t nlen, int flags
   if (!(flags & FIXED) && !clash && old + nlen <= m->mmap_top) {  // in place: the new pages after the old
     uint64_t end = old + olen;
     vma_add(m, end, old + nlen, prot, vflags, fd, off + olen, filesz > olen ? filesz - olen : 0);
-    if (locked) vm_mlock(m, end, old + nlen, 1);
+    vm_mlock(m, end, old + nlen, locked);
     r = old;
   } else if (!(flags & MAYMOVE)) {
     r = (uint64_t)-ENOMEM;
@@ -240,7 +240,7 @@ int64_t vm_mremap(mm_t *m, uint64_t old, uint64_t olen, uint64_t nlen, int flags
     // readable and writable while the pages come over (the old ones may be PROT_NONE and still hold
     // data), then the mapping's own protection
     vma_add(m, dst, dst + nlen, prot | PROT_READ | PROT_WRITE, vflags, fd, off, filesz < nlen ? filesz : nlen);
-    if (locked) vm_mlock(m, dst, dst + nlen, 1);
+    vm_mlock(m, dst, dst + nlen, locked);
     uint64_t n = olen < nlen ? olen : nlen;
     for (uint64_t k = 0; k < n; k += PG) {
       uint64_t *e = pte_walk(m, m->root, old + k, 0);

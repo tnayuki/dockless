@@ -7,12 +7,14 @@
 // over them. A new soft one above its hard one is EINVAL, RLIMIT_NOFILE's hard above fs.nr_open (1048576)
 // EPERM, a hard one raised without CAP_SYS_RESOURCE EPERM; another process's only for one whose uids and
 // gids are all the caller's real ones, or with CAP_SYS_RESOURCE. RLIMIT_NOFILE is what descriptors meet (vm/process.c:
-// EMFILE, dup2's EBADF, F_DUPFD's EINVAL) and RLIMIT_MEMLOCK what mlock does; the others are kept and answered only.
+// EMFILE, dup2's EBADF, F_DUPFD's EINVAL) and RLIMIT_MEMLOCK what locking does; the others are kept and answered only.
 // Another engine's process (docker exec's, --shared-pids): the container's first limits read, none set (EPERM).
 //
 // Locking: mlock, mlock2, munlock, mlockall and munlockall mark areas locked (VM_LOCKED) and count them (VmLck),
 // as Linux checks them against RLIMIT_MEMLOCK (CAP_IPC_LOCK: no limit); the memory is never swapped out here
-// anyway. A fork's areas and an exec's are unlocked, MCL_FUTURE gone with them.
+// anyway. Memory locked as it is mapped (mlockall's MCL_FUTURE, mmap's MAP_LOCKED, a locked area grown by mremap)
+// meets the limit too: mmap, mremap and shmat EAGAIN past it, brk where it was. A fork's areas and an exec's are
+// unlocked, MCL_FUTURE gone with them.
 #include "vm.h"
 #include <sys/sysctl.h>
 
@@ -152,6 +154,25 @@ static uint64_t vm_in(mm_t *m, uint64_t start, uint64_t end, int locked) {
 }
 uint64_t mm_locked(mm_t *m) { return vm_in(m, 0, VA_SIZE, 1); }
 static uint64_t locked_in(mm_t *m, uint64_t start, uint64_t end) { return vm_in(m, start, end, 1); }
+
+uint64_t lock_limit(vtask_t *t) {
+  if (dkl_cap(&t->caps, CAP_IPC_LOCK)) return INF;
+  pthread_mutex_lock(&proc_lock);
+  uint64_t limit = t->proc->rlim[8][0];
+  pthread_mutex_unlock(&proc_lock);
+  return limit;
+}
+uint64_t lock_with_limit(vtask_t *t, mm_t *m, int have, uint64_t limit) {
+  pthread_mutex_lock(&m->lock);
+  while (m->lock_future && !have) {  // (MCL_FUTURE set, the limit not read: read, proc_lock never under m->lock)
+    pthread_mutex_unlock(&m->lock);
+    limit = lock_limit(t);
+    have = 1;
+    pthread_mutex_lock(&m->lock);
+  }
+  return limit;
+}
+int lock_room(mm_t *m, uint64_t limit, uint64_t len) { return limit == INF || (len <= VA_SIZE && mm_locked(m) + len <= (limit & ~(PG - 1))); }
 
 int64_t do_mlock(vtask_t *t, int nr, const uint64_t *a) {
   mm_t *m = t->mm;

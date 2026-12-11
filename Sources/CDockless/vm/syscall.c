@@ -595,14 +595,27 @@ int vm_syscall(vtask_t *t) {
       break;
     case 214: {  // brk (personality's READ_IMPLIES_EXEC: the new pages executable too)
       int prot = PROT_READ | PROT_WRITE | ((t->persona & 0x0400000) ? PROT_EXEC : 0);
-      pthread_mutex_lock(&m->lock); r = vm_brk_prot(m, a[0], prot); pthread_mutex_unlock(&m->lock);
+      uint64_t lim = lock_with_limit(t, m, 0, 0);
+      uint64_t grow = a[0] > m->brk_cur && a[0] <= VA_SIZE ? PG_ROUND(a[0]) - PG_ROUND(m->brk_cur) : 0;
+      r = grow && m->lock_future && !lock_room(m, lim, grow) ? (int64_t)m->brk_cur : vm_brk_prot(m, a[0], prot);  // (MCL_FUTURE)
+      pthread_mutex_unlock(&m->lock);
       break;
     }
     case 222: {
       int fd = (int)a[4];
       if (!(a[3] & 0x20)) { pthread_mutex_lock(&proc_lock); fd = fd_host(p, fd); pthread_mutex_unlock(&proc_lock); if (fd < 0) { r = -9; break; } }
       if ((t->persona & 0x0400000) && (a[2] & PROT_READ)) a[2] |= PROT_EXEC;  // personality's READ_IMPLIES_EXEC
-      pthread_mutex_lock(&m->lock); r = vm_mmap(m, a[0], a[1], (int)a[2], (int)a[3], fd, a[5]); pthread_mutex_unlock(&m->lock);
+      // locked as it is mapped (MAP_LOCKED, or MCL_FUTURE's): within RLIMIT_MEMLOCK, as Linux's mlock_future_ok
+      int lockit = (a[3] & 0x2000) != 0;  // MAP_LOCKED
+      uint64_t lim = lockit ? lock_limit(t) : 0;
+      if (lockit && !lim) { r = -EPERM; break; }
+      lim = lock_with_limit(t, m, lockit, lim);
+      if (a[1] && a[1] < VA_SIZE && (lockit || m->lock_future) && !lock_room(m, lim, PG_ROUND(a[1]))) r = -11;  // (EAGAIN)
+      else {
+        r = vm_mmap(m, a[0], a[1], (int)a[2], (int)a[3], fd, a[5]);
+        if (lockit && r >= 0) vm_mlock(m, (uint64_t)r, (uint64_t)r + PG_ROUND(a[1]), 1);
+      }
+      pthread_mutex_unlock(&m->lock);
       break;
     }
     case 215:
@@ -613,7 +626,22 @@ int vm_syscall(vtask_t *t) {
       if ((t->persona & 0x0400000) && (a[2] & PROT_READ)) a[2] |= PROT_EXEC;  // (READ_IMPLIES_EXEC)
       pthread_mutex_lock(&m->lock); r = vm_mprotect(m, a[0], a[1], (int)a[2]); pthread_mutex_unlock(&m->lock); break;
     case 233: if (!va_range_ok(a[0], a[1])) { r = -EINVAL; break; } pthread_mutex_lock(&m->lock); r = vm_madvise(m, a[0], a[1], (int)a[2]); pthread_mutex_unlock(&m->lock); break;
-    case 216: pthread_mutex_lock(&m->lock); r = vm_mremap(m, a[0], a[1], a[2], (int)a[3], a[4]); pthread_mutex_unlock(&m->lock); break;
+    case 216: {  // mremap: a locked area grown within RLIMIT_MEMLOCK (Linux's vma_to_resize)
+      uint64_t lim = lock_limit(t);
+      pthread_mutex_lock(&m->lock);
+      // (the arguments vm_mremap refuses with EINVAL refused so first)
+      int bad = (a[0] & (PG - 1)) || !a[1] || !a[2] || a[1] >= VA_SIZE || a[2] >= VA_SIZE || (a[3] & ~3ull) || (a[3] & 3) == 2;
+      if (!bad && (a[3] & 2)) bad = (a[4] & (PG - 1)) || PG_ROUND(a[2]) > VA_SIZE - a[4] || (a[4] < a[0] + PG_ROUND(a[1]) && a[0] < a[4] + PG_ROUND(a[2]));  // (MREMAP_FIXED's)
+      vma_t *v = bad ? NULL : vma_find(m, a[0]);
+      // (as vm_mremap: a shared one ENOMEM, a range not of one area's or of those a growth in place added EFAULT)
+      if (v && (v->obj || (v->flags & 3) == MAP_SHARED)) v = NULL;
+      for (vma_t *w = v; w && a[0] + PG_ROUND(a[1]) > w->end; w = w->next)
+        if (!w->next || w->next->start != w->end || w->fd >= 0 || w->next->fd >= 0 || w->next->obj || w->next->prot != w->prot || w->next->flags != w->flags || w->next->locked != w->locked) { v = NULL; break; }
+      uint64_t grow = PG_ROUND(a[2]) > PG_ROUND(a[1]) ? PG_ROUND(a[2]) - PG_ROUND(a[1]) : 0;
+      r = v && v->locked && grow && !lock_room(m, lim, grow) ? -11 : vm_mremap(m, a[0], a[1], a[2], (int)a[3], a[4]);  // (EAGAIN)
+      pthread_mutex_unlock(&m->lock);
+      break;
+    }
     case 227: if (!va_range_ok(a[0], a[1])) { r = -ENOMEM; break; } pthread_mutex_lock(&m->lock); writeback(m, a[0], a[0] + a[1]); pthread_mutex_unlock(&m->lock); r = 0; break;  // msync
     case 96: t->clear_tid = a[0]; r = t->tid; break;  // set_tid_address
     case 172: r = p->pid; break;

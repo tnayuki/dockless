@@ -530,6 +530,14 @@ int64_t do_mlock(vtask_t *t, int nr, const uint64_t *a);   // mlock, munlock, ml
 int64_t vm_mlock(mm_t *m, uint64_t addr, uint64_t end, int lock);  // the areas of [addr, end) locked or not (m->lock held; -ENOMEM: a hole)
 void vm_mlock_all(mm_t *m, int lock);  // every area of m
 uint64_t mm_locked(mm_t *m);  // bytes locked (VmLck)
+// memory locked as it is mapped (MCL_FUTURE, MAP_LOCKED, a locked area grown), as Linux's mlock_future_ok: lock_limit
+// the bytes t may lock (RLIMIT_MEMLOCK's soft one, ~0: CAP_IPC_LOCK's no limit; proc_lock not held), lock_room whether
+// len more fit in it (m->lock held). Past it mmap, mremap and shmat are EAGAIN, brk stays where it was.
+uint64_t lock_limit(vtask_t *t);
+int lock_room(mm_t *m, uint64_t limit, uint64_t len);
+// m->lock taken, with the limit lock_room needs if m's new areas are locked: limit itself if have (read already),
+// else lock_limit's, read when MCL_FUTURE is found set (another thread's mlockall meanwhile seen)
+uint64_t lock_with_limit(vtask_t *t, mm_t *m, int have, uint64_t limit);
 void limits_lines(FILE *f, proc_t *p);  // /proc/<pid>/limits (p NULL: another engine's process, the container's first limits)
 int peer_pids(int *out, int max);
 void peer_cred_put(uint32_t kind, uint64_t k1, uint64_t k2, int pid, uint32_t uid, uint32_t gid);
