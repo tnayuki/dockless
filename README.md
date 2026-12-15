@@ -165,6 +165,27 @@ where a client does not fall back on its own.
 Compose's classic builder never sends a `dockerfile_inline`: it builds the context's Dockerfile
 instead, so put the inline one in a file.
 
+### From other tools and libraries
+
+Anything that speaks the Docker Engine API can use dockless: Docker's SDKs (Go's `client`, Python's
+`docker`, Node's `dockerode`), Testcontainers, IDEs and their devcontainers. What they need to know:
+
+- **Point them at the socket with `DOCKER_HOST`.** A tool that reads the docker CLI's contexts
+  needs nothing more: it uses the one `docker context use dockless` chose, or the one
+  `DOCKER_CONTEXT=dockless` names. Most libraries do not read them; they read `DOCKER_HOST`, else
+  try `/var/run/docker.sock` (which may be Docker Desktop's, or not there at all):
+
+  ```sh
+  export DOCKER_HOST=unix://$HOME/.dockless/docker.sock
+  ```
+
+  A tool that knows only `/var/run/docker.sock` can be given dockless's with
+  `sudo ln -sf $HOME/.dockless/docker.sock /var/run/docker.sock`, in place of Docker Desktop's link
+  there (Docker Desktop puts its own back when it starts with that setting on).
+- **Testcontainers** needs only `DOCKER_HOST`, as above: its Ryuk reaper, a container that mounts
+  the server's socket, then reaches dockless's. Published ports are on `127.0.0.1`, where
+  Testcontainers looks for them on a unix socket host.
+
 ### When a result may not be Linux's
 
 dockless records what a container asked for that it does not have or only approximates: a system call
