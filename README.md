@@ -165,6 +165,44 @@ where a client does not fall back on its own.
 Compose's classic builder never sends a `dockerfile_inline`: it builds the context's Dockerfile
 instead, so put the inline one in a file.
 
+### From other tools and libraries
+
+Anything that speaks the Docker Engine API can use dockless: Docker's SDKs (Go's `client`, Python's
+`docker`, Node's `dockerode`), Testcontainers, IDEs and their devcontainers. What they need to know:
+
+- **Point them at the socket with `DOCKER_HOST`.** `docker context use` is the docker CLI's own
+  setting, and most libraries do not read it; they read `DOCKER_HOST`, else try
+  `/var/run/docker.sock` (which may be Docker Desktop's, or not there at all):
+
+  ```sh
+  export DOCKER_HOST=unix://$HOME/.dockless/docker.sock   # $DOCKLESS_HOME/docker.sock if that is set
+  ```
+
+  It is a unix socket only: dockless listens on no TCP port, so `tcp://` hosts and TLS settings do
+  not apply. A tool that knows only `/var/run/docker.sock` can be given dockless's with
+  `sudo ln -sf $HOME/.dockless/docker.sock /var/run/docker.sock`, in place of Docker Desktop's link
+  there (Docker Desktop puts its own back when it starts with that setting on).
+- **API versions**: dockless answers every version from 1.24 to 1.52 (what the docker CLI 29
+  speaks), whatever `/vX.Y/` a request starts with. Let a client negotiate (Go's
+  `client.NewClientWithOpts(client.FromEnv, client.WithAPIVersionNegotiation())`) or pin one in that
+  range.
+- **Testcontainers** needs only `DOCKER_HOST` (or `docker.host` in `~/.testcontainers.properties`).
+  Its Ryuk reaper is a container that mounts the server's socket; where Testcontainers would mount a
+  path that is not dockless's socket, set `TESTCONTAINERS_DOCKER_SOCKET_OVERRIDE` to
+  `$HOME/.dockless/docker.sock`. A container may connect to a socket mounted into it, `:ro` too, and
+  to no other on the Mac ([Security](#security)). Published ports are on `127.0.0.1`, where
+  Testcontainers looks for them on a unix socket host.
+- **What the API does not have**: BuildKit (`/session`, buildx's builders): `/_ping` says
+  `Builder-Version: 1`, and `/build` is the classic builder whatever its `version`. Pushing, saving and loading images (`/images/{name}/push`,
+  `/images/get`, `/images/load`) and importing them (`/images/create?fromSrc=`). Registry credentials:
+  pulls are anonymous, so `X-Registry-Auth` and `/auth` (`docker login`) are not used, and an image
+  from a private registry has to come from a build. Swarm, plugins, secrets and configs, and
+  `/distribution`. `/system/df` answers, with nothing in it. A request dockless does not have is
+  answered 404, so a client reports it rather than going on.
+- launchd starts the server on a client's first connection, and it ends once no client has been
+  connected for a while; containers go on meanwhile. `/events` has only what happened while a server
+  ran: a client that asks for events `since` a time before it was started gets none of those.
+
 ### When a result may not be Linux's
 
 dockless records what a container asked for that it does not have or only approximates: a system call
