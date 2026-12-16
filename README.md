@@ -167,24 +167,21 @@ instead, so put the inline one in a file.
 
 ### From other tools and libraries
 
-Anything that speaks the Docker Engine API can use dockless: Docker's SDKs (Go's `client`, Python's
-`docker`, Node's `dockerode`), Testcontainers, IDEs and their devcontainers. What they need to know:
+Docker's SDKs (Go's `client`, Python's `docker`, Node's `dockerode`), Testcontainers and IDEs speak the
+same API. A tool that reads the docker CLI's contexts uses `dockless` once it is chosen
+(`docker context use dockless`, or `DOCKER_CONTEXT=dockless`). Most libraries read `DOCKER_HOST`
+instead, else `/var/run/docker.sock`:
 
-- **Point them at the socket with `DOCKER_HOST`.** A tool that reads the docker CLI's contexts
-  needs nothing more: it uses the one `docker context use dockless` chose, or the one
-  `DOCKER_CONTEXT=dockless` names. Most libraries do not read them; they read `DOCKER_HOST`, else
-  try `/var/run/docker.sock` (which may be Docker Desktop's, or not there at all):
+```sh
+export DOCKER_HOST=unix://$HOME/.dockless/docker.sock
+```
 
-  ```sh
-  export DOCKER_HOST=unix://$HOME/.dockless/docker.sock
-  ```
-
-  A tool that knows only `/var/run/docker.sock` can be given dockless's with
-  `sudo ln -sf $HOME/.dockless/docker.sock /var/run/docker.sock`, in place of Docker Desktop's link
-  there (Docker Desktop puts its own back when it starts with that setting on).
-- **Testcontainers** needs only `DOCKER_HOST`, as above: its Ryuk reaper, a container that mounts
-  the server's socket, then reaches dockless's. Published ports are on `127.0.0.1`, where
-  Testcontainers looks for them on a unix socket host.
+With `dockless service install`, launchd starts the server when a client connects; otherwise run
+`dockless serve`. Testcontainers needs nothing more: its Ryuk reaper reaches dockless through the
+mounted socket, and published ports are on `127.0.0.1`, where it looks for them. A tool fixed on
+`/var/run/docker.sock` can be pointed there with
+`sudo ln -sf $HOME/.dockless/docker.sock /var/run/docker.sock`, which replaces Docker Desktop's link
+for every tool (Docker Desktop restores it on start if set to).
 
 ### When a result may not be Linux's
 
