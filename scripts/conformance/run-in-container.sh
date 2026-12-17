@@ -59,12 +59,14 @@ gvisor_test() {
     rc=$?
     cat "$part" >> "/r/$t.log"
     [ $rc -eq 0 ] || [ $rc -eq 1 ] && break  # ran to its end (1: a case failed)
+    grep -q '^\[==========\] .* ran\.' "$part" && break  # it died at its exit, every case done
     hung=$(grep -E '^\[ RUN      \] ' "$part" | tail -1 | sed 's/^\[ RUN      \] //')
     [ -n "$hung" ] || break  # died before its first case
-    # (the case it was in had finished: it died after, at exit)
-    grep -E '^\[ +(OK|FAILED|SKIPPED) +\] ' "$part" | grep -qF "] $hung (" && break
-    echo "$hung $rc" >> "/r/$t.died"
-    done=$( (grep -E '^\[ +(OK|FAILED|SKIPPED) +\] [^ ]+ \(' "$part" | sed -E 's/^\[[^]]*\] ([^ ]+) .*/\1/'; echo "$hung"))
+    # (a case that had finished hung or died after its result: between cases; the run goes on past it)
+    grep -E '^\[ +(OK|FAILED|SKIPPED) +\] ' "$part" | grep -qE "\] ${hung//./\\.}(,| \()" ||
+      echo "$hung $rc" >> "/r/$t.died"
+    # (a parameterized case's line has ", where GetParam() = ..." between its name and its time)
+    done=$( (grep -E '^\[ +(OK|FAILED|SKIPPED) +\] [^ ,]+(, where .*)? \([0-9]+ ms\)$' "$part" | sed -E 's/^\[[^]]*\] ([^ ,]+).*/\1/'; echo "$hung"))
     if [ -n "$todo" ]; then
       printf '%s\n' "$done" > /tmp/done.txt
       todo=$(printf '%s\n' "$todo" | grep -vxF -f /tmp/done.txt || true)

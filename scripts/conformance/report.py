@@ -64,7 +64,8 @@ def load(dirs, suite):
     return cases, tests
 
 
-CASE = re.compile(r"^\[ +(OK|FAILED|SKIPPED) +\] (\S+) \(")
+# (a parameterized case's line has ", where GetParam() = ..." between its name and its time)
+CASE = re.compile(r"^\[ +(OK|FAILED|SKIPPED) +\] ([^\s,]+)(?:, where .*)? \(\d+ ms\)$")
 
 
 def died(rc):
