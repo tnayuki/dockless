@@ -24,9 +24,26 @@ for try in 1 2 3 4 5 6 7 8; do
   sleep $((try * 15 + RANDOM % 15))
 done
 # LIMITS: docker run's resource options (the Linux runs: a test that takes all the memory or processes
-# would take the runner's agent with it, and the job's log with it)
+# would take the runner's agent with it, and the job's log with it).
+# The container's end is not waited for: once its script has written /r/.done, what a test left behind
+# (a process stuck in the kernel keeps a container from going) is left to the runner's end.
+name=conformance-$suite-$arch-$shard-$$
+rm -f "$results/.done"
 # shellcheck disable=SC2086
-docker run --rm --platform "linux/$arch" ${LIMITS:-} \
+docker run --rm --name "$name" --platform "linux/$arch" ${LIMITS:-} \
   -v "$dir:/c:ro" -v "$results:/r" -v "$here:/s:ro" ${PASSING:+-v "$(cd "$(dirname "$PASSING")" && pwd):/p:ro"} \
   -e TIMEOUT="${TIMEOUT:-900}" -e IDLE="${IDLE:-120}" -e LTP_TIMEOUT_MUL="${LTP_TIMEOUT_MUL:-1}" -e KCONFIG_SKIP_CHECK=1 \
-  "$image" bash /s/run-in-container.sh "$suite" "$shard" "$shards"
+  "$image" bash /s/run-in-container.sh "$suite" "$shard" "$shards" &
+pid=$!
+while kill -0 "$pid" 2>/dev/null && [ ! -e "$results/.done" ]; do sleep 2; done
+if [ -e "$results/.done" ]; then
+  # (a moment for the container to go by itself, then on without it)
+  for _ in 1 2 3 4 5; do kill -0 "$pid" 2>/dev/null || break; sleep 1; done
+  if kill -0 "$pid" 2>/dev/null; then
+    echo "run: the container has not gone; left behind"
+    (docker rm -f "$name" >/dev/null 2>&1 &)
+    kill "$pid" 2>/dev/null
+  fi
+  exit 0
+fi
+wait "$pid"

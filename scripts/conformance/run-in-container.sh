@@ -112,4 +112,5 @@ case "$suite" in
 esac
 # (a test may change its umask or its files' modes: the runner, not root, uploads the results)
 chmod -R a+rX /r 2>/dev/null
+: > /r/.done
 exit 0
