@@ -138,6 +138,7 @@ jobs:
           # the runner has 4 CPUs and 16 GB: its agent keeps the rest. No core dumps: the host's handler (a
           # pipe to apport) takes them outside the container's limits, and the tests crash processes on purpose.
           LIMITS: --memory=6g --memory-swap=6g --pids-limit=4096 --cpus=3 --ulimit core=0
+          WATCH: '1'
 
       - name: The results, readable
         # (the container's root wrote them)

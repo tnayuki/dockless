@@ -37,6 +37,11 @@ docker run --rm --name "$name" --platform "linux/$arch" ${LIMITS:-} --tmpfs /tmp
   -e TIMEOUT="${TIMEOUT:-900}" -e IDLE="${IDLE:-120}" -e LTP_TIMEOUT_MUL="${LTP_TIMEOUT_MUL:-1}" -e KCONFIG_SKIP_CHECK=1 \
   "$image" bash /s/run-in-container.sh "$suite" "$shard" "$shards" &
 pid=$!
+# WATCH: the host's disk and memory in the job's log every 30 seconds (what a runner that stops answering
+# last had)
+if [ -n "${WATCH:-}" ]; then
+  (while kill -0 "$pid" 2>/dev/null; do echo "watch: $(df -h / | awk 'NR==2 {print $3 " of " $2 " used"}'), $(free -m | awk 'NR==2 {print $3 " MB used, " $7 " MB available"}')"; sleep 30; done) &
+fi
 while kill -0 "$pid" 2>/dev/null && [ ! -e "$results/.done" ]; do sleep 2; done
 if [ -e "$results/.done" ]; then
   # (a moment for the container to go by itself, then on without it)
