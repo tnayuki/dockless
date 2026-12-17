@@ -26,7 +26,7 @@ concurrency:
   cancel-in-progress: true
 
 env:
-  # the dockless jobs' shards per suite: the dockless job's matrix lists 0 to SHARDS-1
+  # the shards per suite, on Linux and on dockless alike: the linux and dockless jobs' matrices list 0 to SHARDS-1
   SHARDS: 4
 
 jobs:
@@ -80,18 +80,19 @@ jobs:
           key: ${{ steps.cache.outputs.cache-primary-key }}
 
   linux:
-    name: Linux ${{ matrix.suite }} ${{ matrix.arch }}
+    name: Linux ${{ matrix.target.suite }} ${{ matrix.target.arch }} ${{ matrix.shard }}
     needs: suite
     strategy:
       fail-fast: false
       matrix:
-        include:
+        target:
           - { suite: gvisor, arch: arm64, runner: ubuntu-24.04-arm }
           - { suite: gvisor, arch: amd64, runner: ubuntu-24.04 }
           - { suite: ltp, arch: arm64, runner: ubuntu-24.04-arm }
           - { suite: ltp, arch: amd64, runner: ubuntu-24.04 }
           - { suite: ltp, arch: '386', runner: ubuntu-24.04 }
-    runs-on: ${{ matrix.runner }}
+        shard: [0, 1, 2, 3]
+    runs-on: ${{ matrix.target.runner }}
     timeout-minutes: 120
     steps:
       - uses: actions/checkout@v7
@@ -101,20 +102,20 @@ jobs:
         with:
           path: suite.tar.zst
           enableCrossOsArchive: true
-          key: conformance-${{ matrix.suite }}-${{ matrix.arch }}-${{ hashFiles('scripts/conformance/versions.sh', format('scripts/conformance/build-{0}.sh', matrix.suite)) }}
+          key: conformance-${{ matrix.target.suite }}-${{ matrix.target.arch }}-${{ hashFiles('scripts/conformance/versions.sh', format('scripts/conformance/build-{0}.sh', matrix.target.suite)) }}
           fail-on-cache-miss: true
 
       - name: Run
         run: |
           mkdir -p "$RUNNER_TEMP/suite"
           zstd -dc suite.tar.zst | tar -C "$RUNNER_TEMP/suite" -xf -
-          scripts/conformance/run.sh ${{ matrix.suite }} ${{ matrix.arch }} "$RUNNER_TEMP/suite" results
+          scripts/conformance/run.sh ${{ matrix.target.suite }} ${{ matrix.target.arch }} "$RUNNER_TEMP/suite" results ${{ matrix.shard }} "$SHARDS"
           echo "kernel $(uname -r)" > results/host.txt
 
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: results-${{ matrix.suite }}-${{ matrix.arch }}-linux
+          name: results-${{ matrix.target.suite }}-${{ matrix.target.arch }}-linux-${{ matrix.shard }}
           path: results
 
   dockless-build:
