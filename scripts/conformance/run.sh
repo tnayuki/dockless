@@ -4,6 +4,7 @@
 #
 #   scripts/conformance/run.sh SUITE ARCH SUITE_DIR RESULTS_DIR [SHARD SHARDS]
 #     SUITE gvisor|ltp, ARCH arm64|amd64|386
+# PASSING: a passing.txt of report.py --passing, to run only what passed on Linux
 set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
 . "$here/versions.sh"
@@ -26,6 +27,6 @@ done
 # would take the runner's agent with it, and the job's log with it)
 # shellcheck disable=SC2086
 docker run --rm --platform "linux/$arch" ${LIMITS:-} \
-  -v "$dir:/c:ro" -v "$results:/r" -v "$here:/s:ro" \
+  -v "$dir:/c:ro" -v "$results:/r" -v "$here:/s:ro" ${PASSING:+-v "$(cd "$(dirname "$PASSING")" && pwd):/p:ro"} \
   -e TIMEOUT="${TIMEOUT:-900}" -e IDLE="${IDLE:-120}" -e LTP_TIMEOUT_MUL="${LTP_TIMEOUT_MUL:-1}" -e KCONFIG_SKIP_CHECK=1 \
   "$image" bash /s/run-in-container.sh "$suite" "$shard" "$shards"

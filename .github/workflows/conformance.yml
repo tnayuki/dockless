@@ -115,8 +115,9 @@ jobs:
           scripts/conformance/run.sh ${{ matrix.target.suite }} ${{ matrix.target.arch }} "$RUNNER_TEMP/suite" results ${{ matrix.shard }} "$SHARDS"
         env:
           # a gVisor test is hung once it prints nothing for IDLE seconds: its case is noted and the rest run
+          # (a case that hangs on Linux is left out of the baseline, and on dockless is not run)
           TIMEOUT: '900'
-          IDLE: '120'
+          IDLE: '30'
           # the runner has 4 CPUs and 16 GB: its agent keeps the rest. No core dumps: the host's handler (a
           # pipe to apport) takes them outside the container's limits, and the tests crash processes on purpose.
           LIMITS: --memory=6g --memory-swap=6g --pids-limit=4096 --cpus=3 --ulimit core=0
@@ -159,7 +160,10 @@ jobs:
 
   dockless:
     name: dockless ${{ matrix.target.suite }} ${{ matrix.target.arch }} ${{ matrix.shard }}
-    needs: [suite, dockless-build]
+    # after Linux: only what passed there runs here (what fails on Linux says nothing about dockless, and
+    # what hangs there would cost each shard minutes a case)
+    needs: [suite, linux, dockless-build]
+    if: ${{ !cancelled() && needs.dockless-build.result == 'success' }}
     strategy:
       fail-fast: false
       matrix:
@@ -190,6 +194,12 @@ jobs:
           key: conformance-${{ matrix.target.suite }}-${{ matrix.target.arch }}-${{ hashFiles('scripts/conformance/versions.sh', format('scripts/conformance/build-{0}.sh', matrix.target.suite)) }}
           fail-on-cache-miss: true
 
+      - name: What passed on Linux
+        uses: actions/download-artifact@v4
+        with:
+          pattern: results-${{ matrix.target.suite }}-${{ matrix.target.arch }}-linux-*
+          path: linux-results
+
       - name: dockless serve, under the translator
         # A hosted runner is a VM without nested virtualization: no Hypervisor.framework.
         run: |
@@ -205,6 +215,9 @@ jobs:
           echo "DOCKER_HOST=unix://$RUNNER_TEMP/d.sock" >> "$GITHUB_ENV"
           echo "DOCKER_CONFIG=$RUNNER_TEMP/tools/config" >> "$GITHUB_ENV"
           echo "$RUNNER_TEMP/tools" >> "$GITHUB_PATH"
+          mkdir -p "$RUNNER_TEMP/passing"
+          python3 scripts/conformance/report.py --passing ${{ matrix.target.suite }} linux-results "$RUNNER_TEMP/passing/passing.txt"
+          echo "PASSING=$RUNNER_TEMP/passing/passing.txt" >> "$GITHUB_ENV"
 
       - name: Run
         env:

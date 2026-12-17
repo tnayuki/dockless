@@ -4,7 +4,7 @@
 #   /r/NAME.log     the test's output (gVisor's: googletest's lines, every run of it one after another)
 #   /r/NAME.died    gVisor's: the cases that hung or killed the test, a line each: case, exit status
 #
-#   run-in-container.sh gvisor|ltp SHARD SHARDS
+#   run-in-container.sh gvisor|ltp SHARD SHARDS     (/p/passing.txt, if there: only what passed on Linux)
 # TIMEOUT: the seconds a test may take (default 900). IDLE: the seconds a gVisor test may go without
 # printing before it counts as hung (default 120). LTP_TIMEOUT_MUL is LTP's own, passed through.
 set -u
@@ -41,14 +41,21 @@ supervised() {
 }
 
 # a gVisor test: when a case hangs or kills it, that case is noted and the test runs again without it
-# and without the cases done, up to 8 times, so one case does not hide the rest
+# and without the cases done, up to 8 times, so one case does not hide the rest. With /p/passing.txt (the
+# cases that passed on Linux, a line per test: the test, then its cases joined by colons), only those.
 gvisor_test() {
   local t=$1 bin=/c/runfiles/_main/test/syscalls/linux/$1
-  local n=0 skip="" rc start=$(date +%s) part hung done
+  local n=0 rc start=$(date +%s) part=/tmp/part.log hung done filter todo=""
+  if [ -f /p/passing.txt ]; then
+    todo=$(awk -v t="$t" '$1 == t { print $2 }' /p/passing.txt | tr ':' '\n' | grep -v '^$')
+    [ -n "$todo" ] || return 0  # nothing of it passed on Linux
+    filter=--gtest_filter=$(printf '%s\n' "$todo" | paste -sd:)
+  else
+    filter=""
+  fi
   : > "/r/$t.log"
   while :; do
-    part=/tmp/part.log
-    supervised "$part" "$idle_max" "$bin" ${skip:+"--gtest_filter=-$skip"}
+    supervised "$part" "$idle_max" "$bin" ${filter:+"$filter"}
     rc=$?
     cat "$part" >> "/r/$t.log"
     [ $rc -eq 0 ] || [ $rc -eq 1 ] && break  # ran to its end (1: a case failed)
@@ -57,8 +64,15 @@ gvisor_test() {
     # (the case it was in had finished: it died after, at exit)
     grep -E '^\[ +(OK|FAILED|SKIPPED) +\] ' "$part" | grep -qF "] $hung (" && break
     echo "$hung $rc" >> "/r/$t.died"
-    done=$(grep -E '^\[ +(OK|FAILED|SKIPPED) +\] [^ ]+ \(' "$part" | sed -E 's/^\[[^]]*\] ([^ ]+) .*/\1/' | tr '\n' ':')
-    skip=$skip$done$hung:
+    done=$( (grep -E '^\[ +(OK|FAILED|SKIPPED) +\] [^ ]+ \(' "$part" | sed -E 's/^\[[^]]*\] ([^ ]+) .*/\1/'; echo "$hung"))
+    if [ -n "$todo" ]; then
+      printf '%s\n' "$done" > /tmp/done.txt
+      todo=$(printf '%s\n' "$todo" | grep -vxF -f /tmp/done.txt || true)
+      [ -n "$todo" ] || break
+      filter=--gtest_filter=$(printf '%s\n' "$todo" | paste -sd:)
+    else
+      filter=${filter:---gtest_filter=-}$(printf '%s\n' "$done" | paste -sd:):
+    fi
     n=$((n + 1))
     [ $n -lt 8 ] || break
   done
@@ -87,7 +101,10 @@ case "$suite" in
   ltp)
     export LTPROOT=/c PATH=/c/testcases/bin:$PATH
     while read -r name cmd; do
-      [ $((i % shards)) -eq "$shard" ] && ltp_test "$name" "$cmd"
+      # (with /p/passing.txt: those that passed on Linux, a name a line)
+      if [ $((i % shards)) -eq "$shard" ] && { [ ! -f /p/passing.txt ] || grep -qxF "$name" /p/passing.txt; }; then
+        ltp_test "$name" "$cmd"
+      fi
       i=$((i + 1))
     done < /c/runtest/syscalls
     ;;

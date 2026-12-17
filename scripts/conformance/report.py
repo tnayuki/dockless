@@ -2,6 +2,7 @@
 """Compares the conformance run's results on dockless with Linux's, case by case.
 
     scripts/conformance/report.py RESULTS_DIR OUT_DIR
+    scripts/conformance/report.py --passing SUITE LINUX_RESULTS_DIR OUT_FILE   (what passed on Linux)
 
 RESULTS_DIR holds a directory per run (the workflow's artifacts): results-SUITE-ARCH-linux-SHARD and
 results-SUITE-ARCH-dockless-SHARD, each with run-in-container.sh's status.txt and the tests' output.
@@ -80,7 +81,24 @@ def why_missing(tests, name):
     return f"not reached ({died(tests[name][0])})"
 
 
+def passing(suite, root, out):
+    """What passed on Linux, for run-in-container.sh's /p/passing.txt: gVisor's a line per test (the test,
+    then its cases joined by colons), LTP's a name a line."""
+    dirs = [os.path.join(root, e) for e in sorted(os.listdir(root)) if re.fullmatch(r"results-\w+-\w+-linux(?:-\d+)?", e)]
+    cases, _ = load(dirs, suite)
+    by_test = defaultdict(list)
+    for (test, case), status in sorted(cases.items()):
+        if status == "pass":
+            by_test[test].append(case)
+    with open(out, "w") as f:
+        for test, cs in by_test.items():
+            f.write(test + ("" if suite == "ltp" else " " + ":".join(cs)) + "\n")
+    print(f"{sum(len(v) for v in by_test.values())} cases of {len(by_test)} tests passed on Linux")
+
+
 def main():
+    if sys.argv[1] == "--passing":
+        return passing(sys.argv[2], sys.argv[3], sys.argv[4])
     root, out = sys.argv[1], sys.argv[2]
     os.makedirs(out, exist_ok=True)
     runs = defaultdict(lambda: {"linux": [], "dockless": []})
@@ -91,10 +109,10 @@ def main():
 
     md = ["# Linux conformance", ""]
     md.append("Cases that pass on Linux (Docker on a GitHub runner, the same image) and how many of them pass on "
-              "dockless (macOS runner, the translator).")
+              "dockless (macOS runner, the translator), which runs only those.")
     md.append("")
-    md.append("| suite | arch | Linux passes | dockless passes | % | dockless only |")
-    md.append("|---|---|---:|---:|---:|---:|")
+    md.append("| suite | arch | Linux passes | dockless passes | % |")
+    md.append("|---|---|---:|---:|---:|")
     details, summary = [], {}
     for (suite, arch), sides in sorted(runs.items()):
         lcases, _ = load(sides["linux"], suite)
@@ -108,11 +126,10 @@ def main():
                 passed += 1
             else:
                 lost[k[0]].append((k[1], s))
-        extra = sum(1 for k, s in dcases.items() if s == "pass" and lcases.get(k) != "pass")
         pct = f"{100 * passed / len(base):.1f}" if base else "-"
-        md.append(f"| {suite} | {arch} | {len(base)} | {passed} | {pct} | {extra} |")
+        md.append(f"| {suite} | {arch} | {len(base)} | {passed} | {pct} |")
         summary[f"{suite}-{arch}"] = {
-            "linux_pass": len(base), "dockless_pass": passed, "dockless_only": extra,
+            "linux_pass": len(base), "dockless_pass": passed,
             "lost": {t: [{"case": c, "status": s} for c, s in v] for t, v in sorted(lost.items())},
             "dockless_seconds": {t: v[1] for t, v in sorted(dtests.items())},
         }
