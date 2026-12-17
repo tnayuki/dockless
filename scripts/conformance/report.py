@@ -3,8 +3,8 @@
 
     scripts/conformance/report.py RESULTS_DIR OUT_DIR
 
-RESULTS_DIR holds a directory per run (the workflow's artifacts): results-SUITE-ARCH-linux and
-results-SUITE-ARCH-dockless-SHARD, each with run-in-container.sh's status.txt (and googletest's reports).
+RESULTS_DIR holds a directory per run (the workflow's artifacts): results-SUITE-ARCH-linux-SHARD and
+results-SUITE-ARCH-dockless-SHARD, each with run-in-container.sh's status.txt and the tests' output.
 What passes on Linux is what dockless is measured against: a case Linux fails or skips (in the same
 container, on the runner's kernel) says nothing about dockless. OUT_DIR gets report.md (also the job's
 summary) and report.json, every case that passed on Linux and not on dockless with why.
@@ -43,31 +43,41 @@ def load(dirs, suite):
             if suite == "ltp":
                 cases[(name, "")] = ltp_status(rc)
                 continue
+            # googletest's lines, every run of the test (run-in-container.sh runs it again past a case that hung
+            # or killed it; those cases are in NAME.died)
             try:
-                report = json.load(open(os.path.join(d, name + ".json")))
-            except (OSError, ValueError):
-                continue  # it died before googletest wrote its report: see the caller
-            for ts in report.get("testsuites", []):
-                for tc in ts.get("testsuite", []):
-                    key = f"{ts['name']}.{tc['name']}"
-                    if tc.get("result") == "SKIPPED" or tc.get("status") == "NOTRUN":
-                        cases[(name, key)] = "skip"
-                    elif tc.get("failures"):
-                        cases[(name, key)] = "fail"
-                    else:
-                        cases[(name, key)] = "pass"
+                log = open(os.path.join(d, name + ".log"), errors="replace")
+            except OSError:
+                continue
+            for line in log:
+                m = CASE.match(line)
+                if m:
+                    cases[(name, m.group(2))] = {"OK": "pass", "FAILED": "fail", "SKIPPED": "skip"}[m.group(1)]
+            try:
+                for line in open(os.path.join(d, name + ".died")):
+                    parts = line.split()
+                    if len(parts) == 2:
+                        cases[(name, parts[0])] = died(int(parts[1]))
+            except OSError:
+                pass
     return cases, tests
+
+
+CASE = re.compile(r"^\[ +(OK|FAILED|SKIPPED) +\] (\S+) \(")
+
+
+def died(rc):
+    if rc == 124 or rc == 137:
+        return "hung"
+    if rc > 128:
+        return f"killed by signal {rc - 128}"
+    return f"exit {rc}"
 
 
 def why_missing(tests, name):
     if name not in tests:
         return "not run"
-    rc = tests[name][0]
-    if rc == 124 or rc == 137:
-        return "timeout"
-    if rc > 128:
-        return f"killed by signal {rc - 128}"
-    return f"no report (exit {rc})"
+    return f"not reached ({died(tests[name][0])})"
 
 
 def main():

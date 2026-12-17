@@ -112,7 +112,9 @@ jobs:
           scripts/conformance/run.sh ${{ matrix.target.suite }} ${{ matrix.target.arch }} "$RUNNER_TEMP/suite" results ${{ matrix.shard }} "$SHARDS"
           echo "kernel $(uname -r)" > results/host.txt
         env:
-          TIMEOUT: '300'
+          # a gVisor test is hung once it prints nothing for IDLE seconds: its case is noted and the rest run
+          TIMEOUT: '900'
+          IDLE: '120'
 
       - name: The results, readable
         # (the container's root wrote them)
@@ -202,7 +204,8 @@ jobs:
       - name: Run
         env:
           # the translator is several times slower than a VM; x86 on FEX more so
-          TIMEOUT: '600'
+          TIMEOUT: '1800'
+          IDLE: '300'
           LTP_TIMEOUT_MUL: '10'
         run: |
           scripts/conformance/run.sh ${{ matrix.target.suite }} ${{ matrix.target.arch }} "$RUNNER_TEMP/suite" results ${{ matrix.shard }} "$SHARDS"

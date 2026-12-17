@@ -24,5 +24,5 @@ for try in 1 2 3 4 5 6 7 8; do
 done
 docker run --rm --platform "linux/$arch" \
   -v "$dir:/c:ro" -v "$results:/r" -v "$here:/s:ro" \
-  -e TIMEOUT="${TIMEOUT:-900}" -e LTP_TIMEOUT_MUL="${LTP_TIMEOUT_MUL:-1}" -e KCONFIG_SKIP_CHECK=1 \
+  -e TIMEOUT="${TIMEOUT:-900}" -e IDLE="${IDLE:-120}" -e LTP_TIMEOUT_MUL="${LTP_TIMEOUT_MUL:-1}" -e KCONFIG_SKIP_CHECK=1 \
   "$image" bash /s/run-in-container.sh "$suite" "$shard" "$shards"
