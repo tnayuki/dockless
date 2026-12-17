@@ -1,0 +1,22 @@
+#!/bin/bash
+# Runs a shard of a built suite through `docker run`, on whatever DOCKER_HOST is: Docker on a Linux
+# runner (the baseline) or dockless serve on a Mac. The container is the same image either way.
+#
+#   scripts/conformance/run.sh SUITE ARCH SUITE_DIR RESULTS_DIR [SHARD SHARDS]
+#     SUITE gvisor|ltp, ARCH arm64|amd64|386
+set -euo pipefail
+here=$(cd "$(dirname "$0")" && pwd)
+. "$here/versions.sh"
+suite=$1 arch=$2 shard=${5:-0} shards=${6:-1}
+dir=$(cd "$3" && pwd)
+mkdir -p "$4" && results=$(cd "$4" && pwd)
+case "$suite" in
+  gvisor) image=$GVISOR_IMAGE ;;
+  ltp) image=$LTP_IMAGE ;;
+  *) echo "run: $suite is not a suite" >&2; exit 2 ;;
+esac
+docker pull -q --platform "linux/$arch" "$image" >/dev/null
+docker run --rm --platform "linux/$arch" \
+  -v "$dir:/c:ro" -v "$results:/r" -v "$here:/s:ro" \
+  -e TIMEOUT="${TIMEOUT:-900}" -e LTP_TIMEOUT_MUL="${LTP_TIMEOUT_MUL:-1}" \
+  "$image" bash /s/run-in-container.sh "$suite" "$shard" "$shards"

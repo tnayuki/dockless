@@ -1,0 +1,46 @@
+#!/bin/bash
+# Builds the Linux Test Project's syscalls tests for i386 into OUT, in a linux/386 Debian container (an
+# x86-64 runner with Docker runs it natively): OUT/testcases/bin holds the tests and their helpers,
+# OUT/runtest/syscalls lists them as LTP's runner would run them.
+#
+#   scripts/conformance/build-ltp.sh OUT
+set -euo pipefail
+here=$(cd "$(dirname "$0")" && pwd)
+. "$here/versions.sh"
+
+if [ "${1:-}" = --inside ]; then
+  # in the container: /s is this directory, /o the output
+  export DEBIAN_FRONTEND=noninteractive
+  apt-get update -qq
+  apt-get install -y -qq --no-install-recommends build-essential pkg-config autoconf automake m4 bison flex \
+    xz-utils curl ca-certificates linux-libc-dev libc6-dev >/dev/null
+  cd /tmp
+  curl -fsSL -o ltp.tar.xz \
+    "https://github.com/linux-test-project/ltp/releases/download/$LTP_VERSION/ltp-full-$LTP_VERSION.tar.xz"
+  echo "$LTP_SHA256  ltp.tar.xz" | sha256sum -c -
+  tar -xJf ltp.tar.xz
+  cd "ltp-full-$LTP_VERSION"
+  ./configure --prefix=/opt/ltp >/dev/null
+  jobs=$(nproc)
+  make -s -j"$jobs" -C lib
+  [ -d libs ] && make -s -j"$jobs" -C libs
+  # (a test that does not build here is left out: make -k, and runtest's lines without their program are dropped below)
+  make -s -k -j"$jobs" -C testcases/kernel/syscalls || true
+  make -s -k -C testcases/kernel/syscalls install || true
+  mkdir -p /o/testcases/bin /o/runtest
+  cp -a /opt/ltp/testcases/bin/. /o/testcases/bin/
+  while read -r name cmd; do
+    case "$name" in ''|'#'*) continue ;; esac
+    prog=${cmd%% *}
+    [ -x "/o/testcases/bin/$prog" ] && printf '%s %s\n' "$name" "$cmd"
+  done < runtest/syscalls > /o/runtest/syscalls
+  echo "$LTP_VERSION" > /o/version
+  echo "build-ltp: $(wc -l < /o/runtest/syscalls) of $(grep -cvE '^(#|$)' runtest/syscalls) runtest lines have their program"
+  exit 0
+fi
+
+out=$(realpath -m "$1")
+mkdir -p "$out"
+docker run --rm --platform linux/386 -v "$here:/s:ro" -v "$out:/o" "$LTP_BUILD_IMAGE" bash /s/build-ltp.sh --inside
+sudo chown -R "$(id -u):$(id -g)" "$out" 2>/dev/null || true
+du -sh "$out"
