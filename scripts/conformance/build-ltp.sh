@@ -25,9 +25,13 @@ if [ "${1:-}" = --inside ]; then
   jobs=$(nproc)
   make -s -j"$jobs" -C lib
   [ -d libs ] && make -s -j"$jobs" -C libs
+  # runtest/syscalls's programs: the syscalls directory's, and a few that live in security's and ipc's
   # (a test that does not build here is left out: make -k, and runtest's lines without their program are dropped below)
-  make -s -k -j"$jobs" -C testcases/kernel/syscalls || true
-  make -s -k -C testcases/kernel/syscalls install || true
+  for d in testcases/kernel/syscalls testcases/kernel/security/{dirtyc0w,dirtyc0w_shmem,dirtypipe,prot_hsymlinks} \
+    testcases/kernel/ipc/{pipeio,msgstress}; do
+    make -s -k -j"$jobs" -C "$d" || true
+    make -s -k -C "$d" install || true
+  done
   mkdir -p /o/testcases/bin /o/runtest
   cp -a /opt/ltp/testcases/bin/. /o/testcases/bin/
   while read -r name cmd; do
