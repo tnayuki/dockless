@@ -7,7 +7,7 @@ BAZELISK_VERSION=1.31.0
 BAZELISK_SHA256_amd64=37c6c243a5a0d2cb6a16a74012c108c47ae9eb5c0455251881e66e7f393a4ce1
 BAZELISK_SHA256_arm64=202bd85dfd6b427187ffa0cf4892dbae7796ddd37a66f69c75519260492c4aaf
 
-# the Linux Test Project's syscalls tests, i386 (gVisor's tests are 64-bit only)
+# the Linux Test Project's syscalls tests, arm64, amd64 and i386 (gVisor's tests are 64-bit only)
 LTP_VERSION=20260930
 LTP_SHA256=b9837481134fa6eabce91c2fba57d96695f81360468f83e11e6982584ad4d29d
 

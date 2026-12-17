@@ -3,7 +3,7 @@
 # amd64) into OUT: OUT/tests.txt names the tests, OUT/runfiles/_main holds each test with the helper
 # programs and data it finds through Bazel's runfiles (TEST_SRCDIR=OUT/runfiles when it runs).
 #
-#   scripts/conformance/build-gvisor.sh OUT
+#   scripts/conformance/build-gvisor.sh OUT [ARCH]   (ARCH, if given, must be this machine's)
 #
 # Tests that need the host side of gVisor's runner (a UDS, FIFO, TTY or connector tree it makes) are
 # left out: run alone they would fail on Linux too.
@@ -19,6 +19,9 @@ case "$(uname -m)" in
   aarch64) arch=arm64 ;;
   *) echo "build-gvisor: $(uname -m) is not one gVisor's tests build for" >&2; exit 1 ;;
 esac
+if [ -n "${2:-}" ] && [ "$2" != "$arch" ]; then
+  echo "build-gvisor: this is an $arch machine, not $2" >&2; exit 1
+fi
 
 if ! command -v bazelisk >/dev/null && ! command -v bazel >/dev/null; then
   sha_var=BAZELISK_SHA256_$arch

@@ -1,9 +1,10 @@
 #!/bin/bash
-# Builds the Linux Test Project's syscalls tests for i386 into OUT, in a linux/386 Debian container (an
-# x86-64 runner with Docker runs it natively): OUT/testcases/bin holds the tests and their helpers,
-# OUT/runtest/syscalls lists them as LTP's runner would run them.
+# Builds the Linux Test Project's syscalls tests for ARCH (arm64, amd64 or 386) into OUT, in a Debian
+# container of that platform; the runner should run it natively (386 on an x86-64 runner).
+# OUT/testcases/bin holds the tests and their helpers, OUT/runtest/syscalls lists them as LTP's runner
+# would run them.
 #
-#   scripts/conformance/build-ltp.sh OUT
+#   scripts/conformance/build-ltp.sh OUT ARCH
 set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
 . "$here/versions.sh"
@@ -39,8 +40,8 @@ if [ "${1:-}" = --inside ]; then
   exit 0
 fi
 
-out=$(realpath -m "$1")
+out=$(realpath -m "$1") arch=$2
 mkdir -p "$out"
-docker run --rm --platform linux/386 -v "$here:/s:ro" -v "$out:/o" "$LTP_BUILD_IMAGE" bash /s/build-ltp.sh --inside
+docker run --rm --platform "linux/$arch" -v "$here:/s:ro" -v "$out:/o" "$LTP_BUILD_IMAGE" bash /s/build-ltp.sh --inside
 sudo chown -R "$(id -u):$(id -g)" "$out" 2>/dev/null || true
 du -sh "$out"

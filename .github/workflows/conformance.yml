@@ -1,6 +1,6 @@
 name: Linux conformance
 
-# gVisor's syscall tests (arm64, amd64) and LTP's syscalls tests (i386), each run on Linux, as the
+# gVisor's syscall tests (arm64, amd64) and LTP's syscalls tests (arm64, amd64, i386), each run on Linux, as the
 # baseline, and on dockless under the translator on a hosted macOS runner; the report counts the cases
 # that pass on Linux and not on dockless (scripts/conformance). A report, not a gate: the run fails only
 # when a suite cannot be built or run.
@@ -37,6 +37,8 @@ jobs:
         include:
           - { suite: gvisor, arch: arm64, runner: ubuntu-24.04-arm }
           - { suite: gvisor, arch: amd64, runner: ubuntu-24.04 }
+          - { suite: ltp, arch: arm64, runner: ubuntu-24.04-arm }
+          - { suite: ltp, arch: amd64, runner: ubuntu-24.04 }
           - { suite: ltp, arch: '386', runner: ubuntu-24.04 }
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 180
@@ -63,7 +65,7 @@ jobs:
       - name: Build
         if: steps.cache.outputs.cache-hit != 'true'
         run: |
-          scripts/conformance/build-${{ matrix.suite }}.sh "$RUNNER_TEMP/suite"
+          scripts/conformance/build-${{ matrix.suite }}.sh "$RUNNER_TEMP/suite" ${{ matrix.arch }}
           tar -C "$RUNNER_TEMP/suite" -cf - . | zstd -q -T0 -10 -o "$RUNNER_TEMP/suite.tar.zst"
           ls -lh "$RUNNER_TEMP/suite.tar.zst"
 
@@ -83,6 +85,8 @@ jobs:
         include:
           - { suite: gvisor, arch: arm64, runner: ubuntu-24.04-arm }
           - { suite: gvisor, arch: amd64, runner: ubuntu-24.04 }
+          - { suite: ltp, arch: arm64, runner: ubuntu-24.04-arm }
+          - { suite: ltp, arch: amd64, runner: ubuntu-24.04 }
           - { suite: ltp, arch: '386', runner: ubuntu-24.04 }
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 120
@@ -143,6 +147,8 @@ jobs:
         target:
           - { suite: gvisor, arch: arm64 }
           - { suite: gvisor, arch: amd64 }
+          - { suite: ltp, arch: arm64 }
+          - { suite: ltp, arch: amd64 }
           - { suite: ltp, arch: '386' }
         shard: [0, 1, 2, 3]
     runs-on: xcode-27
