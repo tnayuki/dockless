@@ -55,12 +55,13 @@ print("\n".join(seen))
 EOF
 echo "build-gvisor: $(wc -l < "$work/tests.txt") tests"
 
-# Static libstdc++ and libgcc: the image the tests run in needs only glibc. --keep_going: a test that does
+# No _FORTIFY_SOURCE, as upstream builds them (Ubuntu's gcc turns it on, and sticky_test does not build
+# under it). Static libstdc++ and libgcc: the image the tests run in needs only glibc. --keep_going: a test that does
 # not build on this architecture is left out, not the run.
 cd "$src"
 mapfile -t targets < <(sed 's|^|//test/syscalls/linux:|' "$work/tests.txt")
 "$bazel" --output_user_root="$work/bazel-root" build -c opt --nostamp --keep_going \
-  --linkopt=-static-libstdc++ --linkopt=-static-libgcc "${targets[@]}" || true
+  --copt=-D_FORTIFY_SOURCE=0 --linkopt=-static-libstdc++ --linkopt=-static-libgcc "${targets[@]}" || true
 bin=$(cd "$src" && "$bazel" --output_user_root="$work/bazel-root" info -c opt bazel-bin 2>/dev/null)
 
 rm -rf "$out/runfiles" && mkdir -p "$out/runfiles/_main"

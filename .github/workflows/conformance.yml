@@ -7,7 +7,8 @@ name: Linux conformance
 #
 # Caches: each suite per architecture under a key of its pinned version (scripts/conformance/versions.sh)
 # and its build script, so it is built once until one of them changes; dockless under a key of its
-# sources. The jobs that use them restore them by the same keys.
+# sources. The jobs that use them restore them by the same keys; the suites' at a path relative to the
+# workspace and across OSes, so the macOS jobs find what the Linux ones saved.
 on:
   push:
     paths:
@@ -49,7 +50,8 @@ jobs:
         id: cache
         uses: actions/cache/restore@v4
         with:
-          path: ${{ runner.temp }}/suite.tar.zst
+          path: suite.tar.zst
+          enableCrossOsArchive: true
           key: conformance-${{ matrix.suite }}-${{ matrix.arch }}-${{ hashFiles('scripts/conformance/versions.sh', format('scripts/conformance/build-{0}.sh', matrix.suite)) }}
 
       - name: Room to build
@@ -66,14 +68,15 @@ jobs:
         if: steps.cache.outputs.cache-hit != 'true'
         run: |
           scripts/conformance/build-${{ matrix.suite }}.sh "$RUNNER_TEMP/suite" ${{ matrix.arch }}
-          tar -C "$RUNNER_TEMP/suite" -cf - . | zstd -q -T0 -10 -o "$RUNNER_TEMP/suite.tar.zst"
-          ls -lh "$RUNNER_TEMP/suite.tar.zst"
+          tar -C "$RUNNER_TEMP/suite" -cf - . | zstd -q -T0 -10 -o suite.tar.zst
+          ls -lh suite.tar.zst
 
       - name: Keep the built suite
         if: steps.cache.outputs.cache-hit != 'true'
         uses: actions/cache/save@v4
         with:
-          path: ${{ runner.temp }}/suite.tar.zst
+          path: suite.tar.zst
+          enableCrossOsArchive: true
           key: ${{ steps.cache.outputs.cache-primary-key }}
 
   linux:
@@ -96,14 +99,15 @@ jobs:
       - name: The built suite
         uses: actions/cache/restore@v4
         with:
-          path: ${{ runner.temp }}/suite.tar.zst
+          path: suite.tar.zst
+          enableCrossOsArchive: true
           key: conformance-${{ matrix.suite }}-${{ matrix.arch }}-${{ hashFiles('scripts/conformance/versions.sh', format('scripts/conformance/build-{0}.sh', matrix.suite)) }}
           fail-on-cache-miss: true
 
       - name: Run
         run: |
           mkdir -p "$RUNNER_TEMP/suite"
-          zstd -dc "$RUNNER_TEMP/suite.tar.zst" | tar -C "$RUNNER_TEMP/suite" -xf -
+          zstd -dc suite.tar.zst | tar -C "$RUNNER_TEMP/suite" -xf -
           scripts/conformance/run.sh ${{ matrix.suite }} ${{ matrix.arch }} "$RUNNER_TEMP/suite" results
           echo "kernel $(uname -r)" > results/host.txt
 
@@ -166,7 +170,8 @@ jobs:
       - name: The built suite
         uses: actions/cache/restore@v4
         with:
-          path: ${{ runner.temp }}/suite.tar.zst
+          path: suite.tar.zst
+          enableCrossOsArchive: true
           key: conformance-${{ matrix.target.suite }}-${{ matrix.target.arch }}-${{ hashFiles('scripts/conformance/versions.sh', format('scripts/conformance/build-{0}.sh', matrix.target.suite)) }}
           fail-on-cache-miss: true
 
@@ -175,7 +180,7 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p "$RUNNER_TEMP/suite"
-          zstd -dc "$RUNNER_TEMP/suite.tar.zst" | tar -C "$RUNNER_TEMP/suite" -xf -
+          zstd -dc suite.tar.zst | tar -C "$RUNNER_TEMP/suite" -xf -
           sh scripts/fetch-docker-tools.sh "$RUNNER_TEMP/tools"
           export DOCKLESS_HOME="$RUNNER_TEMP/dockless-home" DOCKLESS_TRANSLATE=1
           mkdir -p "$DOCKLESS_HOME"
