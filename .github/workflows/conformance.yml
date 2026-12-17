@@ -26,8 +26,10 @@ concurrency:
   cancel-in-progress: true
 
 env:
-  # the shards per suite, on Linux and on dockless alike: the linux and dockless jobs' matrices list 0 to SHARDS-1
-  SHARDS: 4
+  # the shards per suite: the linux and dockless jobs' matrices list 0 to LINUX_SHARDS-1 and DOCKLESS_SHARDS-1
+  # (Linux runners run 20 at a time, macOS ones 5)
+  LINUX_SHARDS: 8
+  DOCKLESS_SHARDS: 4
 
 jobs:
   suite:
@@ -91,13 +93,27 @@ jobs:
           - { suite: ltp, arch: arm64, runner: ubuntu-24.04-arm }
           - { suite: ltp, arch: amd64, runner: ubuntu-24.04 }
           - { suite: ltp, arch: '386', runner: ubuntu-24.04 }
-        shard: [0, 1, 2, 3]
+        shard: [0, 1, 2, 3, 4, 5, 6, 7]
     runs-on: ${{ matrix.target.runner }}
-    timeout-minutes: 120
+    timeout-minutes: 90
     steps:
       - uses: actions/checkout@v7
 
+      - name: This week
+        id: week
+        run: echo "week=$(date -u +%G-%V)" >> "$GITHUB_OUTPUT"
+
+      - name: The baseline, from an earlier run
+        # Linux's results change with the suite, the way it is run, and the runner's kernel: run again when one
+        # of the first two changes, and once a week for the third
+        id: baseline
+        uses: actions/cache/restore@v4
+        with:
+          path: results
+          key: conformance-linux-${{ matrix.target.suite }}-${{ matrix.target.arch }}-${{ matrix.shard }}-${{ steps.week.outputs.week }}-${{ hashFiles('scripts/conformance/versions.sh', format('scripts/conformance/build-{0}.sh', matrix.target.suite), 'scripts/conformance/run.sh', 'scripts/conformance/run-in-container.sh', '.github/workflows/conformance.yml') }}
+
       - name: The built suite
+        if: steps.baseline.outputs.cache-hit != 'true'
         uses: actions/cache/restore@v4
         with:
           path: suite.tar.zst
@@ -106,13 +122,14 @@ jobs:
           fail-on-cache-miss: true
 
       - name: Run
-        # (a shard takes 5 to 15 minutes: one that goes on is stopped while the runner can still upload what it has)
-        timeout-minutes: 40
+        # (one that goes on is stopped while the runner can still upload what it has)
+        if: steps.baseline.outputs.cache-hit != 'true'
+        timeout-minutes: 60
         run: |
           mkdir -p "$RUNNER_TEMP/suite" results
           echo "kernel $(uname -r)" > results/host.txt
           zstd -dc suite.tar.zst | tar -C "$RUNNER_TEMP/suite" -xf -
-          scripts/conformance/run.sh ${{ matrix.target.suite }} ${{ matrix.target.arch }} "$RUNNER_TEMP/suite" results ${{ matrix.shard }} "$SHARDS"
+          scripts/conformance/run.sh ${{ matrix.target.suite }} ${{ matrix.target.arch }} "$RUNNER_TEMP/suite" results ${{ matrix.shard }} "$LINUX_SHARDS"
         env:
           # a gVisor test is hung once it prints nothing for IDLE seconds: its case is noted and the rest run
           # (a case that hangs on Linux is left out of the baseline, and on dockless is not run)
@@ -124,8 +141,16 @@ jobs:
 
       - name: The results, readable
         # (the container's root wrote them)
-        if: always()
+        if: always() && steps.baseline.outputs.cache-hit != 'true'
         run: sudo chown -R "$(id -u):$(id -g)" results 2>/dev/null; chmod -R a+rX results 2>/dev/null || true
+
+      - name: Keep the baseline
+        # (only a shard that ran to its end)
+        if: success() && steps.baseline.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: results
+          key: ${{ steps.baseline.outputs.cache-primary-key }}
 
       - uses: actions/upload-artifact@v4
         if: always()
@@ -226,7 +251,7 @@ jobs:
           IDLE: '300'
           LTP_TIMEOUT_MUL: '10'
         run: |
-          scripts/conformance/run.sh ${{ matrix.target.suite }} ${{ matrix.target.arch }} "$RUNNER_TEMP/suite" results ${{ matrix.shard }} "$SHARDS"
+          scripts/conformance/run.sh ${{ matrix.target.suite }} ${{ matrix.target.arch }} "$RUNNER_TEMP/suite" results ${{ matrix.shard }} "$DOCKLESS_SHARDS"
           bin/dockless version > results/host.txt
 
       - name: The server's log
