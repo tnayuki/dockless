@@ -106,17 +106,20 @@ jobs:
           fail-on-cache-miss: true
 
       - name: Run
+        # (a shard takes 5 to 15 minutes: one that goes on is stopped while the runner can still upload what it has)
+        timeout-minutes: 40
         run: |
-          mkdir -p "$RUNNER_TEMP/suite"
+          mkdir -p "$RUNNER_TEMP/suite" results
+          echo "kernel $(uname -r)" > results/host.txt
           zstd -dc suite.tar.zst | tar -C "$RUNNER_TEMP/suite" -xf -
           scripts/conformance/run.sh ${{ matrix.target.suite }} ${{ matrix.target.arch }} "$RUNNER_TEMP/suite" results ${{ matrix.shard }} "$SHARDS"
-          echo "kernel $(uname -r)" > results/host.txt
         env:
           # a gVisor test is hung once it prints nothing for IDLE seconds: its case is noted and the rest run
           TIMEOUT: '900'
           IDLE: '120'
-          # the runner has 4 CPUs and 16 GB: its agent keeps the rest
-          LIMITS: --memory=6g --memory-swap=6g --pids-limit=4096 --cpus=3
+          # the runner has 4 CPUs and 16 GB: its agent keeps the rest. No core dumps: the host's handler (a
+          # pipe to apport) takes them outside the container's limits, and the tests crash processes on purpose.
+          LIMITS: --memory=6g --memory-swap=6g --pids-limit=4096 --cpus=3 --ulimit core=0
 
       - name: The results, readable
         # (the container's root wrote them)
