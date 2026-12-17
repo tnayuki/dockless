@@ -202,7 +202,7 @@ jobs:
       - name: Run
         env:
           # the translator is several times slower than a VM; x86 on FEX more so
-          TIMEOUT: '1800'
+          TIMEOUT: '600'
           LTP_TIMEOUT_MUL: '10'
         run: |
           scripts/conformance/run.sh ${{ matrix.target.suite }} ${{ matrix.target.arch }} "$RUNNER_TEMP/suite" results ${{ matrix.shard }} "$SHARDS"
