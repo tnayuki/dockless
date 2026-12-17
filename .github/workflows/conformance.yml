@@ -115,6 +115,8 @@ jobs:
           # a gVisor test is hung once it prints nothing for IDLE seconds: its case is noted and the rest run
           TIMEOUT: '900'
           IDLE: '120'
+          # the runner has 4 CPUs and 16 GB: its agent keeps the rest
+          LIMITS: --memory=6g --memory-swap=6g --pids-limit=4096 --cpus=3
 
       - name: The results, readable
         # (the container's root wrote them)

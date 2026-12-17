@@ -22,7 +22,10 @@ for try in 1 2 3 4 5 6 7 8; do
   [ "$try" = 8 ] && exit 1
   sleep $((try * 15 + RANDOM % 15))
 done
-docker run --rm --platform "linux/$arch" \
+# LIMITS: docker run's resource options (the Linux runs: a test that takes all the memory or processes
+# would take the runner's agent with it, and the job's log with it)
+# shellcheck disable=SC2086
+docker run --rm --platform "linux/$arch" ${LIMITS:-} \
   -v "$dir:/c:ro" -v "$results:/r" -v "$here:/s:ro" \
   -e TIMEOUT="${TIMEOUT:-900}" -e IDLE="${IDLE:-120}" -e LTP_TIMEOUT_MUL="${LTP_TIMEOUT_MUL:-1}" -e KCONFIG_SKIP_CHECK=1 \
   "$image" bash /s/run-in-container.sh "$suite" "$shard" "$shards"
