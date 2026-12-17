@@ -55,13 +55,14 @@ print("\n".join(seen))
 EOF
 echo "build-gvisor: $(wc -l < "$work/tests.txt") tests"
 
-# No _FORTIFY_SOURCE, as upstream builds them (Ubuntu's gcc turns it on, and sticky_test does not build
-# under it). Static libstdc++ and libgcc: the image the tests run in needs only glibc. --keep_going: a test that does
+# No _FORTIFY_SOURCE: Bazel's opt mode defines it, and sticky_test does not build under it (-U after Bazel's
+# -D; a -D of our own would be a redefinition, an error where -Werror is on). Static libstdc++ and libgcc:
+# the image the tests run in needs only glibc. --keep_going: a test that does
 # not build on this architecture is left out, not the run.
 cd "$src"
 mapfile -t targets < <(sed 's|^|//test/syscalls/linux:|' "$work/tests.txt")
 "$bazel" --output_user_root="$work/bazel-root" build -c opt --nostamp --keep_going \
-  --copt=-D_FORTIFY_SOURCE=0 --linkopt=-static-libstdc++ --linkopt=-static-libgcc "${targets[@]}" || true
+  --copt=-U_FORTIFY_SOURCE --linkopt=-static-libstdc++ --linkopt=-static-libgcc "${targets[@]}" || true
 bin=$(cd "$src" && "$bazel" --output_user_root="$work/bazel-root" info -c opt bazel-bin 2>/dev/null)
 
 rm -rf "$out/runfiles" && mkdir -p "$out/runfiles/_main"
@@ -79,6 +80,9 @@ done < "$work/tests.txt"
 find "$out/runfiles" -type f -exec chmod a+r {} + -exec sh -c 'for f; do
   if head -c 4 "$f" | grep -q "ELF"; then chmod a+x "$f"; strip --strip-unneeded "$f" 2>/dev/null || true; fi
 done' sh {} +
-echo "build-gvisor: $(wc -l < "$out/tests.txt") built, ${#missing[@]} not: ${missing[*]:-none}"
+built=$(wc -l < "$out/tests.txt") total=$(wc -l < "$work/tests.txt")
+echo "build-gvisor: $built built, ${#missing[@]} not: ${missing[*]:-none}"
+# (most of them missing is the build broken, not tests this architecture lacks: not a suite to cache)
+if [ $((built * 10)) -lt $((total * 9)) ]; then echo "build-gvisor: too few built" >&2; exit 1; fi
 echo "$GVISOR_COMMIT" > "$out/version"
 du -sh "$out"

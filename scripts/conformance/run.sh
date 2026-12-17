@@ -16,7 +16,12 @@ case "$suite" in
   *) echo "run: $suite is not a suite" >&2; exit 2 ;;
 esac
 # KCONFIG_SKIP_CHECK: LTP's tests otherwise stop at a kernel .config neither side has in the container.
-docker pull -q --platform "linux/$arch" "$image" >/dev/null
+# (the shards start together and pull together: the registry's rate limit is waited out)
+for try in 1 2 3 4 5 6 7 8; do
+  docker pull -q --platform "linux/$arch" "$image" >/dev/null && break
+  [ "$try" = 8 ] && exit 1
+  sleep $((try * 15 + RANDOM % 15))
+done
 docker run --rm --platform "linux/$arch" \
   -v "$dir:/c:ro" -v "$results:/r" -v "$here:/s:ro" \
   -e TIMEOUT="${TIMEOUT:-900}" -e LTP_TIMEOUT_MUL="${LTP_TIMEOUT_MUL:-1}" -e KCONFIG_SKIP_CHECK=1 \

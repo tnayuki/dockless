@@ -40,6 +40,8 @@ if [ "${1:-}" = --inside ]; then
     [ -x "/o/testcases/bin/$prog" ] && printf '%s %s\n' "$name" "$cmd"
   done < runtest/syscalls > /o/runtest/syscalls
   echo "$LTP_VERSION" > /o/version
+  total=$(grep -cvE '^(#|$)' runtest/syscalls) built=$(wc -l < /o/runtest/syscalls)
+  if [ $((built * 10)) -lt $((total * 9)) ]; then echo "build-ltp: too few built" >&2; exit 1; fi
   echo "build-ltp: $(wc -l < /o/runtest/syscalls) of $(grep -cvE '^(#|$)' runtest/syscalls) runtest lines have their program; not built:"
   grep -vE '^(#|$)' runtest/syscalls | awk '{print $1}' | sort > /tmp/all
   awk '{print $1}' /o/runtest/syscalls | sort | comm -23 /tmp/all - | sed 's/^/  /'
