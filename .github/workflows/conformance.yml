@@ -111,6 +111,13 @@ jobs:
           zstd -dc suite.tar.zst | tar -C "$RUNNER_TEMP/suite" -xf -
           scripts/conformance/run.sh ${{ matrix.target.suite }} ${{ matrix.target.arch }} "$RUNNER_TEMP/suite" results ${{ matrix.shard }} "$SHARDS"
           echo "kernel $(uname -r)" > results/host.txt
+        env:
+          TIMEOUT: '300'
+
+      - name: The results, readable
+        # (the container's root wrote them)
+        if: always()
+        run: sudo chown -R "$(id -u):$(id -g)" results 2>/dev/null; chmod -R a+rX results 2>/dev/null || true
 
       - uses: actions/upload-artifact@v4
         if: always()

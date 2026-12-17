@@ -21,6 +21,8 @@ run() {  # NAME COMMAND...: in a directory of its own, as gVisor's runner and LT
   echo "$name $rc $(($(date +%s) - start))" >> /r/status.txt
   echo "$name $rc $(($(date +%s) - start))s"
   rm -rf "$tmp"
+  # (a test may change its umask or its files' modes: the runner, not root, uploads the results)
+  chmod a+r "/r/$name".* 2>/dev/null
 }
 
 i=0
