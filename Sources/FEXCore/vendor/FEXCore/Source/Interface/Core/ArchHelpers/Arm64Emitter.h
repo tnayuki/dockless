@@ -102,6 +102,8 @@ constexpr ARMEmitter::PRegister PRED_X87_SVEOPT = ARMEmitter::PReg::p2;
 constexpr ARMEmitter::PRegister PRED_TMP_16B = ARMEmitter::PReg::p6;
 constexpr ARMEmitter::PRegister PRED_TMP_32B = ARMEmitter::PReg::p7;
 
+// dockless: LoadConstant's encoding on any emitter (docs/x86.md, relocated translations).
+void EmitConstant(ARMEmitter::Emitter& E, ARMEmitter::Size s, ARMEmitter::Register Reg, uint64_t Constant, bool NOPPad, int MaxBytes = 0);
 
 // This class contains common emitter utility functions that can
 // be used by both Arm64 JIT and ARM64 Dispatcher
@@ -130,6 +132,11 @@ protected:
   uint32_t PairRegisters = 0;
 
   bool SupportCodeRelocations;
+public:
+  // dockless: pad guest RIP moves to a fixed size for this compilation, so a
+  // translation kept by the engine can be moved to another RIP.
+  void SetRelocatableConstants(bool On);
+protected:
 
   struct FillSpecialRegsOptions {
     // Whether or not to set the FPCR.FIZ (flush inputs to zero) bit in the FPCR to

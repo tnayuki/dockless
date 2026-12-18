@@ -131,6 +131,9 @@ namespace CPU {
      */
     virtual void ClearRelocations() {}
 
+    // dockless: fixed-size guest RIP moves for the next compilations (docs/x86.md).
+    virtual void RelocatableConstants(bool On) {}
+
     bool IsAddressInCodeBuffer(uintptr_t Address) const;
 
     // Updates the CodeBuffer if needed and returns a reference to the old one.

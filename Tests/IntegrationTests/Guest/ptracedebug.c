@@ -293,6 +293,27 @@ static void more(void) {
   waitpid(pid, &s, 0);
   printf("\n");
 }
+// a breakpoint inside code that has run without one at another address, where FEX's translation comes from
+static void moved(void) {
+  static const uint8_t code[] = {0xb8, 1, 0, 0, 0, 0x83, 0xc0, 1, 0x83, 0xc0, 2, 0x83, 0xc0, 4, 0xc3};  // 1 + 1 + 2 + 4
+  enum { page = 4096, at = 0x40, third = 8 };
+  char *p = mmap(NULL, 2 * page, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+  for (int k = 0; k < 2; k++) memcpy(p + k * page + at, code, sizeof code);
+  mprotect(p, 2 * page, PROT_READ | PROT_EXEC);
+  int s, first = ((int (*)(void))(p + at))(), pid = fork();
+  if (!pid) { traced(); _exit(((int (*)(void))(p + page + at))()); }
+  waitpid(pid, &s, 0);
+  arm(pid, 0, X, p + page + at + third, 1);
+  pt(PTRACE_CONT, pid, 0, 0);
+  waitpid(pid, &s, 0);
+  printf("moved %d", first);
+  if (WIFSTOPPED(s)) {
+    printf(" at %ld", (long)pc_of(pid) - (long)(p + page + at));
+    pt(PTRACE_CONT, pid, 0, 0);
+    waitpid(pid, &s, 0);
+  }
+  printf(" x%d\n", WEXITSTATUS(s));
+}
 #endif
 
 int main(int argc, char **argv) {
@@ -303,7 +324,7 @@ int main(int argc, char **argv) {
 #define RUN(f) do { fflush(stdout); f; } while (0)
   RUN(errors()); RUN(watches()); RUN(breaks()); RUN(gone(argv[0]));
 #if !defined(__aarch64__)
-  RUN(more());
+  RUN(more()); RUN(moved());
 #endif
   return 0;
 }

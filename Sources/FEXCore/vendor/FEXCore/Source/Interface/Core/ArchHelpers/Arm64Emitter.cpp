@@ -419,17 +419,9 @@ FEXCore::X86State::X86Reg Arm64Emitter::GetX86RegRelationToARMReg(ARMEmitter::Re
   return FEXCore::X86State::X86Reg::REG_INVALID;
 }
 
-void Arm64Emitter::LoadConstant(ARMEmitter::Size s, ARMEmitter::Register Reg, uint64_t Constant, PadType Pad, int MaxBytes) {
-  bool NOPPad = false;
-  if (Pad == PadType::DOPAD) {
-    NOPPad = true;
-  } else if (Pad == PadType::NOPAD) {
-    NOPPad = false;
-  } else if (Pad == PadType::AUTOPAD) {
-    // Force NOP padding to ensure relocated constants always have enough encoding space available
-    NOPPad = SupportCodeRelocations;
-  }
-
+// dockless: the body of LoadConstant on any emitter, so the engine can re-encode a relocated
+// guest RIP move exactly as a fresh compilation at the new address would (docs/x86.md).
+void EmitConstant(ARMEmitter::Emitter& E, ARMEmitter::Size s, ARMEmitter::Register Reg, uint64_t Constant, bool NOPPad, int MaxBytes) {
   bool Is64Bit = s == ARMEmitter::Size::i64Bit;
   const auto UpperBound = Is64Bit ? 4 : 2;
   int Segments = MaxBytes ? (MaxBytes / 2) : UpperBound;
@@ -441,12 +433,12 @@ void Arm64Emitter::LoadConstant(ARMEmitter::Size s, ARMEmitter::Register Reg, ui
 
   if (Is64Bit && ((~Constant) >> 16) == 0) {
     if (NOPPad) {
-      nop();
-      nop();
-      nop();
+      E.nop();
+      E.nop();
+      E.nop();
     }
 
-    movn(s, Reg, (~Constant) & 0xFFFF);
+    E.movn(s, Reg, (~Constant) & 0xFFFF);
     return;
   }
 
@@ -461,12 +453,12 @@ void Arm64Emitter::LoadConstant(ARMEmitter::Size s, ARMEmitter::Register Reg, ui
 
   if (!Is64Bit && ((~Constant) & 0xFFFF0000) == 0) {
     if (NOPPad) {
-      nop();
-      nop();
-      nop();
+      E.nop();
+      E.nop();
+      E.nop();
     }
 
-    movn(s, Reg.W(), (~Constant) & 0xFFFF);
+    E.movn(s, Reg.W(), (~Constant) & 0xFFFF);
     return;
   }
 
@@ -488,11 +480,11 @@ void Arm64Emitter::LoadConstant(ARMEmitter::Size s, ARMEmitter::Register Reg, ui
     const auto IsImm = ARMEmitter::Emitter::IsImmLogical(Constant, RegSizeInBits(s));
     if (IsImm) {
       if (NOPPad) {
-        nop();
-        nop();
-        nop();
+        E.nop();
+        E.nop();
+        E.nop();
       }
-      orr(s, Reg, ARMEmitter::Reg::zr, Constant);
+      E.orr(s, Reg, ARMEmitter::Reg::zr, Constant);
       return;
     }
   }
@@ -500,17 +492,17 @@ void Arm64Emitter::LoadConstant(ARMEmitter::Size s, ARMEmitter::Register Reg, ui
   // If we can't handle negatives with the orr, try with movn+movk
   if (Is64Bit && ((~Constant) >> 32) == 0) {
     if (NOPPad) {
-      nop();
-      nop();
+      E.nop();
+      E.nop();
     }
-    movn(s, Reg, (~Constant) & 0xFFFF);
-    movk(s, Reg, (Constant >> 16) & 0xFFFF, 16);
+    E.movn(s, Reg, (~Constant) & 0xFFFF);
+    E.movk(s, Reg, (Constant >> 16) & 0xFFFF, 16);
     return;
   }
 
   // ADRP+ADD is specifically optimized in hardware
   // Check if we can use this
-  auto PC = GetCursorAddress<uint64_t>();
+  auto PC = E.GetCursorAddress<uint64_t>();
 
   // PC aligned to page
   uint64_t AlignedPC = PC & ~0xFFFULL;
@@ -528,17 +520,17 @@ void Arm64Emitter::LoadConstant(ARMEmitter::Size s, ARMEmitter::Register Reg, ui
   if (RequiredMoveSegments > 1 && ARMEmitter::Emitter::IsInt32(AlignedOffset) && false) {
     // If this is 4k page aligned then we only need ADRP
     if ((AlignedOffset & 0xFFF) == 0) {
-      adrp(Reg, AlignedOffset >> 12);
+      E.adrp(Reg, AlignedOffset >> 12);
     } else {
       // If the constant is within 1MB of PC then we can still use ADR to load in a single instruction
       // 21-bit signed integer here
       auto SmallOffset = std::bit_cast<int64_t>(Constant - PC);
       if (ARMEmitter::Emitter::IsInt21(SmallOffset)) {
-        adr(Reg, SmallOffset);
+        E.adr(Reg, SmallOffset);
       } else {
         // Need to use ADRP + ADD
-        adrp(Reg, AlignedOffset >> 12);
-        add(s, Reg, Reg, Constant & 0xFFF);
+        E.adrp(Reg, AlignedOffset >> 12);
+        E.add(s, Reg, Reg, Constant & 0xFFF);
         NumMoves = 2;
       }
     }
@@ -547,7 +539,7 @@ void Arm64Emitter::LoadConstant(ARMEmitter::Size s, ARMEmitter::Register Reg, ui
     for (; CurrentSegment < Segments; ++CurrentSegment) {
       uint16_t Part = (Constant >> (CurrentSegment * 16)) & 0xFFFF;
       if (Part) {
-        movz(s, Reg, Part, CurrentSegment * 16);
+        E.movz(s, Reg, Part, CurrentSegment * 16);
         ++CurrentSegment;
         ++NumMoves;
         break;
@@ -557,23 +549,40 @@ void Arm64Emitter::LoadConstant(ARMEmitter::Size s, ARMEmitter::Register Reg, ui
     for (; CurrentSegment < Segments; ++CurrentSegment) {
       uint16_t Part = (Constant >> (CurrentSegment * 16)) & 0xFFFF;
       if (Part) {
-        movk(s, Reg, Part, CurrentSegment * 16);
+        E.movk(s, Reg, Part, CurrentSegment * 16);
         ++NumMoves;
       }
     }
 
     if (NumMoves == 0) {
       // If we didn't move anything that means this is a zero move. Special case this.
-      movz(s, Reg, 0);
+      E.movz(s, Reg, 0);
       ++NumMoves;
     }
   }
 
   if (NOPPad) {
     for (int i = NumMoves; i < Segments; ++i) {
-      nop();
+      E.nop();
     }
   }
+}
+
+void Arm64Emitter::SetRelocatableConstants(bool On) {
+  SupportCodeRelocations = On || EmitterCTX->RequiresRelocatableConstants();
+}
+
+void Arm64Emitter::LoadConstant(ARMEmitter::Size s, ARMEmitter::Register Reg, uint64_t Constant, PadType Pad, int MaxBytes) {
+  bool NOPPad = false;
+  if (Pad == PadType::DOPAD) {
+    NOPPad = true;
+  } else if (Pad == PadType::NOPAD) {
+    NOPPad = false;
+  } else if (Pad == PadType::AUTOPAD) {
+    // Force NOP padding to ensure relocated constants always have enough encoding space available
+    NOPPad = SupportCodeRelocations;
+  }
+  EmitConstant(*this, s, Reg, Constant, NOPPad, MaxBytes);
 }
 
 void Arm64Emitter::PushCalleeSavedRegisters() {

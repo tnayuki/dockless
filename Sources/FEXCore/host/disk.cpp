@@ -19,7 +19,7 @@
 
 namespace disk {
 namespace {
-constexpr char magic[8] = {'D', 'K', 'L', 'X', '8', '6', 'C', '1'};
+constexpr char magic[8] = {'D', 'K', 'L', 'X', '8', '6', 'C', '2'};
 constexpr U page = 4096;
 constexpr size_t max_segments = 8;              // more, and the next process merges them into one
 constexpr size_t max_pending = 64 << 20;        // bytes queued by one process; later blocks are not kept
@@ -32,12 +32,12 @@ struct Header {
   uint8_t key[16];
   U count, index, sum;  // records, index offset, checksum()
 };
-// Followed by exits, guest opcodes, Arm code and input bytes, each padded to 8 bytes.
+// Followed by exits, guest opcodes, relocations, Arm code and input bytes, each padded to 8 bytes.
 struct Record {
   U pc;
   uint32_t end, entry, arm;  // end - pc, Arm entry offset, Arm bytes
-  uint16_t low, input, exits, ops;
-  uint32_t compat;
+  uint16_t low, input, exits, ops, relocs;
+  uint8_t compat, movable;
 };
 static_assert(sizeof(Header) == 48 && sizeof(Record) == 32);
 static_assert(sizeof(Exit) == 16 && sizeof(Op) == 16);
@@ -56,7 +56,6 @@ U checksum(const void *data, size_t n, const void *index, size_t m) {
   return XXH3_64bits_withSeed(index, m, XXH3_64bits(data, n));
 }
 U pad8(U n) { return (n + 7) & ~U(7); }
-U key_of(bool compat, U pc) { return pc << 1 | compat; }
 
 char directory[1024];
 uint8_t build[16];
@@ -78,10 +77,10 @@ bool view(const uint8_t *base, U offset, U limit, Entry &e) {
   if (offset % 8 || offset > limit || limit - offset < sizeof(Record)) return false;
   Record r;
   memcpy(&r, base + offset, sizeof r);
-  U exits = U(r.exits) * sizeof(Exit), ops = U(r.ops) * sizeof(Op);
-  U total = sizeof r + exits + ops + pad8(r.arm) + pad8(r.input);
+  U exits = U(r.exits) * sizeof(Exit), ops = U(r.ops) * sizeof(Op), relocs = U(r.relocs) * sizeof(Reloc);
+  U total = sizeof r + exits + ops + relocs + pad8(r.arm) + pad8(r.input);
   if (total > limit - offset || !r.arm || r.arm % 4 || r.entry >= r.arm || !r.input || r.low + U(r.input) > page ||
-      !r.end || r.compat > 1)
+      !r.end || r.compat > 1 || r.movable > 1 || (r.relocs && !r.movable))
     return false;
   auto p = base + offset + sizeof r;
   auto exit = reinterpret_cast<const Exit *>(p);
@@ -90,16 +89,31 @@ bool view(const uint8_t *base, U offset, U limit, Entry &e) {
   auto op = reinterpret_cast<const Op *>(p + exits);
   for (size_t i = 0; i < r.ops; i++)
     if (op[i].HostEntryOffset < 0 || U(op[i].HostEntryOffset) >= r.arm) return false;
-  auto arm = p + exits + ops;
-  e = {r.pc, r.pc + r.end, r.entry, r.low, bool(r.compat), {arm + pad8(r.arm), r.input}, {arm, r.arm},
-       {exit, r.exits}, {op, r.ops}};
+  auto reloc = reinterpret_cast<const Reloc *>(p + exits + ops);
+  for (size_t i = 0; i < r.relocs; i++) {
+    auto &x = reloc[i];
+    U size = x.kind == Reloc::move ? 16 : 8;
+    if (x.kind > Reloc::literal || x.reg > 31 || x.offset % 4 || x.offset + size > r.arm) return false;
+  }
+  auto arm = p + exits + ops + relocs;
+  e = {r.pc, r.pc + r.end, r.entry, r.low, bool(r.compat), bool(r.movable), {arm + pad8(r.arm), r.input},
+       {arm, r.arm}, {exit, r.exits}, {op, r.ops}, {reloc, r.relocs}};
   return true;
 }
 
-void append(std::vector<uint8_t> &data, std::vector<Index> &index, const Entry &e) {
-  Record r{e.pc, uint32_t(e.end - e.pc), uint32_t(e.entry), uint32_t(e.arm.size()), uint16_t(e.low),
-           uint16_t(e.input.size()), uint16_t(e.exits.size()), uint16_t(e.ops.size()), e.compat};
-  index.push_back({key_of(e.compat, e.pc), data.size()});
+void append(std::vector<uint8_t> &data, std::vector<Index> &index, U key, const Entry &e) {
+  Record r{e.pc,
+           uint32_t(e.end - e.pc),
+           uint32_t(e.entry),
+           uint32_t(e.arm.size()),
+           uint16_t(e.low),
+           uint16_t(e.input.size()),
+           uint16_t(e.exits.size()),
+           uint16_t(e.ops.size()),
+           uint16_t(e.relocs.size()),
+           e.compat,
+           e.movable};
+  index.push_back({key, data.size()});
   auto put = [&](const void *p, size_t n) {
     auto b = static_cast<const uint8_t *>(p);
     data.insert(data.end(), b, b + n);
@@ -108,13 +122,14 @@ void append(std::vector<uint8_t> &data, std::vector<Index> &index, const Entry &
   put(&r, sizeof r);
   put(e.exits.data(), e.exits.size_bytes());
   put(e.ops.data(), e.ops.size_bytes());
+  put(e.relocs.data(), e.relocs.size_bytes());
   put(e.arm.data(), e.arm.size());
   put(e.input.data(), e.input.size());
 }
 
 bool fits(const Entry &e) {
   return e.input.size() && e.input.size() <= page && e.arm.size() && e.arm.size() < (1u << 31) &&
-         e.exits.size() < 65536 && e.ops.size() < 65536 && e.end > e.pc && e.end - e.pc <= 2 * page;
+         e.exits.size() < 65536 && e.ops.size() < 65536 && e.relocs.size() < 65536 && (e.movable || e.relocs.empty()) && e.end > e.pc && e.end - e.pc <= 2 * page;
 }
 
 // Write the records as a new segment: a temporary file renamed into place whole, never over
@@ -237,8 +252,10 @@ void merge(const std::vector<Listed> &files) {
     for (size_t i = 0; i < s.count && data.size() < max_directory; i++) {
       Entry e;
       if (!view(s.base, s.index[i].offset, U(reinterpret_cast<const uint8_t *>(s.index) - s.base), e)) continue;
-      U h = XXH3_64bits_withSeed(e.input.data(), e.input.size(), e.pc * 2 + e.compat + (e.low << 48));
-      if (seen.insert(h).second) append(data, index, e);
+      // A movable translation serves its bytes at any address: one copy of each is enough.
+      U key = s.index[i].key;
+      U h = XXH3_64bits_withSeed(e.input.data(), e.input.size(), (e.movable ? key : e.pc * 2 + e.compat) + (e.low << 48));
+      if (seen.insert(h).second) append(data, index, key, e);
     }
   }
   bool published = write_segment(data, std::move(index), "m");
@@ -286,13 +303,18 @@ void open(const uint8_t key[16]) {
   atexit(flush_at_exit);
 }
 
-bool find(bool compat, U pc, const uint8_t *page_bytes, Entry &out) {
-  U key = key_of(compat, pc);
+U content_key(bool compat, U pc, const uint8_t *page_bytes) {
+  U off = pc & (page - 1), n = std::min<U>(16, page - off);
+  return XXH3_64bits_withSeed(page_bytes + off, n, off << 1 | compat);
+}
+
+bool find(U key, bool compat, U pc, const uint8_t *page_bytes, Entry &out) {
   for (auto &s : segments) {
     U limit = U(reinterpret_cast<const uint8_t *>(s.index) - s.base);
     auto at = std::lower_bound(s.index, s.index + s.count, key, [](const Index &i, U k) { return i.key < k; });
     for (; at != s.index + s.count && at->key == key; ++at) {
-      if (view(s.base, at->offset, limit, out) && out.pc == pc && out.compat == compat &&
+      if (view(s.base, at->offset, limit, out) && out.compat == compat &&
+          (out.pc == pc || (out.movable && !compat && ((out.pc ^ pc) & (page - 1)) == 0)) &&
           !memcmp(out.input.data(), page_bytes + out.low, out.input.size())) {
         __atomic_fetch_add(&found, 1, __ATOMIC_RELAXED);
         return true;
@@ -302,13 +324,14 @@ bool find(bool compat, U pc, const uint8_t *page_bytes, Entry &out) {
   return false;
 }
 
-void save(const Entry &e) {
+void save(U key, const Entry &e) {
   if (mode() == off || !fits(e)) return;
   std::lock_guard guard(lock);
   if (closed) return;
   size_t before = pending.size();
-  if (queued + 64 + e.input.size() + e.arm.size() + (e.exits.size() + e.ops.size()) * 16 > max_pending) return;
-  append(pending, pending_index, e);
+  if (queued + 64 + e.input.size() + e.arm.size() + (e.exits.size() + e.ops.size() + e.relocs.size()) * 16 > max_pending)
+    return;
+  append(pending, pending_index, key, e);
   queued += pending.size() - before;
   kept++;
   if (pending.size() >= flush_at) flush_locked();
