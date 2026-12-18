@@ -752,10 +752,13 @@ struct Translation {
 };
 struct TranslationSlot {
   std::unique_ptr<Translation> block;
-  static TranslationSlot slots[16384];
-  static std::mutex locks[64];
-  std::mutex &mutex() { return locks[(this - slots) % std::size(locks)]; }
-  static TranslationSlot &at(U key) { return slots[key % std::size(slots)]; }
+  static constexpr size_t count = 16384, lock_count = 64;
+  // Never destroyed: guest tasks still compiling when the engine calls exit()
+  // keep using them while static destructors run.
+  static TranslationSlot *const slots;
+  static std::mutex *const locks;
+  std::mutex &mutex() { return locks[(this - slots) % lock_count]; }
+  static TranslationSlot &at(U key) { return slots[key % count]; }
   // Keep the first block in each slot. An executable larger than the
   // cache would otherwise evict its own startup code on every launch.
   const Translation *get() {
@@ -772,8 +775,8 @@ struct TranslationSlot {
   }
 };
 
-TranslationSlot TranslationSlot::slots[16384];
-std::mutex TranslationSlot::locks[64];
+TranslationSlot *const TranslationSlot::slots = new TranslationSlot[TranslationSlot::count];
+std::mutex *const TranslationSlot::locks = new std::mutex[TranslationSlot::lock_count];
 
 // Only a decode confined to one non-writable page is checked by its bytes alone.
 static bool stable_source(U end) {
@@ -794,8 +797,8 @@ static void verify(const disk::Entry &a, const disk::Entry &b) {
 }
 
 static void translation_stats() {
-  U count = 0, bytes = sizeof(TranslationSlot::slots) + sizeof(TranslationSlot::locks);
-  for (auto &slot : TranslationSlot::slots) {
+  U count = 0, bytes = TranslationSlot::count * sizeof(TranslationSlot) + TranslationSlot::lock_count * sizeof(std::mutex);
+  for (auto &slot : std::span(TranslationSlot::slots, TranslationSlot::count)) {
     std::lock_guard guard(slot.mutex());
     if (auto *b = slot.block.get()) {
       ++count;
