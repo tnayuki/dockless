@@ -27,8 +27,9 @@ concurrency:
 
 env:
   # the shards per suite: the linux and dockless jobs' matrices list 0 to LINUX_SHARDS-1 and DOCKLESS_SHARDS-1
-  # (Linux runners run 20 at a time, macOS ones 5)
-  LINUX_SHARDS: 8
+  # (Linux runners run 20 at a time, macOS ones 5; on Linux some 8 tests a container: more of them in one
+  # leave something behind that in time takes the runner's agent down, though none does alone)
+  LINUX_SHARDS: 32
   DOCKLESS_SHARDS: 4
 
 jobs:
@@ -93,7 +94,7 @@ jobs:
           - { suite: ltp, arch: arm64, runner: ubuntu-24.04-arm }
           - { suite: ltp, arch: amd64, runner: ubuntu-24.04 }
           - { suite: ltp, arch: '386', runner: ubuntu-24.04 }
-        shard: [0, 1, 2, 3, 4, 5, 6, 7]
+        shard: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31]
     runs-on: ${{ matrix.target.runner }}
     timeout-minutes: 90
     steps:
@@ -124,7 +125,7 @@ jobs:
       - name: Run
         # (one that goes on is stopped while the runner can still upload what it has)
         if: steps.baseline.outputs.cache-hit != 'true'
-        timeout-minutes: 60
+        timeout-minutes: 40
         run: |
           mkdir -p "$RUNNER_TEMP/suite" results
           echo "kernel $(uname -r)" > results/host.txt
