@@ -41,11 +41,11 @@ supervised() {
 }
 
 # a gVisor test: when a case hangs or kills it, that case is noted and the test runs again without it
-# and without the cases done, up to 8 times, so one case does not hide the rest. With /p/passing.txt (the
+# and without the cases done, up to 20 times, so one case does not hide the rest. With /p/passing.txt (the
 # cases that passed on Linux, a line per test: the test, then its cases joined by colons), only those.
 gvisor_test() {
   local t=$1 bin=/c/runfiles/_main/test/syscalls/linux/$1
-  local n=0 rc start=$(date +%s) part=/tmp/part.log hung done filter todo=""
+  local n=0 rc start=$(date +%s) part=/tmp/part.log hung base done filter todo=""
   if [ -f /p/passing.txt ]; then
     todo=$(awk -v t="$t" '$1 == t { print $2 }' /p/passing.txt | tr ':' '\n' | grep -v '^$')
     [ -n "$todo" ] || return 0  # nothing of it passed on Linux
@@ -59,24 +59,29 @@ gvisor_test() {
     rc=$?
     cat "$part" >> "/r/$t.log"
     [ $rc -eq 0 ] || [ $rc -eq 1 ] && break  # ran to its end (1: a case failed)
-    grep -q '^\[==========\] .* ran\.' "$part" && break  # it died at its exit, every case done
-    hung=$(grep -E '^\[ RUN      \] ' "$part" | tail -1 | sed 's/^\[ RUN      \] //')
+    grep -aq '^\[==========\] .* ran\.' "$part" && break  # it died at its exit, every case done
+    hung=$(grep -aE '^\[ RUN      \] ' "$part" | tail -1 | sed 's/^\[ RUN      \] //')
     [ -n "$hung" ] || break  # died before its first case
     # (a case that had finished hung or died after its result: between cases; the run goes on past it)
-    grep -E '^\[ +(OK|FAILED|SKIPPED) +\] ' "$part" | grep -qE "\] ${hung//./\\.}(,| \()" ||
+    grep -aE '^\[ +(OK|FAILED|SKIPPED) +\] ' "$part" | grep -aqE "\] ${hung//./\\.}(,| \()" ||
       echo "$hung $rc" >> "/r/$t.died"
     # (a parameterized case's line has ", where GetParam() = ..." between its name and its time)
-    done=$( (grep -E '^\[ +(OK|FAILED|SKIPPED) +\] [^ ,]+(, where .*)? \([0-9]+ ms\)$' "$part" | sed -E 's/^\[[^]]*\] ([^ ,]+).*/\1/'; echo "$hung"))
+    done=$( (grep -aE '^\[ +(OK|FAILED|SKIPPED) +\] [^ ,]+(, where .*)? \([0-9]+ ms\)$' "$part" | sed -E 's/^\[[^]]*\] ([^ ,]+).*/\1/'; echo "$hung"))
+    # (a parameterized case that hung: its other parameters are taken to hang alike, and not run; the
+    # report counts them with it)
+    base=$hung
+    case "$hung" in */[0-9]*) [ "${hung##*/}" -eq "${hung##*/}" ] 2>/dev/null && base=${hung%/*} ;; esac
     if [ -n "$todo" ]; then
       printf '%s\n' "$done" > /tmp/done.txt
-      todo=$(printf '%s\n' "$todo" | grep -vxF -f /tmp/done.txt || true)
+      todo=$(printf '%s\n' "$todo" | grep -avxF -f /tmp/done.txt | { [ "$base" = "$hung" ] && cat || grep -avF "$base/"; } || true)
       [ -n "$todo" ] || break
       filter=--gtest_filter=$(printf '%s\n' "$todo" | paste -sd:)
     else
       filter=${filter:---gtest_filter=-}$(printf '%s\n' "$done" | paste -sd:):
+      [ "$base" = "$hung" ] || filter=$filter$base/*:
     fi
     n=$((n + 1))
-    [ $n -lt 8 ] || break
+    [ $n -lt 20 ] || break
   done
   rm -f "$part"
   echo "$t $rc $(($(date +%s) - start))" >> /r/status.txt
