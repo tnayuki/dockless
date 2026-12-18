@@ -1,0 +1,38 @@
+name: Linux conformance, which test takes the runner down
+# Temporary: each gVisor test of the shards whose runner stops answering, in a job of its own.
+on:
+  push:
+    paths:
+      - .github/workflows/conformance-bisect.yml
+permissions:
+  contents: read
+jobs:
+  one:
+    name: ${{ matrix.test }}
+    strategy:
+      fail-fast: false
+      max-parallel: 20
+      matrix:
+        test: ["accept_bind_test", "affinity_test", "arch_prctl_test", "bridge_test", "capabilities_test", "cgroup2_transfer_test", "chown_test", "pivot_root_test", "clock_nanosleep_test", "creat_test", "dup_test", "eventfd_test", "exec_binary_test", "fadvise64_test", "fchdir_test", "fork_test", "fpsig_mut_test", "fsync_test", "getcpu_host_test", "getdents_test", "inotify_test", "iptables_test", "itimer_test", "kill_test", "landlock_v1_selftests_test", "landlock_v3_test", "landlock_v6_test", "madvise_test", "memfd_test", "mincore_test", "fifo_test", "mmap_eternal_test", "mount_fd_test", "msgqueue_test", "munmap_test", "open_test", "packet_socket_dgram_test", "packet_socket_test", "personality_test", "pipe_test", "poll_test", "prctl_test", "preadv2_test", "proc_test", "proc_net_test", "proc_pid_smaps_test", "pselect_test", "pty_root_test", "raw_socket_hdrincl_test", "raw_socket_test", "readv_socket_test", "rlimits_test", "rtsignal_test", "sched_yield_test", "semaphore_test", "sendfile_test", "splice_test", "sigprocmask_test", "sigtimedwait_test", "socket_abstract_test", "socket_bind_to_device_test", "socket_data_transfer_stress_test", "socket_filesystem_non_blocking_test", "socket_inet_loopback_isolated_test", "socket_ipv4_udp_unbound_external_networking_test", "socket_ip_tcp_loopback_non_blocking_test", "socket_ip_udp_loopback_non_blocking_test", "socket_ipv4_datagram_based_socket_unbound_loopback_test", "socket_ipv4_udp_unbound_loopback_nogotsan_test", "socket_ip_unbound_test", "socket_ip_unbound_netlink_test", "socket_netlink_route_test", "socket_blocking_local_test", "socket_non_stream_blocking_local_test", "socket_stream_blocking_tcp_test", "socket_stress_test", "socket_unix_dgram_local_test", "socket_unix_seqpacket_local_test", "socket_unix_unbound_abstract_test", "socket_unix_unbound_filesystem_test", "statfs_test", "sticky_test", "sync_test", "sysinfo_test", "tcp_socket_test", "timerfd_test", "tkill_test", "tuntap_hostinet_test", "udp_socket_test", "uname_test", "utimes_test", "vdso_test", "vfork_test", "proc_net_unix_test", "proc_net_udp_test", "deleted_test", "packet_mmap_test", "posix_acl_test"]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/cache/restore@v4
+        with:
+          path: suite.tar.zst
+          enableCrossOsArchive: true
+          key: conformance-gvisor-amd64-${{ hashFiles('scripts/conformance/versions.sh', 'scripts/conformance/build-gvisor.sh') }}
+          fail-on-cache-miss: true
+      - name: Run
+        timeout-minutes: 20
+        env:
+          ONLY: ${{ matrix.test }}
+          TIMEOUT: '900'
+          IDLE: '30'
+          LIMITS: --memory=6g --memory-swap=6g --pids-limit=4096 --cpus=3 --ulimit core=0
+          WATCH: '1'
+        run: |
+          mkdir -p "$RUNNER_TEMP/suite" results
+          zstd -dc suite.tar.zst | tar -C "$RUNNER_TEMP/suite" -xf -
+          scripts/conformance/run.sh gvisor amd64 "$RUNNER_TEMP/suite" results 0 1

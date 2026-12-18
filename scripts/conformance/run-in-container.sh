@@ -101,6 +101,8 @@ case "$suite" in
   gvisor)
     export TEST_SRCDIR=/c/runfiles
     while read -r t; do
+      # (ONLY: that test alone, whatever the shard)
+      if [ -n "${ONLY:-}" ]; then [ "$t" = "$ONLY" ] && gvisor_test "$t"; i=$((i + 1)); continue; fi
       [ $((i % shards)) -eq "$shard" ] && gvisor_test "$t"
       i=$((i + 1))
     done < /c/tests.txt

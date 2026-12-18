@@ -35,7 +35,7 @@ rm -f "$results/.done"
 # runner's network, and its agent stops answering. Both sides alike.
 docker run --rm --name "$name" --platform "linux/$arch" ${LIMITS:-} --tmpfs /tmp:rw,exec,size=2g --network none \
   -v "$dir:/c:ro" -v "$results:/r" -v "$here:/s:ro" ${PASSING:+-v "$(cd "$(dirname "$PASSING")" && pwd):/p:ro"} \
-  -e TIMEOUT="${TIMEOUT:-900}" -e IDLE="${IDLE:-120}" -e LTP_TIMEOUT_MUL="${LTP_TIMEOUT_MUL:-1}" -e KCONFIG_SKIP_CHECK=1 \
+  -e TIMEOUT="${TIMEOUT:-900}" -e IDLE="${IDLE:-120}" -e LTP_TIMEOUT_MUL="${LTP_TIMEOUT_MUL:-1}" -e KCONFIG_SKIP_CHECK=1 -e ONLY="${ONLY:-}" \
   "$image" bash /s/run-in-container.sh "$suite" "$shard" "$shards" &
 pid=$!
 # WATCH: the host's disk and memory in the job's log every 30 seconds (what a runner that stops answering
