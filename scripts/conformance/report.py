@@ -82,6 +82,18 @@ def why_missing(tests, name):
     return f"not reached ({died(tests[name][0])})"
 
 
+def compare(base, dcases, dtests):
+    """(case, status on dockless) for each case of BASE, the (test, case) pairs that passed on Linux."""
+    # (a parameterized case that hung or died stands for its test's other parameters, not run after it)
+    died_like = {}
+    for (t, c), st in dcases.items():
+        if (st == "hung" or st.startswith("killed")) and re.search(r"/\d+$", c):
+            died_like.setdefault((t, c.rsplit("/", 1)[0]), f"{st} (as {c.rsplit('/', 1)[1]})")
+    for k in base:
+        like = died_like.get((k[0], k[1].rsplit("/", 1)[0])) if re.search(r"/\d+$", k[1]) else None
+        yield k, dcases.get(k) or like or why_missing(dtests, k[0])
+
+
 def passing(suite, root, out):
     """What passed on Linux, for run-in-container.sh's /p/passing.txt: gVisor's a line per test (the test,
     then its cases joined by colons), LTP's a name a line."""
@@ -121,14 +133,7 @@ def main():
         base = sorted(k for k, s in lcases.items() if s == "pass")
         lost = defaultdict(list)
         passed = 0
-        # (a parameterized case that hung or died stands for its test's other parameters, not run after it)
-        died_like = {}
-        for (t, c), st in dcases.items():
-            if (st == "hung" or st.startswith("killed")) and re.search(r"/\d+$", c):
-                died_like.setdefault((t, c.rsplit("/", 1)[0]), f"{st} (as {c.rsplit('/', 1)[1]})")
-        for k in base:
-            like = died_like.get((k[0], k[1].rsplit("/", 1)[0])) if re.search(r"/\d+$", k[1]) else None
-            s = dcases.get(k) or like or why_missing(dtests, k[0])
+        for k, s in compare(base, dcases, dtests):
             if s == "pass":
                 passed += 1
             else:

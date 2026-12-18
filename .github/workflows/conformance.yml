@@ -271,6 +271,9 @@ jobs:
     needs: [linux, dockless]
     if: always()
     runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      issues: write
     steps:
       - uses: actions/checkout@v7
 
@@ -288,3 +291,29 @@ jobs:
         with:
           name: report
           path: report
+
+      - name: The report, on its issue
+        # (the nightly run's, on the default branch: one open issue labelled conformance-report, its
+        # description replaced each night, for those who read the repository and not the runs' artifacts,
+        # as an agent that picks a failure to fix; AGENTS.md)
+        if: github.event_name != 'push' && github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          python3 - "$RUN" > body.md <<'PY'
+          import sys
+          md = open("report/report.md").read()
+          head = f"The nightly run's report, {sys.argv[1]} (every case in its report artifact's report.json).\n\n"
+          limit = 65000 - len(head) - 200  # an issue's description holds 65536 characters
+          if len(md) > limit:
+              md = md[:md.rfind("\n", 0, limit)] + "\n\n… cut here: the rest is in the run's report artifact.\n"
+          print(head + md)
+          PY
+          gh label create conformance-report --color ededed --description "The nightly conformance report" 2>/dev/null || true
+          n=$(gh issue list --label conformance-report --state open --json number --jq '.[0].number')
+          if [ -n "$n" ]; then
+            gh issue edit "$n" --body-file body.md
+          else
+            gh issue create --title "Linux conformance: the nightly report" --label conformance-report --body-file body.md
+          fi

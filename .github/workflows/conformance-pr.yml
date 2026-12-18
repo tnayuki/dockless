@@ -1,0 +1,268 @@
+name: Conformance claims
+
+# A pull request's description may claim tests that now pass on dockless, a line each
+# (scripts/conformance/claims.py):
+#
+#   Conformance: gvisor amd64 socket_ip_udp_loopback_test AllUDPSockets/*
+#   Conformance: ltp arm64 accept01
+#
+# Those tests alone run on Linux, then the claimed cases that pass there run on dockless built from the
+# pull request (macOS runner, the translator), and the check fails unless each of them passes. The result
+# is the job's summary and a comment on the pull request. Without a claim, nothing runs.
+#
+# The suites come from the nightly workflow's cache (conformance.yml); built here when it has none yet.
+on:
+  pull_request:
+    types: [opened, edited, synchronize, reopened]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: conformance-pr-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  plan:
+    name: Claims
+    runs-on: ubuntu-24.04
+    outputs:
+      targets: ${{ steps.parse.outputs.targets }}
+      any: ${{ steps.parse.outputs.any }}
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Parse
+        id: parse
+        env:
+          BODY: ${{ github.event.pull_request.body }}
+        run: |
+          printf '%s\n' "$BODY" > body.md
+          python3 scripts/conformance/claims.py parse body.md claims.txt >> "$GITHUB_OUTPUT"
+          cat claims.txt
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: claims
+          path: claims.txt
+
+  linux:
+    name: Linux ${{ matrix.target.suite }} ${{ matrix.target.arch }}
+    needs: plan
+    if: needs.plan.outputs.any == 'true'
+    strategy:
+      fail-fast: false
+      matrix:
+        target: ${{ fromJSON(needs.plan.outputs.targets) }}
+    runs-on: ${{ matrix.target.runner }}
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: The built suite
+        id: cache
+        uses: actions/cache/restore@v4
+        with:
+          path: suite.tar.zst
+          enableCrossOsArchive: true
+          key: conformance-${{ matrix.target.suite }}-${{ matrix.target.arch }}-${{ hashFiles('scripts/conformance/versions.sh', format('scripts/conformance/build-{0}.sh', matrix.target.suite)) }}
+
+      - name: Build
+        # (the nightly workflow keeps it; this one only when it has not yet, Bazel's output on /mnt)
+        if: steps.cache.outputs.cache-hit != 'true'
+        run: |
+          if sudo mkdir -p /mnt/conformance 2>/dev/null; then
+            sudo chown "$(id -u):$(id -g)" /mnt/conformance
+            export WORK=/mnt/conformance
+          fi
+          scripts/conformance/build-${{ matrix.target.suite }}.sh "$RUNNER_TEMP/suite-build" ${{ matrix.target.arch }}
+          tar -C "$RUNNER_TEMP/suite-build" -cf - . | zstd -q -T0 -10 -o suite.tar.zst
+
+      - name: Keep the built suite
+        if: steps.cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: suite.tar.zst
+          enableCrossOsArchive: true
+          key: ${{ steps.cache.outputs.cache-primary-key }}
+
+      - name: The suite, for the dockless job
+        uses: actions/upload-artifact@v4
+        with:
+          name: suite-${{ matrix.target.suite }}-${{ matrix.target.arch }}
+          path: suite.tar.zst
+          compression-level: 0
+          retention-days: 1
+
+      - name: Run
+        timeout-minutes: 120
+        env:
+          ONLY: ${{ matrix.target.only }}
+          TIMEOUT: '900'
+          IDLE: '30'
+          LIMITS: --memory=6g --memory-swap=6g --pids-limit=4096 --cpus=3 --ulimit core=0
+        run: |
+          mkdir -p "$RUNNER_TEMP/suite" results
+          zstd -dc suite.tar.zst | tar -C "$RUNNER_TEMP/suite" -xf -
+          scripts/conformance/run.sh ${{ matrix.target.suite }} ${{ matrix.target.arch }} "$RUNNER_TEMP/suite" results 0 1
+
+      - name: The results, readable
+        if: always()
+        run: sudo chown -R "$(id -u):$(id -g)" results 2>/dev/null; chmod -R a+rX results 2>/dev/null || true
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: results-${{ matrix.target.suite }}-${{ matrix.target.arch }}-linux
+          path: results
+
+  dockless-build:
+    name: Build dockless
+    needs: plan
+    if: needs.plan.outputs.any == 'true'
+    runs-on: xcode-27
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: dockless, from an earlier run
+        id: cache
+        uses: actions/cache/restore@v4
+        with:
+          path: bin/dockless
+          key: conformance-dockless-${{ hashFiles('Sources/**', 'Package.swift', 'Package.resolved', 'Makefile', 'signing/**') }}
+
+      - name: Build
+        if: steps.cache.outputs.cache-hit != 'true'
+        run: make release
+
+      - name: Keep dockless
+        if: steps.cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: bin/dockless
+          key: ${{ steps.cache.outputs.cache-primary-key }}
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dockless
+          path: bin/dockless
+          retention-days: 1
+
+  dockless:
+    name: dockless ${{ matrix.target.suite }} ${{ matrix.target.arch }}
+    needs: [plan, linux, dockless-build]
+    if: needs.plan.outputs.any == 'true'
+    strategy:
+      fail-fast: false
+      matrix:
+        target: ${{ fromJSON(needs.plan.outputs.targets) }}
+    runs-on: xcode-27
+    timeout-minutes: 300
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: dockless
+          path: bin
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: suite-${{ matrix.target.suite }}-${{ matrix.target.arch }}
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: claims
+
+      - name: What passed on Linux
+        uses: actions/download-artifact@v4
+        with:
+          name: results-${{ matrix.target.suite }}-${{ matrix.target.arch }}-linux
+          path: linux-results/results-${{ matrix.target.suite }}-${{ matrix.target.arch }}-linux
+
+      - name: dockless serve, under the translator
+        run: |
+          set -euo pipefail
+          chmod +x bin/dockless
+          mkdir -p "$RUNNER_TEMP/suite"
+          zstd -dc suite.tar.zst | tar -C "$RUNNER_TEMP/suite" -xf -
+          sh scripts/fetch-docker-tools.sh "$RUNNER_TEMP/tools"
+          export DOCKLESS_HOME="$RUNNER_TEMP/dockless-home" DOCKLESS_TRANSLATE=1
+          mkdir -p "$DOCKLESS_HOME"
+          nohup bin/dockless serve --socket "$RUNNER_TEMP/d.sock" --idle 36000 > "$RUNNER_TEMP/serve.log" 2>&1 &
+          for _ in $(seq 100); do [ -S "$RUNNER_TEMP/d.sock" ] && break; sleep 0.1; done
+          [ -S "$RUNNER_TEMP/d.sock" ] || { cat "$RUNNER_TEMP/serve.log"; exit 1; }
+          echo "DOCKER_HOST=unix://$RUNNER_TEMP/d.sock" >> "$GITHUB_ENV"
+          echo "DOCKER_CONFIG=$RUNNER_TEMP/tools/config" >> "$GITHUB_ENV"
+          echo "$RUNNER_TEMP/tools" >> "$GITHUB_PATH"
+          mkdir -p "$RUNNER_TEMP/passing"
+          python3 scripts/conformance/claims.py passing claims.txt ${{ matrix.target.suite }} ${{ matrix.target.arch }} linux-results "$RUNNER_TEMP/passing/passing.txt"
+          echo "PASSING=$RUNNER_TEMP/passing/passing.txt" >> "$GITHUB_ENV"
+
+      - name: Run
+        env:
+          ONLY: ${{ matrix.target.only }}
+          TIMEOUT: '1800'
+          IDLE: '300'
+          LTP_TIMEOUT_MUL: '10'
+        run: |
+          scripts/conformance/run.sh ${{ matrix.target.suite }} ${{ matrix.target.arch }} "$RUNNER_TEMP/suite" results 0 1
+          bin/dockless version > results/host.txt
+
+      - name: The server's log
+        if: always()
+        run: cp "$RUNNER_TEMP/serve.log" results/serve.log 2>/dev/null || true
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: results-${{ matrix.target.suite }}-${{ matrix.target.arch }}-dockless
+          path: results
+
+  check:
+    name: Check the claims
+    needs: [plan, linux, dockless]
+    if: always() && needs.plan.outputs.any == 'true'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      pull-requests: write
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: claims
+
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: results-*
+          path: results
+
+      - name: Check
+        id: check
+        run: |
+          set +e
+          python3 scripts/conformance/claims.py check claims.txt results claims.md
+          rc=$?
+          cat claims.md >> "$GITHUB_STEP_SUMMARY"
+          exit $rc
+
+      - name: Comment
+        # (one comment, updated on each run; a pull request from a fork gets a token that cannot)
+        if: always() && hashFiles('claims.md') != ''
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR: ${{ github.event.pull_request.number }}
+          RUN: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          { echo '<!-- conformance-claims -->'; cat claims.md; echo; echo "[The run]($RUN)"; } > comment.md
+          id=$(gh api "repos/$GITHUB_REPOSITORY/issues/$PR/comments" --paginate \
+            --jq '.[] | select(.body | startswith("<!-- conformance-claims -->")) | .id' | head -1)
+          if [ -n "$id" ]; then
+            gh api -X PATCH "repos/$GITHUB_REPOSITORY/issues/comments/$id" -F body=@comment.md > /dev/null
+          else
+            gh pr comment "$PR" --repo "$GITHUB_REPOSITORY" --body-file comment.md
+          fi

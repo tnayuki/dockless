@@ -5,6 +5,7 @@
 #   /r/NAME.died    gVisor's: the cases that hung or killed the test, a line each: case, exit status
 #
 #   run-in-container.sh gvisor|ltp SHARD SHARDS     (/p/passing.txt, if there: only what passed on Linux)
+# ONLY: test names, space-separated, to run those alone (any shard).
 # TIMEOUT: the seconds a test may take (default 900). IDLE: the seconds a gVisor test may go without
 # printing before it counts as hung (default 120). LTP_TIMEOUT_MUL is LTP's own, passed through.
 set -u
@@ -105,14 +106,21 @@ ltp_test() {
   echo "$name $rc $(($(date +%s) - start))s"
 }
 
+# whether the test at $i is this shard's; with ONLY (test names, space-separated): whether it is one of them,
+# whatever the shard
+picked() {
+  if [ -n "${ONLY:-}" ]; then
+    case " $ONLY " in *" $1 "*) return 0 ;; *) return 1 ;; esac
+  fi
+  [ $((i % shards)) -eq "$shard" ]
+}
+
 i=0
 case "$suite" in
   gvisor)
     export TEST_SRCDIR=/c/runfiles
     while read -r t; do
-      # (ONLY: that test alone, whatever the shard)
-      if [ -n "${ONLY:-}" ]; then [ "$t" = "$ONLY" ] && gvisor_test "$t"; i=$((i + 1)); continue; fi
-      [ $((i % shards)) -eq "$shard" ] && gvisor_test "$t"
+      picked "$t" && gvisor_test "$t"
       i=$((i + 1))
     done < /c/tests.txt
     ;;
@@ -120,7 +128,7 @@ case "$suite" in
     export LTPROOT=/c PATH=/c/testcases/bin:$PATH
     while read -r name cmd; do
       # (with /p/passing.txt: those that passed on Linux, a name a line)
-      if [ $((i % shards)) -eq "$shard" ] && { [ ! -f /p/passing.txt ] || grep -qxF "$name" /p/passing.txt; }; then
+      if picked "$name" && { [ ! -f /p/passing.txt ] || grep -qxF "$name" /p/passing.txt; }; then
         ltp_test "$name" "$cmd"
       fi
       i=$((i + 1))
