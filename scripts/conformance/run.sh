@@ -31,8 +31,9 @@ name=conformance-$suite-$arch-$shard-$$
 rm -f "$results/.done"
 # shellcheck disable=SC2086
 # /tmp, where each test makes its directory, a tmpfs of 2 GB: a test that writes without end fills that, not
-# the runner's disk (whose agent then stops answering), on both sides alike
-docker run --rm --name "$name" --platform "linux/$arch" ${LIMITS:-} --tmpfs /tmp:rw,exec,size=2g \
+# the runner's disk. No network but loopback: the packet and raw socket tests' packets otherwise reach the
+# runner's network, and its agent stops answering. Both sides alike.
+docker run --rm --name "$name" --platform "linux/$arch" ${LIMITS:-} --tmpfs /tmp:rw,exec,size=2g --network none \
   -v "$dir:/c:ro" -v "$results:/r" -v "$here:/s:ro" ${PASSING:+-v "$(cd "$(dirname "$PASSING")" && pwd):/p:ro"} \
   -e TIMEOUT="${TIMEOUT:-900}" -e IDLE="${IDLE:-120}" -e LTP_TIMEOUT_MUL="${LTP_TIMEOUT_MUL:-1}" -e KCONFIG_SKIP_CHECK=1 \
   "$image" bash /s/run-in-container.sh "$suite" "$shard" "$shards" &
