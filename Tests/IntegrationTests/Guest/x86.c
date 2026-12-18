@@ -10,6 +10,7 @@
 // "x86 smc": code the program writes, run again as it is now: changed by a store (in another block, and just
 // ahead in the block running), by read(2) into it, through another view of a shared page (memfd's, as JITs
 // that never map a page writable and executable at once have it), by another thread.
+// "x86 moved": the same code on two read-only pages at different addresses, each computing its own RIPs.
 // "x86 clock" compares the time across threads and with the duration of a sleep.
 // "x86 splitlock": locked operations on values that cross a 16-byte boundary (an alignment fault on arm64,
 // performed by the engine), from two threads at once, none lost.
@@ -331,6 +332,45 @@ static void *smc_writer(void *a) {
   smc_phase = 2;
   return 0;
 }
+// "x86 moved": the same code at the same page offset of two read-only executable pages, as a runtime that
+// loads an image wherever its allocator puts it (CoreCLR's ReadyToRun code) has it. The second runs a
+// translation moved from the first (docs/x86.md): each RIP it computes, pushes and jumps to is its own,
+// and a jump to an absolute address stays there.
+static long moved_target(void) { return 42; }
+static int moved(void) {
+  enum { at = 0x120 };
+  uint8_t code[64] = {
+    0xe8, 0x05, 0x00, 0x00, 0x00,              // call +5 (a direct exit; pushes its return address)
+    0x48, 0x83, 0xc0, 0x01,                    // add rax, 1
+    0xc3,                                      // ret
+    0x48, 0x8d, 0x05, 0xef, 0xff, 0xff, 0xff,  // lea rax, [rip - 0x11]: the code's start
+    0xc3,                                      // ret
+  };
+  // at + 0x20: mov rax, moved_target; jmp rax (an absolute target, the same from either page)
+  code[0x20] = 0x48, code[0x21] = 0xb8;
+  uint64_t target = (uint64_t)moved_target;
+  memcpy(code + 0x22, &target, 8);
+  code[0x2a] = 0xff, code[0x2b] = 0xe0;
+  uint8_t *page[2];
+  for (int i = 0; i < 2; i++) {
+    page[i] = mmap(0, 4096, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    memcpy(page[i] + at, code, sizeof code);
+    mprotect(page[i], 4096, PROT_READ | PROT_EXEC);
+  }
+  int ok = page[0] != page[1];
+  for (int round = 0; round < 3; round++)
+    for (int i = 0; i < 2; i++) {
+      long self = ((long (*)(void))(page[i] + at))();
+      long far = ((long (*)(void))(page[i] + at + 0x20))();
+      if (self != (long)(page[i] + at) + 1 || far != 42) {
+        printf("moved %d: %#lx (want %#lx), %ld\n", i, self, (long)(page[i] + at) + 1, far);
+        ok = 0;
+      }
+    }
+  printf("moved %s\n", ok ? "ok" : "wrong");
+  return !ok;
+}
+
 static int smc(void) {
   uint8_t *p = mmap(0, 4096, PROT_READ | PROT_WRITE | PROT_EXEC, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
   int stored = 1;
@@ -686,6 +726,7 @@ int main(int argc, char **argv) {
   if (argc > 1 && !strcmp(argv[1], "legacy")) return legacy();
   if (argc > 1 && !strcmp(argv[1], "clock")) return clock_check();
   if (argc > 1 && !strcmp(argv[1], "smc")) return smc();
+  if (argc > 1 && !strcmp(argv[1], "moved")) return moved();
   if (argc > 1 && !strcmp(argv[1], "async")) return async(argc > 2);
   if (argc > 1 && !strcmp(argv[1], "seccomp")) return seccomp_x86();
   if (argc > 1 && !strcmp(argv[1], "ppid")) {  // (seccomp's exec: getppid's answer the filter's)

@@ -995,6 +995,10 @@ import Testing
         #expect(splitFault.stdout == "splitfault 1 1 1 1\n", "\(splitFault.stdout) \(splitFault.stderr)")
         let smc = try F.dockless(["/tmp/dockless-tests/x86", "smc"])
         #expect(smc.stdout == "smc 1 1 1 1 1\n")
+        // the same code on a second page: its four blocks moved from the first's translations, each RIP its own
+        let moved = try F.dockless(["/tmp/dockless-tests/x86", "moved"], env: ["DOCKLESS_STATS": "1"])
+        let moves = moved.stderr.firstMatch(of: #/FEX moved (\d+) /#).flatMap { Int($0.1) } ?? 0
+        #expect(moved.status == 0 && moved.stdout == "moved ok\n" && moves >= 4, "\(moved.stdout) \(moved.stderr.suffix(300))")
         // x86-64's calls arm64 has not, each as Linux answers it
         let l = try F.dockless(["/bin/sh", "-c", "rm -rf /tmp/x86dents; /tmp/dockless-tests/x86 legacy; rm -rf /tmp/x86dents"])
         #expect(
@@ -2488,7 +2492,7 @@ import Testing
             : i386
                 ? "ok ok ok watch 1 3 4(4) 6 7 8 9(2) 10(2) 12(2) 13 14(4)"
                 : "ok ok watch 1 3 4 6 7 8 9(2) 10(2) 12(2) 13 14"
-        let more = arm ? "" : "copy 2 wrong 0 x5 segment 4 4 128 at 0 2 step 1 4000 2 step 2 4001 2\n"
+        let more = arm ? "" : "copy 2 wrong 0 x5 segment 4 4 128 at 0 2 step 1 4000 2 step 2 4001 2\nmoved 8 at 8 x8\n"
         let want = "\(refused)\nset \(hits) x3\nset ok break at at at x6\nexec x4\n\(more)"
         for mode in ["0", "1"] {
             let r = try F.dockless(["/tmp/dockless-tests/\(guest)"], timeout: 60, env: ["DOCKLESS_TRANSLATE": mode])

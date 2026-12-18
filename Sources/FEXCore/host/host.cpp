@@ -34,6 +34,7 @@
 #include "Interface/Core/Dispatcher/Dispatcher.h"
 #include "Interface/Core/Frontend.h"
 #include "Interface/Core/JIT/DebugData.h"
+#include "Interface/Core/JIT/Relocations.h"
 #include <libkern/OSCacheControl.h>
 #include <unordered_map>
 #include <unordered_set>
@@ -120,7 +121,7 @@ struct Sample {
   }
 };
 static U start_time() { return vm_stats ? clock_gettime_nsec_np(CLOCK_UPTIME_RAW) : 0; }
-static Sample misses, hits, reused, loaded, compiles, polls, resets, invalidations;
+static Sample misses, hits, reused, loaded, moves, compiles, polls, resets, invalidations;
 static U distinct, retired;
 static void translation_stats();
 void fex_print_stats() {
@@ -128,6 +129,7 @@ void fex_print_stats() {
   hits.print("host hit");
   reused.print("reuse");
   loaded.print("disk hit");
+  moves.print("moved");
   translation_stats();
   disk::stats();
   compiles.print("compile");
@@ -741,20 +743,19 @@ void fex_invalidate(fex_context *c, U begin, U end) {
 // A single read-only page makes every decoder byte and range query verifiable.
 struct Translation {
   U pc, end, entry, low;
-  bool compat;
+  bool compat, movable;
   std::vector<uint8_t> input, arm;
   std::vector<FEXCore::Core::DebugData::DirectExit> exits;
   std::vector<FEXCore::Core::DebugDataGuestOpcode> ops;
-  disk::Entry view() const { return {pc, end, entry, low, compat, input, arm, exits, ops}; }
+  std::vector<disk::Reloc> relocs;
+  disk::Entry view() const { return {pc, end, entry, low, compat, movable, input, arm, exits, ops, relocs}; }
 };
 struct TranslationSlot {
   std::unique_ptr<Translation> block;
   static TranslationSlot slots[16384];
   static std::mutex locks[64];
   std::mutex &mutex() { return locks[(this - slots) % std::size(locks)]; }
-  static TranslationSlot &at(U pc) {
-    return slots[(pc ^ (pc >> 14) ^ (pc >> 28)) % std::size(slots)];
-  }
+  static TranslationSlot &at(U key) { return slots[key % std::size(slots)]; }
   // Keep the first block in each slot. An executable larger than the
   // cache would otherwise evict its own startup code on every launch.
   const Translation *get() {
@@ -762,10 +763,10 @@ struct TranslationSlot {
     return block.get();
   }
   void save(const disk::Entry &e) {
-    if (e.arm.size() + e.input.size() + e.exits.size_bytes() + e.ops.size_bytes() > 2048) return;
+    if (e.arm.size() + e.input.size() + e.exits.size_bytes() + e.ops.size_bytes() + e.relocs.size_bytes() > 2048) return;
     auto copy = std::unique_ptr<Translation>(new Translation{
-      e.pc, e.end, e.entry, e.low, e.compat, {e.input.begin(), e.input.end()}, {e.arm.begin(), e.arm.end()},
-      {e.exits.begin(), e.exits.end()}, {e.ops.begin(), e.ops.end()}});
+      e.pc, e.end, e.entry, e.low, e.compat, e.movable, {e.input.begin(), e.input.end()}, {e.arm.begin(), e.arm.end()},
+      {e.exits.begin(), e.exits.end()}, {e.ops.begin(), e.ops.end()}, {e.relocs.begin(), e.relocs.end()}});
     std::lock_guard guard(mutex());
     if (!block) block.swap(copy);
   }
@@ -783,8 +784,8 @@ static bool stable_source(U end) {
 // DOCKLESS_X86_CACHE=verify: a translation found on disk, compiled again.
 static void verify(const disk::Entry &a, const disk::Entry &b) {
   auto same = [](auto x, auto y) { return x.size_bytes() == y.size_bytes() && !memcmp(x.data(), y.data(), x.size_bytes()); };
-  if (a.end == b.end && a.entry == b.entry && a.low == b.low && same(a.input, b.input) && same(a.arm, b.arm) &&
-      same(a.exits, b.exits) && same(a.ops, b.ops))
+  if (a.end == b.end && a.entry == b.entry && a.low == b.low && a.movable == b.movable && same(a.input, b.input) &&
+      same(a.arm, b.arm) && same(a.exits, b.exits) && same(a.ops, b.ops) && same(a.relocs, b.relocs))
     return;
   size_t at = 0;
   while (at < std::min(a.arm.size(), b.arm.size()) && a.arm[at] == b.arm[at]) at++;
@@ -801,9 +802,98 @@ static void translation_stats() {
       bytes += malloc_size(b) + malloc_size(b->input.data()) + malloc_size(b->arm.data());
       if (!b->exits.empty()) bytes += malloc_size(b->exits.data());
       if (!b->ops.empty()) bytes += malloc_size(b->ops.data());
+      if (!b->relocs.empty()) bytes += malloc_size(b->relocs.data());
     }
   }
   fprintf(stderr, "[dockless] FEX cache %llu blocks %llu bytes\n", count, bytes);
+}
+
+// A guest RIP move as FEX pads it for relocation: always four instructions.
+static bool encode_move(uint8_t out[16], uint8_t reg, U value) {
+  ARMEmitter::Emitter e(out, 16);
+  FEXCore::CPU::EmitConstant(e, ARMEmitter::Size::i64Bit, ARMEmitter::Register(reg), value, true);
+  return e.GetCursorOffset() == 16;
+}
+
+// The guest RIPs FEX recorded in a compilation at pc, if the engine can move each one: a
+// padded move or a literal. A literal naming the engine's exit linker is a fixed address.
+static bool movable_relocs(const fextl::vector<FEXCore::CPU::Relocation> *in, std::span<const uint8_t> arm, U pc,
+                           std::vector<disk::Reloc> &out) {
+  using T = FEXCore::CPU::RelocationTypes;
+  if (!in) return false;
+  for (auto &x : *in) {
+    if (x.Header.Type == T::RELOC_NAMED_SYMBOL_LITERAL) continue;
+    U offset = x.Header.Offset, value = x.GuestRIP.GuestRIP;
+    if (x.Header.Type == T::RELOC_GUEST_RIP_MOVE) {
+      uint8_t want[16];
+      if (offset % 4 || offset + 16 > arm.size() || !encode_move(want, x.GuestRIP.RegisterIndex, value) ||
+          memcmp(want, arm.data() + offset, 16))
+        return false;
+      out.push_back({uint32_t(offset), disk::Reloc::move, x.GuestRIP.RegisterIndex, 0, value - pc});
+    } else if (x.Header.Type == T::RELOC_GUEST_RIP_LITERAL) {
+      U held;
+      if (offset % 4 || offset + 8 > arm.size()) return false;
+      memcpy(&held, arm.data() + offset, 8);
+      if (held != value) return false;
+      out.push_back({uint32_t(offset), disk::Reloc::literal, 0, 0, value - pc});
+    } else {
+      return false;
+    }
+  }
+  return true;
+}
+
+// The offset of the RIP literal a direct exit loads after its B, LDR w, MOVK: 0 if not laid out so.
+static U exit_rip_literal(std::span<const uint8_t> arm, U site) {
+  uint32_t insn;
+  if (site + 16 > arm.size()) return 0;
+  memcpy(&insn, arm.data() + site + 12, 4);
+  if ((insn & 0xff000000) != 0x58000000) return 0;  // LDR Xt, literal
+  int64_t offset = int64_t(insn << 8) >> 11;
+  U literal = site + 12 + offset;
+  return offset > 0 && literal + 8 <= arm.size() ? literal : 0;
+}
+
+// A translation compiled at e.pc, moved to pc: each recorded RIP and each exit to an
+// entry point offset shifted by the difference. False if a site is not as recorded.
+struct Moved {
+  std::vector<uint8_t> arm;
+  std::vector<FEXCore::Core::DebugData::DirectExit> exits;
+  U end = 0;
+  disk::Entry view(const disk::Entry &e, U pc) const {
+    return {pc, end, e.entry, e.low, e.compat, e.movable, e.input, arm, exits, e.ops, e.relocs};
+  }
+};
+static bool relocate(const disk::Entry &e, U pc, Moved &m) {
+  m.arm.assign(e.arm.begin(), e.arm.end());
+  m.exits.assign(e.exits.begin(), e.exits.end());
+  m.end = e.end;
+  U delta = pc - e.pc;
+  if (!delta) return true;
+  if (!e.movable || e.compat) return false;
+  for (auto &x : e.relocs) {
+    U was = e.pc + x.rel, now = pc + x.rel;
+    if (x.kind == disk::Reloc::move) {
+      uint8_t old[16], want[16];
+      if (!encode_move(old, x.reg, was) || memcmp(old, m.arm.data() + x.offset, 16) || !encode_move(want, x.reg, now))
+        return false;
+      memcpy(m.arm.data() + x.offset, want, 16);
+    } else {
+      U held;
+      memcpy(&held, m.arm.data() + x.offset, 8);
+      if (held != was) return false;
+      memcpy(m.arm.data() + x.offset, &now, 8);
+    }
+  }
+  for (auto &exit : m.exits) {
+    U literal = exit_rip_literal(m.arm, exit.HostOffset);
+    if (!literal) return false;
+    bool moves = std::any_of(e.relocs.begin(), e.relocs.end(),
+                             [&](auto &x) { return x.kind == disk::Reloc::literal && x.offset == literal; });
+    if (moves) exit.GuestRIP += delta;
+  }
+  m.end += delta;
+  return true;
 }
 
 // Compile pc into a private copy, without the mm lock if one is given.
@@ -813,8 +903,12 @@ struct Compiled {
   U end = 0, offset = 0;
   std::vector<uint8_t> arm;
   fextl::unique_ptr<FEXCore::Core::DebugData> debug;
+  std::vector<disk::Reloc> relocs;
+  bool movable = false;
 };
-static Compiled compile(fex_context *c, fex_thread *t, U pc, U most) {
+// most: at most so many instructions, or 0 for a whole block. relocatable: pad guest RIP moves so the result
+// can serve the same bytes elsewhere.
+static Compiled compile(fex_context *c, fex_thread *t, U pc, U most, bool relocatable) {
   // Tasks compile in parallel, each on its own FEX thread, appending to FEX's
   // shared staging buffer. Nothing executes there or retains its pointers once
   // a block is copied out, so rewinding it replaces FEX's native cache and
@@ -836,15 +930,22 @@ static Compiled compile(fex_context *c, fex_thread *t, U pc, U most) {
   t->jit->CurrentFrame->State.rip = pc;
   t->jit->FrontendDecoder->ResetExecutableRangeCache();
   t->jit->FrontendDecoder->SetupDecodeInstructionsAtEntry(t->jit, pc, most);
+  t->jit->CPUBackend->RelocatableConstants(relocatable);
   auto result = c->core()->CompileCode(t->jit, pc, most);
-  t->jit->CPUBackend->ClearRelocations();
   auto &b = result.CompiledCode;
   auto entry = b.EntryPoints.find(pc);
   if (!b.BlockBegin || entry == b.EntryPoints.end() || !result.DebugData || b.Size > arena ||
-      !exits_valid({b.BlockBegin, b.Size}, result.DebugData->DirectExits))
+      !exits_valid({b.BlockBegin, b.Size}, result.DebugData->DirectExits)) {
+    t->jit->CPUBackend->ClearRelocations();
     return {4};
-  return {0, false, std::max(pc + 1, result.StartAddr + result.Length), U(entry->second - b.BlockBegin),
-          {b.BlockBegin, b.BlockBegin + b.Size}, std::move(result.DebugData)};
+  }
+  Compiled out{0, false, std::max(pc + 1, result.StartAddr + result.Length), U(entry->second - b.BlockBegin),
+               {b.BlockBegin, b.BlockBegin + b.Size}, std::move(result.DebugData)};
+  out.movable = relocatable && !c->compat && movable_relocs(out.debug->Relocations, out.arm, pc, out.relocs);
+  if (!out.movable) out.relocs.clear();
+  out.debug->Relocations = nullptr;
+  t->jit->CPUBackend->ClearRelocations();
+  return out;
 }
 
 // Open the page of pc for the decoder: 1, 0 to retry from RIP, or -1 where nothing can run.
@@ -869,7 +970,8 @@ static Compiled compile_unlocked(fex_context *c, fex_thread *t, U pc, U most, pt
   decoding.lock = lock;
   if (lock) pthread_mutex_unlock(lock);
   if (fex_test_compiling) fex_test_compiling(c->space);
-  auto out = compile(c, t, pc, most);
+  // Only a whole block of a read-only page is kept for other addresses.
+  auto out = compile(c, t, pc, most, !most && !decoding.writable);
   if (lock) pthread_mutex_lock(lock);
   decoding.lock = nullptr;
   decoding.pending = nullptr;
@@ -954,20 +1056,26 @@ static int lookup(fex_thread *t, regs_t *r, pthread_mutex_t *lock) {
         for (Site at : in->second) c->link(at, target);
       for (auto [rip, at] : it->second.exits) c->incoming[rip].push_back(at);
     };
-    auto &slot = TranslationSlot::at(c->compat ? pc ^ 0x2000 : pc);
+    // Keyed by content: the same bytes at the same page offset, wherever the page is mapped.
+    U key = disk::content_key(c->compat, pc, decoding.bytes);
+    auto &slot = TranslationSlot::at(key);
     const Translation *saved = slot.get();
     disk::Entry hit{};
-    bool reuse = !decoding.writable && saved && saved->compat == c->compat && saved->pc == pc &&
+    bool reuse = !decoding.writable && saved && saved->compat == c->compat &&
+                 (saved->pc == pc || (saved->movable && !c->compat && ((saved->pc ^ pc) & (page - 1)) == 0)) &&
                  !memcmp(saved->input.data(), decoding.bytes + saved->low, saved->input.size());
     if (reuse) hit = saved->view();
-    bool on_disk = !reuse && !decoding.writable && disk::find(c->compat, pc, decoding.bytes, hit) &&
+    bool on_disk = !reuse && !decoding.writable && disk::find(key, c->compat, pc, decoding.bytes, hit) &&
                    exits_valid(hit.arm, hit.exits);
-    if ((reuse || on_disk) && c->cut(pc, hit.end)) reuse = on_disk = false;
-    if (reuse || (on_disk && disk::mode() != disk::verify)) {
+    Moved moved; // a private copy for branch patching, at pc
+    bool movable = (reuse || on_disk) && relocate(hit, pc, moved);
+    // (where it would end here, not where it was compiled)
+    if (movable && c->cut(pc, moved.end)) reuse = on_disk = movable = false;
+    if (movable && (reuse || disk::mode() != disk::verify)) {
       (reuse ? reused : loaded).add(start);
+      if (hit.pc != pc) moves.add(start);
       if (on_disk && !saved) slot.save(hit);
-      std::vector<uint8_t> arm(hit.arm.begin(), hit.arm.end()); // private copy for branch patching
-      publish(hit.end, hit.entry, arm.data(), arm.size(), hit.exits, hit.ops);
+      publish(moved.end, hit.entry, moved.arm.data(), moved.arm.size(), moved.exits, hit.ops);
     } else {
       auto out = compile_unlocked(c, t, pc, 0, lock);
       bool whole = true;
@@ -1006,12 +1114,28 @@ static int lookup(fex_thread *t, regs_t *r, pthread_mutex_t *lock) {
         // Not stale, so a non-writable page still holds the bytes decoded.
         if (whole && stable_source(out.end)) {
           auto &d = decoding;
-          disk::Entry made{pc, out.end, out.offset, d.low, c->compat, {d.bytes + d.low, d.high - d.low},
-                           {out.arm.data(), out.arm.size()}, {debug.DirectExits.data(), debug.DirectExits.size()},
-                           {debug.GuestOpcodes.data(), debug.GuestOpcodes.size()}};
+          disk::Entry made{pc,
+                           out.end,
+                           out.offset,
+                           d.low,
+                           c->compat,
+                           out.movable,
+                           {d.bytes + d.low, d.high - d.low},
+                           {out.arm.data(), out.arm.size()},
+                           {debug.DirectExits.data(), debug.DirectExits.size()},
+                           {debug.GuestOpcodes.data(), debug.GuestOpcodes.size()},
+                           out.relocs};
           if (!saved) slot.save(made);
-          if (on_disk) verify(hit, made);
-          else disk::save(made);
+          // Found on disk and moved here: only verify mode compiles it again. A record whose
+          // sites are not as it says is replaced by this compilation.
+          if (on_disk && movable) {
+            if (hit.pc != pc) moves.add(start);
+            verify(moved.view(hit, pc), made);
+          } else {
+            if (on_disk && disk::mode() == disk::verify)
+              fprintf(stderr, "[dockless] x86 disk cache: %#llx cannot be moved from %#llx\n", pc, hit.pc);
+            disk::save(key, made);
+          }
         }
         publish(out.end, out.offset, out.arm.data(), out.arm.size(), debug.DirectExits, debug.GuestOpcodes);
       }

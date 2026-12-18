@@ -63,6 +63,10 @@ public:
     Relocations.clear();
   }
 
+  void RelocatableConstants(bool On) override {
+    SetRelocatableConstants(On);
+  }
+
 private:
   const bool HostSupportsSVE128 {};
   const bool HostSupportsSVE256 {};

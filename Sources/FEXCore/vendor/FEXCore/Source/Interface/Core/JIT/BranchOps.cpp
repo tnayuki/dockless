@@ -58,7 +58,9 @@ DEF_OP(ExitFunction) {
   uint64_t NewRIP;
 
   { // The engine links direct exits after copying the block to guest RAM.
-    bool IsInlineRIP = IsInlineConstant(Op->NewRIP, &NewRIP) || IsInlineEntrypointOffset(Op->NewRIP, &NewRIP);
+    // An entry point offset moves with the block (docs/x86.md); an absolute constant does not.
+    bool IsAbsolute = IsInlineConstant(Op->NewRIP, &NewRIP);
+    bool IsInlineRIP = IsAbsolute || IsInlineEntrypointOffset(Op->NewRIP, &NewRIP);
     ARMEmitter::ForwardLabel l_ExitLink;
     if (IsInlineRIP) {
       ARMEmitter::ForwardLabel Slow;
@@ -86,6 +88,12 @@ DEF_OP(ExitFunction) {
         br(TMP2);
       }
       BindOrRestart(&l_ExitLink);
+      if (!IsAbsolute) {
+        Relocation Lit = Relocation::Default();
+        Lit.GuestRIP.Header = {.Offset = GetCursorOffset(), .Type = RelocationTypes::RELOC_GUEST_RIP_LITERAL};
+        Lit.GuestRIP.GuestRIP = NewRIP;
+        Relocations.emplace_back(Lit);
+      }
       dc64(NewRIP);
       BindOrRestart(&l_ExitHost);
       dc32(0);
