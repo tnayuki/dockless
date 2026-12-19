@@ -106,8 +106,7 @@ void ipc_wake(void) {
 // ipc_lock held: sleep as w until woken, the deadline passes (-ETIMEDOUT) or a signal or death interrupts (-EINTR)
 static int ipc_sleep(waiter_t *w, const struct timespec *dl) {
   if (self && (self->dead || deliverable(self))) return -EINTR;
-  if (dl) { if (pthread_cond_timedwait(&w->cond, &ipc_lock, dl) == ETIMEDOUT) return -ETIMEDOUT; }
-  else pthread_cond_wait(&w->cond, &ipc_lock);
+  if (sleep_wait(&w->cond, &ipc_lock, dl) == ETIMEDOUT) return -ETIMEDOUT;
   if (self && self->has_vcpu && __atomic_load_n(&vcpu_demand, __ATOMIC_ACQUIRE)) {  // another task needs it
     pthread_mutex_unlock(&ipc_lock); vcpu_yield(self); pthread_mutex_lock(&ipc_lock);
   }

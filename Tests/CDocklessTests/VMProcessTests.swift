@@ -177,7 +177,7 @@ extension Engine {
             #expect(file("cmdline") == "prog\0-x\0")
             #expect(file("environ") == "K=V\0")
             #expect(file("comm") == "prog\n")
-            #expect(file("stat")?.hasPrefix("4242 (prog) S 0 4242 4242 0 -1 4194304") == true)
+            #expect(file("stat")?.hasPrefix("4242 (prog) R 0 4242 4242 0 -1 4194304") == true)  // (its thread waits in no call)
             #expect(file("statm")?.hasPrefix("5 ") == true)  // 16 KB and 4 KB of areas, in pages
             #expect(file("status")?.contains("Name:\tprog\n") == true)
             #expect(file("status")?.contains("Threads:\t1\n") == true)

@@ -705,7 +705,7 @@ int vm_syscall(vtask_t *t) {
       t->blocked = set & ~UNBLOCKABLE;
       drop_ignored_locked(t);  // (those its mask lets through, ignored: gone now, as Linux's)
       if (!deliverable(t) && !t->dead) { pthread_mutex_unlock(&proc_lock); park(t); pthread_mutex_lock(&proc_lock); }
-      while (!deliverable(t) && !t->dead) pthread_cond_wait(&proc_cond, &proc_lock);
+      while (!deliverable(t) && !t->dead) sleep_wait(&proc_cond, &proc_lock, NULL);
       pthread_mutex_unlock(&proc_lock);
       unpark(t);
       r = -4;
@@ -728,7 +728,7 @@ int vm_syscall(vtask_t *t) {
           r = sig; break;
         }
         if (deliverable(t) || t->dead) { r = -4; break; }
-        if (a[2] ? pthread_cond_timedwait(&proc_cond, &proc_lock, &dl) == ETIMEDOUT : pthread_cond_wait(&proc_cond, &proc_lock)) break;
+        if (sleep_wait(&proc_cond, &proc_lock, a[2] ? &dl : NULL) == ETIMEDOUT) break;
       }
       pthread_mutex_unlock(&proc_lock);
       break;
@@ -1069,7 +1069,7 @@ int vm_syscall(vtask_t *t) {
         if (fault) { r = -EFAULT; break; }
         if (__atomic_load_n(&vsfds[i].fl, __ATOMIC_RELAXED) & 04000) { r = -11; break; }
         if (deliverable(t) || t->dead) { r = -4; break; }
-        pthread_cond_wait(&proc_cond, &proc_lock);
+        sleep_wait(&proc_cond, &proc_lock, NULL);
       }
       pthread_mutex_unlock(&proc_lock);
       break;
@@ -1311,7 +1311,7 @@ int vm_syscall(vtask_t *t) {
       if (nr == 201) peercred_listening((int)a[0], p);  // the listener's, before a connect on another vCPU can reach it
       int in_proc = nr == 56 && (int)a[0] >= 0 && proc_under_root((int)a[0]);  // openat relative to an open /proc/<pid>
       if (in_proc) proc_fresh_at((int)a[0], args.path[1], !(a[2] & 0100000));  // (its file written fresh, as a lookup by /proc's path writes it)
-      if (parked) park(t);
+      if (parked) { park(t); __atomic_store_n(&t->asleep, 1, __ATOMIC_RELAXED); }  // (a call that may wait: S meanwhile)
       int hfd0 = (int)a[0];  // the host fd, before the result takes x[0]
       int coherent = __atomic_load_n(&nfile_sobjs, __ATOMIC_RELAXED) != 0;
       // splice and copy_file_range (in, &off_in, out, &off_out, len) and sendfile (out, in, &off, count)
@@ -1363,7 +1363,7 @@ int vm_syscall(vtask_t *t) {
       c->io = NULL; c->args = NULL;
       if (has_pts) w1 = mono_ns();  // (before unpark, which may wait for a vCPU: not the call's time)
       if (nr == 73) sys_poll_timed = 0;
-      if (parked) unpark(t);
+      if (parked) { __atomic_store_n(&t->asleep, 0, __ATOMIC_RELAXED); unpark(t); }
       if (has_pts && !interrupted && (int64_t)c->x[0] != -EINVAL && (int64_t)c->x[0] != -EFAULT) timeout_left(m, saved[2], pts, w1 - w0, (int64_t)c->x[0] == 0, 0);
       r = (int64_t)c->x[0];
       dkl_open_host[0] = 0;  // (one an open did not take: not the next's)

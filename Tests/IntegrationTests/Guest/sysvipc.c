@@ -25,6 +25,27 @@ static const char *e(int r) {
 }
 static void snd(int q, long type, const char *s) { struct m b = {type}; strcpy(b.text, s); msgsnd(q, &b, strlen(s) + 1, 0); }
 static void on_alarm(int s) { (void)s; }
+// as LTP's TST_PROCESS_STATE_WAIT: the child's state in /proc/<pid>/stat polled until it is S
+static void wait_sleeping(int pid) {
+  char path[64], b[256];
+  snprintf(path, sizeof path, "/proc/%d/stat", pid);
+  for (int k = 0; k < 5000; k++) {
+    FILE *f = fopen(path, "r");
+    char st = 0;
+    if (f) { if (fgets(b, sizeof b, f) && strrchr(b, ')')) st = strrchr(b, ')')[2]; fclose(f); }
+    if (st == 'S') return;
+    usleep(1000);
+  }
+}
+// lines of a /proc/sysvipc file with this key in its first column
+static int listed(const char *file, int key) {
+  FILE *f = fopen(file, "r");
+  char b[512];
+  int n = 0, k;
+  while (f && fgets(b, sizeof b, f)) if (sscanf(b, "%d", &k) == 1 && k == key) n++;
+  if (f) fclose(f);
+  return n;
+}
 
 int main(void) {
   int q = msgget(IPC_PRIVATE, 0600);
@@ -66,10 +87,30 @@ int main(void) {
   int k1 = msgget(key, IPC_CREAT | 0600);
   printf(" key %s", msgget(key, 0) == k1 ? "same" : "?");
   printf(" excl %s", e(msgget(key, IPC_CREAT | IPC_EXCL | 0600)));
+  printf(" listed %d", listed("/proc/sysvipc/msg", key));
+  fflush(stdout);
+  int busy = fork();
+  if (busy == 0) { for (;;) {} }  // running guest code: R
+  usleep(50000);
+  char path[64], sb[256] = "";
+  snprintf(path, sizeof path, "/proc/%d/stat", busy);
+  FILE *sf = fopen(path, "r");
+  if (sf) { if (!fgets(sb, sizeof sb, sf)) sb[0] = 0; fclose(sf); }
+  printf(" busy %c", strrchr(sb, ')') ? strrchr(sb, ')')[2] : '?');
+  kill(busy, SIGKILL);
+  waitpid(busy, NULL, 0);
+  fflush(stdout);
+  int c = fork();
+  if (c == 0) { printf(" asleep %s", e(msgrcv(k1, &b, 16, 0, 0))); fflush(stdout); _exit(0); }
+  wait_sleeping(c);
   msgctl(k1, IPC_RMID, NULL);
+  waitpid(c, NULL, 0);
   printf(" nokey %s\n", e(msgget(key, 0)));
 
   int s = semget(IPC_PRIVATE, 2, 0600);
+  struct semid_ds sd;
+  semctl(s, 0, IPC_STAT, &sd);
+  printf("semlisted %d nsems %lu\n", listed("/proc/sysvipc/sem", 0), (unsigned long)sd.sem_nsems);
   if (s < 0) return perror("semget"), 1;
   semctl(s, 0, SETVAL, 1);
   struct sembuf down = {0, -1, 0}, up = {0, 1, 0}, both[2] = {{0, -1, 0}, {1, -1, IPC_NOWAIT}};

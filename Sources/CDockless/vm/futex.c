@@ -70,8 +70,7 @@ static int64_t futex_wait(mm_t *m, uint64_t va, uint32_t val, const int64_t *ts,
   struct timespec dl;
   if (ts) deadline(ts, abs_rt, &dl);
   while (!w.woken && !(self && (self->dead || deliverable(self)))) {
-    if (ts) { if (pthread_cond_timedwait(&w.cond, &fq[b].lock, &dl) == ETIMEDOUT) { r = -110; break; } }
-    else pthread_cond_wait(&w.cond, &fq[b].lock);
+    if (sleep_wait(&w.cond, &fq[b].lock, ts ? &dl : NULL) == ETIMEDOUT) { r = -110; break; }
     if (self && self->has_vcpu && __atomic_load_n(&vcpu_demand, __ATOMIC_ACQUIRE)) {  // another task needs it
       pthread_mutex_unlock(&fq[b].lock); vcpu_yield(self); pthread_mutex_lock(&fq[b].lock);
     }
@@ -221,8 +220,7 @@ void futex_pi_kick(void) {  // every waiter looks again (a signal, a process end
 static int pi_sleep(piw_t *w, const struct timespec *dl) {
   int r = 0;
   while (!w->got && !(self && (self->dead || deliverable(self)))) {
-    if (dl) { if (pthread_cond_timedwait(&w->cond, &pi_lock, dl) == ETIMEDOUT) { r = -L_ETIMEDOUT; break; } }
-    else pthread_cond_wait(&w->cond, &pi_lock);
+    if (sleep_wait(&w->cond, &pi_lock, dl) == ETIMEDOUT) { r = -L_ETIMEDOUT; break; }
     if (self && self->has_vcpu && __atomic_load_n(&vcpu_demand, __ATOMIC_ACQUIRE)) {  // another task needs it
       pthread_mutex_unlock(&pi_lock); vcpu_yield(self); pthread_mutex_lock(&pi_lock);
     }
