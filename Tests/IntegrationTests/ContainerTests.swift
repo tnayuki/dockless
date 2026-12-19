@@ -381,6 +381,32 @@ import Testing
         #expect(r.stdout == "00000033\n00000033\n00000023\n00000001\nrefused\n00000001\n00000003\nread-only\n00000003\n", "\(r.stderr)")
     }
 
+    // oom_score_adj: 0 at first; a write kept (also through an fd opened before, also of another process's);
+    // out of range refused; a child's from its parent, kept across exec; lowered below what a root writer
+    // set only by one with CAP_SYS_RESOURCE (EACCES without it)
+    @Test func oomScoreAdj() throws {
+        let r = try F.dockless([
+            "/bin/sh", "-c",
+            """
+            cat /proc/self/oom_score_adj; echo -1000 > /proc/self/oom_score_adj; cat /proc/self/oom_score_adj
+            sh -c 'cat /proc/$$/oom_score_adj'; exec 3<>/proc/$$/oom_score_adj; printf ' 7\n' >&3; cat /proc/$$/oom_score_adj
+            echo 1001 > /proc/self/oom_score_adj 2>/dev/null || echo refused; cat /proc/self/oom_score_adj
+            sh -c 'echo 300 > /proc/$PPID/oom_score_adj'; cat /proc/self/oom_score_adj
+            """,
+        ])
+        #expect(r.stdout == "0\n-1000\n-1000\n7\nrefused\n7\n300\n", "\(r.stderr)")
+        // Docker's default capabilities, without CAP_SYS_RESOURCE: raised freely, never below the least (0)
+        let docker = try F.dockless(
+            [
+                "/bin/sh", "-c",
+                """
+                echo 5 > /proc/self/oom_score_adj; echo -1 > /proc/self/oom_score_adj 2>/dev/null || echo denied
+                echo 0 > /proc/self/oom_score_adj; cat /proc/self/oom_score_adj
+                """,
+            ], options: ["--caps", "a80425fb"])
+        #expect(docker.stdout == "denied\n0\n", "\(docker.stderr)")
+    }
+
     // /proc's files opened relative to an open /proc directory: made fresh, as by their whole path
     @Test func procRelativeOpens() throws {
         let r = try F.dockless(["/tmp/dockless-tests/procat"])

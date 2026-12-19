@@ -206,6 +206,20 @@ extension Engine {
             #expect(parsed("4294967295") == 4_294_967_295)
             #expect(parsed("4294967296") == -34)  // ERANGE
             for bad in ["-1\n", " 3", "0x33\n\n", "", "\n", "08", "0x", "12a"] { #expect(parsed(bad) == -22, "\(bad)") }
+            // oom_score_adj: a write taken as Linux takes one (12 bytes, blanks stripped, kstrtoint, -1000..1000)
+            func oom(_ s: String) -> Int {
+                var v: Int32 = 0
+                let r = s.withCString { oom_adj_parse($0, strlen($0), &v) }
+                return r == 0 ? Int(v) : Int(r)
+            }
+            #expect(oom("-1000\n") == -1000)
+            #expect(oom(" 1000 \n") == 1000)
+            #expect(oom("+5") == 5)
+            #expect(oom("-0x10") == -16)
+            #expect(oom("0") == 0)
+            #expect(oom("2147483648") == -34)  // ERANGE: no int
+            #expect(oom("-2147483649") == -34)
+            for bad in ["-1001", "1001", "", "\n", "--1", "1 2", "12a", "-2147483648"] { #expect(oom(bad) == -22, "\(bad)") }
             #expect(file("limits")?.contains("Max open files") == true)
             #expect(file("nonsense") == nil)
             #expect(vm_proc("/proc/4242", &out, 1, dir) == 0 && str(out) == dir + "/4242")

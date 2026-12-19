@@ -288,6 +288,7 @@ struct proc {
   char exe[1024];       // for /proc: the program (guest path), its arguments and environment (NUL-separated)
   char name[256];       // and its name (comm, stat, status): the file exec was given, a script's own for a script
   uint32_t dump_filter;  // /proc/<pid>/coredump_filter's bits (Linux's 9): kept across exec, a fork's from its parent
+  int16_t oom_adj, oom_adj_min;  // /proc/<pid>/oom_score_adj and the least it may be set to without CAP_SYS_RESOURCE (as dump_filter)
   char *cmdline, *environ;
   size_t cmdlen, envlen;
   uint64_t start_ns;
@@ -495,11 +496,11 @@ int vsfd_of(int h);
 int vino_of(int h);
 void proc_set_args(proc_t *p, const char *exe, char **av, char **ev);
 void exe_canon(const char *cwd, const char *gcwd, char *ran, size_t n);  // /proc/<pid>/exe's path, as d_path (no proc_lock held)
-// coredump_filter's writes (vm/procfs.c; proc_lock held): a host fd opened on one noted, closed, written
+// writes to coredump_filter and oom_score_adj (vm/procfs.c; proc_lock held): a host fd opened on one noted, closed, written
 extern int proc_dump_fds, proc_dump_fd[HREF_MAX];
 int proc_noted_open(int h);  // its process's pid, 0 when h is not one
 int proc_dump_looked(int clear);  // this thread's lookups went through one (since cleared)
-int proc_dump_reopen(int h);  // /dev/fd/N of a coredump_filter: its file opened anew for the call; -2 for another
+int proc_dump_reopen(int h);  // /dev/fd/N of one: its file opened anew for the call; -2 for another
 void proc_closed_fd(int h);
 void proc_dump_mode(int h, int mode);  // the O_ACCMODE the guest opened it with
 const char *proc_root_rel(const char *path);  // a host path under /proc's directory: the rest of it, or NULL

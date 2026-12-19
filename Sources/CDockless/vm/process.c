@@ -286,6 +286,7 @@ int64_t do_clone(vtask_t *t, uint64_t flags, uint64_t newsp, uint64_t ptid, uint
     strlcpy(np->exe, p->exe, sizeof np->exe);
     strlcpy(np->name, t->comm[0] ? t->comm : p->name, sizeof np->name);  // (the calling thread's name, as Linux's comm)
     np->dump_filter = p->dump_filter;
+    np->oom_adj = p->oom_adj; np->oom_adj_min = p->oom_adj_min;
     memcpy(np->rlim, p->rlim, sizeof np->rlim);
     if (p->cmdline) { np->cmdline = malloc(p->cmdlen + 1); memcpy(np->cmdline, p->cmdline, p->cmdlen); np->cmdlen = p->cmdlen; }
     if (p->environ) { np->environ = malloc(p->envlen + 1); memcpy(np->environ, p->environ, p->envlen); np->envlen = p->envlen; }

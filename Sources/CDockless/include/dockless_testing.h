@@ -241,6 +241,7 @@ void host_control(void);
 int dkl_test_proc_stopped(struct proc *p, int *wait_event);
 void proc_set_args(struct proc *p, const char *exe, char **av, char **ev);
 int dump_filter_parse(const char *buf, size_t n, uint32_t *out);  // a coredump_filter write, as Linux takes it
+int oom_adj_parse(const char *buf, size_t n, int *out);  // an oom_score_adj write, as Linux takes it
 int alloc_pid(void);
 struct proc *proc_by_pid(int pid);
 int fd_host(struct proc *p, int g);
