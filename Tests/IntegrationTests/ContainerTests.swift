@@ -1352,6 +1352,20 @@ import Testing
         #expect(r.status == 0 && r.stdout == want, "\(r.stdout) \(r.stderr)")
     }
 
+    // arguments Linux refuses, with its errnos: clocks, descriptors, flags, names
+    @Test func argumentsRefusedAsLinuxDoes() throws {
+        let r = try F.dockless(["/tmp/dockless-tests/argchecks"], timeout: 30)
+        let want = """
+            clock gettime EINVAL getres EINVAL cpu EINVAL sleep EOPNOTSUPP timer EINVAL notify EINVAL thread ok
+            dup3 EINVAL EINVAL range EINVAL EINVAL epoll EINVAL op EINVAL self EINVAL notep EINVAL wait EINVAL neg EBADF
+            signalfd EBADF notsfd EINVAL flags EINVAL timerfd EBADF EBADF sendfile EBADF
+            faccessat2 EINVAL getrandom EINVAL EINVAL rusage EINVAL altstack EINVAL wait4 EINVAL memfd EINVAL EINVAL sfr EINVAL EINVAL ESPIPE
+            readlink EINVAL notlink EINVAL unlink EISDIR mknod EINVAL
+
+            """
+        #expect(r.status == 0 && r.stdout == want, "\(r.stdout) \(r.stderr)")
+    }
+
     // a misaligned exclusive load: SIGBUS, BUS_ADRALN (1), at that address
     @Test func misalignedExclusiveIsSIGBUS() throws {
         let r = try F.dockless(["/tmp/dockless-tests/unaligned"], timeout: 30)

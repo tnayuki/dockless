@@ -749,7 +749,12 @@ int vm_syscall(vtask_t *t) {
     }
     case 132: {  // sigaltstack
       uint64_t n[3], old[3] = {t->alt_sp, t->alt_size ? 0 : 2, t->alt_size};
-      if ((a[0] && user_read(m, a[0], n, sizeof n)) || (a[1] && user_write(m, a[1], old, sizeof old))) { r = -EFAULT; break; }
+      if (a[0] && user_read(m, a[0], n, sizeof n)) { r = -EFAULT; break; }
+      // (ss_flags: 0, SS_ONSTACK or SS_DISABLE, with SS_AUTODISARM or not, as Linux takes them; checked before
+      // the old one is written, as Linux's)
+      int mode = a[0] ? (int)n[1] & ~(int)0x80000000 : 0;
+      if (a[0] && mode != 0 && mode != 1 && mode != 2) { r = -EINVAL; break; }
+      if (a[1] && user_write(m, a[1], old, sizeof old)) { r = -EFAULT; break; }
       if (a[0]) {
         if ((int)n[1] & 2) t->alt_sp = t->alt_size = 0;
         else { t->alt_sp = n[0]; t->alt_size = n[2]; }
@@ -881,14 +886,17 @@ int vm_syscall(vtask_t *t) {
     case 191: r = do_semctl((int)a[0], (int)a[1], (int)a[2], a[3]); break;
     case 192: r = do_semtimedop((int)a[0], a[1], a[2], a[3], 1); break;
     case 193: r = do_semtimedop((int)a[0], a[1], a[2], 0, 0); break;
-    case 74: {  // signalfd4(fd, mask, size, flags)
+    case 74: {  // signalfd4(fd, mask, size, flags): Linux's checks in its order (flags, size, mask, then the fd:
+      // -1 a new one, another not open EBADF, one that is no signalfd EINVAL)
       uint64_t mask;
+      if ((a[3] & ~(04000ull | 02000000ull)) || a[2] != 8) { r = -EINVAL; break; }
       if (user_read(m, a[1], &mask, 8)) { r = -EFAULT; break; }
       mask &= ~UNBLOCKABLE;
       pthread_mutex_lock(&proc_lock);
-      if ((int)a[0] >= 0) {
-        int i = vsfd_of(fd_host(p, (int)a[0]));
-        if (i < 0) r = -EINVAL; else { vsfds[i].mask = mask; r = a[0]; }
+      if ((int)a[0] != -1) {
+        int h = fd_host(p, (int)a[0]), i = h >= 0 ? vsfd_of(h) : -1;
+        if (h < 0) r = -EBADF;
+        else if (i < 0) r = -EINVAL; else { vsfds[i].mask = mask; r = a[0]; }
         pthread_mutex_unlock(&proc_lock);
         break;
       }
@@ -1022,11 +1030,11 @@ int vm_syscall(vtask_t *t) {
       strlcpy(p->gcwd, g, sizeof p->gcwd);
       r = 0; break;
     }
-    case 23: case 24: {  // dup, dup3
+    case 23: case 24: {  // dup, dup3 (its flags and the same fd twice looked at first, as Linux's)
+      if (nr == 24 && ((a[2] & ~0x80000ull) || (int)a[0] == (int)a[1])) { r = -EINVAL; break; }
       pthread_mutex_lock(&proc_lock);
       int h = fd_host(p, (int)a[0]);
       if (h < 0) r = -9;
-      else if (nr == 24 && a[0] == a[1]) r = -EINVAL;
       else if (nr == 23) r = fd_install(p, h, 0, 0);
       else if ((uint64_t)a[1] >= FD_MAX) r = -9;
       else r = fd_install_at(p, h, (int)a[1], (a[2] & 0x80000) != 0);
@@ -1042,7 +1050,8 @@ int vm_syscall(vtask_t *t) {
       r = h < 0 ? -9 : 0;
       break;
     }
-    case 436: {  // close_range
+    case 436: {  // close_range (CLOSE_RANGE_UNSHARE: the table is the process's own here already)
+      if ((uint32_t)a[0] > (uint32_t)a[1] || (a[2] & ~6ull)) { r = -EINVAL; break; }
       pthread_mutex_lock(&proc_lock);
       for (uint64_t g = a[0]; g <= a[1] && g < (uint64_t)p->files->n; g++) {
         int h = p->files->host[g];
@@ -1259,11 +1268,14 @@ int vm_syscall(vtask_t *t) {
         for (int k = 0; k < 6; k++) {
           if (!(fdargs[nr] & (1 << k))) continue;
           int g = (int)a[k];
+          // (a negative one: AT_FDCWD, or a dirfd an absolute path does without; EBADF where none is a dirfd:
+          // timerfd_settime and gettime, epoll_ctl and its waits, sendfile, splice, copy_file_range)
+          if (g < 0 && (nr == 86 || nr == 87 || nr == 21 || nr == 22 || nr == 441 || nr == 71 || nr == 76 || nr == 285)) { bad = 1; continue; }
           if (g == -100 || g < 0) continue;
           int h = fd_host(p, g);
           if (h < 0) bad = 1;
-          // (an O_PATH descriptor's extended attributes: EBADF, as Linux's fdget; an image's file's, sys/vfd.c's)
-          else if ((nr == 7 || nr == 10 || nr == 13 || nr == 16) && h < HREF_MAX && hopath[h]) bad = 1;
+          // (an O_PATH descriptor's extended attributes and epoll calls: EBADF, as Linux's fdget; an image's file's, sys/vfd.c's)
+          else if ((nr == 7 || nr == 10 || nr == 13 || nr == 16 || nr == 21 || nr == 22 || nr == 441) && h < HREF_MAX && hopath[h]) bad = 1;
           else if (npin < 6) { href_get(h); pinned[npin++] = h; }  // a close on another thread must not free the number mid-call
           a[k] = (uint64_t)(int64_t)h;
         }

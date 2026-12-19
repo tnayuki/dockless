@@ -1,5 +1,6 @@
 // eventfd (a pipe and a counter), timerfd (an eventfd a dispatch timer counts on) and epoll on kqueue.
 #include "sys.h"
+#include <libproc.h>
 
 static uint64_t clock_ns(int clock);
 static void its_put(int64_t *o, uint64_t interval, uint64_t remaining);
@@ -251,6 +252,7 @@ int64_t do_epoll_ctl(int ep, int op, int fd, struct lepoll_event *ev) {
   fd = watch;
   struct kevent k[2];
   int n = 0;
+  if (op == 2 && proc_pidfdinfo(getpid(), ep, PROC_PIDFDKQUEUEINFO, &(struct kqueue_fdinfo){0}, sizeof(struct kqueue_fdinfo)) <= 0) return -22;
   if (op == 2) {  // DEL
     EV_SET(&k[0], fd, EVFILT_READ, EV_DELETE, 0, 0, 0);
     EV_SET(&k[1], fd, EVFILT_WRITE, EV_DELETE, 0, 0, 0);
@@ -263,6 +265,9 @@ int64_t do_epoll_ctl(int ep, int op, int fd, struct lepoll_event *ev) {
   // for it then, as Erlang does for a container's stdin
   struct stat st;
   if (!fstat(fd, &st) && (S_ISREG(st.st_mode) || S_ISDIR(st.st_mode))) return -1;
+  // then, as Linux's: an epoll instance watching itself, or ep none, EINVAL; an op it has none of, EINVAL
+  if (fd == ep || proc_pidfdinfo(getpid(), ep, PROC_PIDFDKQUEUEINFO, &(struct kqueue_fdinfo){0}, sizeof(struct kqueue_fdinfo)) <= 0) return -22;
+  if (op != 1 && op != 3) return -22;
   int chr = !fstat(fd, &st) && S_ISCHR(st.st_mode);
   uint32_t e = ev->events;
   unsigned short extra = ((e & EPOLLET) ? EV_CLEAR : 0) | ((e & EPOLLONESHOT) ? EV_ONESHOT : 0);
@@ -295,6 +300,7 @@ int64_t do_epoll_wait(int ep, struct lepoll_event *out, int max, int ms) {
   if (max > 256) max = 256;
   struct timespec ts = {ms / 1000, (ms % 1000) * 1000000L};
   int n = kevent(ep, NULL, 0, k, max, ms < 0 ? NULL : &ts);
+  if (n < 0 && errno == EBADF && fcntl(ep, F_GETFD) >= 0) return -22;  // an fd, but no epoll instance
   if (n < 0) return R(-1);
   int m = 0;
   for (int i = 0; i < n; i++) {

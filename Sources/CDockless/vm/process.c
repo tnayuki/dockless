@@ -505,6 +505,7 @@ static int64_t do_wait(vtask_t *t, int kind, int id, int *status, int options, i
 
 int64_t do_wait4(vtask_t *t, int pid, uint64_t gstatus, int options) {
   int st = 0;
+  if (options & ~(1 | 2 | 8 | 0xe0000000)) return -EINVAL;  // WNOHANG, WUNTRACED, WCONTINUED, __WNOTHREAD, __WALL, __WCLONE
   int kind = pid > 0 ? 1 : pid == -1 ? 0 : 2;
   int64_t r = do_wait(t, kind, pid > 0 ? pid : pid == 0 ? t->proc->pgid : -pid, &st, options & (1 | 2 | 8 | 0x1000000), 1);
   if (r > 0 && gstatus && user_write(t->mm, gstatus, &st, 4)) return -EFAULT;
