@@ -206,6 +206,7 @@ typedef struct vtask {
   int tlb_flush;                 // entries this thread changed: flushed before it goes back in (tlb_changed)
   uint64_t tlb_lo, tlb_hi;       // their range, [0, ~0) when not known
   int in_guest;                  // in vcpu_run now (membarrier: a barrier asked of it there)
+  int asleep;                    // (__atomic) waiting in a call: S in /proc, else R (sleep_wait)
   uint64_t guest_runs;           // times vcpu_run returned (membarrier: it has been out since)
   int restartable;               // the last call returned EINTR: 1, SA_RESTART runs it again; 2, not (vm/syscall.c)
   int reruns;                    // the same call run again in a row for an EINTR no signal came with (vm/task.c)
@@ -547,6 +548,13 @@ void futex_init(void);
 int64_t futex_wake(mm_t *m, uint64_t va, int n, int shared, uint32_t bits);
 int64_t do_futex(vtask_t *t, uint64_t *a);
 void futex_exit(vtask_t *t);  // a thread ending or execing: its robust list, the PI futexes it owns
+// a wait of the calling task's on c (until dl, a realtime deadline, if dl): /proc shows it S while it waits
+static inline int sleep_wait(pthread_cond_t *c, pthread_mutex_t *mu, const struct timespec *dl) {
+  if (self) __atomic_store_n(&self->asleep, 1, __ATOMIC_RELAXED);
+  int r = dl ? pthread_cond_timedwait(c, mu, dl) : pthread_cond_wait(c, mu);
+  if (self) __atomic_store_n(&self->asleep, 0, __ATOMIC_RELAXED);
+  return r;
+}
 void futex_pi_kick(void);     // PI futex waiters look again (a signal, a process ending)
 int64_t robust_set(vtask_t *t, uint64_t head, uint64_t len);
 int64_t robust_get(vtask_t *t, int tid, uint64_t head_out, uint64_t len_out);

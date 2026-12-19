@@ -414,8 +414,8 @@ static int64_t rl_set(vtask_t *t, int lockfd, const struct stat *st, int kind, u
       clock_gettime(CLOCK_REALTIME, &dl);
       dl.tv_nsec += 20000000;
       if (dl.tv_nsec >= 1000000000) { dl.tv_sec++; dl.tv_nsec -= 1000000000; }
-      pthread_cond_timedwait(&rl_cond, &rl_mu, &dl);
-    } else pthread_cond_wait(&rl_cond, &rl_mu);
+      sleep_wait(&rl_cond, &rl_mu, &dl);
+    } else sleep_wait(&rl_cond, &rl_mu, NULL);
     if (kind == K_POSIX) for (rlwait_t **pp = &rl_waits; *pp; pp = &(*pp)->next) if (*pp == &w) { *pp = w.next; break; }
   }
 out:

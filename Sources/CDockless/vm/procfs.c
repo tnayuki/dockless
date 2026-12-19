@@ -275,6 +275,9 @@ static uint64_t proc_rss_pages(mm_t *m, uint64_t *size, uint64_t *locked) {
   return n;
 }
 
+// a thread's state: S while it waits in a call (sleep_wait, or a host call that may wait), R otherwise (LTP and
+// others wait for S to know a child sleeps in a call; one shown S before it got there lost the race)
+static char run_state(const vtask_t *t) { return t && t != self && __atomic_load_n(&t->asleep, __ATOMIC_RELAXED) ? 'S' : 'R'; }
 static void stat_line(FILE *f, int pid, const char *comm, char state, int ppid, int pgid, int sid, int nth, uint64_t start_ns, uint64_t vsize, uint64_t rss) {
   fprintf(f, "%d (%.15s) %c %d %d %d 0 -1 4194304 0 0 0 0 0 0 0 0 20 0 %d 0 %llu %llu %llu 18446744073709551615 0 0 0 0 0 0 0 0 0 0 0 0 17 0 0 0 0 0 0 0 0 0 0 0 0 0 0\n",
           pid, comm, state, ppid, pgid, sid, nth, start_ns / 10000000, vsize, rss);
@@ -426,7 +429,10 @@ int vm_proc(const char *guest, char *out, int follow, const char *dir) {
   proc_root = dir;
   if (tune_of(name) >= 0) dump_looked = 1;  // an open of one, by whatever name (a link to it too), is noted
   int nth = p->ntasks + p->leader_gone, ppid = p->parent ? p->parent->pid : 0;
-  char pstate = p->zombie || p->leader_gone ? 'Z' : p->stopped ? 'T' : 'S';  // (an ended first thread's: Z, as Linux shows it)
+  vtask_t *lead = NULL;
+  for (vtask_t *k = p->tasks; k; k = k->next) if (k->tid == p->pid) lead = k;
+  // (an ended first thread's: Z, as Linux shows it; a process the first thread's state)
+  char pstate = p->zombie || p->leader_gone ? 'Z' : p->stopped ? 'T' : run_state(lead);
   // /proc/<pid>/task: a directory per thread (an ended first thread's too), each with its status, stat and
   // comm; task/<tid>/... as that thread's own
   int task_tid = 0;
@@ -467,7 +473,7 @@ int vm_proc(const char *guest, char *out, int follow, const char *dir) {
     snprintf(out, 4096, "%s/%s", x, file);
     FILE *tf = !strcmp(file, "status") || !strcmp(file, "stat") || !strcmp(file, "comm") ? fopen(out, "w") : NULL;
     if (!tf) { pthread_mutex_unlock(&proc_lock); return -2; }
-    char ts = u ? (p->zombie ? 'Z' : p->stopped ? 'T' : 'S') : 'Z';
+    char ts = u ? (p->zombie ? 'Z' : p->stopped ? 'T' : run_state(u)) : 'Z';
     const char *tcomm = u && u->comm[0] ? u->comm : comm;
     if (file[1] == 'o') fprintf(tf, "%.15s\n", tcomm);
     else if (file[3] == 't' && file[4] == 0) stat_line(tf, task_tid, tcomm, ts, ppid, p->pgid, p->sid, nth, p->start_ns, 0, 0);
@@ -567,7 +573,7 @@ int vm_proc(const char *guest, char *out, int follow, const char *dir) {
     else if (!strcmp(name, "maps") || !strcmp(name, "smaps")) maps_lines(f, p, name[0] == 's');
     else if (!strcmp(name, "stat")) {
       uint64_t vsize, rss = proc_rss_pages(p->mm, &vsize, NULL);
-      stat_line(f, pid, comm, thread ? (p->stopped ? 'T' : 'S') : pstate, ppid, p->pgid, p->sid, nth, p->start_ns, vsize, rss);
+      stat_line(f, pid, comm, thread ? (p->stopped ? 'T' : run_state(thread)) : pstate, ppid, p->pgid, p->sid, nth, p->start_ns, vsize, rss);
     } else if (!strcmp(name, "statm")) {
       uint64_t vsize, rss = proc_rss_pages(p->mm, &vsize, NULL);
       fprintf(f, "%llu %llu 0 0 0 0 0\n", vsize / PG, rss);
@@ -577,7 +583,7 @@ int vm_proc(const char *guest, char *out, int follow, const char *dir) {
       pthread_mutex_unlock(&dkl_ids_mu);
       uint32_t u[4] = {id.r_uid, id.e_uid, id.s_uid, id.fs_uid}, g[4] = {id.r_gid, id.e_gid, id.s_gid, id.fs_gid};
       uint64_t locked, rss = proc_rss_pages(p->mm, NULL, &locked);
-      status_lines(f, pid, thread ? thread->tid : pid, comm, thread ? (p->stopped ? 'T' : 'S') : pstate, ppid, u, g, &id, locked / 1024, rss * 4, nth);
+      status_lines(f, pid, thread ? thread->tid : pid, comm, thread ? (p->stopped ? 'T' : run_state(thread)) : pstate, ppid, u, g, &id, locked / 1024, rss * 4, nth);
       // its signals and capabilities: the first thread's (thread-self's: the calling thread's own; an ended
       // first thread's as they were)
       vtask_t *lead = thread ? thread : p->tasks;

@@ -1321,14 +1321,15 @@ import Testing
     }
 
     // SysV message queues and semaphores: kept in the engine, waits woken by other processes, removal and signals
-    @Test func sysvMessagesAndSemaphores() throws {
-        let r = try F.dockless(["/tmp/dockless-tests/sysvipc"], timeout: 30)
+    @Test(arguments: ["sysvipc", "sysvipc-x86"]) func sysvMessagesAndSemaphores(prog: String) throws {
+        let r = try F.dockless(["/tmp/dockless-tests/\(prog)"], timeout: 30)
         let want = """
             type2 two except1 three le1 one any uno
             empty ENOMSG small E2BIG noerror 2 to
             stat qnum 2 cbytes 5 qbytes 16384
             waited late removed EIDRM gone EINVAL
-            signal EINTR key same excl EEXIST nokey ENOENT
+            signal EINTR key same excl EEXIST listed 1 busy R asleep EIDRM nokey ENOENT
+            semlisted 1 nsems 2
             sem val 0 atomic EAGAIN val 1 efbig EFBIG erange ERANGE
             timeout EAGAIN ncnt 1 waited ok undone 0 signal EINTR all 4 6 gone EINVAL
 
