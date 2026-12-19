@@ -386,13 +386,14 @@ extension Engine {
                 guard proc_path(guest, &out, 1) == 0, FileManager.default.fileExists(atPath: str(out), isDirectory: &isDir), isDir.boolValue else { return nil }
                 return (try? FileManager.default.contentsOfDirectory(atPath: str(out)))?.sorted()
             }
-            #expect(dir("/proc/sys") == ["kernel", "net", "vm"])
-            #expect(dir("/proc/sys/") == ["kernel", "net", "vm"])
+            #expect(dir("/proc/sys") == ["fs", "kernel", "net", "vm"])
+            #expect(dir("/proc/sys/") == ["fs", "kernel", "net", "vm"])
             #expect(dir("/proc/sys/kernel") == ["core_pattern", "domainname", "hostname", "osrelease", "ostype", "pid_max", "version"])
             #expect(dir("/proc/sys/net") == ["core"])
             #expect(dir("/proc/sys/net/core") == ["somaxconn"])
             #expect(dir("/proc/sys/vm") == ["overcommit_memory"])
-            #expect(dir("/proc/sys/fs") == nil)
+            #expect(dir("/proc/sys/fs") == ["pipe-max-size"])
+            #expect(dir("/proc/sys/dev") == nil)
             #expect(proc_path("/proc/sys/net/core/somaxconn/", &out, 1) == -20)  // ENOTDIR: a file's name with a slash
             #expect(proc_path("/proc/self", &out, 1) == 0)
             #expect(str(out).hasPrefix(b.priv + "/proc-"))

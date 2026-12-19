@@ -1131,6 +1131,12 @@ int vm_syscall(vtask_t *t) {
         r = reclock_fcntl(t, (int)a[0], (int)a[1], a[2]);
         break;
       }
+      if (a[1] == 1031 || a[1] == 1032) {  // F_SETPIPE_SZ, F_GETPIPE_SZ: a signalfd or inotify fd is no pipe (EBADF),
+        pthread_mutex_lock(&proc_lock);     // whatever its host fd is; a pipe's: sys/dispatch.c
+        int h = fd_host(p, (int)a[0]), other = h >= 0 && (vsfd_of(h) >= 0 || vino_of(h) >= 0);
+        pthread_mutex_unlock(&proc_lock);
+        if (h < 0 || other) { r = -9; break; }
+      }
       if (a[1] == 0 || a[1] == 1030) {
         pthread_mutex_lock(&proc_lock);
         int h = fd_host(p, (int)a[0]);
