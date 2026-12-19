@@ -582,7 +582,7 @@ static int vf_call(ctx_t *c, uint8_t mask) {
     case 22: case 441: r = -22; break;  // epoll waits: same
     case 47: r = -9; break;  // fallocate: not open for writing
     case 200: case 201: case 202: case 203: case 204: case 205: case 206: case 207:
-    case 208: case 209: case 210: case 211: case 212: case 242: case 269: r = -88; break;  // ENOTSOCK
+    case 208: case 209: case 210: case 211: case 212: case 242: case 243: case 269: r = -88; break;  // ENOTSOCK
     case 76: {  // splice: read the image in place, even for a short transfer from a large file
       if (!v || (v->lflags & 010000000)) { r = -9; break; }  // output is read-only, or input is O_PATH
       if (v->dir) { r = -22; break; }
