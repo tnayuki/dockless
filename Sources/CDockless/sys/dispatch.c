@@ -1099,7 +1099,7 @@ void sys_dispatch(ctx_t *c) {
     case 160: {
       struct lutsname u = {0};
       strcpy(u.s[0], "Linux"); sys_hostname(u.s[1], 65); strcpy(u.s[2], dkl_uname26 ? DKL_RELEASE26 : DKL_RELEASE);
-      strcpy(u.s[3], "#1 SMP dockless"); strcpy(u.s[4], "aarch64"); strcpy(u.s[5], "(none)");
+      strcpy(u.s[3], DKL_VERSION); strcpy(u.s[4], "aarch64"); strcpy(u.s[5], "(none)");
       r = copy_to_guest(A0, &u, sizeof u);
       break;
     }

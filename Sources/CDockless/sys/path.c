@@ -42,10 +42,12 @@ static int under(const char *path, const char *dir) {
   size_t n = strlen(dir);
   return !strncmp(path, dir, n) && (path[n] == 0 || path[n] == '/');
 }
-// a write to a path inside a read-only mount
+// a write to a path inside a read-only mount, or in /proc/sys (read-only, as Docker mounts it: its values
+// are dockless's, not settings a write could change)
 int read_only(const char *host) {
   for (int i = 0; i < nmnt; i++) if (mnts[i].ro && under(host, mnts[i].host)) return 1;
-  return 0;
+  char sys[300];
+  return proc_dir[0] && snprintf(sys, sizeof sys, "%s/sys", proc_dir) < (int)sizeof sys && under(host, sys);
 }
 
 // The innermost mount canonical guest path g is in, across the bind mounts and the mounted name stores

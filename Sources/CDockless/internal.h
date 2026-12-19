@@ -180,6 +180,7 @@ struct stat;
 // fds (sys/vfd.c); vm/ holds them in its tables as host fds and uses these on them.
 #define VFD_BASE 65536
 #define DKL_RELEASE "6.8.0-dockless"     // uname's release
+#define DKL_VERSION "#1 SMP dockless"  // uname's version, /proc/sys/kernel/version
 #define DKL_RELEASE26 "2.6.68-dockless"  // the same as personality's UNAME26 has it (2.6.<minor + 60>)
 extern __thread int dkl_uname26;         // the calling task's personality has UNAME26 (vm/syscall.c sets it)
 void sys_set_lower(const char *path);

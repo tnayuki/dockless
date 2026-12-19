@@ -373,6 +373,8 @@ extension Engine {
             #expect(file("/proc/sys/kernel/hostname") == "h1\n")
             #expect(file("/proc/sys/kernel/ostype") == "Linux\n")
             #expect(file("/proc/sys/kernel/osrelease") == "6.8.0-dockless\n")
+            #expect(file("/proc/sys/kernel/version") == "#1 SMP dockless\n")
+            #expect(file("/proc/sys/kernel/pid_max") == "4194304\n")
             #expect(file("/proc/sys/vm/overcommit_memory") == "1\n")
             #expect(file("/proc/sys/net/core/somaxconn") == "4096\n")
             #expect(file("/proc/sys/net/core/nothing") == nil)
@@ -386,7 +388,7 @@ extension Engine {
             }
             #expect(dir("/proc/sys") == ["kernel", "net", "vm"])
             #expect(dir("/proc/sys/") == ["kernel", "net", "vm"])
-            #expect(dir("/proc/sys/kernel") == ["hostname", "osrelease", "ostype"])
+            #expect(dir("/proc/sys/kernel") == ["core_pattern", "domainname", "hostname", "osrelease", "ostype", "pid_max", "version"])
             #expect(dir("/proc/sys/net") == ["core"])
             #expect(dir("/proc/sys/net/core") == ["somaxconn"])
             #expect(dir("/proc/sys/vm") == ["overcommit_memory"])

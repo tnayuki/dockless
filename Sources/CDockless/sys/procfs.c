@@ -171,8 +171,11 @@ static int sys_tree(const char *name, char *out) {
   for (int k = 0; sys_dirs[k]; k++) { snprintf(p, sizeof p, "%s/%s", proc_dir, sys_dirs[k]); mkdir(p, 0700); }
   sys_hostname(hn, sizeof hn);
   strlcat(hn, "\n", sizeof hn);
-  const char *files[][2] = {{"sys/kernel/hostname", hn}, {"sys/kernel/ostype", "Linux\n"}, {"sys/kernel/osrelease", "6.8.0-dockless\n"},
-                            {"sys/net/core/somaxconn", "4096\n"}, {"sys/vm/overcommit_memory", "1\n"}};
+  // (pid_max: where the engine's pids wrap, vm/process.c; core_pattern: Linux's default, no core is written; domainname: uname's)
+  const char *files[][2] = {{"sys/kernel/hostname", hn}, {"sys/kernel/ostype", "Linux\n"}, {"sys/kernel/osrelease", DKL_RELEASE "\n"},
+                            {"sys/kernel/version", DKL_VERSION "\n"}, {"sys/kernel/pid_max", "4194304\n"},
+                            {"sys/kernel/core_pattern", "core\n"}, {"sys/kernel/domainname", "(none)\n"}, {"sys/net/core/somaxconn", "4096\n"},
+                            {"sys/vm/overcommit_memory", "1\n"}};
   for (unsigned k = 0; k < sizeof files / sizeof *files; k++) {
     snprintf(p, sizeof p, "%s/%s", proc_dir, files[k][0]);
     put_file(p, files[k][1]);

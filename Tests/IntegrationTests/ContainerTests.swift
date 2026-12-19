@@ -35,10 +35,16 @@ import Testing
     }
 
     // /proc/sys's directories are directories: a path through them resolves (Elasticsearch takes the real
-    // path of /proc/sys/net/core/somaxconn), and they list what is in them; /proc lists sys from the first
+    // path of /proc/sys/net/core/somaxconn), and they list what is in them; /proc lists sys from the first;
+    // a write is refused (read-only, as Docker mounts it)
     @Test func procSysIsADirectoryTree() throws {
-        let r = try F.dockless(["/bin/sh", "-c", "ls /proc | grep -c '^sys$'; realpath /proc/sys/net/core/somaxconn; stat -c %F /proc/sys/net; ls /proc/sys/net/core"])
-        #expect(r.stdout == "1\n/proc/sys/net/core/somaxconn\ndirectory\nsomaxconn\n", "\(r.stderr)")
+        let sh = """
+            ls /proc | grep -c '^sys$'; realpath /proc/sys/net/core/somaxconn; stat -c %F /proc/sys/net; ls /proc/sys/net/core
+            echo 32768 > /proc/sys/kernel/pid_max || cat /proc/sys/kernel/pid_max
+            """
+        let r = try F.dockless(["/bin/sh", "-c", sh])
+        #expect(r.stdout == "1\n/proc/sys/net/core/somaxconn\ndirectory\nsomaxconn\n4194304\n", "\(r.stderr)")
+        #expect(r.stderr.contains("Read-only file system"), "\(r.stderr)")
     }
 
     // /proc/self/status's signal lines (the JDK's attach checks SigCgt for SIGQUIT): pending on the thread and
