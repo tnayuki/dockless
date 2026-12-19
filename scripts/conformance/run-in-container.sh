@@ -46,7 +46,7 @@ supervised() {
 # cases that passed on Linux, a line per test: the test, then its cases joined by colons), only those.
 gvisor_test() {
   local t=$1 bin=/c/runfiles/_main/test/syscalls/linux/$1
-  local n=0 streak=0 rc start=$(date +%s) part=/tmp/part.log hung base done filter todo=""
+  local n=0 hangs=0 rc start=$(date +%s) part=/tmp/part.log hung base done filter todo=""
   if [ -f /p/passing.txt ]; then
     todo=$(awk -v t="$t" '$1 == t { print $2 }' /p/passing.txt | tr ':' '\n' | grep -v '^$')
     [ -n "$todo" ] || return 0  # nothing of it passed on Linux
@@ -83,14 +83,11 @@ gvisor_test() {
     fi
     n=$((n + 1))
     [ $n -lt 20 ] || break
-    # (three runs in a row that hung without finishing a case: the rest of it is taken to hang alike, and
-    # is given up; each such run costs the idle wait, and one test could take a shard's whole time. The
-    # report counts what is left as not reached)
-    if [ $rc -eq 124 ] && [ "$(printf '%s\n' "$done" | wc -l)" -eq 1 ]; then
-      streak=$((streak + 1))
-      [ $streak -lt 3 ] || { echo "$t: gave up after $streak hangs in a row"; break; }
-    else
-      streak=0
+    # (five hangs: the rest of it is taken to hang alike, and is given up; each hang costs the idle wait,
+    # and one test could take a shard's whole time. The report counts what is left as not reached)
+    if [ $rc -eq 124 ]; then
+      hangs=$((hangs + 1))
+      [ $hangs -lt 5 ] || { echo "$t: gave up after $hangs hangs"; break; }
     fi
   done
   rm -f "$part"
