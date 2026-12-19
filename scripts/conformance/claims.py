@@ -12,7 +12,8 @@ none is every case. A claim covers the cases it names that pass on Linux; it hol
 passes on dockless. A line that starts with "Conformance:" and is not a claim is an error.
 
     claims.py parse BODY_FILE CLAIMS_FILE      the claims to CLAIMS_FILE; to stdout, the workflow's outputs
-                                               (targets: a JSON list of {suite, arch, runner, only})
+                                               (targets: a JSON list of {suite, arch, runner, only});
+                                               exits 3 when a Conformance: line is not a claim
     claims.py passing CLAIMS_FILE SUITE ARCH LINUX_RESULTS_DIR OUT_FILE
                                                run-in-container.sh's /p/passing.txt for the claimed cases
     claims.py check CLAIMS_FILE RESULTS_DIR OUT_FILE
@@ -74,7 +75,7 @@ def parse(body, out):
     for e in errors:
         print(f"::error::{e}", file=sys.stderr)
     if errors:
-        sys.exit(1)
+        sys.exit(3)  # (the workflow tells these from claims.py failing otherwise by this status)
     with open(out, "w") as f:
         for c in claims:
             f.write(" ".join(c) + "\n")

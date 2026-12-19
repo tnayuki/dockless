@@ -150,7 +150,8 @@ def main():
                      for side in ("linux", "dockless")}
             if lacks["linux"] or lacks["dockless"]:
                 missing[target] = lacks
-    complete = not any(v["dockless"] for v in missing.values())
+    # (no results at all is not a complete run, with --expect or without)
+    complete = bool(runs) and not any(v["dockless"] for v in missing.values())
 
     md = ["# Linux conformance", ""]
     if missing:

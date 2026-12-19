@@ -42,9 +42,13 @@ jobs:
         run: |
           printf '%s\n' "$BODY" > body.md
           : > errors.txt
-          if ! python3 scripts/conformance/claims.py parse body.md claims.txt >> "$GITHUB_OUTPUT" 2> errors.txt; then
+          set +e
+          python3 scripts/conformance/claims.py parse body.md claims.txt >> "$GITHUB_OUTPUT" 2> errors.txt
+          rc=$?
+          if [ $rc -ne 0 ]; then
             cat errors.txt >&2
-            echo "unreadable=true" >> "$GITHUB_OUTPUT"
+            # (3: lines that are not claims; anything else is claims.py failing, not the description)
+            [ $rc -eq 3 ] && echo "unreadable=true" >> "$GITHUB_OUTPUT"
             exit 1
           fi
           cat claims.txt
@@ -266,13 +270,17 @@ jobs:
         run: |
           set +e
           if [ "$UNREADABLE" = true ]; then
+            # (as many as the comment holds)
             { printf '## Conformance claims\n\nThese `Conformance:` lines are not claims (`SUITE ARCH TEST [CASES]`):\n\n'
-              sed -e 's/^::error:://' -e 's/^/- /' errors.txt; } > claims.md
+              grep '^::error::' errors.txt | sed -e 's/^::error:://' -e 's/^/- /' |
+                awk '{ n += length($0) + 1; if (n > 50000) { print "\n… the Claims job lists them all"; exit } print }'; } > claims.md
             rc=1
           elif [ "$PLAN" != success ]; then
-            # (the Claims job failed on its own, as a checkout that did not come: nothing to say on the claims)
-            echo "::error::the Claims job failed; run it again"
-            exit 1
+            # (the Claims job failed on its own, as a checkout that did not come: nothing to say on the claims,
+            # but a comment from an earlier run says so rather than stand)
+            printf '## Conformance claims\n\nThe Claims job failed (not on the description): run it again.\n' > claims.md
+            echo "update-only=true" >> "$GITHUB_OUTPUT"
+            rc=1
           elif [ "$ANY" != true ]; then
             # (no claims: a comment left from claims since removed says so, and no comment is made otherwise)
             printf '## Conformance claims\n\nThis pull request claims nothing now.\n' > claims.md
