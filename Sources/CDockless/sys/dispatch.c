@@ -458,6 +458,14 @@ void sys_dispatch(ctx_t *c) {
           }
           break;
         }
+        case 1031: case 1032: {  // F_SETPIPE_SZ, F_GETPIPE_SZ: a Mac pipe holds 64 KiB, Linux's default, and that
+          // stays: a size up to it is taken (the pipe keeps its 64 KiB), a larger one EPERM (pipe-max-size, /proc/sys)
+          struct stat st;
+          if (fstat(fd, &st) || !S_ISFIFO(st.st_mode) || sys_fd_anon(fd) || device_stat(&st)) { r = -9; break; }  // EBADF: no pipe
+          if (cmd == 1031 && (uint32_t)A2 > 0x80000000u) { r = -22; break; }  // (no page-sized power of two holds it)
+          r = cmd == 1031 && (uint32_t)A2 > 65536 ? -1 : 65536;
+          break;
+        }
         default: unsupported_note(U_FCNTL, cmd, 0); r = -22;
       }
       break;

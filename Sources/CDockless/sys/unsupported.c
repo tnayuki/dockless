@@ -103,8 +103,6 @@ static const struct { uint8_t kind; int64_t a, b; } quiet[] = {
   {U_SYSCALL, 425, 0},  // io_uring_setup: MariaDB, Node (libuv) go on with epoll and threads
   {U_SYSCALL, 434, 0},  // pidfd_open: Go waits for its children as before
   {U_SYSCALL, 452, 0},  // fchmodat2: glibc and tar go on with fchmodat
-  {U_FCNTL, 1031, 0},   // F_SETPIPE_SZ: a pipe of the size it has (cat)
-  {U_FCNTL, 1032, 0},   // F_GETPIPE_SZ: bash puts a here-document in a file rather than a pipe
   {U_SOCKOPT, 6, 31},   // TCP_ULP "tls": OpenSSL encrypts its records itself (MariaDB)
   {U_SOCKOPT, 17, 103}, {U_SOCKOPT, 17, 104},  // UDP_SEGMENT, UDP_GRO: haproxy sends a datagram at a time
   {U_SOCKOPT, 6, 14},   // TCP_MD5SIG: haproxy's probe at start (one configured to sign fails, and says so)

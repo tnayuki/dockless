@@ -1308,6 +1308,17 @@ import Testing
             "\(r.stdout) \(r.stderr)")
     }
 
+    // F_GETPIPE_SZ and F_SETPIPE_SZ (Guest/pipesz.c): a pipe says it holds 64 KiB and does, a size up to it
+    // taken, a larger one EPERM (pipe-max-size 65536), a file, an eventfd and a signalfd EBADF
+    @Test func pipeSizes() throws {
+        let r = try F.dockless(["/tmp/dockless-tests/pipesz"], timeout: 30)
+        #expect(
+            r.status == 0
+                && r.stdout
+                    == "get 65536 set 65536 big -1 EPERM\nholds 65536 EAGAIN\nmax 65536\nfile EBADF\neventfd EBADF\nsignalfd EBADF\n",
+            "\(r.stdout) \(r.stderr)")
+    }
+
     // a misaligned exclusive load: SIGBUS, BUS_ADRALN (1), at that address
     @Test func misalignedExclusiveIsSIGBUS() throws {
         let r = try F.dockless(["/tmp/dockless-tests/unaligned"], timeout: 30)
