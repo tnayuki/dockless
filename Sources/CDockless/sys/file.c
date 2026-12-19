@@ -267,7 +267,13 @@ int64_t do_ioctl(int fd, unsigned long req, uint64_t arg) {
   switch (req) {
     case 0x8910: case 0x8913: case 0x8915: case 0x8919: case 0x891b: case 0x8921: case 0x8927: case 0x8933: case 0x8942:
       return if_ioctl(fd, req, arg);
-    case 0x541B: { int v; if (ioctl(fd, FIONREAD, &v) < 0) return R(-1); return copy_to_guest(arg, &v, 4); }
+    case 0x541B: {  // FIONREAD; a pipe's at either end, as Linux's (a Mac pipe's write end says 0, its size what is in it)
+      int v;
+      struct stat st;
+      if (!fstat(fd, &st) && S_ISFIFO(st.st_mode) && !sys_fd_anon(fd)) v = (int)st.st_size;
+      else if (ioctl(fd, FIONREAD, &v) < 0) return R(-1);
+      return copy_to_guest(arg, &v, 4);
+    }
     case 0x5421: case 0x5452: case 0x8901: case 0x8902: {
       int v;
       if (copy_from_guest(arg, &v, 4)) return -14;
