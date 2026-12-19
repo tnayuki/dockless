@@ -388,13 +388,15 @@ extension Engine {
             }
             #expect(dir("/proc/sys") == ["fs", "kernel", "net", "vm"])
             #expect(dir("/proc/sys/") == ["fs", "kernel", "net", "vm"])
-            #expect(dir("/proc/sys/kernel") == [
-                "core_pattern", "domainname", "hostname", "msgmax", "msgmnb", "msgmni", "osrelease", "ostype", "pid_max", "sem", "version",
-            ])
+            #expect(
+                dir("/proc/sys/kernel") == [
+                    "core_pattern", "domainname", "hostname", "msgmax", "msgmnb", "msgmni", "osrelease", "ostype", "pid_max", "sem", "version",
+                ])
             #expect(dir("/proc/sys/net") == ["core"])
             #expect(dir("/proc/sys/net/core") == ["somaxconn"])
             #expect(dir("/proc/sys/vm") == ["overcommit_memory"])
-            #expect(dir("/proc/sys/fs") == ["pipe-max-size"])
+            #expect(dir("/proc/sys/fs") == ["mqueue", "pipe-max-size"])
+            #expect(dir("/proc/sys/fs/mqueue") == ["msg_default", "msg_max", "msgsize_default", "msgsize_max", "queues_max"])
             #expect(dir("/proc/sys/dev") == nil)
             #expect(proc_path("/proc/sys/net/core/somaxconn/", &out, 1) == -20)  // ENOTDIR: a file's name with a slash
             #expect(proc_path("/proc/self", &out, 1) == 0)

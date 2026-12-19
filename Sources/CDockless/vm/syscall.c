@@ -846,6 +846,19 @@ int vm_syscall(vtask_t *t) {
     case 196: r = do_shmat(t, (int)a[0], a[1], (int)a[2]); break;
     case 197: r = do_shmdt(t, a[0]); break;
     case 195: r = do_shmctl((int)a[0], (int)a[1] & 0xff, a[2]); break;
+    case 180: r = do_mq_open(p, a[0], (int)a[1], (uint32_t)a[2], a[3]); break;
+    case 181: r = do_mq_unlink(a[0]); break;
+    case 182: case 183: case 184: case 185: {  // mq_timedsend, mq_timedreceive, mq_notify, mq_getsetattr: on its host fd, pinned
+      pthread_mutex_lock(&proc_lock);
+      int h = fd_host(p, (int)a[0]);
+      if (h >= 0) href_get(h);
+      pthread_mutex_unlock(&proc_lock);
+      if (h < 0) { r = -EBADF; break; }
+      r = nr == 182 ? do_mq_timedsend(h, a[1], a[2], a[3], a[4]) : nr == 183 ? do_mq_timedreceive(h, a[1], a[2], a[3], a[4])
+        : nr == 184 ? do_mq_notify(p, h, a[1]) : do_mq_getsetattr(h, a[1], a[2]);
+      pthread_mutex_lock(&proc_lock); href_put(h); pthread_mutex_unlock(&proc_lock);
+      break;
+    }
     case 186: r = do_msgget((int)a[0], (int)a[1]); break;
     case 187: r = do_msgctl((int)a[0], (int)a[1], a[2]); break;
     case 188: r = do_msgrcv((int)a[0], a[1], a[2], (int64_t)a[3], (int)a[4]); break;

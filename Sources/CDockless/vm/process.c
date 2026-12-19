@@ -161,6 +161,7 @@ void href_put(int h) {
   proc_closed_fd(h);
   int i = vsfd_of(h);
   if (i >= 0) { close(vsfds[i].wfd); vsfds[i].used = 0; }
+  mq_closed(h);
   int n = vino_of(h);
   if (n >= 0) {
     vino_t *v = &vinos[n];

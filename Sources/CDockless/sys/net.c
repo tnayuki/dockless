@@ -467,6 +467,13 @@ static int peer_asked(int fd, int tport, uint8_t out[16]) {
 struct nls_entry nls[MAXNL] = {0};
 int nnl = 0;
 pthread_mutex_t nl_lock = PTHREAD_MUTEX_INITIALIZER;  // (a slot taken, a slot given back)
+// a netlink socket's other end, a descriptor of its own (mq_notify's SIGEV_THREAD writes to it): -1 if fd is none
+int nl_peer_dup(int fd) {
+  pthread_mutex_lock(&nl_lock);
+  int i = nl_index(fd), r = i >= 0 ? fcntl(nls[i].peer, F_DUPFD_CLOEXEC, 0) : -1;
+  pthread_mutex_unlock(&nl_lock);
+  return r;
+}
 int nl_index(int fd) { if (fd < 0) return -1; for (int i = 0; i < nnl; i++) if (nls[i].fd == fd) return i; return -1; }
 
 static void nl_put(char *buf, size_t *off, uint16_t type, uint16_t flags, uint32_t seq, const void *body, size_t blen) {
