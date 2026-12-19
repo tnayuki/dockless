@@ -606,6 +606,8 @@ int64_t do_mq_notify(proc_t *p, int h, uint64_t sevva);
 int64_t do_mq_getsetattr(int h, uint64_t newva, uint64_t oldva);
 void mq_closed(int h);        // the last reference to host fd h gone (proc_lock held)
 int mq_is(int h);
+void ipc_proc_print(FILE *f, int sem);  // /proc/sysvipc's msg (0) and sem (1)
+void shm_proc_print(FILE *f);           // and its shm (vm/shm.c)
 void known_free(vino_t *v, int i);
 int64_t ino_init(proc_t *p, int flags);
 int64_t ino_add(proc_t *p, int fd, const char *guest, uint32_t mask);

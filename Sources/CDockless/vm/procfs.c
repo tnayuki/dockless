@@ -350,6 +350,30 @@ static void proc_owned(const char *dir, int pid, const char *out, uint32_t u, ui
 }
 // gpu_pipe_st replaces the pipe's stat with the node's, so pass a copy.
 static int proc_gpu_pipe(struct stat st) { return gpu_pipe_st(&st); }
+// /proc/sysvipc: its three files written fresh on each lookup, a temporary file renamed over each (the VM's
+// processes share the directory)
+static int sysvipc(const char *name, char *out, const char *dir) {
+  char n[256], p[4096], tmp[4100];
+  strlcpy(n, name, sizeof n);
+  size_t l0 = strlen(n);
+  for (size_t l = l0; l && n[l - 1] == '/'; l--) n[l - 1] = 0;
+  if (strcmp(n, "sysvipc") && strcmp(n, "sysvipc/msg") && strcmp(n, "sysvipc/sem") && strcmp(n, "sysvipc/shm")) return -2;
+  if (strlen(n) != l0 && strcmp(n, "sysvipc")) return -20;  // sysvipc/msg/: ENOTDIR
+  snprintf(p, sizeof p, "%s/sysvipc", dir);
+  mkdir(p, 0700);
+  static const char *const files[] = {"msg", "sem", "shm"};
+  for (int k = 0; k < 3; k++) {
+    snprintf(p, sizeof p, "%s/sysvipc/%s", dir, files[k]);
+    snprintf(tmp, sizeof tmp, "%s.XXXXXX", p);
+    int fd = mkstemp(tmp);
+    FILE *f = fd < 0 ? NULL : fdopen(fd, "w");
+    if (!f) { if (fd >= 0) { close(fd); unlink(tmp); } continue; }
+    if (k < 2) ipc_proc_print(f, k); else shm_proc_print(f);
+    if (fclose(f) || rename(tmp, p)) unlink(tmp);
+  }
+  snprintf(out, 4096, "%s/%s", dir, n);
+  return 0;
+}
 int vm_proc(const char *guest, char *out, int follow, const char *dir) {
   proc_root = dir;  // (known from any lookup: a relative open from /proc/sys's directories too)
   if (!strcmp(guest, "/proc")) {  // the directory: one entry per live process
@@ -373,9 +397,13 @@ int vm_proc(const char *guest, char *out, int follow, const char *dir) {
       rmdir(d);
     }
     if (dd) closedir(dd);
+    char sv[4096];
+    snprintf(sv, sizeof sv, "%s/sysvipc", dir);
+    mkdir(sv, 0700);
     strlcpy(out, dir, 4096);
     return 0;
   }
+  if (!strncmp(guest, "/proc/sysvipc", 13) && (!guest[13] || guest[13] == '/')) return sysvipc(guest + 6, out, dir);
   const char *rest;
   int pid;
   vtask_t *thread = NULL;  // /proc/thread-self: the calling thread

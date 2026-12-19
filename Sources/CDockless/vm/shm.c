@@ -98,3 +98,16 @@ int64_t do_shmctl(int id, int cmd, uint64_t buf) {
   pthread_mutex_unlock(&proc_lock);
   return r;
 }
+
+// /proc/sysvipc/shm: a line per segment, Linux's columns (owners: root's, which the table does not keep)
+void shm_proc_print(FILE *f) {
+  fputs("       key      shmid perms                  size  cpid  lpid nattch   uid   gid  cuid  cgid      atime      dtime      ctime"
+        "                   rss                  swap\n", f);
+  pthread_mutex_lock(&proc_lock);
+  for (int i = 0; i < MAXSEGS; i++) {
+    if (!segs[i].used || segs[i].removed) continue;
+    fprintf(f, "%10d %10d  %4o %21llu %5d %5d  %5d %5u %5u %5u %5u %10llu %10llu %10lld %21llu %21llu\n", segs[i].key, i, segs[i].mode,
+            segs[i].size, segs[i].cpid, segs[i].lpid, seg_nattch(segs[i].obj), 0, 0, 0, 0, 0ull, 0ull, segs[i].ctime, 0ull, 0ull);
+  }
+  pthread_mutex_unlock(&proc_lock);
+}
