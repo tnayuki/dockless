@@ -390,7 +390,7 @@ extension Engine {
             #expect(dir("/proc/sys/") == ["fs", "kernel", "net", "vm"])
             #expect(
                 dir("/proc/sys/kernel") == [
-                    "core_pattern", "domainname", "hostname", "msgmax", "msgmnb", "msgmni", "osrelease", "ostype", "pid_max", "sem", "version",
+                    "core_pattern", "domainname", "hostname", "msgmax", "msgmnb", "msgmni", "osrelease", "ostype", "pid_max", "sem", "threads-max", "version",
                 ])
             #expect(dir("/proc/sys/net") == ["core"])
             #expect(dir("/proc/sys/net/core") == ["somaxconn"])

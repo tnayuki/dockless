@@ -171,6 +171,11 @@ static int sys_tree(const char *name, char *out) {
   for (int k = 0; sys_dirs[k]; k++) { snprintf(p, sizeof p, "%s/%s", proc_dir, sys_dirs[k]); mkdir(p, 0700); }
   sys_hostname(hn, sizeof hn);
   strlcat(hn, "\n", sizeof hn);
+  uint64_t mem = 0;
+  size_t ml = sizeof mem;
+  sysctlbyname("hw.memsize", &mem, &ml, NULL, 0);
+  char tmax[32];
+  snprintf(tmax, sizeof tmax, "%llu\n", mem / 131072);  // Linux's: memory over 8 kernel stacks (16 KiB) a thread
   // (pid_max: where the engine's pids wrap, vm/process.c; core_pattern: Linux's default, no core is written; domainname: uname's;
   // pipe-max-size: what a Mac pipe holds, F_SETPIPE_SZ's limit, sys/dispatch.c; msg* and sem: SysV IPC's limits, mqueue: POSIX message queues', vm/ipc.c)
   const char *files[][2] = {{"sys/fs/pipe-max-size", "65536\n"}, {"sys/fs/mqueue/msg_default", "10\n"}, {"sys/fs/mqueue/msg_max", "10\n"},
@@ -178,7 +183,7 @@ static int sys_tree(const char *name, char *out) {
                             {"sys/kernel/version", DKL_VERSION "\n"}, {"sys/kernel/pid_max", "4194304\n"},
                             {"sys/kernel/core_pattern", "core\n"}, {"sys/kernel/domainname", "(none)\n"},
                             {"sys/kernel/msgmax", "8192\n"}, {"sys/kernel/msgmnb", "16384\n"}, {"sys/kernel/msgmni", "32000\n"},
-                            {"sys/kernel/sem", "32000\t1024000000\t500\t32000\n"}, {"sys/net/core/somaxconn", "4096\n"},
+                            {"sys/kernel/sem", "32000\t1024000000\t500\t32000\n"}, {"sys/kernel/threads-max", tmax}, {"sys/net/core/somaxconn", "4096\n"},
                             {"sys/vm/overcommit_memory", "1\n"}};
   for (unsigned k = 0; k < sizeof files / sizeof *files; k++) {
     snprintf(p, sizeof p, "%s/%s", proc_dir, files[k][0]);
