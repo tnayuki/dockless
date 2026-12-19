@@ -68,6 +68,7 @@ static int ipc_in_group(uint32_t g) {
   return 0;
 }
 static int ipc_pid(void) { return self ? self->proc->pid : 0; }
+static int ipc_x86(void) { return self && self->mm && self->mm->x86; }  // (an x86-64 program's structures where they differ)
 
 // Linux's ipcperms: flag's rwx bits (any of its three triples) against what the caller is granted
 static int ipc_perms(const struct iperm *p, int flag) {
@@ -493,20 +494,21 @@ int64_t do_semctl(int id, int semnum, int cmd, uint64_t arg) {
   }
   if (!s) { r = -EINVAL; goto out; }
   switch (cmd) {
-    case 2: case 18: case 20: {  // IPC_STAT: struct semid64_ds, 88 bytes
+    case 2: case 18: case 20: {  // IPC_STAT: struct semid64_ds, 88 bytes (x86-64's 104: a word unused after each time)
       if (cmd != 20 && (r = ipc_perms(&s->perm, 0444))) break;
-      _Alignas(8) uint8_t d[88] = {0};
+      _Alignas(8) uint8_t d[104] = {0};
+      int x86 = ipc_x86();
       perm_out(d, &s->perm);
-      *(int64_t *)(d + 48) = s->otime; *(int64_t *)(d + 56) = s->ctime; *(uint64_t *)(d + 64) = (uint64_t)s->nsems;
+      *(int64_t *)(d + 48) = s->otime; *(int64_t *)(d + (x86 ? 64 : 56)) = s->ctime; *(uint64_t *)(d + (x86 ? 80 : 64)) = (uint64_t)s->nsems;
       uint16_t seq = s->perm.seq;
       pthread_mutex_unlock(&ipc_lock);
-      if (copy_to_guest(arg, d, sizeof d)) return -EFAULT;
+      if (copy_to_guest(arg, d, x86 ? 104 : 88)) return -EFAULT;
       return cmd == 2 ? 0 : id_of(slot, seq);
     }
     case 1: {  // IPC_SET
-      _Alignas(8) uint8_t d[88];
+      _Alignas(8) uint8_t d[104];
       pthread_mutex_unlock(&ipc_lock);
-      if (copy_from_guest(arg, d, sizeof d)) return -EFAULT;
+      if (copy_from_guest(arg, d, ipc_x86() ? 104 : 88)) return -EFAULT;
       pthread_mutex_lock(&ipc_lock);
       if (!(s = set_get(id))) { r = -EINVAL; break; }
       if ((r = ipc_owner(&s->perm))) break;
@@ -934,4 +936,25 @@ int64_t do_mq_getsetattr(int h, uint64_t newva, uint64_t oldva) {
   if (oldva && copy_to_guest(oldva, old, sizeof old)) return -EFAULT;
   if (newva) { int fl = fcntl(h, F_GETFL); fcntl(h, F_SETFL, (nw[0] & 04000) ? fl | O_NONBLOCK : fl & ~O_NONBLOCK); }
   return 0;
+}
+
+// /proc/sysvipc/msg and sem: a line per queue or set, Linux's columns
+void ipc_proc_print(FILE *f, int sem) {
+  pthread_mutex_lock(&ipc_lock);
+  if (!sem) {
+    fputs("       key      msqid perms      cbytes       qnum lspid lrpid   uid   gid  cuid  cgid      stime      rtime      ctime\n", f);
+    for (int k = 0; k < IPC_MNI; k++) {
+      msq_t *q = msqs[k];
+      if (q) fprintf(f, "%10d %10d  %4o  %10llu %10llu %5d %5d %5u %5u %5u %5u %10lld %10lld %10lld\n", q->perm.key, id_of(k, q->perm.seq), q->perm.mode,
+                     q->bytes, q->num, q->lspid, q->lrpid, q->perm.uid, q->perm.gid, q->perm.cuid, q->perm.cgid, q->stime, q->rtime, q->ctime);
+    }
+  } else {
+    fputs("       key      semid perms      nsems   uid   gid  cuid  cgid      otime      ctime\n", f);
+    for (int k = 0; k < IPC_MNI; k++) {
+      semset_t *s = sets[k];
+      if (s) fprintf(f, "%10d %10d  %4o %10d %5u %5u %5u %5u %10lld %10lld\n", s->perm.key, id_of(k, s->perm.seq), s->perm.mode, s->nsems, s->perm.uid,
+                     s->perm.gid, s->perm.cuid, s->perm.cgid, s->otime, s->ctime);
+    }
+  }
+  pthread_mutex_unlock(&ipc_lock);
 }
