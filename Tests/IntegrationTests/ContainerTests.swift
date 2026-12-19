@@ -1320,6 +1320,22 @@ import Testing
             "\(r.stdout) \(r.stderr)")
     }
 
+    // SysV message queues and semaphores: kept in the engine, waits woken by other processes, removal and signals
+    @Test func sysvMessagesAndSemaphores() throws {
+        let r = try F.dockless(["/tmp/dockless-tests/sysvipc"], timeout: 30)
+        let want = """
+            type2 two except1 three le1 one any uno
+            empty ENOMSG small E2BIG noerror 2 to
+            stat qnum 2 cbytes 5 qbytes 16384
+            waited late removed EIDRM gone EINVAL
+            signal EINTR key same excl EEXIST nokey ENOENT
+            sem val 0 atomic EAGAIN val 1 efbig EFBIG erange ERANGE
+            timeout EAGAIN ncnt 1 waited ok undone 0 signal EINTR all 4 6 gone EINVAL
+
+            """
+        #expect(r.status == 0 && r.stdout == want, "\(r.stdout) \(r.stderr)")
+    }
+
     // a misaligned exclusive load: SIGBUS, BUS_ADRALN (1), at that address
     @Test func misalignedExclusiveIsSIGBUS() throws {
         let r = try F.dockless(["/tmp/dockless-tests/unaligned"], timeout: 30)

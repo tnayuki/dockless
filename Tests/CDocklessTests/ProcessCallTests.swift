@@ -388,7 +388,9 @@ extension Engine {
             }
             #expect(dir("/proc/sys") == ["fs", "kernel", "net", "vm"])
             #expect(dir("/proc/sys/") == ["fs", "kernel", "net", "vm"])
-            #expect(dir("/proc/sys/kernel") == ["core_pattern", "domainname", "hostname", "osrelease", "ostype", "pid_max", "version"])
+            #expect(dir("/proc/sys/kernel") == [
+                "core_pattern", "domainname", "hostname", "msgmax", "msgmnb", "msgmni", "osrelease", "ostype", "pid_max", "sem", "version",
+            ])
             #expect(dir("/proc/sys/net") == ["core"])
             #expect(dir("/proc/sys/net/core") == ["somaxconn"])
             #expect(dir("/proc/sys/vm") == ["overcommit_memory"])
