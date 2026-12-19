@@ -214,7 +214,7 @@ static int always_restarted(int nr, const uint64_t *a) {
 }
 static int may_wait(int nr, const uint64_t *a, const sys_args_t *args) {
   switch (nr) {
-    case 63: case 65: case 207: case 212: case 202: case 242: return fd_waits((int)a[0], POLLIN);   // reads, accept
+    case 63: case 65: case 207: case 212: case 243: case 202: case 242: return fd_waits((int)a[0], POLLIN);  // reads, accept
     case 64: case 66: case 206: case 211: case 269: return fd_waits((int)a[0], POLLOUT);                    // writes
     case 73: return sys_poll_timed != 2 || sys_poll_ts[0] || sys_poll_ts[1];                               // ppoll with a timeout (read)
     case 22: return (int)a[3] != 0;                                                                        // epoll_pwait
@@ -230,7 +230,7 @@ static uint8_t fdargs[460];
 static uint8_t newfd[460];
 void fd_tables_init(void) {
   static const int a0[] = {29, 32, 44, 46, 47, 52, 55, 61, 62, 63, 64, 65, 66, 67, 68, 69, 70, 82, 83, 84, 86, 87, 22, 200, 201, 203, 204,
-                           205, 206, 207, 208, 209, 210, 211, 212, 269, 223, 286, 287, 33, 34, 35, 48, 439, 53, 54, 56,
+                           205, 206, 207, 208, 209, 210, 211, 212, 243, 269, 223, 286, 287, 33, 34, 35, 48, 439, 53, 54, 56,
                            78, 79, 80, 88, 291, 25, 202, 242, 441, 7, 10, 13, 16};
   for (unsigned k = 0; k < sizeof a0 / sizeof *a0; k++) fdargs[a0[k]] |= 1;
   fdargs[21] = fdargs[37] = fdargs[38] = fdargs[76] = fdargs[276] = fdargs[285] = 1 | 4;

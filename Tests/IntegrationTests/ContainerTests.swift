@@ -1297,6 +1297,17 @@ import Testing
         #expect(r.status == 0 && r.stdout == "cloneflags einval\n", "\(r.stderr)")
     }
 
+    // recvmmsg (Guest/mmsg.c): what sendmmsg queued comes in one call, a timeout's remainder written back,
+    // nothing there EAGAIN, a bad timeout EINVAL, a file ENOTSOCK
+    @Test func recvmmsgTakesWhatIsQueued() throws {
+        let r = try F.dockless(["/tmp/dockless-tests/mmsg"], timeout: 30)
+        #expect(
+            r.status == 0
+                && r.stdout
+                    == "sent 3 got 3: one(3) two(3) three(5)\ntimeout got 2 left some\nempty -1 EAGAIN\nbadtime -1 EINVAL\nnotsock -1 ENOTSOCK\n",
+            "\(r.stdout) \(r.stderr)")
+    }
+
     // a misaligned exclusive load: SIGBUS, BUS_ADRALN (1), at that address
     @Test func misalignedExclusiveIsSIGBUS() throws {
         let r = try F.dockless(["/tmp/dockless-tests/unaligned"], timeout: 30)

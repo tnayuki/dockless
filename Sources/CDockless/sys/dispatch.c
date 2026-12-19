@@ -1307,6 +1307,38 @@ void sys_dispatch(ctx_t *c) {
         r = k + 1;
       }
       break; }
+    case 243: {  // recvmmsg: a recvmsg each, the first as the flags say, the rest only what is already there
+      // (MSG_DONTWAIT: Linux would wait for more without MSG_WAITFORONE, checking the timeout only after each
+      // message, so a caller already copes with fewer); the timeout read first, what is left of it written back
+      unsigned n = A2 > 1024 ? 1024 : (unsigned)A2;
+      int64_t ts[2] = {0, 0}, left[2] = {0, 0};
+      struct timespec t0;
+      if (A4) {
+        if (copy_from_guest(A4, ts, sizeof ts)) { r = -14; break; }
+        if (ts[0] < 0 || (uint64_t)ts[1] >= 1000000000) { r = -22; break; }
+        clock_gettime(CLOCK_MONOTONIC, &t0);
+        left[0] = ts[0], left[1] = ts[1];
+      }
+      if (guest_writable(A1, (size_t)n * 64)) { r = -14; break; }
+      r = 0;
+      for (unsigned k = 0; k < n; k++) {
+        uint64_t msg = A1 + 64 * k;
+        int64_t s = call_msg(c, msg, ((int)A3 & ~0x10000) | (k ? 0x40 : 0), 0);  // (MSG_WAITFORONE; MSG_DONTWAIT)
+        if (s >= 0 && copy_to_guest(msg + 56, &(uint32_t){(uint32_t)s}, 4)) s = -14;
+        if (s < 0) { if (!k) r = s; break; }
+        r = k + 1;
+        if (A4) {
+          struct timespec t1;
+          clock_gettime(CLOCK_MONOTONIC, &t1);
+          left[0] = ts[0] - (t1.tv_sec - t0.tv_sec);
+          left[1] = ts[1] - (t1.tv_nsec - t0.tv_nsec);
+          while (left[1] < 0) { left[1] += 1000000000; left[0]--; }
+          while (left[1] >= 1000000000) { left[1] -= 1000000000; left[0]++; }
+          if (left[0] < 0) { left[0] = left[1] = 0; break; }
+        }
+      }
+      if (A4 && r > 0) copy_to_guest(A4, left, sizeof left);
+      break; }
     case 278: {  // getrandom
       uint8_t buf[4096];
       size_t len = A1 < 0x7ffff000 ? A1 : 0x7ffff000;
