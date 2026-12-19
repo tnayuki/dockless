@@ -54,7 +54,7 @@ enum Fixture {
                 "eintr", "nocontrol", "pdeath", "opts", "sockmsg", "rightsdrop", "waitmask", "bigio2", "bigread", "siginfo", "longsun", "fdreopen", "owners", "leader", "xkill",
                 "xefd", "threaduid", "abstract", "seccomp", "secprof", "procowner", "rlimits", "v6only", "devpoll", "polldup", "stdflags",
                 "reaped", "orphan", "watches", "inoclose", "storefd", "memfd", "gpudiscovery", "splice", "unaligned", "jitcode", "pagecross", "insnfuzz", "traps", "storerace",
-                "pifutex", "vdso", "reclock", "sharedpriv", "getfattr", "setfattr", "stackperm", "cloneflags", "mmsg", "pipesz",
+                "pifutex", "vdso", "reclock", "sharedpriv", "getfattr", "setfattr", "stackperm", "cloneflags", "mmsg", "pipesz", "sysvipc",
             ] {
                 jobs.append((p, pie, p))
             }

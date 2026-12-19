@@ -300,6 +300,8 @@ void proc_exit_locked(proc_t *p, int status) {
   for (int b = 0; b < FBUCKETS; b++) { pthread_mutex_lock(&fq[b].lock); for (fwaiter_t *w = fq[b].head; w; w = w->next) pthread_cond_signal(&w->cond); pthread_mutex_unlock(&fq[b].lock); }
   futex_pi_kick();
   reclock_wake();  // (and record lock waiters)
+  ipc_exit(p);     // (SEM_UNDO, and IPC waiters)
+  ipc_wake();
   files_put(p->files);
   p->files = NULL;
   for (int i = 0; i < MAXVTIMERS; i++) if (vtimers[i].used && vtimers[i].p == p) vtimer_free(i);

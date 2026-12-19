@@ -198,6 +198,7 @@ static int never_restarted(int nr, const uint64_t *a) {
     case 133: case 137:                   // rt_sigsuspend, rt_sigtimedwait
     case 101: case 115:                   // nanosleep, clock_nanosleep
     case 4: case 292:                     // io_getevents, io_pgetevents
+    case 188: case 189: case 192: case 193:  // msgrcv, msgsnd, semtimedop, semop
       return 1;
     case 98: {  // futex: a wait with a timeout
       int op = (int)a[1] & 0x7f;
@@ -845,6 +846,14 @@ int vm_syscall(vtask_t *t) {
     case 196: r = do_shmat(t, (int)a[0], a[1], (int)a[2]); break;
     case 197: r = do_shmdt(t, a[0]); break;
     case 195: r = do_shmctl((int)a[0], (int)a[1] & 0xff, a[2]); break;
+    case 186: r = do_msgget((int)a[0], (int)a[1]); break;
+    case 187: r = do_msgctl((int)a[0], (int)a[1], a[2]); break;
+    case 188: r = do_msgrcv((int)a[0], a[1], a[2], (int64_t)a[3], (int)a[4]); break;
+    case 189: r = do_msgsnd((int)a[0], a[1], a[2], (int)a[3]); break;
+    case 190: r = do_semget((int)a[0], (int)a[1], (int)a[2]); break;
+    case 191: r = do_semctl((int)a[0], (int)a[1], (int)a[2], a[3]); break;
+    case 192: r = do_semtimedop((int)a[0], a[1], a[2], a[3], 1); break;
+    case 193: r = do_semtimedop((int)a[0], a[1], a[2], 0, 0); break;
     case 74: {  // signalfd4(fd, mask, size, flags)
       uint64_t mask;
       if (user_read(m, a[1], &mask, 8)) { r = -EFAULT; break; }

@@ -172,10 +172,12 @@ static int sys_tree(const char *name, char *out) {
   sys_hostname(hn, sizeof hn);
   strlcat(hn, "\n", sizeof hn);
   // (pid_max: where the engine's pids wrap, vm/process.c; core_pattern: Linux's default, no core is written; domainname: uname's;
-  // pipe-max-size: what a Mac pipe holds, F_SETPIPE_SZ's limit, sys/dispatch.c)
+  // pipe-max-size: what a Mac pipe holds, F_SETPIPE_SZ's limit, sys/dispatch.c; msg* and sem: SysV IPC's limits, vm/ipc.c)
   const char *files[][2] = {{"sys/fs/pipe-max-size", "65536\n"}, {"sys/kernel/hostname", hn}, {"sys/kernel/ostype", "Linux\n"}, {"sys/kernel/osrelease", DKL_RELEASE "\n"},
                             {"sys/kernel/version", DKL_VERSION "\n"}, {"sys/kernel/pid_max", "4194304\n"},
-                            {"sys/kernel/core_pattern", "core\n"}, {"sys/kernel/domainname", "(none)\n"}, {"sys/net/core/somaxconn", "4096\n"},
+                            {"sys/kernel/core_pattern", "core\n"}, {"sys/kernel/domainname", "(none)\n"},
+                            {"sys/kernel/msgmax", "8192\n"}, {"sys/kernel/msgmnb", "16384\n"}, {"sys/kernel/msgmni", "32000\n"},
+                            {"sys/kernel/sem", "32000\t1024000000\t500\t32000\n"}, {"sys/net/core/somaxconn", "4096\n"},
                             {"sys/vm/overcommit_memory", "1\n"}};
   for (unsigned k = 0; k < sizeof files / sizeof *files; k++) {
     snprintf(p, sizeof p, "%s/%s", proc_dir, files[k][0]);

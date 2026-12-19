@@ -589,6 +589,15 @@ int64_t do_shmget(int key, uint64_t size, int flags);
 int64_t do_shmat(vtask_t *t, int id, uint64_t addr, int flags);
 int64_t do_shmdt(vtask_t *t, uint64_t addr);
 int64_t do_shmctl(int id, int cmd, uint64_t buf);
+int64_t do_msgget(int key, int flg);  // SysV message queues and semaphores (vm/ipc.c)
+int64_t do_msgsnd(int id, uint64_t va, uint64_t sz, int flg);
+int64_t do_msgrcv(int id, uint64_t va, uint64_t sz, int64_t type, int flg);
+int64_t do_msgctl(int id, int cmd, uint64_t buf);
+int64_t do_semget(int key, int nsems, int flg);
+int64_t do_semtimedop(int id, uint64_t va, uint64_t nsops, uint64_t tsva, int timed);
+int64_t do_semctl(int id, int semnum, int cmd, uint64_t arg);
+void ipc_wake(void);          // their waiters look again (a signal, a process ending)
+void ipc_exit(proc_t *p);     // a process ending: its SEM_UNDO adjustments applied
 void known_free(vino_t *v, int i);
 int64_t ino_init(proc_t *p, int flags);
 int64_t ino_add(proc_t *p, int fd, const char *guest, uint32_t mask);
