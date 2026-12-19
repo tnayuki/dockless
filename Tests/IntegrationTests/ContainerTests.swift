@@ -1336,6 +1336,21 @@ import Testing
         #expect(r.status == 0 && r.stdout == want, "\(r.stdout) \(r.stderr)")
     }
 
+    // POSIX message queues: kept in the engine, a descriptor poll sees a message on, mq_notify's signal
+    @Test func posixMessageQueues() throws {
+        let r = try F.dockless(["/tmp/dockless-tests/mqueue"], timeout: 30)
+        let want = """
+            attr 3 16 3
+            poll 1 high/9 low/1 low2/1 poll 0
+            empty EAGAIN small EMSGSIZE full EAGAIN big EMSGSIZE prio EINVAL
+            timed ETIMEDOUT badtime EINVAL waited late notify ok again EBUSY sig 10 code -3 val 42
+            thread ok called 7 again ok off ok
+            rdonly EBADF excl EEXIST long ENAMETOOLONG badattr EINVAL unlink ok gone ENOENT stillopen ok closed EBADF
+
+            """
+        #expect(r.status == 0 && r.stdout == want, "\(r.stdout) \(r.stderr)")
+    }
+
     // a misaligned exclusive load: SIGBUS, BUS_ADRALN (1), at that address
     @Test func misalignedExclusiveIsSIGBUS() throws {
         let r = try F.dockless(["/tmp/dockless-tests/unaligned"], timeout: 30)

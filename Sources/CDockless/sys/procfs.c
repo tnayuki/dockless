@@ -165,15 +165,16 @@ static void put_file(const char *path, const char *text) {
 }
 
 // /proc/sys as Linux lays it out: directories, and the files in them brought up to date on each lookup
-static const char *sys_dirs[] = {"sys", "sys/fs", "sys/kernel", "sys/net", "sys/net/core", "sys/vm", NULL};
+static const char *sys_dirs[] = {"sys", "sys/fs", "sys/fs/mqueue", "sys/kernel", "sys/net", "sys/net/core", "sys/vm", NULL};
 static int sys_tree(const char *name, char *out) {
   char p[512], hn[256];
   for (int k = 0; sys_dirs[k]; k++) { snprintf(p, sizeof p, "%s/%s", proc_dir, sys_dirs[k]); mkdir(p, 0700); }
   sys_hostname(hn, sizeof hn);
   strlcat(hn, "\n", sizeof hn);
   // (pid_max: where the engine's pids wrap, vm/process.c; core_pattern: Linux's default, no core is written; domainname: uname's;
-  // pipe-max-size: what a Mac pipe holds, F_SETPIPE_SZ's limit, sys/dispatch.c; msg* and sem: SysV IPC's limits, vm/ipc.c)
-  const char *files[][2] = {{"sys/fs/pipe-max-size", "65536\n"}, {"sys/kernel/hostname", hn}, {"sys/kernel/ostype", "Linux\n"}, {"sys/kernel/osrelease", DKL_RELEASE "\n"},
+  // pipe-max-size: what a Mac pipe holds, F_SETPIPE_SZ's limit, sys/dispatch.c; msg* and sem: SysV IPC's limits, mqueue: POSIX message queues', vm/ipc.c)
+  const char *files[][2] = {{"sys/fs/pipe-max-size", "65536\n"}, {"sys/fs/mqueue/msg_default", "10\n"}, {"sys/fs/mqueue/msg_max", "10\n"},
+                            {"sys/fs/mqueue/msgsize_default", "8192\n"}, {"sys/fs/mqueue/msgsize_max", "8192\n"}, {"sys/fs/mqueue/queues_max", "256\n"}, {"sys/kernel/hostname", hn}, {"sys/kernel/ostype", "Linux\n"}, {"sys/kernel/osrelease", DKL_RELEASE "\n"},
                             {"sys/kernel/version", DKL_VERSION "\n"}, {"sys/kernel/pid_max", "4194304\n"},
                             {"sys/kernel/core_pattern", "core\n"}, {"sys/kernel/domainname", "(none)\n"},
                             {"sys/kernel/msgmax", "8192\n"}, {"sys/kernel/msgmnb", "16384\n"}, {"sys/kernel/msgmni", "32000\n"},

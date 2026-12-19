@@ -598,6 +598,14 @@ int64_t do_semtimedop(int id, uint64_t va, uint64_t nsops, uint64_t tsva, int ti
 int64_t do_semctl(int id, int semnum, int cmd, uint64_t arg);
 void ipc_wake(void);          // their waiters look again (a signal, a process ending)
 void ipc_exit(proc_t *p);     // a process ending: its SEM_UNDO adjustments applied
+int64_t do_mq_open(proc_t *p, uint64_t nameva, int oflag, uint32_t mode, uint64_t attrva);  // POSIX message queues
+int64_t do_mq_unlink(uint64_t nameva);
+int64_t do_mq_timedsend(int h, uint64_t va, uint64_t len, uint64_t prio, uint64_t tsva);  // (h: a host fd, pinned)
+int64_t do_mq_timedreceive(int h, uint64_t va, uint64_t len, uint64_t priova, uint64_t tsva);
+int64_t do_mq_notify(proc_t *p, int h, uint64_t sevva);
+int64_t do_mq_getsetattr(int h, uint64_t newva, uint64_t oldva);
+void mq_closed(int h);        // the last reference to host fd h gone (proc_lock held)
+int mq_is(int h);
 void known_free(vino_t *v, int i);
 int64_t ino_init(proc_t *p, int flags);
 int64_t ino_add(proc_t *p, int fd, const char *guest, uint32_t mask);

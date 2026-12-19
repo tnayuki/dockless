@@ -6,6 +6,7 @@
 // condition variable of its own that a change to its object, a signal (wake_waiters) and a dying process wake,
 // as futex waits do: EIDRM when the object is removed, EINTR for a signal (never restarted, as Linux's),
 // EAGAIN when semtimedop's timeout passes. SEM_UNDO's adjustments are the process's, applied when it ends.
+#include <sys/socket.h>
 #include "vm.h"
 
 #define IPC_MNI 32000      // queues and sets at most (Linux's MSGMNI and SEMMNI)
@@ -55,6 +56,7 @@ static uint16_t msq_seq[IPC_MNI], set_seq[IPC_MNI];
 static waiter_t *waiters;
 static undo_t *undos;
 enum { T_MSG, T_SEM };
+static void mq_exit(proc_t *p);
 
 static int ipc_cap(int c) { return !dkl_caps_cur || dkl_cap(dkl_caps_cur, c); }
 static uint32_t ipc_euid(void) { return dkl_ids_cur ? dkl_ids_cur->e_uid : 0; }
@@ -576,6 +578,7 @@ out:
 // a process ending: its SEM_UNDO adjustments applied (a value below zero is zero, above SEMVMX is SEMVMX)
 void ipc_exit(proc_t *p) {
   pthread_mutex_lock(&ipc_lock);
+  mq_exit(p);
   for (undo_t **pp = &undos; *pp;) {
     undo_t *u = *pp;
     if (u->p != p) { pp = &u->next; continue; }
@@ -594,4 +597,340 @@ void ipc_exit(proc_t *p) {
     free(u);
   }
   pthread_mutex_unlock(&ipc_lock);
+}
+
+// ---- POSIX message queues ----
+// A queue is named (mqueue's names, no file behind them); a descriptor of one is a host socket of a pair whose
+// other end the engine keeps: a byte waits in it while the queue has a message, so poll, select and epoll see
+// it readable as Linux's mqueue file is. The host socket's O_NONBLOCK is the descriptor's (fcntl reaches it
+// as it is). Messages are kept by priority, highest first, in order within one. mq_notify's signal goes to
+// the process that asked when a message comes to an empty queue no one waits on.
+
+#define MQ_MAX 256           // queues at most without CAP_SYS_RESOURCE (queues_max)
+#define MQ_MSG_MAX 10        // msg_max and msg_default
+#define MQ_MSGSIZE_MAX 8192  // msgsize_max and msgsize_default
+#define L_ENAMETOOLONG 36
+#define L_EMSGSIZE 90
+#define L_ETIMEDOUT 110
+
+typedef struct pmsg { struct pmsg *next; unsigned prio; size_t len; char data[]; } pmsg_t;
+typedef struct mq {
+  struct mq *next;
+  char name[256];
+  int unlinked, refs;  // refs: descriptors open on it
+  uint32_t uid, gid, mode;
+  long maxmsg, msgsize, cur;
+  pmsg_t *head;
+  int recv_waiting;
+  int notify_pid, notify_sig; uint64_t notify_value;  // notify_pid 0: none; notify_sig 0: SIGEV_NONE
+  int notify_nl; uint8_t cookie[32];  // SIGEV_THREAD: the netlink socket's other end (a dup), libc's cookie
+  int id;  // what waiters wait on (T_MQ, id)
+} mq_t;
+typedef struct mqd { struct mqd *next; int h, peer, acc; mq_t *q; } mqd_t_;
+enum { T_MQ = 2 };
+static mq_t *mqs;
+static mqd_t_ *mqds;
+static int mq_count, mq_ids;
+extern mode_t ov_umask;
+int nl_peer_dup(int fd);  // (sys/net.c)
+
+// ipc_lock held: q's registration ended; a SIGEV_THREAD one's socket told so (NOTIFY_REMOVED, libc's helper
+// thread frees what it kept) unless woken (NOTIFY_WOKENUP: libc runs the function), as Linux's
+static void mq_unnotify(mq_t *q, int woken) {
+  if (q->notify_nl >= 0) {
+    q->cookie[31] = woken ? 1 : 2;
+    if (send(q->notify_nl, q->cookie, 32, MSG_DONTWAIT)) {}
+    close(q->notify_nl);
+    q->notify_nl = -1;
+  }
+  q->notify_pid = 0;
+}
+// ipc_lock held: a process's mq_notify registrations dropped as it ends
+static void mq_exit(proc_t *p) { for (mq_t *q = mqs; q; q = q->next) if (q->notify_pid == p->pid) mq_unnotify(q, 0); }
+
+static mq_t *mq_named(const char *n) { for (mq_t *q = mqs; q; q = q->next) if (!q->unlinked && !strcmp(q->name, n)) return q; return NULL; }
+static mqd_t_ *mqd_of(int h) { for (mqd_t_ *d = mqds; d; d = d->next) if (d->h == h) return d; return NULL; }
+static void mq_put(mq_t *q) {
+  if (--q->refs > 0 || !q->unlinked) return;
+  if (q->notify_pid) mq_unnotify(q, 0);
+  for (mq_t **pp = &mqs; *pp; pp = &(*pp)->next) if (*pp == q) { *pp = q->next; break; }
+  for (pmsg_t *m = q->head, *n; m; m = n) { n = m->next; free(m); }
+  free(q);
+}
+// ipc_lock held: every descriptor of q readable if it has a message, not if not
+static void mq_ready(mq_t *q) {
+  for (mqd_t_ *d = mqds; d; d = d->next) {
+    if (d->q != q) continue;
+    char b[64];
+    if (q->cur) { if (recv(d->h, b, 1, MSG_DONTWAIT | MSG_PEEK) != 1 && send(d->peer, "m", 1, MSG_DONTWAIT)) {} }
+    else while (recv(d->h, b, sizeof b, MSG_DONTWAIT) > 0) {}
+  }
+}
+
+// a name from the guest, without the leading slash libc took off: 0, or Linux's error for it
+static int mq_name(uint64_t va, char *n) {
+  memset(n, 0, 256);
+  for (int k = 0; k < 256; k++) {
+    if (copy_from_guest(va + (uint64_t)k, n + k, 1)) return -EFAULT;
+    if (!n[k]) break;
+    if (k == 255) return -L_ENAMETOOLONG;
+  }
+  if (!n[0]) return -ENOENT;
+  if (strchr(n, '/') || !strcmp(n, ".") || !strcmp(n, "..")) return -EACCES;
+  return 0;
+}
+static int mq_may(const mq_t *q, int want) {  // want: 4 read, 2 write
+  uint32_t eu = ipc_euid(), m = q->mode;
+  int granted = (int)(eu == q->uid ? m >> 6 : ipc_in_group(q->gid) ? m >> 3 : m) & 7;
+  return (want & ~granted) && !ipc_cap(1) ? -EACCES : 0;  // CAP_DAC_OVERRIDE
+}
+
+int64_t do_mq_open(proc_t *p, uint64_t nameva, int oflag, uint32_t mode, uint64_t attrva) {
+  char n[256];
+  int e = mq_name(nameva, n);
+  if (e) return e;
+  int acc = oflag & 3;
+  if (acc == 3) return -EINVAL;
+  long attr[8] = {0, MQ_MSG_MAX, MQ_MSGSIZE_MAX};
+  if ((oflag & 0100) && attrva) {
+    if (copy_from_guest(attrva, attr, sizeof attr)) return -EFAULT;
+    if (attr[1] <= 0 || attr[2] <= 0) return -EINVAL;
+    if (ipc_cap(24) ? attr[1] > 65536 || attr[2] > (16 << 20) : attr[1] > MQ_MSG_MAX || attr[2] > MQ_MSGSIZE_MAX) return -EINVAL;
+  }
+  int sp[2];
+  if (socketpair(AF_UNIX, SOCK_STREAM, 0, sp)) return -ENFILE;
+  pthread_mutex_lock(&ipc_lock);
+  mq_t *q = mq_named(n);
+  int64_t r = 0;
+  if (q) {
+    if ((oflag & 0300) == 0300) r = -EEXIST;  // O_CREAT | O_EXCL
+    else r = mq_may(q, acc == 0 ? 4 : acc == 1 ? 2 : 6);
+  } else if (!(oflag & 0100)) r = -ENOENT;
+  else if (mq_count >= MQ_MAX && !ipc_cap(24)) r = -ENOSPC;
+  else if (!(q = calloc(1, sizeof *q))) r = -ENOMEM;
+  else {
+    strcpy(q->name, n);
+    q->uid = ipc_euid(); q->gid = ipc_egid(); q->mode = mode & 0777 & ~(uint32_t)ov_umask;
+    q->maxmsg = attr[1]; q->msgsize = attr[2];
+    q->id = ++mq_ids;
+    q->notify_nl = -1;
+    q->next = mqs; mqs = q;
+    mq_count++;
+  }
+  mqd_t_ *d = r ? NULL : calloc(1, sizeof *d);
+  if (!r && !d) r = -ENOMEM;
+  if (!r) {
+    *d = (mqd_t_){mqds, sp[0], sp[1], acc, q};
+    mqds = d;
+    q->refs++;
+    if (oflag & 04000) fcntl(sp[0], F_SETFL, O_NONBLOCK);
+    fcntl(sp[1], F_SETFL, O_NONBLOCK);
+    mq_ready(q);
+  }
+  pthread_mutex_unlock(&ipc_lock);
+  if (r) { close(sp[0]); close(sp[1]); return r; }
+  pthread_mutex_lock(&proc_lock);
+  r = fd_install(p, sp[0], 0, (oflag & 02000000) != 0);
+  if (r >= 0) hrefs[sp[0]] = 1;
+  pthread_mutex_unlock(&proc_lock);
+  if (r < 0) { mq_closed(sp[0]); close(sp[0]); }  // (EMFILE)
+  return r;
+}
+
+// the last reference to host fd h closed (proc_lock held): a descriptor of a queue, if it was one, gone
+void mq_closed(int h) {
+  pthread_mutex_lock(&ipc_lock);
+  for (mqd_t_ **pp = &mqds; *pp; pp = &(*pp)->next) {
+    mqd_t_ *d = *pp;
+    if (d->h != h) continue;
+    *pp = d->next;
+    close(d->peer);
+    if (d->q->notify_pid && self && d->q->notify_pid == self->proc->pid) mq_unnotify(d->q, 0);
+    mq_put(d->q);
+    free(d);
+    break;
+  }
+  pthread_mutex_unlock(&ipc_lock);
+}
+int mq_is(int h) {
+  pthread_mutex_lock(&ipc_lock);
+  int r = mqd_of(h) != NULL;
+  pthread_mutex_unlock(&ipc_lock);
+  return r;
+}
+
+int64_t do_mq_unlink(uint64_t nameva) {
+  char n[256];
+  int e = mq_name(nameva, n);
+  if (e) return e;
+  pthread_mutex_lock(&ipc_lock);
+  mq_t *q = mq_named(n);
+  int64_t r = 0;
+  if (!q) r = -ENOENT;
+  else if (ipc_euid() != q->uid && !ipc_cap(3)) r = -EPERM;  // the sticky directory's rule (CAP_FOWNER)
+  else { q->unlinked = 1; mq_count--; q->refs++; mq_put(q); }
+  pthread_mutex_unlock(&ipc_lock);
+  return r;
+}
+
+// an absolute CLOCK_REALTIME deadline from the guest (none for 0): 0 or EINVAL, as Linux checks it first
+static int mq_deadline(uint64_t va, struct timespec *dl, struct timespec **dlp) {
+  *dlp = NULL;
+  if (!va) return 0;
+  int64_t ts[2];
+  if (copy_from_guest(va, ts, sizeof ts)) return -EFAULT;
+  if (ts[0] < 0 || ts[1] < 0 || ts[1] >= 1000000000) return -EINVAL;
+  dl->tv_sec = ts[0]; dl->tv_nsec = ts[1];
+  *dlp = dl;
+  return 0;
+}
+static int nonblocking(int h) { return (fcntl(h, F_GETFL) & O_NONBLOCK) != 0; }
+
+int64_t do_mq_timedsend(int h, uint64_t va, uint64_t len, uint64_t prio, uint64_t tsva) {
+  if (prio >= 32768) return -EINVAL;  // MQ_PRIO_MAX
+  struct timespec dl, *dlp;
+  int e = mq_deadline(tsva, &dl, &dlp);
+  if (e) return e;
+  pthread_mutex_lock(&ipc_lock);
+  mqd_t_ *d = mqd_of(h);
+  int64_t r = !d || d->acc == 0 ? -EBADF : len > (uint64_t)d->q->msgsize ? -L_EMSGSIZE : 0;
+  pthread_mutex_unlock(&ipc_lock);
+  if (r) return r;
+  pmsg_t *m = malloc(sizeof *m + len);
+  if (!m) return -ENOMEM;
+  if (copy_from_guest(va, m->data, len)) { free(m); return -EFAULT; }
+  m->prio = (unsigned)prio; m->len = len;
+  struct { int pid, sig; uint64_t value; } note = {0};
+  pthread_mutex_lock(&ipc_lock);
+  mq_t *q = d->q;  // (h is pinned: d stays)
+  q->refs++;
+  waiter_t w;
+  int waiting = 0;
+  for (;;) {
+    if (q->cur < q->maxmsg) {
+      pmsg_t **pp = &q->head;
+      while (*pp && (*pp)->prio >= m->prio) pp = &(*pp)->next;
+      m->next = *pp; *pp = m;
+      if (!q->cur && !q->recv_waiting && q->notify_pid) {
+        note.pid = q->notify_pid; note.sig = q->notify_sig; note.value = q->notify_value;
+        mq_unnotify(q, 1);
+      }
+      q->cur++;
+      m = NULL;
+      mq_ready(q);
+      wake_slot(T_MQ, q->id);
+      break;
+    }
+    if (nonblocking(h)) { r = -L_EAGAIN; break; }
+    if (!waiting) { waiter_add(&w, T_MQ, q->id); waiting = 1; park_keep(self); }
+    e = ipc_sleep(&w, dlp);
+    if (e == -ETIMEDOUT) { r = -L_ETIMEDOUT; break; }
+    if (e) { r = e; break; }
+  }
+  if (waiting) waiter_del(&w);
+  mq_put(q);
+  pthread_mutex_unlock(&ipc_lock);
+  if (waiting) unpark(self);
+  free(m);
+  if (note.pid && note.sig) {
+    struct sinfo si = {-3, ipc_pid(), (int32_t)ipc_euid(), 0, note.value};  // SI_MESGQ
+    pthread_mutex_lock(&proc_lock);
+    proc_t *t = proc_by_pid(note.pid);
+    if (t) signal_proc_from(t, note.sig, &si);
+    pthread_mutex_unlock(&proc_lock);
+  }
+  return r;
+}
+
+int64_t do_mq_timedreceive(int h, uint64_t va, uint64_t len, uint64_t priova, uint64_t tsva) {
+  struct timespec dl, *dlp;
+  int e = mq_deadline(tsva, &dl, &dlp);
+  if (e) return e;
+  pthread_mutex_lock(&ipc_lock);
+  mqd_t_ *d = mqd_of(h);
+  int64_t r = !d || d->acc == 1 ? -EBADF : len < (uint64_t)d->q->msgsize ? -L_EMSGSIZE : 0;
+  if (r) { pthread_mutex_unlock(&ipc_lock); return r; }
+  mq_t *q = d->q;
+  q->refs++;
+  waiter_t w;
+  int waiting = 0;
+  pmsg_t *m = NULL;
+  for (;;) {
+    if (q->head) {
+      m = q->head;
+      q->head = m->next;
+      q->cur--;
+      mq_ready(q);
+      wake_slot(T_MQ, q->id);
+      break;
+    }
+    if (nonblocking(h)) { r = -L_EAGAIN; break; }
+    if (!waiting) { waiter_add(&w, T_MQ, q->id); waiting = 1; q->recv_waiting++; park_keep(self); }
+    e = ipc_sleep(&w, dlp);
+    if (e == -ETIMEDOUT) { r = -L_ETIMEDOUT; break; }
+    if (e) { r = e; break; }
+  }
+  if (waiting) { waiter_del(&w); q->recv_waiting--; }
+  mq_put(q);
+  pthread_mutex_unlock(&ipc_lock);
+  if (waiting) unpark(self);
+  if (m) {
+    uint32_t pr = m->prio;
+    r = copy_to_guest(va, m->data, m->len) || (priova && copy_to_guest(priova, &pr, 4)) ? -EFAULT : (int64_t)m->len;
+    free(m);
+  }
+  return r;
+}
+
+int64_t do_mq_notify(proc_t *p, int h, uint64_t sevva) {
+  int32_t sev[4] = {0};  // sigev_value (8), sigev_signo, sigev_notify
+  if (sevva && copy_from_guest(sevva, sev, sizeof sev)) return -EFAULT;
+  int notify = sev[3], sig = sev[2], nl = -1;
+  uint8_t cookie[32];
+  if (sevva) {
+    if (notify != 0 && notify != 1 && notify != 2) return -EINVAL;
+    if (notify == 0 && (sig < 1 || sig > 64)) return -EINVAL;
+    if (notify == 2) {  // SIGEV_THREAD, as libc passes it: sigev_signo a netlink socket, sigev_value its 32-byte cookie
+      uint64_t cva;
+      memcpy(&cva, sev, 8);
+      if (copy_from_guest(cva, cookie, sizeof cookie)) return -EFAULT;
+      pthread_mutex_lock(&proc_lock);
+      nl = nl_peer_dup(fd_host(p, sig));
+      pthread_mutex_unlock(&proc_lock);
+      if (nl < 0) return -EBADF;
+    }
+  }
+  pthread_mutex_lock(&ipc_lock);
+  mqd_t_ *d = mqd_of(h);
+  int64_t r = 0;
+  int pid = ipc_pid();
+  if (!d) r = -EBADF;
+  else if (!sevva) { if (d->q->notify_pid == pid) mq_unnotify(d->q, 0); }
+  else if (d->q->notify_pid) r = -EBUSY;
+  else {
+    d->q->notify_pid = pid;
+    d->q->notify_sig = notify == 0 ? sig : 0;
+    memcpy(&d->q->notify_value, sev, 8);
+    if (nl >= 0) { d->q->notify_nl = nl; memcpy(d->q->cookie, cookie, 32); nl = -1; }
+  }
+  pthread_mutex_unlock(&ipc_lock);
+  if (nl >= 0) close(nl);
+  return r;
+}
+
+int64_t do_mq_getsetattr(int h, uint64_t newva, uint64_t oldva) {
+  long nw[8];
+  if (newva) {
+    if (copy_from_guest(newva, nw, sizeof nw)) return -EFAULT;
+    if (nw[0] & ~04000L) return -EINVAL;
+  }
+  pthread_mutex_lock(&ipc_lock);
+  mqd_t_ *d = mqd_of(h);
+  long old[8] = {0};
+  if (d) { old[0] = nonblocking(h) ? 04000 : 0; old[1] = d->q->maxmsg; old[2] = d->q->msgsize; old[3] = d->q->cur; }
+  pthread_mutex_unlock(&ipc_lock);
+  if (!d) return -EBADF;
+  if (oldva && copy_to_guest(oldva, old, sizeof old)) return -EFAULT;
+  if (newva) { int fl = fcntl(h, F_GETFL); fcntl(h, F_SETFL, (nw[0] & 04000) ? fl | O_NONBLOCK : fl & ~O_NONBLOCK); }
+  return 0;
 }
