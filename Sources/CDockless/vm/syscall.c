@@ -192,6 +192,20 @@ static int fd_waits(int h, short ev) {
 // a call a handled signal ends with EINTR whatever SA_RESTART says, as Linux's (ERESTARTNOHAND, and
 // ERESTART_RESTARTBLOCK's with a handler): the waits for readiness, for a signal, the sleeps, a futex
 // wait with a timeout
+// a clock id from the guest: linux_clock_check's answer, and a CPU clock's process or thread there (one of the
+// calling process's, for a thread)
+static int cpu_clock_check(proc_t *p, int id) {
+  int r = linux_clock_check(id);
+  if (r || id >= 0) return r;
+  int who = ~(id >> 3);
+  if (!who) return 0;
+  pthread_mutex_lock(&proc_lock);
+  int found = 0;
+  if (id & 4) { for (vtask_t *k = p->tasks; k; k = k->next) found |= k->tid == who; }
+  else found = proc_by_pid(who) != NULL;
+  pthread_mutex_unlock(&proc_lock);
+  return found ? 0 : -EINVAL;
+}
 static int never_restarted(int nr, const uint64_t *a) {
   switch (nr) {
     case 73: case 72: case 22: case 441:  // ppoll, pselect6, epoll_pwait (2)
@@ -893,15 +907,16 @@ int vm_syscall(vtask_t *t) {
     case 113: {  // clock_gettime: the vDSO's clocks from its lines (vm/vdso.c), as the vDSO reads them
       uint64_t ns;
       int lid = (int)a[0];  // (a clockid_t: the register's upper half is not the caller's, as Linux's int argument)
+      if ((r = cpu_clock_check(p, lid))) break;
       if (!vdso_now(lid, &ns)) { int64_t ts[2] = {(int64_t)(ns / 1000000000), (int64_t)(ns % 1000000000)}; r = user_write(m, a[1], ts, sizeof ts); break; }
-      clockid_t id = lid == 1 || lid == 4 || lid == 6 || lid == 7 ? CLOCK_MONOTONIC :
-                     lid == 2 ? CLOCK_PROCESS_CPUTIME_ID : lid == 3 ? CLOCK_THREAD_CPUTIME_ID : CLOCK_REALTIME;
+      clockid_t id = linux_clock_mac(lid);
       struct timespec ts;
       r = clock_gettime(id, &ts) < 0 ? -sys_lerr(errno) : user_write(m, a[1], &ts, sizeof ts);
       break;
     }
     case 114: {  // clock_getres
       struct timespec ts = {0, 1000};
+      if ((r = cpu_clock_check(p, (int)a[0]))) break;
       r = a[1] ? user_write(m, a[1], &ts, sizeof ts) : 0;
       break;
     }
@@ -929,7 +944,18 @@ int vm_syscall(vtask_t *t) {
         if (user_read(m, a[1], &value, width) || user_read(m, a[1] + width, ev, sizeof ev)) { r = -EFAULT; break; }
         signo = ev[0]; notify = ev[1]; if (notify == 4) tid = ev[2];
       }
-      if (notify == 2 || (notify != 1 && (signo < 1 || signo > 64))) { r = -EINVAL; break; }  // SIGEV_THREAD is libc's own
+      // (SIGEV_SIGNAL, SIGEV_NONE, SIGEV_THREAD_ID; SIGEV_THREAD as SIGEV_SIGNAL, as Linux's: what libc does with it is its own)
+      int clk = (int)a[0];
+      if (cpu_clock_check(p, clk) || clk == 4 || clk == 5 || clk == 6) { r = -EINVAL; break; }  // (no timers on the raw and coarse ones)
+      if ((clk == 8 || clk == 9) && !dkl_cap(&t->caps, 35)) { r = -EPERM; break; }  // the alarm ones: CAP_WAKE_ALARM
+      if ((notify != 0 && notify != 1 && notify != 2 && notify != 4) || (notify != 1 && (signo < 1 || signo > 64))) { r = -EINVAL; break; }
+      if (notify == 4) {
+        pthread_mutex_lock(&proc_lock);
+        int mine = 0;
+        for (vtask_t *k = p->tasks; k; k = k->next) mine |= k->tid == tid && !k->dead;
+        pthread_mutex_unlock(&proc_lock);
+        if (!mine) { r = -EINVAL; break; }
+      }
       pthread_mutex_lock(&proc_lock);
       int i = vtimer_new(p, notify, signo, tid, a[1] ? value : 0);
       if (i >= 0 && !a[1]) vtimers[i].value = i;

@@ -1046,14 +1046,16 @@ void sys_dispatch(ctx_t *c) {
       r = fcntl((int)A0, F_GETFD) < 0 ? -9 : sys_xattr_fd(nr, (int)A0, x);
       break;
     case 293: r = -38; break;
-    case 101: case 115: {  // nanosleep, clock_nanosleep
+    case 101: case 115: {  // nanosleep, clock_nanosleep (a thread's CPU clock: EOPNOTSUPP, as Linux's)
       struct timespec ts, rem = {0};
+      if (nr == 115 && (r = linux_clock_check((int)A0))) break;
+      if (nr == 115 && ((int)A0 == 3 || ((int)A0 < 0 && ((int)A0 & 4)))) { r = -95; break; }
       if (copy_from_guest(nr == 101 ? A0 : A2, &ts, sizeof ts)) { r = -14; break; }
       if (ts.tv_sec < 0 || ts.tv_nsec < 0 || ts.tv_nsec >= 1000000000) { r = -22; break; }
       uint64_t out = nr == 101 ? A1 : A3;
       if (nr == 115 && (A1 & 1)) {
         struct timespec now;
-        clock_gettime(A0 == 1 ? CLOCK_MONOTONIC : CLOCK_REALTIME, &now);
+        clock_gettime(linux_clock_mac((int)A0), &now);
         ts.tv_sec -= now.tv_sec; ts.tv_nsec -= now.tv_nsec;
         if (ts.tv_nsec < 0) { ts.tv_sec--; ts.tv_nsec += 1000000000; }
         if (ts.tv_sec < 0) { r = 0; break; }
@@ -1064,12 +1066,13 @@ void sys_dispatch(ctx_t *c) {
       break;
     }
     case 113: {
-      clockid_t id = A0 == 1 || A0 == 4 || A0 == 6 || A0 == 7 ? CLOCK_MONOTONIC : A0 == 2 ? CLOCK_PROCESS_CPUTIME_ID : A0 == 3 ? CLOCK_THREAD_CPUTIME_ID : CLOCK_REALTIME;
+      if ((r = linux_clock_check((int)A0))) break;
+      clockid_t id = linux_clock_mac((int)A0);
       struct timespec ts;
       r = clock_gettime(id, &ts) < 0 ? R(-1) : copy_to_guest(A1, &ts, sizeof ts);
       break;
     }
-    case 114: r = A1 ? copy_to_guest(A1, &(struct timespec){0, 1000}, sizeof(struct timespec)) : 0; break;
+    case 114: r = linux_clock_check((int)A0); if (r) break; r = A1 ? copy_to_guest(A1, &(struct timespec){0, 1000}, sizeof(struct timespec)) : 0; break;
     // sched_yield: the Mac's (swtch_pri) lowers the thread's priority for a while, which made one take some 2 ms;
     // a guest spinning on it (gfxstream's driver, waiting on its ring) then waited that long each time
     case 124: thread_switch(MACH_PORT_NULL, SWITCH_OPTION_NONE, 0); r = 0; break;

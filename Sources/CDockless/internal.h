@@ -181,6 +181,18 @@ struct stat;
 #define VFD_BASE 65536
 #define DKL_RELEASE "6.8.0-dockless"     // uname's release
 #define DKL_VERSION "#1 SMP dockless"  // uname's version, /proc/sys/kernel/version
+// a Linux clockid_t: 0 if it names a clock, -EINVAL (-22) if not. The fixed ones (CLOCK_REALTIME to
+// CLOCK_BOOTTIME_ALARM, CLOCK_TAI), and CPU clocks of a process or thread by its id (negative: ~id << 3 | the
+// kind, the kind 3 none, 7 a posix clock's fd, which there are none of)
+static inline int linux_clock_check(int id) {
+  if (id >= 0) return id <= 9 || id == 11 ? 0 : -22;
+  return (id & 3) == 3 || (id & 7) == 7 ? -22 : 0;
+}
+// a Linux clock's Mac clock (the CPU clocks the calling process's or thread's)
+static inline clockid_t linux_clock_mac(int id) {
+  if (id < 0) return id & 4 ? CLOCK_THREAD_CPUTIME_ID : CLOCK_PROCESS_CPUTIME_ID;
+  return id == 1 || id == 4 || id == 6 || id == 7 || id == 9 ? CLOCK_MONOTONIC : id == 2 ? CLOCK_PROCESS_CPUTIME_ID : id == 3 ? CLOCK_THREAD_CPUTIME_ID : CLOCK_REALTIME;
+}
 #define DKL_RELEASE26 "2.6.68-dockless"  // the same as personality's UNAME26 has it (2.6.<minor + 60>)
 extern __thread int dkl_uname26;         // the calling task's personality has UNAME26 (vm/syscall.c sets it)
 void sys_set_lower(const char *path);
