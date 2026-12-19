@@ -356,7 +356,10 @@ int sys_prepare_args(sys_args_t *args, int nr, const uint64_t *x) {
       if (!x[4] || (x[3] & 0x2000)) return 0;
       if (copy_from_guest(x[5], &args->namelen, 4) || guest_writable(x[5], 4)) return -14;
       return (int32_t)args->namelen < 0 ? -22 : 0;  // (the name written after, as far as there is one)
-    case 279: {  // memfd_create, at most 249 bytes
+    case 279: {  // memfd_create, at most 249 bytes; flags Linux has (with MFD_HUGETLB, its page size bits), not
+      // NOEXEC_SEAL and EXEC both
+      uint32_t f = (uint32_t)x[1];
+      if ((f & ~(0x1fu | ((f & 4) ? 0x3fu << 26 : 0))) || (f & 0x18) == 0x18) return -22;
       int r = guest_str(x[0], args->names[0], 250);
       args->path[0] = args->names[0];
       return r == -36 ? -22 : r;
@@ -473,6 +476,8 @@ void sys_dispatch(ctx_t *c) {
     case 29: r = do_ioctl((int)A0, A1, A2); break;
     case 33: {  // mknodat: FIFOs and regular files; devices are not the container's to make
       unsigned mode = (unsigned)A2, type = mode & 0170000;
+      // (a type there is none of, or a directory or link: EINVAL, as Linux's; a device or socket EPERM)
+      if (type && type != 0010000 && type != 0100000 && type != 0020000 && type != 0060000 && type != 0140000) { r = -22; break; }
       if (type && type != 0010000 && type != 0100000) { r = -1; break; }  // EPERM
       if (sys_ns_on() && (r = ov_ns_create((int)A0, c->args->path[1], (type ? type : 0100000) | (mode & 07777), 0, NULL, NULL)) != 1) break;
       if ((r = at_path_w((int)A0, c->args->path[1], p1, OV_CREATE))) break;
@@ -500,6 +505,8 @@ void sys_dispatch(ctx_t *c) {
       if ((r = at_path_w((int)A0, c->args->path[1], p1, OV_ENTRY)) && r != -30) break;
       { struct mtop m; int e; sys_lookup_place(p1, &m); if ((e = sys_busy_unlink(&m, dir))) { r = e; break; } }  // (a mount's place: EBUSY, before its own EROFS)
       if (!r) r = R(unlinkat(AT_FDCWD, p1, (dir ? AT_REMOVEDIR : 0) | NFA));
+      struct stat us;
+      if (r == -1 && !dir && !fstatat(AT_FDCWD, p1, &us, AT_SYMLINK_NOFOLLOW) && S_ISDIR(us.st_mode)) r = -21;  // EISDIR (the Mac's EPERM)
       if (!r && dir) sys_dc_invalidate();  // a directory gone: its name may be a symlink next (after, never before)
       break;
     }
@@ -578,7 +585,9 @@ void sys_dispatch(ctx_t *c) {
       if (!r && !(r = R(truncate_nfa(p1, (off_t)A1)))) setid_truncated(p1); break;
     case 46: r = R(tmpfs_truncate((int)A0, A1, 0)); break;
     case 48: case 439: {  // faccessat: the guest's permissions judged already (sys/perm.c); here what is there, and
-      // X_OK from the mode bits (the sandbox treats an X_OK probe as an exec)
+      // X_OK from the mode bits (the sandbox treats an X_OK probe as an exec); faccessat2's flags Linux has
+      // (AT_SYMLINK_NOFOLLOW, AT_EACCESS, AT_EMPTY_PATH), others EINVAL
+      if (nr == 439 && (A3 & ~0x1300ull)) { r = -22; break; }
       int walked = 0;  // (in a mount: p1 found by the layers' lookup already)
       if (sys_ov_on()) {
         struct ovr o;
@@ -916,6 +925,7 @@ void sys_dispatch(ctx_t *c) {
         else { int fd = atoi(c->args->path[1] + 14); if (fcntl(fd, F_GETPATH, p2) < 0) { r = -2; break; } host_to_guest(p2, tgt, sizeof tgt); }
         size_t n = strlen(tgt); if (n > A3) n = A3; r = copy_to_guest(A2, tgt, n) ? -14 : (int64_t)n; break;
       }
+      if ((int)A3 <= 0) { r = -22; break; }  // a size not positive: EINVAL, before the name is looked at
       r = sys_readlink_at((int)A0, c->args->path[1], p2, sizeof p2);
       if (r == -2 && gpu_sys_parent(c->args->path[1])) r = -22;  // implicit directory, unless the image supplied it
       if (r < 0) break;
@@ -932,7 +942,13 @@ void sys_dispatch(ctx_t *c) {
     }
     case 80: { struct stat s; if (stat_host((int)A0, NULL, &s) < 0) { r = R(-1); break; } struct lstat l; stat_d2l(&s, &l, NULL, (int)A0); r = copy_to_guest(A1, &l, sizeof l); break; }
     case 82: case 83: r = R(fsync((int)A0)); break;
-    case 84: r = R(fsync((int)A0)); break;  // sync_file_range: the whole file (macOS has no range)
+    case 84: {  // sync_file_range: the whole file (macOS has no range); Linux's checks first (its three flags, no
+      // negative offset or length, nothing past the largest offset; a pipe or socket ESPIPE)
+      struct stat st;
+      if ((A3 & ~7ull) || (int64_t)A1 < 0 || (int64_t)A2 < 0 || (int64_t)(A1 + A2) < (int64_t)A1) { r = -22; break; }
+      if (!fstat((int)A0, &st) && (S_ISFIFO(st.st_mode) || S_ISSOCK(st.st_mode))) { r = -29; break; }
+      r = R(fsync((int)A0)); break;
+    }
     case 223: r = fcntl((int)A0, F_GETFD) < 0 ? -9 : 0; break;  // fadvise64: advice only, taken as read
     case 88: { // utimensat
       struct timespec tsv[2], *tp = NULL;
@@ -961,7 +977,7 @@ void sys_dispatch(ctx_t *c) {
       if ((r = at_path_w((int)A0, c->args->path[1], p1, !(A3 & 0x100)))) break;
       r = R(utimensat(AT_FDCWD, p1, tp, NFA)); break;
     }
-    case 20: r = R(kqueue()); if (r >= 0 && (A0 & 02000000)) fcntl((int)r, F_SETFD, FD_CLOEXEC); break;
+    case 20: if (A0 & ~02000000ull) { r = -22; break; } r = R(kqueue()); if (r >= 0 && (A0 & 02000000)) fcntl((int)r, F_SETFD, FD_CLOEXEC); break;
     case 21: {
       struct lepoll_event ev;
       // Both x86 ABIs pack the 64-bit data directly after the event mask.
@@ -1114,8 +1130,9 @@ void sys_dispatch(ctx_t *c) {
       r = copy_to_guest(A0, &u, sizeof u);
       break;
     }
-    case 165: {
+    case 165: {  // getrusage: RUSAGE_SELF, RUSAGE_CHILDREN, RUSAGE_THREAD (the process's, the Mac has no thread's)
       struct rusage ru;
+      if ((int)A0 != 0 && (int)A0 != -1 && (int)A0 != 1) { r = -22; break; }
       r = R(getrusage((int)A0 == -1 ? RUSAGE_CHILDREN : RUSAGE_SELF, &ru));
       if (!r) {
         int64_t o[18] = {ru.ru_utime.tv_sec, ru.ru_utime.tv_usec, ru.ru_stime.tv_sec, ru.ru_stime.tv_usec, ru.ru_maxrss / 1024};
@@ -1350,8 +1367,9 @@ void sys_dispatch(ctx_t *c) {
       }
       if (A4 && r > 0) copy_to_guest(A4, left, sizeof left);
       break; }
-    case 278: {  // getrandom
+    case 278: {  // getrandom (GRND_NONBLOCK, GRND_RANDOM, GRND_INSECURE; not the last two both)
       uint8_t buf[4096];
+      if ((A2 & ~7ull) || (A2 & 6) == 6) { r = -22; break; }
       size_t len = A1 < 0x7ffff000 ? A1 : 0x7ffff000;
       r = 0;
       while ((size_t)r < len) {

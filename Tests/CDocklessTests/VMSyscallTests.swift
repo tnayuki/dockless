@@ -486,7 +486,7 @@ extension Engine {
             #expect(g.load(buf, as: UInt32.self) == 10)
             #expect(dkl_test_proc_pending(g.p) & bit(10) == 0)  // taken
             #expect(g.call(74, UInt64(sfd), g.u64(bit(12)), 8, 0) == sfd)  // a new mask on the same fd
-            #expect(g.call(74, 77, mask, 8, 0) == -22)  // not a signalfd
+            #expect(g.call(74, 77, mask, 8, 0) == -9)  // no fd there (EBADF; one that is no signalfd: EINVAL)
         }
 
         @Test func timers() {
