@@ -64,6 +64,7 @@ int main(void) {
     seteuid(65534);
     printf("affinity");
     P(sched_setaffinity(c, sizeof s, &s)); P(sched_setaffinity(0, sizeof s, &s));
+    P(syscall(SYS_sched_getaffinity, 0, sizeof(long), &s));  // (a long's size: i386's 4 bytes)
     printf("\n");
     fflush(stdout);
     _exit(0);

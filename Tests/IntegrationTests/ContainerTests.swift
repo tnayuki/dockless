@@ -1368,11 +1368,11 @@ import Testing
     }
 
     // POSIX timers and timerfds: settings refused, overruns (capped), the order of timerfd's checks
-    @Test func timersAsLinux() throws {
-        let r = try F.dockless(["/tmp/dockless-tests/timercalls"], timeout: 60)
+    @Test(arguments: ["timercalls", "timercalls-x86", "timercalls-i386"]) func timersAsLinux(program: String) throws {
+        let r = try F.dockless(["/tmp/dockless-tests/\(program)"], timeout: 60)
         let want = """
             null EINVAL range EINVAL overrun ok deleted EINVAL
-            past 1 capped 1
+            past 1 capped 1 handler 1
             gettime EINVAL EFAULT settime EINVAL EINVAL
 
             """
@@ -1404,10 +1404,10 @@ import Testing
 
     // socket calls' errors (a level an IPv4 socket has not, no ioctl buffer, sendto on a file, a unix address for an
     // internet socket, a socket file not writable) and what an O_PATH descriptor is good for
-    @Test func socketAndOpathErrorsAsLinux() throws {
-        let r = try F.dockless(["/tmp/dockless-tests/sockpath"], timeout: 30)
+    @Test(arguments: ["sockpath", "sockpath-x86", "sockpath-i386"]) func socketAndOpathErrorsAsLinux(program: String) throws {
+        let r = try F.dockless(["/tmp/dockless-tests/\(program)"], timeout: 30)
         let want = """
-            sock EOPNOTSUPP EFAULT EFAULT ENOTSOCK EAFNOSUPPORT EACCES
+            sock EOPNOTSUPP EFAULT EFAULT ENOTTY ok ENOTSOCK EAFNOSUPPORT EACCES
             opath ok ok ok ok ok EBADF EBADF EBADF EBADF EBADF EBADF EBADF
 
             """
@@ -1416,14 +1416,14 @@ import Testing
 
     // memory calls' arguments: madvise's advice and areas, mmap's type and the file's access, mprotect of a file
     // not open for writing, msync's flags and areas, prctl's unused arguments, another user's CPU affinity
-    @Test func memoryCallArgsAsLinux() throws {
-        let r = try F.dockless(["/tmp/dockless-tests/memcalls"], timeout: 30)
+    @Test(arguments: ["memcalls", "memcalls-x86", "memcalls-i386"]) func memoryCallArgsAsLinux(program: String) throws {
+        let r = try F.dockless(["/tmp/dockless-tests/\(program)"], timeout: 30)
         let want = """
             madvise EINVAL EINVAL EINVAL EINVAL EINVAL EINVAL EINVAL EINVAL ENOMEM ok ok
             mmap EACCES EACCES EINVAL EOPNOTSUPP EINVAL ok mprotect EACCES ok
             msync EBUSY EINVAL EINVAL EINVAL ENOMEM ok
             prctl EINVAL EINVAL
-            affinity EPERM ok
+            affinity EPERM ok ok
 
             """
         #expect(r.status == 0 && r.stdout == want, "\(r.stdout) \(r.stderr)")

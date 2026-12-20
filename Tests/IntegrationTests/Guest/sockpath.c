@@ -1,5 +1,6 @@
 // socket calls' and O_PATH descriptors' errors as Linux has them: getsockopt at a level an IPv4 socket has not
-// (EOPNOTSUPP), SIOCATMARK and SIOCSIFFLAGS with no buffer (EFAULT), sendto on a file (ENOTSOCK), an internet
+// (EOPNOTSUPP), SIOCATMARK and SIOCSIFFLAGS with no buffer (EFAULT), SIOCATMARK on UDP (ENOTTY), a connect to
+// 0.0.0.0 reaching a wildcard listener, sendto on a file (ENOTSOCK), an internet
 // socket bound to a unix address (EAFNOSUPPORT), connecting without write permission on the socket's file
 // (EACCES); an O_PATH descriptor good for fstat, fcntl and as a directory, EBADF for the rest
 #define _GNU_SOURCE
@@ -21,7 +22,7 @@
 static const char *e(long r) {
   if (r >= 0) return "ok";
   return errno == EOPNOTSUPP ? "EOPNOTSUPP" : errno == EFAULT ? "EFAULT" : errno == ENOTSOCK ? "ENOTSOCK"
-       : errno == EAFNOSUPPORT ? "EAFNOSUPPORT" : errno == EACCES ? "EACCES" : errno == EBADF ? "EBADF" : "?";
+       : errno == EAFNOSUPPORT ? "EAFNOSUPPORT" : errno == EACCES ? "EACCES" : errno == EBADF ? "EBADF" : errno == ENOTTY ? "ENOTTY" : "?";
 }
 #define P(x) do { long r_ = (long)(x); printf(" %s", e(r_)); } while (0)
 
@@ -32,6 +33,15 @@ int main(void) {
   P(getsockopt(t, 500, SO_OOBINLINE, &v, &vl));
   P(ioctl(t, SIOCATMARK, NULL));
   P(ioctl(u, SIOCSIFFLAGS, NULL));
+  P(ioctl(u, SIOCATMARK, &v));
+  int ls = socket(AF_INET, SOCK_STREAM, 0), cs = socket(AF_INET, SOCK_STREAM, 0);
+  struct sockaddr_in any = {.sin_family = AF_INET};
+  socklen_t al = sizeof any;
+  bind(ls, (struct sockaddr *)&any, sizeof any);
+  listen(ls, 1);
+  getsockname(ls, (struct sockaddr *)&any, &al);
+  any.sin_addr.s_addr = htonl(INADDR_ANY);
+  P(connect(cs, (struct sockaddr *)&any, sizeof any));
   int null = open("/dev/null", O_WRONLY);
   struct sockaddr_in in = {.sin_family = AF_INET, .sin_addr.s_addr = htonl(INADDR_LOOPBACK), .sin_port = htons(9)};
   P(sendto(null, "x", 1, 0, (struct sockaddr *)&in, sizeof in));

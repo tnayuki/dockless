@@ -163,6 +163,14 @@ static struct sinfo si_take(uint64_t *pending, struct sinfo *at, struct rtq *q, 
     *at = q->v[0];
     memmove(q->v, q->v + 1, (size_t)(--q->n) * sizeof *q->v);
   } else *pending &= ~SIGBIT(sig);
+  // a timer's signal: its overruns as of now, as Linux's dequeue counts them (si_overrun, timer_getoverrun)
+  if (s.code == -2 && s.pid >= 0 && s.pid < MAXVTIMERS && vtimers[s.pid].used && vtimers[s.pid].inflight) {
+    vtimer_t *v = &vtimers[s.pid];
+    v->overrun_last = v->overrun_acc > 0x7fffffff ? 0x7fffffff : (int)v->overrun_acc;  // (DELAYTIMER_MAX)
+    v->overrun_acc = 0;
+    v->inflight = 0;
+    s.uid = v->overrun_last;
+  }
   return s;
 }
 void signal_task_locked(vtask_t *t, int sig) { signal_task_from(t, sig, NULL); }
@@ -405,11 +413,10 @@ static void vtimer_fire(void *arg) {
     if (v->notify == 4) for (vtask_t *t = v->p->tasks; t; t = t->next) if (t->tid == v->tid) target = t;  // SIGEV_THREAD_ID
     uint64_t pending = v->p->pending | (target ? target->pending : 0);
     if (v->notify == 1) {}  // SIGEV_NONE
-    else if (pending & SIGBIT(v->signo)) v->overrun_acc++;  // its signal not taken yet: one more overrun, no second signal (Linux's)
+    else if (v->inflight || (pending & SIGBIT(v->signo))) v->overrun_acc++;  // its signal not taken yet: one more overrun, no second signal (Linux's)
     else {
-      v->overrun_last = v->overrun_acc > 0x7fffffff ? 0x7fffffff : (int)v->overrun_acc;  // (DELAYTIMER_MAX)
-      v->overrun_acc = 0;
-      struct sinfo si = {-2, (int32_t)(v - vtimers), v->overrun_last, 0, v->value};  // SI_TIMER: si_tid, si_overrun, si_value
+      v->inflight = 1;  // (its overrun counted as it is taken: sig_take_locked)
+      struct sinfo si = {-2, (int32_t)(v - vtimers), 0, 0, v->value};  // SI_TIMER: si_tid, si_overrun, si_value
       if (target) signal_task_from(target, v->signo, &si); else signal_proc_from(v->p, v->signo, &si);
     }
   }
@@ -429,8 +436,27 @@ int vtimer_new(proc_t *p, int notify, int signo, int tid, uint64_t value) {  // 
   dispatch_resume(v->src);
   return i;
 }
+// timer i's signal still pending (its process's or a thread's) dropped, as Linux's timer_delete flushes it: a
+// timer made later in its slot sends its own
+static void drop_one(uint64_t *pending, struct sinfo *at, struct rtq *q, int sig, int i) {
+  if (!(*pending & SIGBIT(sig))) return;
+  for (int k = 0; k < q->n;)
+    if (q->v[k].code == -2 && q->v[k].pid == i) memmove(q->v + k, q->v + k + 1, (size_t)(--q->n - k) * sizeof *q->v);
+    else k++;
+  if (at->code != -2 || at->pid != i) return;
+  if (sig >= 32 && q->n) { *at = q->v[0]; memmove(q->v, q->v + 1, (size_t)(--q->n) * sizeof *q->v); }
+  else *pending &= ~SIGBIT(sig);
+}
+static void timer_signal_drop(int i) {
+  vtimer_t *v = &vtimers[i];
+  int sig = v->signo, qi = sig >= 32 ? sig - 32 : 0;
+  if (sig <= 0 || sig > 64 || !v->p) return;
+  drop_one(&v->p->pending, &v->p->si[sig], &v->p->rtq[qi], sig, i);
+  for (vtask_t *t = v->p->tasks; t; t = t->next) drop_one(&t->pending, &t->si[sig], &t->rtq[qi], sig, i);
+}
 void vtimer_free(int i) {  // proc_lock held
   if (i < 0 || i >= MAXVTIMERS || !vtimers[i].used) return;
+  if (vtimers[i].notify != 1) timer_signal_drop(i);
   vtimers[i].used = 0;
   dispatch_source_cancel(vtimers[i].src);
   dispatch_release(vtimers[i].src);
@@ -443,7 +469,7 @@ void vtimer_set(int i, uint64_t value_ns, uint64_t interval_ns, uint64_t *old_iv
   if (old_left) *old_left = v->expires_ns > now ? v->expires_ns - now : 0;
   v->interval_ns = interval_ns;
   v->expires_ns = value_ns ? now + value_ns : 0;
-  v->overrun_acc = 0; v->overrun_last = 0;
+  v->overrun_acc = 0; v->overrun_last = 0; v->inflight = 0;
   uint64_t every = interval_ns && interval_ns < 100000 ? 100000 : interval_ns;  // (a shorter period's expirations counted as overruns)
   if (!value_ns) dispatch_source_set_timer(v->src, DISPATCH_TIME_FOREVER, DISPATCH_TIME_FOREVER, 0);
   else dispatch_source_set_timer(v->src, dispatch_time(DISPATCH_TIME_NOW, (int64_t)value_ns), every ? every : DISPATCH_TIME_FOREVER, 1000000);

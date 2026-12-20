@@ -386,6 +386,15 @@ static int fsize_ok(int fd, uint64_t end) {
   return -27;
 }
 
+// a destination of 0.0.0.0 or :: is this host, as Linux's inet stack takes it (the Mac's reaches no listener on
+// the loopback a wildcard bind is moved to)
+static void any_to_loopback(struct sockaddr_storage *ss) {
+  if (ss->ss_family == AF_INET && ((struct sockaddr_in *)ss)->sin_addr.s_addr == htonl(INADDR_ANY))
+    ((struct sockaddr_in *)ss)->sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+  if (ss->ss_family == AF_INET6 && IN6_IS_ADDR_UNSPECIFIED(&((struct sockaddr_in6 *)ss)->sin6_addr))
+    ((struct sockaddr_in6 *)ss)->sin6_addr = in6addr_loopback;
+}
+
 int sys_prepare_args(sys_args_t *args, int nr, const uint64_t *x) {
   int first, second = -1;
   if (nr != 291) { int e = path_flags(nr, x); if (e) return e; }
@@ -1432,6 +1441,7 @@ void sys_dispatch(ctx_t *c) {
         if (ss.ss_family == AF_INET) { struct sockaddr_in *s4 = (void *)&ss; if (s4->sin_addr.s_addr == htonl(INADDR_ANY) && s4->sin_port) { s4->sin_addr.s_addr = htonl(INADDR_LOOPBACK); wild = 1; } }
         if (ss.ss_family == AF_INET6) { struct sockaddr_in6 *s6 = (void *)&ss; if (IN6_IS_ADDR_UNSPECIFIED(&s6->sin6_addr) && s6->sin6_port) { s6->sin6_addr = in6addr_loopback; wild = 1; } }
       }
+      if (nr == 203) any_to_loopback(&ss);
       struct sockaddr_storage asked_to = ss;  // (the guest's, for its peer's address: net_connected)
       if (nr == 203 && (r = net_dest((int)A0, &ss))) break;
       int un = ss.ss_family == AF_UNIX && ((struct sockaddr_un *)&ss)->sun_path[0];  // a socket's file: SEQPACKET or not (seqpacket.c)
@@ -1477,7 +1487,7 @@ void sys_dispatch(ctx_t *c) {
       { struct stat st; if (!fstat((int)A0, &st) && !S_ISSOCK(st.st_mode)) { r = -88; break; } }  // (ENOTSOCK)
       int fo; if ((r = fastopen(c, (int)A0, (int)A3, A4, A5, &fo))) break;
       uint64_t to = fo ? 0 : A4;  // (connected now: sent without the address)
-      struct sockaddr_storage ss; socklen_t dl = 0; if (to) { if ((r = guest_sockaddr_in(to, (socklen_t)A5, &ss, &dl))) break; if (net_dest((int)A0, &ss)) { r = A2; break; } }
+      struct sockaddr_storage ss; socklen_t dl = 0; if (to) { if ((r = guest_sockaddr_in(to, (socklen_t)A5, &ss, &dl))) break; any_to_loopback(&ss); if (net_dest((int)A0, &ss)) { r = A2; break; } }
       struct msghdr mh = {.msg_name = to ? (void *)&ss : NULL, .msg_namelen = to ? dl : 0, .msg_iov = io_vec(c->io), .msg_iovlen = io_count(c->io)};
       r = R(sendmsg((int)A0, &mh, msgf_l2d((int)A3)));
       if (r == -2 && to && ss.ss_family == AF_UNIX && sockaddr_abs_is((struct sockaddr_un *)&ss)) r = -111;  // an abstract name nothing has: ECONNREFUSED

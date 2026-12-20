@@ -314,10 +314,13 @@ int64_t do_ioctl(int fd, unsigned long req, uint64_t arg) {
       return R(fcntl(fd, F_SETOWN, v));  // FIOSETOWN, SIOCSPGRP
     }
     case 0x8903: case 0x8904: { int o = fcntl(fd, F_GETOWN); if (o == -1) return R(-1); return copy_to_guest(arg, &o, 4); }
-    case 0x8905: {  // SIOCATMARK: a socket's, the int it answers written (EFAULT nowhere)
+    case 0x8905: {  // SIOCATMARK: a stream socket's, the int it answers written (EFAULT nowhere); another's ENOTTY
       struct stat st;
       int v = 0;
+      int ty = 0;
+      socklen_t tl = sizeof ty;
       if (fstat(fd, &st) || !S_ISSOCK(st.st_mode)) return -25;
+      if (getsockopt(fd, SOL_SOCKET, SO_TYPE, &ty, &tl) || ty != SOCK_STREAM) return -25;  // (TCP's alone: tcp_ioctl's)
       if (ioctl(fd, SIOCATMARK, &v) < 0) return R(-1);
       return copy_to_guest(arg, &v, 4);
     }
