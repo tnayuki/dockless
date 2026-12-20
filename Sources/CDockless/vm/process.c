@@ -409,6 +409,9 @@ int64_t do_execve_path(vtask_t *t, const char *gp, uint64_t gargv, uint64_t genv
   dkl_cwd = was_cwd; dkl_gcwd = was_gcwd;
   if (!r) futex_exit(t);  // (the old program's robust list and PI futexes, Linux's exec_mm_release)
   if (!r) pthread_mutex_lock(&proc_lock);
+  // the process ended meanwhile (exit_group on another thread: its descriptors gone already), or another
+  // thread's exec won: this one ends with it, as Linux's de_thread gives way to a fatal signal
+  if (!r && (t->proc->exiting || t->dead)) { pthread_mutex_unlock(&proc_lock); r = -EAGAIN; }
   if (!r) proc_set_args_cwd(t->proc, cwd, gcwd, ran, path, av, ev);
   for (int k = 0; av[k]; k++) free(av[k]);
   for (int k = 0; k < ne; k++) free(ev[k]);

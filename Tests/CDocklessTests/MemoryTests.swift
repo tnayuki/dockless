@@ -443,6 +443,9 @@ extension Engine {
             #expect(vm_mremap(m, 0x5000_0000, 4096, 8192, 1, 0) == -14)  // nothing there
             let s = UInt64(bitPattern: vm_mmap(m, 0, 16384, rw, anonShared, -1, 0))
             #expect(vm_mremap(m, s, 16384, 32768, 1, 0) > 0)  // shared: grown or moved too
+            // a duplicate (old size 0) onto its own address: the old one unmapped first, so EFAULT, as Linux
+            let d = UInt64(bitPattern: vm_mmap(m, 0, 4096, rw, anonShared, -1, 0))
+            #expect(vm_mremap(m, d, 0, 4096, 3, d) == -14)
             // a protected mapping moves with its protection
             let ro = UInt64(bitPattern: vm_mmap(m, 0x4000_0000, 4096, 1, anonPrivate, -1, 0))
             _ = vm_mmap(m, ro + 4096, 4096, rw, anonPrivate | 0x10, -1, 0)
