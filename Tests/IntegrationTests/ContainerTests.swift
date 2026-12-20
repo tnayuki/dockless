@@ -1379,6 +1379,20 @@ import Testing
         #expect(r.status == 0 && r.stdout == want, "\(r.stdout) \(r.stderr)")
     }
 
+    // sync, sendfile, wait and futex arguments: fsync on a pipe, sync_file_range on a device, sendfile's
+    // descriptors, waitpid(INT_MIN), a shared futex not mapped, negative requeue counts
+    @Test func syncAndFutexArgsAsLinux() throws {
+        let r = try F.dockless(["/tmp/dockless-tests/synccalls"], timeout: 30)
+        let want = """
+            fsync EINVAL EINVAL range ESPIPE
+            sendfile EBADF EBADF EINVAL ok
+            wait ESRCH
+            futex EFAULT EINVAL EINVAL
+
+            """
+        #expect(r.status == 0 && r.stdout == want, "\(r.stdout) \(r.stderr)")
+    }
+
     // eventfd: the counter's limit, bad writes, writable while it has room, its flags
     @Test func eventfdAsLinux() throws {
         let r = try F.dockless(["/tmp/dockless-tests/eventfdcalls"], timeout: 30)
