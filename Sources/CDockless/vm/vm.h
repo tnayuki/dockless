@@ -597,6 +597,15 @@ int64_t do_shmget(int key, uint64_t size, int flags);
 int64_t do_shmat(vtask_t *t, int id, uint64_t addr, int flags);
 int64_t do_shmdt(vtask_t *t, uint64_t addr);
 int64_t do_shmctl(int id, int cmd, uint64_t buf);
+// a SysV object's owner and mode (vm/ipc.c's, vm/shm.c's): Linux's kern_ipc_perm; seq its id's upper part
+struct iperm { int key; uint32_t uid, gid, cuid, cgid, mode; uint16_t seq; };
+int ipc_cap(int c);                                  // the calling task's capability c
+uint32_t ipc_euid(void);
+uint32_t ipc_egid(void);
+int ipc_perms(const struct iperm *p, int flag);      // Linux's ipcperms: 0 or -EACCES
+int ipc_owner(const struct iperm *p);                // IPC_SET and IPC_RMID's check: 0 or -EPERM
+void ipc_perm_new(struct iperm *p, int key, int flg, uint16_t seq);
+void ipc_perm_out(uint8_t *d, const struct iperm *p);  // struct ipc64_perm, 48 bytes
 int64_t do_msgget(int key, int flg);  // SysV message queues and semaphores (vm/ipc.c)
 int64_t do_msgsnd(int id, uint64_t va, uint64_t sz, int flg);
 int64_t do_msgrcv(int id, uint64_t va, uint64_t sz, int64_t type, int flg);
