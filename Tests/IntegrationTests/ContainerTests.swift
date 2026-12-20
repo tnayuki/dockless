@@ -1367,6 +1367,17 @@ import Testing
         #expect(r.status == 0 && r.stdout == want, "\(r.stdout) \(r.stderr)")
     }
 
+    // file leases kept and answered, and F_SETPIPE_SZ below what a pipe holds
+    @Test func leasesAndPipeSizeAsLinux() throws {
+        let r = try F.dockless(["/tmp/dockless-tests/leases"], timeout: 30)
+        let want = """
+            rdwr EAGAIN rd ok get 0 unlock ok get 2 bad EINVAL
+            pipe 65536 half EBUSY same ok over EPERM
+
+            """
+        #expect(r.status == 0 && r.stdout == want, "\(r.stdout) \(r.stderr)")
+    }
+
     // vmsplice: into a pipe as much as has room, out of one into memory, a full pipe, its errors
     @Test func vmspliceAsLinux() throws {
         let r = try F.dockless(["/tmp/dockless-tests/vmsplice"], timeout: 30)

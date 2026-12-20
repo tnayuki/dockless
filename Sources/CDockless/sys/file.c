@@ -203,8 +203,39 @@ void dir_rewound(int fd) {
   rewinddir(ds->dp);
   dir_release(ds);
 }
+// File leases (F_SETLEASE): the type each host fd holds, 1 + Linux's F_RDLCK or F_WRLCK, 0 for none. Kept
+// and answered only: no other open breaks one here (nothing tells the engine of a Mac process's open)
+static uint8_t *leases;
+static int nleases;
+static pthread_mutex_t leases_lock = PTHREAD_MUTEX_INITIALIZER;
+int64_t sys_lease(int fd, int set, int type) {
+  struct stat st;
+  if (fstat(fd, &st)) return R(-1);
+  if (!set) {
+    pthread_mutex_lock(&leases_lock);
+    int t = fd < nleases ? leases[fd] : 0;
+    pthread_mutex_unlock(&leases_lock);
+    return t ? t - 1 : 2;  // F_UNLCK
+  }
+  if (type != 0 && type != 1 && type != 2) return -22;
+  if (!S_ISREG(st.st_mode)) return -22;
+  int fl = sys_fd_getfl(fd);
+  if (type == 0 && (fl & O_ACCMODE) != O_RDONLY) return -11;  // a read lease on a file this fd may write: EAGAIN, as Linux's
+  pthread_mutex_lock(&leases_lock);
+  if (fd >= nleases && type != 2) {
+    int n = fd + 64;
+    uint8_t *l = realloc(leases, (size_t)n);
+    if (!l) { pthread_mutex_unlock(&leases_lock); return -12; }
+    memset(l + nleases, 0, (size_t)(n - nleases));
+    leases = l; nleases = n;
+  }
+  if (fd < nleases) leases[fd] = type == 2 ? 0 : (uint8_t)(type + 1);
+  pthread_mutex_unlock(&leases_lock);
+  return 0;
+}
 void fd_closed(int fd) {
   memfd_closing(fd);
+  if (fd >= 0) { pthread_mutex_lock(&leases_lock); if (fd < nleases) leases[fd] = 0; pthread_mutex_unlock(&leases_lock); }
   if (fd >= 0) {
     pthread_mutex_lock(&dirs_lock);
     dirstream_t *ds = fd < ndirs ? dirs[fd] : NULL;

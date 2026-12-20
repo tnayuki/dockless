@@ -491,8 +491,14 @@ void sys_dispatch(ctx_t *c) {
           if (fstat(fd, &st) || !S_ISFIFO(st.st_mode) || sys_fd_anon(fd) || device_stat(&st)) { r = -9; break; }  // EBADF: no pipe
           if (cmd == 1031 && (uint32_t)A2 > 0x80000000u) { r = -22; break; }  // (no page-sized power of two holds it)
           r = cmd == 1031 && (uint32_t)A2 > 65536 ? -1 : 65536;
+          if (cmd == 1031 && r > 0) {  // EBUSY: smaller, as Linux rounds it (a power of two of pages), than what it holds (the Mac's fstat: its count, either end)
+            uint64_t want = 4096;
+            while (want < (uint32_t)A2) want <<= 1;
+            if ((int64_t)want < st.st_size) r = -16;
+          }
           break;
         }
+        case 1024: case 1025: r = sys_lease(fd, cmd == 1024, (int)A2); break;  // F_SETLEASE, F_GETLEASE
         default: unsupported_note(U_FCNTL, cmd, 0); r = -22;
       }
       break;
