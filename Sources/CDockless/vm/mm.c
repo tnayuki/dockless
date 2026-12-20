@@ -580,6 +580,8 @@ int64_t vm_mremap_lim(mm_t *m, uint64_t old, uint64_t olen, uint64_t nlen, int f
     return remap_move(m, old, olen, nlen, flags, 0);
   }
   if (flags & FIXED) remap_unmap(m, naddr, naddr + nlen);
+  // (an old size of 0 is no overlap: the new range may have covered the old address, as on Linux, EFAULT then)
+  if (!vma_find(m, old)) return -EFAULT;
   if (olen > nlen) { remap_unmap(m, old + nlen, old + olen); olen = nlen; }
   return remap_move(m, old, olen, nlen, flags, naddr);
 }
