@@ -8,6 +8,7 @@
 #include <fcntl.h>
 #include <net/if.h>
 #include <netinet/in.h>
+#include <signal.h>
 #include <stdio.h>
 #include <sys/ioctl.h>
 #include <sys/mman.h>
@@ -42,6 +43,22 @@ int main(void) {
   getsockname(ls, (struct sockaddr *)&any, &al);
   any.sin_addr.s_addr = htonl(INADDR_ANY);
   P(connect(cs, (struct sockaddr *)&any, sizeof any));
+  {  // (as LTP's sendto01: the listener's process a child, the parent's descriptor of it closed)
+    int l2 = socket(AF_INET, SOCK_STREAM, 0), c2 = socket(AF_INET, SOCK_STREAM, 0);
+    struct sockaddr_in a2 = {.sin_family = AF_INET};
+    socklen_t l2l = sizeof a2;
+    bind(l2, (struct sockaddr *)&a2, sizeof a2);
+    listen(l2, 10);
+    getsockname(l2, (struct sockaddr *)&a2, &l2l);
+    fflush(stdout);
+    pid_t srv = fork();
+    if (!srv) { for (;;) close(accept(l2, NULL, NULL)); }
+    close(l2);
+    P(connect(c2, (struct sockaddr *)&a2, sizeof a2));
+    close(c2);
+    kill(srv, SIGKILL);
+    waitpid(srv, NULL, 0);
+  }
   int null = open("/dev/null", O_WRONLY);
   struct sockaddr_in in = {.sin_family = AF_INET, .sin_addr.s_addr = htonl(INADDR_LOOPBACK), .sin_port = htons(9)};
   P(sendto(null, "x", 1, 0, (struct sockaddr *)&in, sizeof in));

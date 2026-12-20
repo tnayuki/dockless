@@ -220,8 +220,19 @@ static uint64_t start_time(pid_t pid) {
   return bi.pbi_start_tvsec * 1000000 + bi.pbi_start_tvusec;
 }
 void net_listening(int fd) {
-  (void)fd;
-  if (!net_dir[0] || listened) return;
+  if (!net_dir[0]) return;
+  // one left on the wildcard as bound (port 0: net_bind's client socket, or none bound at all) listening now:
+  // a server after all, recorded under the port it got, so the container's connects to it (its own address,
+  // loopback, 0.0.0.0) reach it
+  struct sockaddr_storage got;
+  socklen_t gl = sizeof got;
+  if (!getsockname(fd, (void *)&got, &gl)) {
+    int port = got.ss_family == AF_INET ? ntohs(((struct sockaddr_in *)&got)->sin_port) : got.ss_family == AF_INET6 ? ntohs(((struct sockaddr_in6 *)&got)->sin6_port) : 0;
+    int any = got.ss_family == AF_INET ? !((struct sockaddr_in *)&got)->sin_addr.s_addr : got.ss_family == AF_INET6 && IN6_IS_ADDR_UNSPECIFIED(&((struct sockaddr_in6 *)&got)->sin6_addr);
+    uint32_t a; int vp;
+    if (port && any && reg_rev(sock_proto(fd), port, &a, &vp, NULL)) reg_put(sock_proto(fd), my_ip, 0, port, port);
+  }
+  if (listened) return;
   uint64_t st = start_time(getpid());
   char ip[16], p[1200]; ipstr(my_ip, ip);
   snprintf(p, sizeof p, "%s/engines/%s-%d-%llu", net_dir, ip, (int)getpid(), (unsigned long long)st);
