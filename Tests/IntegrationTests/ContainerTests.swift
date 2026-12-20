@@ -1379,6 +1379,12 @@ import Testing
         #expect(r.status == 0 && r.stdout == want, "\(r.stdout) \(r.stderr)")
     }
 
+    // RLIMIT_FSIZE: writes at its end EFBIG and SIGXFSZ, past it cut short; truncation and fallocate past it EFBIG
+    @Test func fileSizeLimitAsLinux() throws {
+        let r = try F.dockless(["/tmp/dockless-tests/fsizelimit"], timeout: 30)
+        #expect(r.status == 0 && r.stdout == "fsize 4096 0 EFBIG 1 1 EFBIG EFBIG EFBIG 0\n", "\(r.stdout) \(r.stderr)")
+    }
+
     // path calls' flags checked before any lookup, a link from /proc, O_NOATIME on another user's file
     @Test func pathFlagsAsLinux() throws {
         let r = try F.dockless(["/tmp/dockless-tests/pathflags"], timeout: 30)

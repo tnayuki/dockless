@@ -370,6 +370,15 @@ static int path_flags(int nr, const uint64_t *x) {
   }
 }
 
+// RLIMIT_FSIZE for a regular file's size made end (a write's, a truncation's): within it 0, past it EFBIG
+// (and SIGXFSZ, the VM's), as Linux's generic_write_check_limits and inode_newsize_ok
+static int fsize_ok(int fd, uint64_t end) {
+  struct stat st;
+  if (sys_fsize == ~0ull || end <= sys_fsize || (fd >= 0 && (fstat(fd, &st) || !S_ISREG(st.st_mode)))) return 0;
+  sys_xfsz = 1;
+  return -27;
+}
+
 int sys_prepare_args(sys_args_t *args, int nr, const uint64_t *x) {
   int first, second = -1;
   if (nr != 291) { int e = path_flags(nr, x); if (e) return e; }
@@ -661,8 +670,10 @@ void sys_dispatch(ctx_t *c) {
       tmpfs_statfs(nr == 43 ? p1 : NULL, (int)A0, o);
       r = copy_to_guest(A1, o, sizeof o); break; }
     case 45: if ((r = sys_resolve(c->args->path[0], p1, 1)) == -95) { r = -21; break; }  // (a name store's directory: no host file)
+      if (!r && (int64_t)A1 >= 0) r = fsize_ok(-1, A1);
       if (!r && !(r = R(truncate_nfa(p1, (off_t)A1)))) setid_truncated(p1); break;
-    case 46: r = R(tmpfs_truncate((int)A0, A1, 0)); break;
+    case 46: if ((int64_t)A1 >= 0 && (r = fsize_ok((int)A0, A1))) break;
+      r = R(tmpfs_truncate((int)A0, A1, 0)); break;
     case 48: case 439: {  // faccessat: the guest's permissions judged already (sys/perm.c); here what is there, and
       // X_OK from the mode bits (the sandbox treats an X_OK probe as an exec); faccessat2's flags Linux has
       // (AT_SYMLINK_NOFOLLOW, AT_EACCESS, AT_EMPTY_PATH), others EINVAL
@@ -908,7 +919,18 @@ void sys_dispatch(ctx_t *c) {
           r = eventfd_write(ei, &v, c->io->size);
         }
       } else if (nli >= 0) { nl_request(nli, c->io); r = c->io->size; }
-      else if (!rd) r = R(tmpfs_write(fd, NULL, 0, pv, n, at ? (off_t)A3 : 0, at));
+      else if (!rd) {
+        // (RLIMIT_FSIZE: a regular file's write from at or past it EFBIG, one reaching past it cut short)
+        struct stat st;
+        if (sys_fsize != ~0ull && c->io->size && !fstat(fd, &st) && S_ISREG(st.st_mode)) {
+          int fl = fcntl(fd, F_GETFL);
+          int64_t pos = at ? (int64_t)A3 : (fl >= 0 && (fl & O_APPEND)) ? st.st_size : lseek(fd, 0, SEEK_CUR);
+          if (pos >= 0 && (uint64_t)pos >= sys_fsize) { r = fsize_ok(-1, (uint64_t)pos + 1); break; }
+          uint64_t room = pos >= 0 ? sys_fsize - (uint64_t)pos : ~0ull;
+          for (int k = 0; k < n; k++) { if (pv[k].iov_len > room) pv[k].iov_len = room; room -= pv[k].iov_len; }
+        }
+        r = R(tmpfs_write(fd, NULL, 0, pv, n, at ? (off_t)A3 : 0, at));
+      }
       else if (at) r = R(preadv(fd, pv, n, (off_t)A3));
       else if (so_unix(fd)) r = c->io->size ? recv_plain(fd, pv, n, 0, NULL, NULL) : 0;
       else r = R(readv(fd, pv, n));
@@ -932,6 +954,7 @@ void sys_dispatch(ctx_t *c) {
       if (!S_ISREG(st.st_mode)) { r = -19; break; }
       if (off > INT64_MAX - len) { r = -27; break; }  // EFBIG
       int64_t end = off + len;
+      if (!(mode & 1) && (r = fsize_ok(-1, (uint64_t)end))) break;  // (RLIMIT_FSIZE: one growing the file past it)
       r = 0;
       if (mode & 0x12) {  // zeros over the range (to the file's end, with KEEP_SIZE)
         int64_t stop = (mode & 1) && end > st.st_size ? st.st_size : end;
