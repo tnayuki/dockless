@@ -417,7 +417,8 @@ extension Engine {
             #expect(vm_madvise(m, a, 4096, 4) == 0)  // MADV_DONTNEED
             #expect(peek(m, a) == 0)
             #expect(peek(m, a + 4096) == 9)
-            #expect(vm_madvise(m, a + 1, 4096, 4) == 0)  // unaligned: ignored
+            #expect(vm_madvise(m, a + 1, 4096, 4) == -22)  // unaligned: EINVAL
+            #expect(peek(m, a + 4096) == 9)
         }
 
         @Test func mremapShrinksGrowsAndMoves() {

@@ -83,7 +83,7 @@ extension Engine {
             #expect(g.call(226, a, 4096, 1) == 0)  // mprotect
             #expect(g.call(226, 1 << 48, 4096, 1) == -12)
             #expect(g.call(233, a, 4096, 4) == 0)  // madvise
-            #expect(g.call(233, 1 << 48, 4096, 4) == -22)
+            #expect(g.call(233, 1 << 48, 4096, 4) == -12)  // (no area there: ENOMEM, as Linux)
             #expect(g.call(215, a, 4096) == 0)  // munmap
             #expect(g.call(215, a + 1, 4096) == -22)
             #expect(fault_in(g.m, a, 0) == -14)

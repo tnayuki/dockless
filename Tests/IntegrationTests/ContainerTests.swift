@@ -1379,6 +1379,21 @@ import Testing
         #expect(r.status == 0 && r.stdout == want, "\(r.stdout) \(r.stderr)")
     }
 
+    // memory calls' arguments: madvise's advice and areas, mmap's type and the file's access, mprotect of a file
+    // not open for writing, msync's flags and areas, prctl's unused arguments, another user's CPU affinity
+    @Test func memoryCallArgsAsLinux() throws {
+        let r = try F.dockless(["/tmp/dockless-tests/memcalls"], timeout: 30)
+        let want = """
+            madvise EINVAL EINVAL EINVAL EINVAL EINVAL EINVAL EINVAL EINVAL ENOMEM ok ok
+            mmap EACCES EACCES EINVAL EOPNOTSUPP EINVAL ok mprotect EACCES ok
+            msync EBUSY EINVAL EINVAL EINVAL ENOMEM ok
+            prctl EINVAL EINVAL
+            affinity EPERM ok
+
+            """
+        #expect(r.status == 0 && r.stdout == want, "\(r.stdout) \(r.stderr)")
+    }
+
     // sync, sendfile, wait and futex arguments: fsync on a pipe, sync_file_range on a device, sendfile's
     // descriptors, waitpid(INT_MIN), a shared futex not mapped, negative requeue counts
     @Test func syncAndFutexArgsAsLinux() throws {
