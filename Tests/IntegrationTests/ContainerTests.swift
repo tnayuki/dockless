@@ -1367,6 +1367,17 @@ import Testing
         #expect(r.status == 0 && r.stdout == want, "\(r.stdout) \(r.stderr)")
     }
 
+    // eventfd: the counter's limit, bad writes, writable while it has room, its flags
+    @Test func eventfdAsLinux() throws {
+        let r = try F.dockless(["/tmp/dockless-tests/eventfdcalls"], timeout: 30)
+        let want = """
+            writable 11 full 0 over EAGAIN short EINVAL ones EINVAL
+            flags 2 4002 4002 read EAGAIN
+
+            """
+        #expect(r.status == 0 && r.stdout == want, "\(r.stdout) \(r.stderr)")
+    }
+
     // epoll's interest list: EEXIST, ENOENT, EPOLLONESHOT armed again, nesting and loops, epoll_create1's close-on-exec
     @Test func epollInterestListAsLinux() throws {
         let r = try F.dockless(["/tmp/dockless-tests/epollctl"], timeout: 30)

@@ -93,7 +93,33 @@ static int never_ready(void) {
 // for, and each entry given what it asked for of that (and what is always told: an error, a hangup, a
 // descriptor not open); the count, of the entries answered, as Linux counts. -1 and errno as poll's.
 // Use the same copy for dma-buf readiness sockets, keeping the pinned fds intact.
+static int poll_each(struct pollfd *pf, unsigned int n, int now, const int64_t *to);
+// an eventfd is writable while its counter has room (Linux's eventfd_poll), which its pipe cannot say: its
+// POLLOUT answered here, and no wait when one has it; a timerfd never is
 int sys_poll_each(struct pollfd *pf, unsigned int n, int now, const int64_t *to) {
+  if (!nefd) return poll_each(pf, n, now, to);
+  enum { MAXW = 64 };
+  int wk[MAXW], nw = 0, ready = 0;
+  pthread_mutex_lock(&efd_lock);
+  for (unsigned k = 0; k < n && nw < MAXW; k++) {
+    int i = (pf[k].events & POLLOUT) ? efd_index(pf[k].fd) : -1;
+    if (i < 0) continue;
+    pf[k].events &= ~POLLOUT;
+    int w = !efds[i].timer && efds[i].count < ~0ull - 1;
+    wk[nw++] = w ? (int)k : -(int)k - 1;
+    ready |= w;
+  }
+  pthread_mutex_unlock(&efd_lock);
+  if (!nw) return poll_each(pf, n, now, to);
+  int r = poll_each(pf, n, now || ready, to);
+  for (int j = 0; j < nw; j++) {
+    int k = wk[j] >= 0 ? wk[j] : -wk[j] - 1;
+    pf[k].events |= POLLOUT;
+    if (r >= 0 && wk[j] >= 0) { if (!pf[k].revents) r++; pf[k].revents |= POLLOUT; }
+  }
+  return r;
+}
+static int poll_each(struct pollfd *pf, unsigned int n, int now, const int64_t *to) {
   int copy = 0;
   for (nfds_t k = 0; !copy && k < n; k++) {
     copy = snd_pcm_fd(pf[k].fd) || gpu_dma_size(pf[k].fd) >= 0;
@@ -463,8 +489,10 @@ void sys_dispatch(ctx_t *c) {
         case 8: r = R(fcntl(fd, F_SETOWN, (int)A2)); break;   // F_SETOWN
         case 9: r = R(fcntl(fd, F_GETOWN)); break;            // F_GETOWN
         case 2: r = R(fcntl(fd, F_SETFD, (int)A2)); break;
-        case 3: r = sys_fd_getfl(fd); r = r < 0 ? R(-1) : oflags_d2l((int)r & ~sys_fd_marks(fd)) | largefile(fd); break;  // (a place's mark: not the guest's)
-        case 4: r = R(sys_fd_setfl(fd, oflags_l2d((int)A2) & (O_APPEND | O_NONBLOCK))); break;  // (a place's mark kept)
+        case 3: if ((r = efd_flags(fd, 0, 0)) >= 0) break;
+          r = sys_fd_getfl(fd); r = r < 0 ? R(-1) : oflags_d2l((int)r & ~sys_fd_marks(fd)) | largefile(fd); break;  // (a place's mark: not the guest's)
+        case 4: if ((r = efd_flags(fd, 1, (A2 & 04000) != 0)) >= 0) { r = 0; break; }
+          r = R(sys_fd_setfl(fd, oflags_l2d((int)A2) & (O_APPEND | O_NONBLOCK))); break;  // (a place's mark kept)
         case 5: case 6: case 7: case 36: case 37: case 38: {  // record locks: the host's, for a caller without a VM (tests); a guest's are vm/reclock.c's
           // Linux: short type, short whence, off_t start, off_t len, pid_t pid; types RD 0, WR 1, UN 2
           _Alignas(8) uint8_t g[32];

@@ -123,11 +123,34 @@ int64_t eventfd_write(int i, const void *buf, size_t n) {
   if (v == ~0ull) return -22;
   pthread_mutex_lock(&efd_lock);
   if (efds[i].timer) { pthread_mutex_unlock(&efd_lock); return -22; }  // a timerfd is not written to
+  // the counter at most 2^64 - 2: a write past it waits for a read, or EAGAIN when nonblocking, as Linux's
+  while (efds[i].count > ~0ull - 1 - v) {
+    int nb = efds[i].nonblock;
+    pthread_mutex_unlock(&efd_lock);
+    if (nb) return -11;
+    struct timespec ms = {0, 1000000};
+    if (nanosleep(&ms, NULL) < 0 && errno == EINTR) return -4;  // (a signal the VM sends to end the wait)
+    pthread_mutex_lock(&efd_lock);
+    if (efds[i].wfd < 0) { pthread_mutex_unlock(&efd_lock); return -9; }
+  }
   efds[i].count += v;
   char b = 1;
   if (v) write(efds[i].wfd, &b, 1);
   pthread_mutex_unlock(&efd_lock);
   return 8;
+}
+// F_GETFL and F_SETFL on an eventfd or timerfd: O_RDWR, and O_NONBLOCK as the guest set it (the pipe under it
+// is always nonblocking here); -1 when fd is none
+int efd_flags(int fd, int set, int nonblock) {
+  if (!nefd) return -1;
+  pthread_mutex_lock(&efd_lock);
+  int i = efd_index(fd), r = -1;
+  if (i >= 0) {
+    if (set) efds[i].nonblock = nonblock;
+    r = 2 | (efds[i].nonblock ? 04000 : 0);
+  }
+  pthread_mutex_unlock(&efd_lock);
+  return r;
 }
 int64_t eventfd_read(int i, void *buf, size_t n) { return eventfd_read_on(i, efds[i].rfd, buf, n); }
 // read by fd (the one the call holds: waited on, whatever happens to the entry's other fds meanwhile)
