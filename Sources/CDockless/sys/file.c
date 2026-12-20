@@ -11,7 +11,7 @@ static int one_pipe(int a, int b) {
 }
 
 // Some devices use a pipe for readiness. Its bytes belong to the device.
-static int device_pipe(int fd) {
+int device_pipe(int fd) {
   return efd_index(fd) >= 0 || snd_pcm_fd(fd) || gpu_dma_size(fd) >= 0 || gpu_sync_fd(fd);
 }
 

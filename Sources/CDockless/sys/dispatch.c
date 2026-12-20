@@ -912,6 +912,68 @@ void sys_dispatch(ctx_t *c) {
       if (r > 0 && ((A1 && copy_to_guest(A1, &in, 8)) || (A3 && copy_to_guest(A3, &out, 8)))) r = -14;
       break;
     }
+    case 75: {  // vmsplice: a pipe's write end takes the vectors (as much as has room once there is some), its read end gives into them
+      if ((unsigned)A3 & ~15u) { r = -22; break; }  // SPLICE_F_MOVE, NONBLOCK, MORE, GIFT
+      if (A2 > 1024) { r = -22; break; }            // IOV_MAX
+      struct stat st;
+      int fl = sys_fd_getfl((int)A0);
+      if (fl < 0 || sys_fd_fstat((int)A0, &st) || !S_ISFIFO(st.st_mode) || device_pipe((int)A0)) { r = -9; break; }
+      size_t w = sys_x86 == X86_32 ? 8 : 16, n = (size_t)A2, total = 0;
+      uint64_t iov[2 * 1024];
+      for (size_t k = 0; k < n; k++) {
+        uint32_t v32[2];
+        if (w == 8 ? copy_from_guest(A1 + k * 8, v32, 8) : copy_from_guest(A1 + k * 16, &iov[2 * k], 16)) { r = -14; goto vms_done; }
+        if (w == 8) { iov[2 * k] = v32[0]; iov[2 * k + 1] = v32[1]; }
+        if ((int64_t)iov[2 * k + 1] < 0) { r = -22; goto vms_done; }
+        total += iov[2 * k + 1];
+      }
+      if (!total) { r = 0; break; }
+      int wr = (fl & O_ACCMODE) != O_RDONLY, nb = (A3 & 2) || (fl & O_NONBLOCK);
+      char buf[1 << 16];
+      if (wr) {
+        // room in the pipe (a Mac pipe's fstat: what it holds, of st_blksize; 64 KiB, F_GETPIPE_SZ's), waited for unless nonblocking
+        size_t room = 0;
+        for (;;) {
+          if (sys_fd_fstat((int)A0, &st)) { r = R(-1); goto vms_done; }
+          room = st.st_size < 65536 ? 65536 - (size_t)st.st_size : 0;
+          if (room) break;
+          if (nb) { r = -11; goto vms_done; }
+          struct pollfd p = {(int)A0, POLLOUT, 0};
+          if (poll(&p, 1, -1) < 0) { r = R(-1); goto vms_done; }
+          if (p.revents & (POLLERR | POLLHUP)) { r = -32; goto vms_done; }
+        }
+        size_t len = total < room ? total : room, got = 0;
+        if (len > sizeof buf) len = sizeof buf;
+        for (size_t k = 0; k < n && got < len; k++) {
+          size_t take = iov[2 * k + 1] < len - got ? iov[2 * k + 1] : len - got;
+          if (take && copy_from_guest(iov[2 * k], buf + got, take)) { if (!got) { r = -14; goto vms_done; } break; }
+          got += take;
+        }
+        r = R(write((int)A0, buf, got));
+      } else {
+        if (nb) { struct pollfd p = {(int)A0, POLLIN, 0}; if (poll(&p, 1, 0) == 0) { r = -11; break; } }
+        // as much as the vectors can take, they looked at first: what is read from the pipe is gone from it
+        size_t ok = 0;
+        for (size_t k = 0; k < n && ok < sizeof buf; k++) {
+          if (!iov[2 * k + 1]) continue;
+          if (guest_writable(iov[2 * k], iov[2 * k + 1])) break;
+          ok += iov[2 * k + 1];
+        }
+        if (!ok) { r = -14; break; }
+        size_t len = ok < sizeof buf ? ok : sizeof buf;
+        ssize_t got = read((int)A0, buf, len);
+        if (got < 0) { r = R(-1); break; }
+        size_t put = 0;
+        for (size_t k = 0; k < n && put < (size_t)got; k++) {
+          size_t give = iov[2 * k + 1] < (size_t)got - put ? iov[2 * k + 1] : (size_t)got - put;
+          if (give && copy_to_guest(iov[2 * k], buf + put, give)) { r = put ? (int64_t)put : -14; goto vms_done; }
+          put += give;
+        }
+        r = got;
+      }
+    vms_done:
+      break;
+    }
     case 77: r = -22; break;  // tee: Darwin cannot copy pipe contents without consuming them
     case 73: { // ppoll
       // the timeout: vm/'s copy of it (what is left of it written back by vm/), else the guest's

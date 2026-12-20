@@ -209,6 +209,7 @@ int perm_moves(int nr);  // whether call nr may change what perm.c has cached (p
 size_t linux_dirent(char *dst, size_t space, uint64_t ino, uint64_t next, int type, const char *name);
 int64_t do_getdents64(int fd, char *buf, size_t n);
 int64_t do_splice(int in, int64_t *oi, int out, int64_t *oo, size_t len, unsigned flags);
+int device_pipe(int fd);  // a pipe standing for a device (eventfd, a PCM, a GPU fence): its bytes the device's
 int sockaddr_unnamed(const struct sockaddr_storage *ss, socklen_t dl);
 int64_t do_getdents64_room(int fd, char *buf, size_t n, size_t room);
 void fd_closed(int fd);
