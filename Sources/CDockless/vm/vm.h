@@ -333,6 +333,7 @@ struct sigframe {
 typedef struct {
   int used; proc_t *p; int tid, notify, signo; uint64_t value, interval_ns, expires_ns; dispatch_source_t src;
   uint64_t overrun_acc; int overrun_last;  // expirations no signal went for since the last one; that one's count (timer_getoverrun)
+  int inflight;  // its signal sent and not yet taken: expirations meanwhile are overruns, counted when it is (Linux's dequeue)
 } vtimer_t;
 #define MAXSEGS 4096  // (Linux's SHMMNI; /proc/sys/kernel/shmmni)
 #define IN_ACCESS 0x1

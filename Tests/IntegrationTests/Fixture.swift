@@ -67,6 +67,10 @@ enum Fixture {
                 // record locks the same on each ISA, i386's two struct flocks too (FEX)
                 x("x86_64-linux-musl", "reclock-amd64", "reclock"), x("x86-linux-musl", "reclock-i386", "reclock"),
                 x("x86_64-linux-musl", "mremap-x86", "mremap"), x("x86_64-linux-musl", "sysvipc-x86", "sysvipc"), x("x86-linux-musl", "mremap-i386", "mremap"),
+                // LTP's fixes on each ISA (the x86 calls' own numbers and structures)
+                x("x86_64-linux-musl", "timercalls-x86", "timercalls"), x("x86-linux-musl", "timercalls-i386", "timercalls"),
+                x("x86_64-linux-musl", "memcalls-x86", "memcalls"), x("x86-linux-musl", "memcalls-i386", "memcalls"),
+                x("x86_64-linux-musl", "sockpath-x86", "sockpath"), x("x86-linux-musl", "sockpath-i386", "sockpath"),
             ]
             try buildGuests(jobs.map { ($0.name, $0.args + ["-o", "\(out)/\($0.name)", "\(guest)/\($0.source).c"]) }, into: out)
             // stackperm three ways: PT_GNU_STACK without X (as built), with X, none (its program header edited:

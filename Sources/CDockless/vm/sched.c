@@ -232,13 +232,16 @@ int64_t do_sched(vtask_t *t, int nr, const uint64_t *a) {
       size_t l = sizeof ncpu;
       sysctlbyname("hw.ncpu", &ncpu, &l, NULL, 0);
       uint64_t all = ncpu >= 64 ? ~0ull : (1ull << ncpu) - 1;
-      if (nr == 123 && (a[1] * 8 < (uint64_t)ncpu || (a[1] & 7))) return -EINVAL;
+      // (a size of whole longs, an i386 program's 4 bytes: compat_sys_sched_getaffinity's)
+      size_t unit = t->mm->x86 == X86_32 ? 4 : 8, ret = unit == 4 && ncpu <= 32 ? 4 : 8;
+      if (nr == 123 && (a[1] * 8 < (uint64_t)ncpu || (a[1] & (unit - 1)))) return -EINVAL;
+      if (nr == 123 && a[1] < ret) ret = a[1];
       pthread_mutex_lock(&proc_lock);
       struct target g;
       int there = pid >= 0 && find(t, pid, &g);  // (a negative one is none, as Linux's)
       pthread_mutex_unlock(&proc_lock);
       if (!there) return -ESRCH;
-      if (nr == 123) return user_write(t->mm, a[2], &all, sizeof all) ? -EFAULT : 8;
+      if (nr == 123) return user_write(t->mm, a[2], &all, ret) ? -EFAULT : (int64_t)ret;
       uint64_t m = 0;
       if (user_read(t->mm, a[2], &m, a[1] < 8 ? (size_t)a[1] : 8)) return -EFAULT;
       if (!may_change(t, &g, 0)) return -EPERM;  // (another's: its owner's, or CAP_SYS_NICE)
