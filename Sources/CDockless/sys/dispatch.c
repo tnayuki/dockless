@@ -353,8 +353,26 @@ int sys_readlink_at(int dirfd, const char *gp, char *out, size_t cap) {
   return n < 0 ? -lerr(errno) : (int)n;
 }
 
+// path calls' flags (and modes) as Linux checks them, before any lookup: unlinkat's AT_REMOVEDIR alone,
+// linkat's AT_SYMLINK_FOLLOW and AT_EMPTY_PATH, renameat2's three (RENAME_EXCHANGE with neither other;
+// RENAME_WHITEOUT CAP_MKNOD's), faccessat's mode R_OK, W_OK, X_OK, statx's flags (not both sync types)
+// and no reserved mask bit
+static int path_flags(int nr, const uint64_t *x) {
+  switch (nr) {
+    case 35: return x[2] & ~0x200ull ? -22 : 0;
+    case 37: return x[4] & ~0x1400ull ? -22 : 0;
+    case 276:
+      if ((x[4] & ~7ull) || ((x[4] & 2) && (x[4] & 5))) return -22;
+      return (x[4] & 4) && !ids_cap(27) ? -1 : 0;
+    case 48: case 439: return x[2] & ~7ull ? -22 : 0;
+    case 291: return (x[2] & ~0x7900ull) || (x[2] & 0x6000) == 0x6000 || (x[3] & 0x80000000u) ? -22 : 0;
+    default: return 0;
+  }
+}
+
 int sys_prepare_args(sys_args_t *args, int nr, const uint64_t *x) {
   int first, second = -1;
+  if (nr != 291) { int e = path_flags(nr, x); if (e) return e; }
   switch (nr) {
     case 5: case 6: case 8: case 9: case 11: case 12: case 14: case 15: case 43: case 45: first = 0; break;
     case 33: case 34: case 35: case 48: case 439: case 53: case 54: case 56: case 78: case 79: case 291: first = 1; break;
@@ -401,6 +419,7 @@ int sys_prepare_args(sys_args_t *args, int nr, const uint64_t *x) {
   }
   args->path[first] = args->names[0];
   int r = guest_str(x[first], args->names[0], sizeof args->names[0]);
+  if (!r && nr == 291) r = path_flags(nr, x);  // (statx: its name read first)
   if (r || second < 0) return r;
   args->path[second] = args->names[1];
   return guest_str(x[second], args->names[1], sizeof args->names[1]);
@@ -590,7 +609,9 @@ void sys_dispatch(ctx_t *c) {
           break;
         }
       }
-      if (!(r = at_path((int)A0, c->args->path[1], p1, 0)) && !(r = at_path_w((int)A2, c->args->path[3], p2, OV_CREATE))) r = R(linkat(AT_FDCWD, p1, AT_FDCWD, p2, NFA)); break;
+      if (!(r = at_path((int)A0, c->args->path[1], p1, 0)) && !(r = at_path_w((int)A2, c->args->path[3], p2, OV_CREATE))) r = R(linkat(AT_FDCWD, p1, AT_FDCWD, p2, NFA));
+      if (r == -1 && (!strncmp(c->args->path[1], "/proc/", 6) || !strncmp(c->args->path[1], "/sys/", 5))) r = -18;  // (another filesystem's: EXDEV)
+      break;
     case 38: case 276: {
       unsigned fl = nr == 276 ? (unsigned)A4 : 0;
       if (fl & ~3u) { r = -22; break; }

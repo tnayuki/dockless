@@ -1379,6 +1379,16 @@ import Testing
         #expect(r.status == 0 && r.stdout == want, "\(r.stdout) \(r.stderr)")
     }
 
+    // path calls' flags checked before any lookup, a link from /proc, O_NOATIME on another user's file
+    @Test func pathFlagsAsLinux() throws {
+        let r = try F.dockless(["/tmp/dockless-tests/pathflags"], timeout: 30)
+        let want = """
+            flags EINVAL EINVAL EINVAL EINVAL EINVAL EINVAL EINVAL ok EXDEV EPERM
+
+            """
+        #expect(r.status == 0 && r.stdout == want, "\(r.stdout) \(r.stderr)")
+    }
+
     // socket calls' errors (a level an IPv4 socket has not, no ioctl buffer, sendto on a file, a unix address for an
     // internet socket, a socket file not writable) and what an O_PATH descriptor is good for
     @Test func socketAndOpathErrorsAsLinux() throws {
