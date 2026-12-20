@@ -56,7 +56,7 @@ enum Fixture {
                 "reaped", "orphan", "watches", "inoclose", "storefd", "memfd", "gpudiscovery", "splice", "unaligned", "jitcode", "pagecross", "insnfuzz", "traps", "storerace",
                 "pifutex", "vdso", "reclock", "sharedpriv", "getfattr", "setfattr", "stackperm", "cloneflags", "mmsg", "pipesz", "sysvipc", "mqueue", "argchecks", "sysvshm",
                 "vmsplice", "leases", "sigcalls", "epollctl", "eventfdcalls", "timercalls",
-                "filecalls", "synccalls", "memcalls", "sockpath",
+                "filecalls", "synccalls", "memcalls", "sockpath", "pathflags",
             ] {
                 jobs.append((p, pie, p))
             }

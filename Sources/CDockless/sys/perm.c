@@ -391,7 +391,8 @@ int64_t perm_gate(ctx_t *c) {
       int acc = fl & 3, mask = acc == 0 ? 4 : acc == 1 ? 2 : 6;
       if (fl & 01000) mask |= 2;
       if (S_ISDIR(l.mode) && (mask & 2)) return 0;  // (EISDIR, the call's)
-      return may(&w, &l, mask);
+      if ((r = may(&w, &l, mask))) return r;
+      return (fl & 01000000) && !owner_or(&w, &l) ? -1 : 0;  // O_NOATIME: the owner's (CAP_FOWNER), else EPERM
     }
     case 88: {  // utimensat: now (both UTIME_NOW, or no times) the owner's or a writer's; other times the owner's
       int dfd = (int)x[0], fl = (int)x[3];
