@@ -14,6 +14,7 @@
 #include <stdio.h>
 #include <string.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <sys/un.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -52,6 +53,7 @@ static void overflow(void) {
 
 int main(int argc, char **argv) {
   const char *d = argc > 1 ? argv[1] : "/tmp";  // (where the socket files go: a short host path, macOS's sun_path being 104 bytes)
+  umask(0);  // (the socket files writable by uid 1000's children too: connecting needs write permission on them)
   int sv[2];
   socketpair(AF_UNIX, SOCK_STREAM, 0, sv);
   struct ucred c = peer(sv[0]);

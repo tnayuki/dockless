@@ -756,6 +756,7 @@ int64_t so_opt(int set, int fd, int lv, int o, void *v, uint32_t len, uint32_t *
     return 0;
   }
   if (lv == 255 && k.type == 3 && o == 1) return set ? 0 : put_int(v, lenp, 0, 0);  // ICMP_FILTER on a raw socket
-  if (!set && inet && (lv == 0 || lv == 41 || lv == 6 || lv == 17)) return -95;
+  // (an IPv4 socket's getsockopt at any other level: ip_getsockopt's EOPNOTSUPP; an IPv6 one's at the IPv4 ones)
+  if (!set && (k.fam == 2 || (inet && (lv == 0 || lv == 41 || lv == 6 || lv == 17)))) return -95;
   return -92;
 }

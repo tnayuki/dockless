@@ -1379,6 +1379,18 @@ import Testing
         #expect(r.status == 0 && r.stdout == want, "\(r.stdout) \(r.stderr)")
     }
 
+    // socket calls' errors (a level an IPv4 socket has not, no ioctl buffer, sendto on a file, a unix address for an
+    // internet socket, a socket file not writable) and what an O_PATH descriptor is good for
+    @Test func socketAndOpathErrorsAsLinux() throws {
+        let r = try F.dockless(["/tmp/dockless-tests/sockpath"], timeout: 30)
+        let want = """
+            sock EOPNOTSUPP EFAULT EFAULT ENOTSOCK EAFNOSUPPORT EACCES
+            opath ok ok ok ok ok EBADF EBADF EBADF EBADF EBADF EBADF EBADF
+
+            """
+        #expect(r.status == 0 && r.stdout == want, "\(r.stdout) \(r.stderr)")
+    }
+
     // memory calls' arguments: madvise's advice and areas, mmap's type and the file's access, mprotect of a file
     // not open for writing, msync's flags and areas, prctl's unused arguments, another user's CPU affinity
     @Test func memoryCallArgsAsLinux() throws {

@@ -1368,6 +1368,11 @@ void sys_dispatch(ctx_t *c) {
       const uint8_t *la = c->args->addr;
       socklen_t ln = A2 < sizeof c->args->addr ? (socklen_t)A2 : (socklen_t)sizeof c->args->addr;
       struct sockaddr_storage ss; socklen_t dl; if ((r = sockaddr_l2d(la, ln, &ss, &dl))) break;
+      {  // an address of another family than an internet socket's: EAFNOSUPPORT (inet_bind's, inet6_bind's)
+        struct sockaddr_storage me; socklen_t ml = sizeof me;
+        if (nr == 200 && ln >= 2 && *(const uint16_t *)la && !getsockname((int)A0, (void *)&me, &ml) &&
+            (me.ss_family == AF_INET || me.ss_family == AF_INET6) && ss.ss_family != me.ss_family) { r = -97; break; }
+      }
       if (nr == 200 && net_dir[0] && (ss.ss_family == AF_INET || ss.ss_family == AF_INET6)) { r = net_bind((int)A0, &ss, dl); break; }
       int wild = 0;  // (no virtual network: a wildcard moved to loopback, for /proc/net/tcp)
       if (nr == 200 && !net_dir[0]) {  // no virtual network: listening stays on loopback, never on the Mac's interfaces
@@ -1378,6 +1383,11 @@ void sys_dispatch(ctx_t *c) {
       if (nr == 203 && (r = net_dest((int)A0, &ss))) break;
       int un = ss.ss_family == AF_UNIX && ((struct sockaddr_un *)&ss)->sun_path[0];  // a socket's file: SEQPACKET or not (seqpacket.c)
       const char *sun = un ? sun_host(&ss) : NULL;  // (its whole host path: sys/socket.c may have made it short)
+      if (nr == 203 && un && ln > 2) {  // (the caller's write permission on the socket's file, as Linux's unix_find_bsd)
+        char gp[110] = {0};
+        memcpy(gp, la + 2, ln - 2 < sizeof gp - 1 ? ln - 2 : sizeof gp - 1);
+        if ((r = perm_connect(gp))) break;
+      }
       if (nr == 203 && un && (r = sp_connecting((int)A0, sun))) break;
       int abstract = ln > 2 && *(const uint16_t *)la == 1 && !la[2];  // an abstract name (socket.c)
       if (nr == 200 && abstract) r = sockaddr_abs_bind((int)A0, la, ln, &ss, dl);
@@ -1411,6 +1421,7 @@ void sys_dispatch(ctx_t *c) {
       r = R(nr == 204 ? getsockname((int)A0, (void *)&ss, &dl) : getpeername((int)A0, (void *)&ss, &dl));
       if (!r) { net_view((int)A0, &ss, nr == 204); r = socket_name(A1, A2, &ss, dl, 0); } break; }
     case 206: { int nli = nnl ? nl_index((int)A0) : -1; if (nli >= 0) { nl_request(nli, c->io); r = c->io->size; break; }
+      { struct stat st; if (!fstat((int)A0, &st) && !S_ISSOCK(st.st_mode)) { r = -88; break; } }  // (ENOTSOCK)
       int fo; if ((r = fastopen(c, (int)A0, (int)A3, A4, A5, &fo))) break;
       uint64_t to = fo ? 0 : A4;  // (connected now: sent without the address)
       struct sockaddr_storage ss; socklen_t dl = 0; if (to) { if ((r = guest_sockaddr_in(to, (socklen_t)A5, &ss, &dl))) break; if (net_dest((int)A0, &ss)) { r = A2; break; } }
