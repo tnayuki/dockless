@@ -293,8 +293,8 @@ extension Engine {
 
         @Test func listenersAcceptThemAndOtherFamiliesAreRefused() {
             let b = Box()
-            #expect(sys(198, 2, 5, 0) == -93)  // AF_INET: EPROTONOSUPPORT, as Linux (not the sandbox's EPERM)
-            #expect(sys(198, 10, 5, 0) == -93)  // AF_INET6
+            #expect(sys(198, 2, 5, 0) == -94)  // AF_INET: ESOCKTNOSUPPORT, as Linux without SCTP (not the sandbox's EPERM)
+            #expect(sys(198, 10, 5, 0) == -94)  // AF_INET6
             let s = Int32(truncatingIfNeeded: sys(198, 1, 5, 0))
             #expect(sys(200, reg(s), b.sun("/seq"), 110) == 0)
             #expect(sys(201, reg(s), 4) == 0)

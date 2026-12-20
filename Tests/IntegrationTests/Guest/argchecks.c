@@ -1,6 +1,7 @@
 // arguments Linux refuses, refused with its errnos and in its order: clocks and timers, descriptors (dup3,
 // close_range, epoll, signalfd, timerfd, sendfile), flags (faccessat2, getrandom, getrusage, sigaltstack,
-// wait4, memfd_create, sync_file_range), names (readlink, unlink of a directory, mknod's type)
+// wait4, memfd_create, sync_file_range), names (readlink, unlink of a directory, mknod's type), sockets'
+// family, type and protocol
 #define _GNU_SOURCE
 #include <errno.h>
 #include <fcntl.h>
@@ -12,6 +13,7 @@
 #include <sys/resource.h>
 #include <sys/sendfile.h>
 #include <sys/signalfd.h>
+#include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
 #include <sys/timerfd.h>
@@ -24,6 +26,8 @@ static const char *e(long r) {
   switch (errno) {
     case EINVAL: return "EINVAL"; case EBADF: return "EBADF"; case EOPNOTSUPP: return "EOPNOTSUPP"; case EISDIR: return "EISDIR";
     case ESPIPE: return "ESPIPE"; case EPERM: return "EPERM"; case EFAULT: return "EFAULT";
+    case EAFNOSUPPORT: return "EAFNOSUPPORT"; case EPROTONOSUPPORT: return "EPROTONOSUPPORT";
+    case ESOCKTNOSUPPORT: return "ESOCKTNOSUPPORT";
   }
   return "?";
 }
@@ -73,5 +77,13 @@ int main(void) {
   printf("readlink %s notlink %s unlink %s mknod %s\n", e(S(SYS_readlinkat, AT_FDCWD, "/tmp/argchecks-link", b, 0)),
          e(readlink("/tmp/argchecks-file", b, sizeof b)), e(unlink("/tmp/argchecks-dir")),
          e(mknod("/tmp/argchecks-node", S_IFMT | 0600, 0)));
+
+  int sv[2];
+  printf("socket %s %s %s %s %s %s %s %s", e(socket(0, SOCK_STREAM, 0)), e(socket(AF_INET, 75, 0)),
+         e(socket(AF_INET, SOCK_RAW, 0)), e(socket(AF_INET, SOCK_STREAM, 17)), e(socket(AF_INET, SOCK_DGRAM, 6)),
+         e(socket(AF_INET, SOCK_STREAM, 1)), e(socket(AF_UNIX, SOCK_STREAM, 6)), e(socket(AF_INET, SOCK_RDM, 0)));
+  printf(" pair %s %s %s %s %s\n", e(socketpair(0, SOCK_STREAM, 0, sv)), e(socketpair(AF_UNIX, 75, 0, sv)),
+         e(socketpair(AF_INET, SOCK_DGRAM, 17, sv)), e(socketpair(AF_INET, SOCK_STREAM, 6, sv)),
+         e(socketpair(AF_UNIX, SOCK_STREAM, 0, (int *)-1L)));
   return 0;
 }
