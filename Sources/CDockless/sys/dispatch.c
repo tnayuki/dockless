@@ -380,6 +380,28 @@ int sys_prepare_args(sys_args_t *args, int nr, const uint64_t *x) {
   return guest_str(x[second], args->names[1], sizeof args->names[1]);
 }
 
+// socket(2)'s arguments, checked in Linux's order before Darwin sees them (the sandbox
+// answers an unknown family with EPERM). Families here: unix, inet, inet6, netlink.
+static int sock_args(int fam, uint32_t type, int proto) {
+  if (type & ~(uint32_t)(0xf | 04000 | 02000000)) return -22;  // EINVAL: flags beyond NONBLOCK and CLOEXEC
+  if (fam < 0 || fam >= 46) return -97;                          // EAFNOSUPPORT
+  int t = (int)(type & 0xf);
+  if (t > 10) return -22;
+  if (fam != 1 && fam != 2 && fam != 10 && fam != 16) return -97;
+  if (fam == 1) {
+    if (proto && proto != 1) return -93;                          // EPROTONOSUPPORT
+    return t == 1 || t == 2 || t == 3 || t == 5 ? 0 : -94;        // ESOCKTNOSUPPORT
+  }
+  if (fam == 16) return t == 2 || t == 3 ? 0 : -94;
+  if (proto < 0 || proto >= 263) return -22;
+  // inet's table: stream is tcp (or mptcp), datagram udp (udplite, ping), raw any protocol but 0
+  switch (t) {
+    case 1: return !proto || proto == 6 || proto == 262 ? 0 : -93;
+    case 2: return !proto || proto == 17 || proto == 136 || proto == 1 || proto == 58 ? 0 : -93;
+    case 3: return proto ? 0 : -93;
+    default: return -94;
+  }
+}
 void sys_dispatch(ctx_t *c) {
   uint64_t *x = c->x;
   int64_t r = -38;
@@ -419,6 +441,8 @@ void sys_dispatch(ctx_t *c) {
         if ((r = adopt(fds, 2, g))) break;  // (adopt closes both on failure)
         guest_io_copy(c->io, g, sizeof g); } break; }
     case 199: { int sv[2], seq = (int)A0 == AF_UNIX && (A1 & 0xf) == 5;  // SOCK_SEQPACKET: a stream pair standing for one
+      if ((r = sock_args((int)A0, (uint32_t)A1, (int)A2))) break;
+      if ((int)A0 != AF_UNIX) { r = -95; break; }  // EOPNOTSUPP: only unix sockets come in pairs
       r = R(socketpair((int)A0, seq ? SOCK_STREAM : (int)A1 & 0xf, (int)A2, sv));
       if (!r) { for (int k = 0; k < 2; k++) { if (A1 & 02000000) fcntl(sv[k], F_SETFD, FD_CLOEXEC); if (A1 & 04000) fcntl(sv[k], F_SETFL, O_NONBLOCK);
           int one = 1; setsockopt(sv[k], SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof one); so_new(sv[k], (int)A0, (int)A1 & 0xf, (int)A2); }
@@ -1210,6 +1234,7 @@ void sys_dispatch(ctx_t *c) {
       break;
     }
     case 198: { int fam = (int)A0 == 10 ? AF_INET6 : (int)A0; int type = (int)A1 & 0xf;
+      if ((r = sock_args((int)A0, (uint32_t)A1, (int)A2))) break;
       if (fam == 16) {  // AF_NETLINK: only NETLINK_ROUTE
         if (A2 != 0) { r = -93; break; }
         int sv[2];
@@ -1226,10 +1251,9 @@ void sys_dispatch(ctx_t *c) {
         so_new(sv[0], 16, type, 0);
         r = sv[0]; break;
       }
-      // SOCK_SEQPACKET: Darwin has none; a unix one is a stream socket standing for it, others as on Linux
-      // (asked of Darwin, the sandbox refuses the socket before Darwin can say why: EPERM)
+      // SOCK_SEQPACKET: Darwin has none; a unix one is a stream socket standing for it (sock_args
+      // refuses the others, as Linux without SCTP does)
       int seq = type == 5;
-      if (seq && fam != AF_UNIX) { r = -93; break; }  // EPROTONOSUPPORT
       // Darwin's datagram ICMP socket supports echo requests without host
       // raw-socket privileges. Keep Linux's CAP_NET_RAW check and SO_TYPE.
       int echo = fam == AF_INET && type == SOCK_RAW && A2 == IPPROTO_ICMP;

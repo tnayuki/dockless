@@ -1039,7 +1039,7 @@ import Testing
 
     // Rust's std starts a child through fork on a SEQPACKET pair, and hears of a failed exec on it
     @Test func seqpacketPairsCarryAChildsExec() throws {
-        #expect(try F.dockless(["/tmp/dockless-tests/seqpacket"]).stdout == "exec=0 missing=2 msgs=3,0,5,0 inet=-1,93\n")
+        #expect(try F.dockless(["/tmp/dockless-tests/seqpacket"]).stdout == "exec=0 missing=2 msgs=3,0,5,0 inet=-1,94\n")
     }
 
     @Test func mremapAndEmptyPaths() throws {
@@ -1361,6 +1361,7 @@ import Testing
             signalfd EBADF notsfd EINVAL flags EINVAL timerfd EBADF EBADF sendfile EBADF
             faccessat2 EINVAL getrandom EINVAL EINVAL rusage EINVAL altstack EINVAL wait4 EINVAL memfd EINVAL EINVAL sfr EINVAL EINVAL ESPIPE
             readlink EINVAL notlink EINVAL unlink EISDIR mknod EINVAL
+            socket EAFNOSUPPORT EINVAL EPROTONOSUPPORT EPROTONOSUPPORT EPROTONOSUPPORT EPROTONOSUPPORT EPROTONOSUPPORT ESOCKTNOSUPPORT pair EAFNOSUPPORT EINVAL EOPNOTSUPP EOPNOTSUPP EFAULT
 
             """
         #expect(r.status == 0 && r.stdout == want, "\(r.stdout) \(r.stderr)")
