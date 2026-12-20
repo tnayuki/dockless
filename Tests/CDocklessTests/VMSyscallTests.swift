@@ -144,10 +144,10 @@ extension Engine {
             #expect(child.call(130, 1, 15) == 0)  // tkill alike
             #expect(dkl_test_proc_pending(initp.p) & (bit(15) | bit(9)) == 0)
             #expect(dkl_test_task_pending(initp.t) & bit(15) == 0)
-            #expect(initp.call(134, 10, initp.u64(0x1234, 0x0400_0000, 0x5678, 0), 0) == 0)  // a handler for SIGUSR1
+            #expect(initp.call(134, 10, initp.u64(0x1234, 0x0400_0000, 0x5678, 0), 0, 8) == 0)  // a handler for SIGUSR1
             #expect(child.call(129, 1, 10) == 0)
             #expect(dkl_test_proc_pending(initp.p) & bit(10) != 0)
-            #expect(initp.call(134, 10, initp.u64(0, 0, 0, 0), 0) == 0)  // its handler gone before it comes:
+            #expect(initp.call(134, 10, initp.u64(0, 0, 0, 0), 0, 8) == 0)  // its handler gone before it comes:
             #expect(dkl_test_deliver_dropped(initp.t) == 1)  // dropped then, pid 1 alive
             #expect(initp.call(135, 0, initp.u64(bit(1)), 0, 8) == 0)  // SIGHUP blocked: queued for when it is not
             #expect(child.call(129, 1, 1) == 0)
@@ -250,30 +250,30 @@ extension Engine {
             let g = GuestProcess(b)
             let act = g.u64(0x1234, 0x0400_0000, 0x5678, bit(2))  // handler, SA_RESTORER, restorer, mask
             let old = g.alloc(32)
-            #expect(g.call(134, 10, act, old) == 0)  // rt_sigaction
-            #expect(g.call(134, 10, 0, old) == 0)
+            #expect(g.call(134, 10, act, old, 8) == 0)  // rt_sigaction
+            #expect(g.call(134, 10, 0, old, 8) == 0)
             #expect(g.load(old, as: UInt64.self) == 0x1234)
-            #expect(g.call(134, 9, act, 0) == -22)  // SIGKILL's is not to be changed
-            #expect(g.call(134, 0, 0, old) == -22)
-            #expect(g.call(134, 65, 0, old) == -22)
+            #expect(g.call(134, 9, act, 0, 8) == -22)  // SIGKILL's is not to be changed
+            #expect(g.call(134, 0, 0, old, 8) == -22)
+            #expect(g.call(134, 65, 0, old, 8) == -22)
             #expect(g.call(129, 7000, 12) == 0)  // kill: SIGUSR2 pending
             #expect(dkl_test_proc_pending(g.p) & bit(12) != 0)
-            #expect(g.call(134, 12, g.u64(1, 0, 0, 0), 0) == 0)  // now ignored: the pending one goes
+            #expect(g.call(134, 12, g.u64(1, 0, 0, 0), 0, 8) == 0)  // now ignored: the pending one goes
             #expect(dkl_test_proc_pending(g.p) & bit(12) == 0)
             // the mask
             let set = g.u64(bit(10) | bit(9))
             let was = g.alloc(8)
-            #expect(g.call(135, 0, set, was) == 0)  // SIG_BLOCK (SIGKILL is not blocked)
-            #expect(g.call(135, 0, 0, was) == 0)
+            #expect(g.call(135, 0, set, was, 8) == 0)  // SIG_BLOCK (SIGKILL is not blocked)
+            #expect(g.call(135, 0, 0, was, 8) == 0)
             #expect(g.load(was, as: UInt64.self) == bit(10))
             #expect(g.call(129, 7000, 10) == 0)
             let pend = g.alloc(8)
-            #expect(g.call(136, pend) == 0)  // rt_sigpending: blocked and pending
+            #expect(g.call(136, pend, 8) == 0)  // rt_sigpending: blocked and pending
             #expect(g.load(pend, as: UInt64.self) == bit(10))
-            #expect(g.call(135, 1, set, 0) == 0)  // SIG_UNBLOCK
-            #expect(g.call(135, 2, g.u64(bit(3)), 0) == 0)  // SIG_SETMASK
-            #expect(g.call(135, 0, 0, was) == 0 && g.load(was, as: UInt64.self) == bit(3))
-            #expect(g.call(135, 7, set, 0) == -22)
+            #expect(g.call(135, 1, set, 0, 8) == 0)  // SIG_UNBLOCK
+            #expect(g.call(135, 2, g.u64(bit(3)), 0, 8) == 0)  // SIG_SETMASK
+            #expect(g.call(135, 0, 0, was, 8) == 0 && g.load(was, as: UInt64.self) == bit(3))
+            #expect(g.call(135, 7, set, 0, 8) == -22)
             // sigtimedwait takes a pending one at once, or times out
             let info = g.alloc(128)
             #expect(g.call(137, g.u64(bit(10)), info, g.u64(0, 1_000_000), 8) == 10)
@@ -475,7 +475,7 @@ extension Engine {
             let b = Box()
             let g = GuestProcess(b)
             let mask = g.u64(bit(10) | bit(9))
-            #expect(g.call(135, 0, mask, 0) == 0)
+            #expect(g.call(135, 0, mask, 0, 8) == 0)
             let sfd = g.call(74, reg(-1), mask, 8, 0o4000)  // signalfd4, non-blocking
             #expect(sfd >= 0)
             let buf = g.alloc(256)

@@ -924,12 +924,10 @@ void sys_dispatch(ctx_t *c) {
       struct stat st;
       int fl = sys_fd_getfl((int)A0);
       if (fl < 0 || sys_fd_fstat((int)A0, &st) || !S_ISFIFO(st.st_mode) || device_pipe((int)A0)) { r = -9; break; }
-      size_t w = sys_x86 == X86_32 ? 8 : 16, n = (size_t)A2, total = 0;
+      size_t n = (size_t)A2, total = 0;
       uint64_t iov[2 * 1024];
-      for (size_t k = 0; k < n; k++) {
-        uint32_t v32[2];
-        if (w == 8 ? copy_from_guest(A1 + k * 8, v32, 8) : copy_from_guest(A1 + k * 16, &iov[2 * k], 16)) { r = -14; goto vms_done; }
-        if (w == 8) { iov[2 * k] = v32[0]; iov[2 * k + 1] = v32[1]; }
+      for (size_t k = 0; k < n; k++) {  // (an i386 caller's vectors made 64-bit ones already, vm/i386.c)
+        if (copy_from_guest(A1 + k * 16, &iov[2 * k], 16)) { r = -14; goto vms_done; }
         if ((int64_t)iov[2 * k + 1] < 0) { r = -22; goto vms_done; }
         total += iov[2 * k + 1];
       }

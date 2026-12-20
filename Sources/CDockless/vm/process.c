@@ -602,6 +602,19 @@ int64_t do_kill(vtask_t *t, int pid, int sig) {
   return r;
 }
 
+// a real-time signal queued with a siginfo of the sender's (tkill, sigqueue: si_code negative) past the
+// target's RLIMIT_SIGPENDING: refused (EAGAIN), as Linux's sigqueue_alloc. Counted in the target process,
+// where Linux counts the user's. proc_lock held
+static int sigpending_full(proc_t *q, int sig, int code) {
+  if (sig < 32 || code >= 0) return 0;
+  uint64_t n = (uint64_t)__builtin_popcountll(q->pending);
+  for (int k = 0; k < 33; k++) n += (uint64_t)q->rtq[k].n;
+  for (vtask_t *t = q->tasks; t; t = t->next) {
+    n += (uint64_t)__builtin_popcountll(t->pending);
+    for (int k = 0; k < 33; k++) n += (uint64_t)t->rtq[k].n;
+  }
+  return n + 1 > q->rlim[11][0];
+}
 // tkill (tgid 0) and tgkill: the thread tid, of process tgid for tgkill, if by may signal it
 int64_t do_tkill(vtask_t *by, int tgid, int tid, int sig) {
   if (sig < 0 || sig > 64 || tid <= 0 || tgid < 0) return -EINVAL;
@@ -612,6 +625,7 @@ int64_t do_tkill(vtask_t *by, int tgid, int tid, int sig) {
       for (vtask_t *t = procs[i]->tasks; t; t = t->next) if (t->tid == tid && !t->dead) { hit = t; break; }
   int64_t r = !hit ? -3 : !may_signal(by->proc, &by->caps, hit->proc, sig) ? -1 : 0;
   struct sinfo si = {-6, by->proc->pid, (int32_t)by->proc->ids.r_uid, 0, 0};  // SI_TKILL
+  if (!r && sig && sigpending_full(hit->proc, sig, si.code)) r = -11;  // (Linux's EAGAIN)
   if (!r && sig && !init_shielded(hit->proc, hit, sig)) signal_task_from(hit, sig, &si);
   pthread_mutex_unlock(&proc_lock);
   return r;
@@ -620,15 +634,20 @@ int64_t do_tkill(vtask_t *by, int tgid, int tid, int sig) {
 // (its si_code, pid, uid and value), as Linux lets it: to another process only one whose si_code is
 // negative and not SI_TKILL (it cannot pass for the kernel or for kill)
 int64_t do_sigqueue(vtask_t *by, int tgid, int tid, int sig, const uint8_t info[128]) {
-  if (sig < 0 || sig > 64 || tgid <= 0 || tid < 0) return -EINVAL;
+  if (sig < 0 || sig > 64 || (tid && tgid <= 0) || tid < 0) return -EINVAL;  // (rt_tgsigqueueinfo's ids: EINVAL; rt_sigqueueinfo's below)
   struct sinfo si = {0};
   memcpy(&si.code, info + 8, 4); memcpy(&si.pid, info + 16, 4); memcpy(&si.uid, info + 20, 4); memcpy(&si.value, info + 24, 8);
   if ((si.code >= 0 || si.code == -6) && tgid != by->proc->pid) return -EPERM;
   pthread_mutex_lock(&proc_lock);
-  proc_t *q = proc_by_pid(tgid);
+  proc_t *q = tgid > 0 ? proc_by_pid(tgid) : NULL;
+  // rt_sigqueueinfo's pid may be a thread's id: its process, as Linux's find_vpid finds any task
+  for (int i = 0; !q && !tid && tgid > 0 && i < MAXPROC; i++)
+    if (procs[i] && !procs[i]->zombie)
+      for (vtask_t *t = procs[i]->tasks; t; t = t->next) if (t->tid == tgid && !t->dead) { q = procs[i]; break; }
   vtask_t *hit = NULL;
   if (q && tid) for (vtask_t *t = q->tasks; t; t = t->next) if (t->tid == tid && !t->dead) { hit = t; break; }
   int64_t r = !q || q->zombie || (tid && !hit) ? -ESRCH : !may_signal(by->proc, &by->caps, q, sig) ? -EPERM : 0;
+  if (!r && sig && sigpending_full(q, sig, si.code)) r = -11;  // (Linux's EAGAIN)
   if (!r && sig && !init_shielded(q, hit, sig)) { if (hit) signal_task_from(hit, sig, &si); else signal_proc_from(q, sig, &si); }
   pthread_mutex_unlock(&proc_lock);
   return r;

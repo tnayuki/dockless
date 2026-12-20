@@ -1367,6 +1367,17 @@ import Testing
         #expect(r.status == 0 && r.stdout == want, "\(r.stdout) \(r.stderr)")
     }
 
+    // signal calls' arguments: sigsetsize, a small alternate stack, rt_sigqueueinfo to a thread, RLIMIT_SIGPENDING
+    @Test func signalCallsAsLinux() throws {
+        let r = try F.dockless(["/tmp/dockless-tests/sigcalls"], timeout: 30)
+        let want = """
+            action EINVAL mask EINVAL altstack ENOMEM
+            bytid ok got 1 nopid ESRCH pending EAGAIN
+
+            """
+        #expect(r.status == 0 && r.stdout == want, "\(r.stdout) \(r.stderr)")
+    }
+
     // file leases kept and answered, and F_SETPIPE_SZ below what a pipe holds
     @Test func leasesAndPipeSizeAsLinux() throws {
         let r = try F.dockless(["/tmp/dockless-tests/leases"], timeout: 30)
