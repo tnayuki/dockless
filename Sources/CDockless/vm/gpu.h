@@ -50,6 +50,7 @@ int gpu_renderer_load(const char *dir, int verbose, gpu_done_fn done, struct gpu
 int gpu_remote_renderer(struct gpu_renderer *out);
 void gpu_device_lost(void);
 int gpu_dead(void);
+int gpu_res_chunk(uint64_t pa);  // 1 a resource's chunk of guest RAM, 0 not, -1 unknown (gpu_lock busy)
 
 #define MAXRES 4096
 void gpu_fence_done(uint32_t ctx, uint32_t ring, int ringed, uint64_t id);

@@ -1,6 +1,7 @@
 // Hypervisor.framework: the guest's EL1 hands each EL0 exception to the host.
 #include "vm.h"
 #include "vcpu_backends.h"
+#include "gpu.h"
 #include <Hypervisor/Hypervisor.h>
 
 #define KERNEL_VA 0xFFFFFFFFFFE00000ull  // the vector page, through TTBR1
@@ -119,6 +120,40 @@ static void flush_check(vcpu_t *cpu) {
   cpu->flush_gen = 0;
 }
 
+// an IPA as guest memory sees it: a GPU resource's pages in a RAM chunk, other RAM, a layer, or none of these
+static const char *ipa_kind(uint64_t ipa) {
+  if (!ipa) return "none";  // (the exit gave none)
+  if (ipa >= LAY_IPA) return "layer";
+  if (ipa < RAM_IPA) return "below RAM";
+  switch (gpu_res_chunk(ipa)) {
+  case 1: return "GPU resource";
+  case -1: return "RAM (GPU lock busy)";
+  default: return "RAM";
+  }
+}
+
+// An exit hv_vcpu_run should never give: all the vCPU and its task can tell, then abort.
+__attribute__((noreturn)) static void die_exit(hv_vcpu_t c, const hv_vcpu_exit_t *ex) {
+  uint64_t pc = 0, cpsr = 0, esr = 0, far = 0, elr = 0, spsr = 0;
+  hv_vcpu_get_reg(c, HV_REG_PC, &pc);
+  hv_vcpu_get_reg(c, HV_REG_CPSR, &cpsr);
+  hv_vcpu_get_sys_reg(c, HV_SYS_REG_ESR_EL1, &esr);
+  hv_vcpu_get_sys_reg(c, HV_SYS_REG_FAR_EL1, &far);
+  hv_vcpu_get_sys_reg(c, HV_SYS_REG_ELR_EL1, &elr);
+  hv_vcpu_get_sys_reg(c, HV_SYS_REG_SPSR_EL1, &spsr);
+  uint64_t ipa = ex->exception.physical_address;
+  fprintf(stderr,
+          "[dockless] vm: exit %d: syndrome %#llx va %#llx ipa %#llx (%s) pc %#llx cpsr %#llx (EL%llu) "
+          "esr_el1 %#llx far_el1 %#llx elr_el1 %#llx spsr_el1 %#llx\n",
+          ex->reason, ex->exception.syndrome, ex->exception.virtual_address, ipa, ipa_kind(ipa), pc, cpsr,
+          (cpsr >> 2) & 3, esr, far, elr, spsr);
+  if (self)
+    fprintf(stderr, "[dockless] vm: exit %d in tid %d (pid %d, %s)\n", ex->reason, self->tid,
+            self->proc ? self->proc->pid : 0, self->comm[0] ? self->comm : self->proc ? self->proc->name : "?");
+  if (gpu_state_load() > 0) fprintf(stderr, "[dockless] vm: GPU renderer %s\n", gpu_dead() ? "lost" : "alive");
+  DIE("vm: exit %d syndrome %#llx at %#llx", ex->reason, ex->exception.syndrome, pc);
+}
+
 vcpu_exit_t hvf_run(vcpu_t *cpu) {
   hv_vcpu_t c = cpu->id;
   if (cpu->asid_flush) { cpu->asid_flush = 0; hvf_flush(cpu, 0, ~0ull); }
@@ -141,10 +176,7 @@ vcpu_exit_t hvf_run(vcpu_t *cpu) {
     hv_vcpu_get_reg(c, HV_REG_PC, &pc);
     if (!(cpsr & 0xF)) return (vcpu_exit_t){.kind = VCPU_EXCEPTION, .esr = 1ull << 25, .far = 0, .pc = pc};
   }
-  if (ex->reason != HV_EXIT_REASON_EXCEPTION || (ex->exception.syndrome >> 26) != 0x16) {
-    uint64_t pc; hv_vcpu_get_reg(c, HV_REG_PC, &pc);
-    DIE("vm: exit %d syndrome %#llx at %#llx", ex->reason, ex->exception.syndrome, pc);
-  }
+  if (ex->reason != HV_EXIT_REASON_EXCEPTION || (ex->exception.syndrome >> 26) != 0x16) die_exit(c, ex);
   int vec = ex->exception.syndrome & 0xffff;
   vcpu_exit_t e = {.kind = VCPU_EXCEPTION};
   hv_vcpu_get_sys_reg(c, HV_SYS_REG_ESR_EL1, &e.esr);

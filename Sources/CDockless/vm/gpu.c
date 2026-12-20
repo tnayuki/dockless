@@ -291,6 +291,20 @@ fail:
   if (!gpu.res[r].mapped) gpu.renderer.resource_unmap((uint32_t)r);
   return NULL;
 }
+// (a fatal exit's report) 1 if guest RAM's chunk at pa holds a resource's pages (a blob's or an image's), 0 if not,
+// -1 if gpu_lock is busy. A release gives its chunks back before it drops the object: one reused meanwhile reads 1.
+int gpu_res_chunk(uint64_t pa) {
+  if (gpu_state_load() <= 0) return 0;
+  if (pthread_mutex_trylock(&gpu_lock)) return -1;
+  pa &= ~(CH - 1);
+  int found = 0;
+  for (int r = 1; r < MAXRES && !found; r++) {
+    sobj_t *o = gpu.res[r].obj;
+    for (size_t k = 0; o && k < o->nchunks && !found; k++) found = o->chunks[k] == pa;
+  }
+  pthread_mutex_unlock(&gpu_lock);
+  return found;
+}
 // vm_mmap: node offsets encode the local handle in the high word. dma-buf offsets are plain bytes.
 int gpu_mmap_obj(int h, uint64_t addr, uint64_t len, uint64_t *off, sobj_t **obj) {
   if (gpu_state_load() <= 0) return 0;
