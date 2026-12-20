@@ -65,6 +65,8 @@ int main(void) {
     printf("affinity");
     P(sched_setaffinity(c, sizeof s, &s)); P(sched_setaffinity(0, sizeof s, &s));
     P(syscall(SYS_sched_getaffinity, 0, sizeof(long), &s));  // (a long's size: i386's 4 bytes)
+    printf(" clone");
+    P(syscall(SYS_clone, 0x20000000 | SIGCHLD, 0, 0, 0, 0));  // CLONE_NEWPID without CAP_SYS_ADMIN
     printf("\n");
     fflush(stdout);
     _exit(0);

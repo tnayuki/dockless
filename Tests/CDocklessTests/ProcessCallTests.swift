@@ -219,7 +219,7 @@ extension Engine {
             #expect(sys(153, 0) > 0)
             let si = b.buf(112)
             #expect(sys(179, addr(si)) == 0)  // sysinfo
-            #expect(si.load(fromByteOffset: 32, as: UInt64.self) == 16 << 30)
+            #expect(si.load(fromByteOffset: 32, as: UInt64.self) == ProcessInfo.processInfo.physicalMemory)  // totalram
             #expect(si.load(fromByteOffset: 104, as: UInt32.self) == 1)
             let mask = b.buf(8)
             #expect(sys(123, 0, 8, addr(mask)) == 8)  // sched_getaffinity

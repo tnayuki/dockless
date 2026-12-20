@@ -598,7 +598,9 @@ static int vf_call(ctx_t *c, uint8_t mask) {
     case 285:  // copy_file_range: only a regular, readable input needs a stand-in
       return v && !v->dir && !vfd_is((int)x[2]) && !x[5] ? 2 : 1;
     case 46: r = -22; break;  // ftruncate: not open for writing
-    case 82: case 83: case 84: case 223: r = 0; break;  // fsync, fdatasync, sync_file_range, fadvise
+    case 82: case 83: r = 0; break;  // fsync, fdatasync
+    case 84: r = (x[3] & ~7ull) || (int64_t)x[1] < 0 || (int64_t)x[2] < 0 || (int64_t)(x[1] + x[2]) < (int64_t)x[1] ? -22 : 0; break;  // sync_file_range
+    case 223: r = x[3] > 5 || (int64_t)x[2] < 0 ? -22 : 0; break;  // fadvise: advice Linux has, a length not negative (EINVAL)
     case 32: return 3;  // flock: on the entry's lock file
     case 25: {  // fcntl (vm/ answers F_DUPFD and the fd flags)
       switch ((int)x[1]) {
