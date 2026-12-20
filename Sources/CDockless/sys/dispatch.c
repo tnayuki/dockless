@@ -334,6 +334,13 @@ int sys_stat_at(int dirfd, const char *gp, int flags, struct lstat *out, int *sp
 int sys_readlink_at(int dirfd, const char *gp, char *out, size_t cap) {
   char p1[4096];
   int walked = 0, r;  // (in a mount: p1 found by the layers' lookup already)
+  if (!gp[0] && dirfd >= 0 && !vfd_is(dirfd)) {  // the link an O_PATH | O_NOFOLLOW descriptor has (not a link's: ENOENT)
+    struct stat st;
+    if (fstat(dirfd, &st)) return -9;
+    if (!S_ISLNK(st.st_mode)) return -2;
+    ssize_t n = freadlink(dirfd, out, cap);
+    return n < 0 ? -lerr(errno) : (int)n;
+  }
   if (sys_ov_on()) {
     struct ovr o;
     int ir = ov_at(dirfd, gp, 0, &o);
@@ -849,6 +856,8 @@ void sys_dispatch(ctx_t *c) {
       } else {
         r = R(open(p1, fl, (int)(A3 & 07777 & ~__atomic_load_n(&ov_umask, __ATOMIC_RELAXED))));
         created = r >= 0 && (A2 & 0100) && !held && !via_fd;  // (a file reopened by its descriptor: made before)
+        // O_PATH | O_NOFOLLOW on a link: the link itself (the Mac's O_SYMLINK)
+        if (r == -40 && (A2 & 010000000) && (A2 & 0100000)) r = R(open(p1, O_SYMLINK | O_RDONLY | (fl & O_CLOEXEC)));
       }
       if (via_fd && (r == -2 || r == -40 || r >= 0)) {  // (removed, or another file put at its path: the duplicate)
         struct stat vs;

@@ -1391,11 +1391,12 @@ import Testing
         #expect(r.status == 0 && r.stdout == "fsize 4096 0 EFBIG 1 1 EFBIG EFBIG EFBIG 0\n", "\(r.stdout) \(r.stderr)")
     }
 
-    // path calls' flags checked before any lookup, a link from /proc, O_NOATIME on another user's file
+    // path calls' flags checked before any lookup, a link from /proc, a link's own O_PATH descriptor, O_NOATIME on
+    // another user's file
     @Test func pathFlagsAsLinux() throws {
         let r = try F.dockless(["/tmp/dockless-tests/pathflags"], timeout: 30)
         let want = """
-            flags EINVAL EINVAL EINVAL EINVAL EINVAL EINVAL EINVAL ok EXDEV EPERM
+            flags EINVAL EINVAL EINVAL EINVAL EINVAL EINVAL EINVAL ok EXDEV link ok ok 1 pf1 EPERM
 
             """
         #expect(r.status == 0 && r.stdout == want, "\(r.stdout) \(r.stderr)")
