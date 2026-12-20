@@ -308,6 +308,7 @@ struct nstore;
 struct ns_xattr;
 int idx_xattrs(const struct idx_ent *e, struct ns_xattr **xs, size_t *n);
 int perm_read(const struct lstat *l);
+int perm_connect(const char *path);  // a socket's file: 0, -EACCES (or a lookup's error)
 int perm_xattr_write(const struct lstat *l, const char *name);
 struct ovr { int where; const struct idx_ent *e; int lower_vis; struct stat ust; char canon[4096]; size_t cl; char host[4096]; int held; };  // where: 0 missing, 1 root, 2 image; host: (not the layers', in a mount) its host path, if resolved
 struct ov_dent { char name[256]; uint8_t type; uint64_t ino; };

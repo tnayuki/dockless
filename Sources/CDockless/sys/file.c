@@ -314,6 +314,23 @@ int64_t do_ioctl(int fd, unsigned long req, uint64_t arg) {
       return R(fcntl(fd, F_SETOWN, v));  // FIOSETOWN, SIOCSPGRP
     }
     case 0x8903: case 0x8904: { int o = fcntl(fd, F_GETOWN); if (o == -1) return R(-1); return copy_to_guest(arg, &o, 4); }
+    case 0x8905: {  // SIOCATMARK: a socket's, the int it answers written (EFAULT nowhere)
+      struct stat st;
+      int v = 0;
+      if (fstat(fd, &st) || !S_ISSOCK(st.st_mode)) return -25;
+      if (ioctl(fd, SIOCATMARK, &v) < 0) return R(-1);
+      return copy_to_guest(arg, &v, 4);
+    }
+    // SIOCSIFFLAGS, SIOCSIFADDR, SIOCSIFBRDADDR, SIOCSIFNETMASK, SIOCSIFMTU, SIOCSIFHWADDR: the struct ifreq read
+    // (EFAULT), the interface found (ENODEV); none is changed here (EPERM, as without CAP_NET_ADMIN)
+    case 0x8914: case 0x8916: case 0x891a: case 0x891c: case 0x8922: case 0x8924: {
+      struct stat st;
+      char r[40];
+      if (fstat(fd, &st) || !S_ISSOCK(st.st_mode)) return -25;
+      if (copy_from_guest(arg, r, sys_x86 == X86_32 ? 32 : 40)) return -14;
+      if (strncmp(r, "lo", 16) && !(net_my_ip() && !strncmp(r, "eth0", 16))) return -19;
+      return -1;
+    }
     case 0x5451: return R(fcntl(fd, F_SETFD, FD_CLOEXEC));
     case 0x5450: return R(fcntl(fd, F_SETFD, 0));
   }

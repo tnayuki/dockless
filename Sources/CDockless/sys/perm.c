@@ -417,6 +417,15 @@ int perm_watch(const char *path, uint32_t mask) {
   struct lstat l;
   return sys_stat_at(-100, path, follow ? 0 : 0x100, &l, &sp) || sp ? 0 : may(&w, &l, 4);
 }
+// connecting or sending to a socket by its file: the directories on the way searched, write permission on it
+int perm_connect(const char *path) {
+  struct who w;
+  who_now(&w, 0);
+  int sp, r = search_ok(&w, -100, path, 1);
+  if (r) return r;
+  struct lstat l;
+  return sys_stat_at(-100, path, 0, &l, &sp) || sp ? 0 : may(&w, &l, 2);
+}
 // reading a file's user.* extended attribute: the caller's read permission on it (0 or -EACCES)
 int perm_read(const struct lstat *l) {
   struct who w;

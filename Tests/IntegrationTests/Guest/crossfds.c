@@ -11,6 +11,7 @@
 #include <sys/eventfd.h>
 #include <sys/mman.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <sys/timerfd.h>
 #include <sys/un.h>
 #include <time.h>
@@ -56,7 +57,8 @@ int main(int argc, char **argv) {
     int s = socket(AF_UNIX, SOCK_STREAM, 0);
     if (!strcmp(argv[1], "serve")) {
       unlink(argv[2]);
-      if (bind(s, (void *)&a, sizeof a) || listen(s, 1)) { printf("listen %d\n", -errno); return 1; }
+      // (writable by any user, as postgres makes its socket: connecting needs write permission on its file)
+      if (bind(s, (void *)&a, sizeof a) || chmod(a.sun_path, 0777) || listen(s, 1)) { printf("listen %d\n", -errno); return 1; }
       printf("listening\n");
       usleep(500000);  // (the client asks and is gone before the accept: what it was is still known)
       int c = accept(s, NULL, NULL);

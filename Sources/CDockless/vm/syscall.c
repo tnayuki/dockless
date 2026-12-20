@@ -126,6 +126,21 @@ static uint64_t written_at(int h, int here, uint64_t pos, int64_t r) {
   }
   return here ? (uint64_t)(lseek(h, 0, SEEK_CUR) - r) : pos;
 }
+// the calls an O_PATH descriptor is good for (Linux's fdget_raw): closing and duplicating it, fstat, fstatfs,
+// fchdir, fcntl's F_DUPFD, F_GETFD, F_SETFD, F_GETFL and F_DUPFD_CLOEXEC, and as the directory of an *at call;
+// every other one's EBADF
+static int opath_takes(int nr, const uint64_t *a) {
+  switch (nr) {
+    case 23: case 24: case 57: case 80: case 44: case 50:
+    case 33: case 34: case 35: case 36: case 37: case 38: case 276: case 48: case 439: case 452: case 53: case 54:
+    case 56: case 437: case 78: case 79: case 88: case 291: case 264: case 281: case 428: case 429: case 433:
+    case 263: case 442: case 463: case 464: case 465: case 466:
+      return 1;
+    case 25: return a[1] <= 3 || a[1] == 1030;
+    default: return 0;
+  }
+}
+
 static int strict_args(mm_t *m, int nr, const uint64_t *a) {
   switch (nr) {
     case 86: return user_rw(m, a[2], 32, 0) || (a[3] && user_rw(m, a[3], 32, 1)) ? -EFAULT : 0;  // timerfd_settime
@@ -508,6 +523,7 @@ int vm_syscall(vtask_t *t) {
       if (file) {  // keep the file (including a PRIME reader) pinned until the VMA owns its backing
         pthread_mutex_lock(&proc_lock);
         fd = fd_host(p, fd);
+        if (fd >= 0 && fd < HREF_MAX && hopath[fd]) fd = -1;  // (an O_PATH descriptor: EBADF)
         href_get(fd);
         pthread_mutex_unlock(&proc_lock);
         if (fd < 0) { r = -9; break; }
@@ -1310,8 +1326,8 @@ int vm_syscall(vtask_t *t) {
           if (g == -100 || g < 0) continue;
           int h = fd_host(p, g);
           if (h < 0) bad = 1;
-          // (an O_PATH descriptor's extended attributes and epoll calls: EBADF, as Linux's fdget; an image's file's, sys/vfd.c's)
-          else if ((nr == 7 || nr == 10 || nr == 13 || nr == 16 || nr == 21 || nr == 22 || nr == 441) && h < HREF_MAX && hopath[h]) bad = 1;
+          // (an O_PATH descriptor: EBADF but where Linux's fdget_raw takes it; an image's file's, sys/vfd.c's)
+          else if (h < HREF_MAX && hopath[h] && !opath_takes(nr, a)) bad = 1;
           else if (npin < 6) { href_get(h); pinned[npin++] = h; }  // a close on another thread must not free the number mid-call
           a[k] = (uint64_t)(int64_t)h;
         }
