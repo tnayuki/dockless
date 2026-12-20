@@ -119,7 +119,19 @@ int sys_poll_each(struct pollfd *pf, unsigned int n, int now, const int64_t *to)
   }
   return r;
 }
+static int poll_raw(struct pollfd *pf, unsigned int n, int now, const int64_t *to);
+// a pipe whose writers are gone and that has nothing left says POLLHUP alone on Linux (the Mac's adds POLLIN)
 static int poll_each(struct pollfd *pf, unsigned int n, int now, const int64_t *to) {
+  int r = poll_raw(pf, n, now, to);
+  for (unsigned k = 0; r > 0 && k < n; k++) {
+    if ((pf[k].revents & (POLLIN | POLLHUP)) != (POLLIN | POLLHUP)) continue;
+    struct stat st;
+    int left = 0;
+    if (!fstat(pf[k].fd, &st) && S_ISFIFO(st.st_mode) && !ioctl(pf[k].fd, FIONREAD, &left) && !left) pf[k].revents &= ~POLLIN;
+  }
+  return r;
+}
+static int poll_raw(struct pollfd *pf, unsigned int n, int now, const int64_t *to) {
   int copy = 0;
   for (nfds_t k = 0; !copy && k < n; k++) {
     copy = snd_pcm_fd(pf[k].fd) || gpu_dma_size(pf[k].fd) >= 0;
@@ -1140,9 +1152,9 @@ void sys_dispatch(ctx_t *c) {
       break;
     }
     case 80: { struct stat s; if (stat_host((int)A0, NULL, &s) < 0) { r = R(-1); break; } struct lstat l; stat_d2l(&s, &l, NULL, (int)A0); r = copy_to_guest(A1, &l, sizeof l); break; }
-    case 82: case 83: {  // fsync, fdatasync: a pipe, FIFO or socket has nothing to sync, EINVAL (the Mac's says 0)
+    case 82: case 83: {  // fsync, fdatasync: a pipe, FIFO, socket or character device has nothing to sync, EINVAL (the Mac's says 0)
       struct stat st;
-      if (!fstat((int)A0, &st) && (S_ISFIFO(st.st_mode) || S_ISSOCK(st.st_mode))) { r = -22; break; }
+      if (!fstat((int)A0, &st) && (S_ISFIFO(st.st_mode) || S_ISSOCK(st.st_mode) || S_ISCHR(st.st_mode))) { r = -22; break; }
       r = R(fsync((int)A0)); break;
     }
     case 84: {  // sync_file_range: the whole file (macOS has no range); Linux's checks first (its three flags, no
@@ -1388,8 +1400,13 @@ void sys_dispatch(ctx_t *c) {
     case 175: r = euid; break;
     case 176: r = rgid; break;
     case 177: r = egid; break;
-    case 179: {
-      uint64_t s[14] = {[4] = 16ull << 30, [5] = 8ull << 30, [13] = 1};
+    case 179: {  // sysinfo: as /proc/uptime and /proc/meminfo have it (the Mac's uptime and memory)
+      uint64_t mem = 0;
+      size_t ml = sizeof mem;
+      sysctlbyname("hw.memsize", &mem, &ml, NULL, 0);
+      struct timespec up;
+      clock_gettime(CLOCK_MONOTONIC, &up);
+      uint64_t s[14] = {[0] = (uint64_t)up.tv_sec, [4] = mem, [5] = mem / 2, [10] = 1, [13] = 1};
       r = copy_to_guest(A0, s, sizeof s);
       break;
     }

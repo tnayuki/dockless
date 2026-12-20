@@ -254,6 +254,7 @@ void files_put(files_t *f) {
 int64_t do_clone(vtask_t *t, uint64_t flags, uint64_t newsp, uint64_t ptid, uint64_t tls, uint64_t ctid) {
   // a thread shares its handlers, and handlers an address space: Linux refuses either without the other
   if (((flags & 0x10000) && !(flags & 0x800)) || ((flags & 0x800) && !(flags & 0x100))) return -EINVAL;  // CLONE_THREAD, CLONE_SIGHAND, CLONE_VM
+  if ((flags & 0x6e020000) && !dkl_cap(&t->caps, 21)) return -EPERM;  // new namespaces but a user one need CAP_SYS_ADMIN
   fex_tls desc;
   int tls32 = (flags & 0x80000) && t->mm->x86 == X86_32;
   if (tls32) {

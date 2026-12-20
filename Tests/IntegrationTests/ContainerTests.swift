@@ -1426,7 +1426,8 @@ import Testing
     }
 
     // memory calls' arguments: madvise's advice and areas, mmap's type and the file's access, mprotect of a file
-    // not open for writing, msync's flags and areas, prctl's unused arguments, another user's CPU affinity
+    // not open for writing, msync's flags and areas, prctl's unused arguments, another user's CPU affinity,
+    // a new PID namespace without CAP_SYS_ADMIN
     @Test(arguments: ["memcalls", "memcalls-x86", "memcalls-i386"]) func memoryCallArgsAsLinux(program: String) throws {
         let r = try F.dockless(["/tmp/dockless-tests/\(program)"], timeout: 30)
         let want = """
@@ -1434,7 +1435,7 @@ import Testing
             mmap EACCES EACCES EINVAL EOPNOTSUPP EINVAL ok mprotect EACCES ok
             msync EBUSY EINVAL EINVAL EINVAL ENOMEM ok
             prctl EINVAL EINVAL
-            affinity EPERM ok ok
+            affinity EPERM ok ok clone EPERM
 
             """
         #expect(r.status == 0 && r.stdout == want, "\(r.stdout) \(r.stderr)")
@@ -1447,8 +1448,9 @@ import Testing
         let want = """
             fsync EINVAL EINVAL range ESPIPE
             sendfile EBADF EBADF EINVAL ok
-            wait ESRCH
+            wait ESRCH fadvise 0 EINVAL ok EINVAL
             futex EFAULT EINVAL EINVAL
+            pwrite 1 6 poll 1 0x11 1 0x10
 
             """
         #expect(r.status == 0 && r.stdout == want, "\(r.stdout) \(r.stderr)")

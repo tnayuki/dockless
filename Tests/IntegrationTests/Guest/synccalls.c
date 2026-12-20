@@ -1,10 +1,12 @@
 // sync, sendfile, wait and futex arguments as Linux checks them: fsync on a pipe or socket (EINVAL),
 // sync_file_range on a character device (ESPIPE), sendfile's descriptors (EBADF, EINVAL), waitpid(INT_MIN)
-// (ESRCH), a shared futex on memory not mapped (EFAULT), a negative requeue count (EINVAL)
+// (ESRCH), a shared futex on memory not mapped (EFAULT), a negative requeue count (EINVAL), pwrite on an
+// O_APPEND file (appends, the offset stays), poll on a pipe with no writers and nothing left (POLLHUP alone)
 #define _GNU_SOURCE
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
+#include <poll.h>
 #include <linux/futex.h>
 #include <stdio.h>
 #include <sys/mman.h>
@@ -34,12 +36,33 @@ int main(void) {
   printf(" %s", e(sendfile(wo, wo, NULL, 1)));
   printf(" %s", e(sendfile(ap, in, NULL, 1)));
   printf(" %s\n", e(sendfile(wo, in, NULL, 1)));
-  printf("wait %s\n", e(waitpid(INT_MIN, NULL, WNOHANG)));
+  printf("wait %s", e(waitpid(INT_MIN, NULL, WNOHANG)));
+  printf(" fadvise %ld", syscall(SYS_fadvise64, in, 0, 0, 0));
+  printf(" %s", e(syscall(SYS_fadvise64, in, 0, 0, 6)));
+  int img = open("/bin/sh", O_RDONLY);  // (the image's file: its own descriptor)
+  printf(" %s %s\n", e(syscall(SYS_fadvise64, img, 0, 0, 3)), e(syscall(SYS_fadvise64, img, 0, 0, 6)));
   void *m = mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
   munmap(m, 4096);
   printf("futex %s", e(syscall(SYS_futex, m, FUTEX_WAKE, 1, NULL, NULL, 0)));
   int w = 0, w2 = 0;
   printf(" %s", e(syscall(SYS_futex, &w, FUTEX_CMP_REQUEUE, -1, 1, &w2, 0)));
   printf(" %s\n", e(syscall(SYS_futex, &w, FUTEX_CMP_REQUEUE, 1, (void *)-1L, &w2, 0)));
+  int a = open("/tmp/append", O_RDWR | O_CREAT | O_TRUNC | O_APPEND, 0644);
+  write(a, "abcd", 4);
+  lseek(a, 1, SEEK_SET);
+  pwrite(a, "ef", 2, 0);
+  long cur = lseek(a, 0, SEEK_CUR);
+  printf("pwrite %ld %ld", cur, (long)lseek(a, 0, SEEK_END));
+  int pp[2];
+  pipe(pp);
+  write(pp[1], "x", 1);
+  close(pp[1]);
+  struct pollfd pf = {pp[0], POLLIN, 0};
+  char ch;
+  int n = poll(&pf, 1, -1);
+  printf(" poll %d %#x", n, pf.revents);
+  read(pp[0], &ch, 1);
+  n = poll(&pf, 1, -1);
+  printf(" %d %#x\n", n, pf.revents);
   return 0;
 }
