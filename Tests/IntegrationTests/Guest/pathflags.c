@@ -1,5 +1,6 @@
 // path calls' flags as Linux checks them before any lookup (unlinkat, linkat, renameat2, faccessat2's mode,
-// statx's flags and mask), linkat from /proc (EXDEV), and O_NOATIME on another's file (EPERM)
+// statx's flags and mask), linkat from /proc (EXDEV), a link opened with O_PATH | O_NOFOLLOW (read by readlinkat
+// with no name), and O_NOATIME on another's file (EPERM)
 #define _GNU_SOURCE
 #include <errno.h>
 #include <fcntl.h>
@@ -28,6 +29,13 @@ int main(void) {
   P(statx(AT_FDCWD, "/tmp/pf1", 0, -1, &sx));
   P(statx(AT_FDCWD, "/tmp/pf1", 0, STATX_BASIC_STATS, &sx));
   P(linkat(AT_FDCWD, "/proc/cpuinfo", AT_FDCWD, "/tmp/pf3", 0));
+  unlink("/tmp/pflink");
+  symlink("pf1", "/tmp/pflink");
+  int lf = open("/tmp/pflink", O_PATH | O_NOFOLLOW);
+  char t[64] = {0};
+  struct stat ls;
+  printf(" link %s %s %d", e(lf), e(readlinkat(lf, "", t, sizeof t)), !fstat(lf, &ls) && S_ISLNK(ls.st_mode));
+  printf(" %s", t);
   fflush(stdout);
   if (!fork()) {
     setuid(65534);
