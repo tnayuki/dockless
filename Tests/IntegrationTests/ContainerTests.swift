@@ -1378,6 +1378,18 @@ import Testing
         #expect(r.status == 0 && r.stdout == want, "\(r.stdout) \(r.stderr)")
     }
 
+    // file calls as Linux's: pwrite with O_APPEND, fallocate's modes, fadvise's checks, RWF_ flags
+    @Test func fileCallsAsLinux() throws {
+        let r = try F.dockless(["/tmp/dockless-tests/filecalls"], timeout: 30)
+        let want = """
+            append aaaabb
+            keep ok 8 punch ok 1111 nokeep EOPNOTSUPP zero ok 16 rdonly EBADF neg EINVAL
+            fadvise ok EINVAL ESPIPE preadv2 EOPNOTSUPP pwritev2 EOPNOTSUPP
+
+            """
+        #expect(r.status == 0 && r.stdout == want, "\(r.stdout) \(r.stderr)")
+    }
+
     // a misaligned exclusive load: SIGBUS, BUS_ADRALN (1), at that address
     @Test func misalignedExclusiveIsSIGBUS() throws {
         let r = try F.dockless(["/tmp/dockless-tests/unaligned"], timeout: 30)

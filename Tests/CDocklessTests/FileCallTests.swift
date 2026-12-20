@@ -575,7 +575,8 @@ extension Engine {
             #expect(b.text(f) == "0123")
             let fd = b.open("/f", rdwr)
             #expect(sys(46, reg(fd), 2) == 0)
-            #expect(sys(47, reg(fd), 1, 0, 10) == -95)  // a mode other than 0: EOPNOTSUPP
+            #expect(sys(47, reg(fd), 4, 0, 10) == -95)  // a mode ext4 has none of: EOPNOTSUPP
+            #expect(sys(47, reg(fd), 1, 0, 10) == 0 && b.stat("/f")?.size == 2)  // KEEP_SIZE: the size stays
             #expect(sys(47, reg(fd), 0, 0, 100) == 0)  // extends
             #expect(b.stat("/f")?.size == 100)
             #expect(sys(47, reg(fd), 0, 0, 10) == 0)  // within: nothing to do

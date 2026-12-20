@@ -138,6 +138,8 @@ ssize_t tmpfs_splice_room(int fd, off_t offset, size_t len) {
 }
 
 ssize_t tmpfs_write(int fd, const void *buf, size_t len, const struct iovec *iov, int n, off_t offset, int positioned) {
+  // a positioned write to an O_APPEND file appends, as Linux's (the Mac's writes at the offset)
+  if (positioned && (fcntl(fd, F_GETFL) & O_APPEND)) positioned = 0;
   const struct temporary_mount *m = lookup(NULL, fd);
   struct stat st;
   int limited = m && m->limit && !fstat(fd, &st) && S_ISREG(st.st_mode);

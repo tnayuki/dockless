@@ -117,6 +117,15 @@ static void proc_fresh_at(int dirfd, const char *name, int follow) {
   else strlcpy(dkl_open_host, out, sizeof dkl_open_host);
 }
 
+// where a write of r bytes went: from the descriptor's offset (here), else at pos; an O_APPEND file's at its end,
+// a positioned one's too (sys/tmpfs.c appends it, as Linux's)
+static uint64_t written_at(int h, int here, uint64_t pos, int64_t r) {
+  if (!here && (fcntl(h, F_GETFL) & O_APPEND)) {
+    struct stat st;
+    if (!fstat(h, &st)) return (uint64_t)(st.st_size - r);
+  }
+  return here ? (uint64_t)(lseek(h, 0, SEEK_CUR) - r) : pos;
+}
 static int strict_args(mm_t *m, int nr, const uint64_t *a) {
   switch (nr) {
     case 86: return user_rw(m, a[2], 32, 0) || (a[3] && user_rw(m, a[3], 32, 1)) ? -EFAULT : 0;  // timerfd_settime
@@ -1412,16 +1421,17 @@ int vm_syscall(vtask_t *t) {
       if ((nr == 202 || nr == 242) && r >= 0) peercred_accepted(hfd0, (int)r);
       if (nr == 201) peercred_listened(hfd0, r == 0);  // its peer its own once listening; not a listener after all if it failed
       if (moving && (int64_t)c->x[0] > 0 && dst_off >= 0) sobj_sync(dst, (uint64_t)dst_off, (uint64_t)c->x[0], 1);
-      if (coherent && (r > 0 || ((nr == 46 || nr == 45) && r == 0) || (nr == 56 && r >= 0))) {  // shared file mappings: keep reads and writes in step
+      if (coherent && (r > 0 || ((nr == 46 || nr == 45 || nr == 47) && r == 0) || (nr == 56 && r >= 0))) {  // shared file mappings: keep reads and writes in step
         switch (nr) {
           case 64: case 68: case 66: case 70: case 287: {  // write, pwrite64, writev, pwritev (2)
             int here = nr == 64 || nr == 66 || (nr == 287 && (int64_t)saved[3] == -1);
-            uint64_t off = here ? (uint64_t)(lseek(hfd0, 0, SEEK_CUR) - r) : saved[3];
+            uint64_t off = written_at(hfd0, here, saved[3], r);
             if (io.flat.iov_base) sobj_written(hfd0, off, (uint64_t)r, io.flat.iov_base);
             else sobj_sync(hfd0, off, (uint64_t)r, 1);  // (no snapshot: reload from the file)
             break;
           }
           case 46: sobj_truncate(hfd0, saved[1]); break;  // ftruncate
+          case 47: if (saved[1] & 0x12) sobj_sync(hfd0, saved[2], saved[3], 1); break;  // fallocate's PUNCH_HOLE, ZERO_RANGE: the zeros reloaded
           case 45: {  // truncate by path: the file it named
             char h[4096];
             struct stat st;

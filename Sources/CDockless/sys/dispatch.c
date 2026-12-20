@@ -811,6 +811,7 @@ void sys_dispatch(ctx_t *c) {
     case 61: r = do_getdents64_room((int)A0, c->io->flat.iov_base, c->io->size, A2 < 65536 ? A2 : 65536); break;
     case 62: r = R(lseek((int)A0, (off_t)A1, (int)A2)); if (r == 0 && A1 == 0 && A2 == 0) dir_rewound((int)A0); break;
     case 63: case 64: case 65: case 66: case 67: case 68: case 69: case 70: case 286: case 287: {
+      if (nr >= 286 && (A5 & ~0xffull)) { r = -95; break; }  // preadv2, pwritev2: RWF_ flags Linux has none of (EOPNOTSUPP)
       struct iovec *pv = io_vec(c->io);
       int n = io_count(c->io), fd = (int)A0;
       int rd = nr == 63 || nr == 65 || nr == 67 || nr == 69 || nr == 286;
@@ -834,12 +835,34 @@ void sys_dispatch(ctx_t *c) {
       else r = R(readv(fd, pv, n));
       break;
     }
-    case 47: { // fallocate: mode 0 only, by extending
-      if (A1) { r = -95; break; }
-      struct stat st; if (fstat((int)A0, &st) < 0) { r = R(-1); break; }
-      off_t end = (off_t)(A2 + A3);
-      if (end > st.st_size) r = R(tmpfs_truncate((int)A0, end, 1));
-      else r = 0;
+    case 47: {  // fallocate, Linux's checks in its order: a range (EINVAL), the modes ext4 has (EOPNOTSUPP past
+      // them; a hole punched only with FALLOC_FL_KEEP_SIZE), a descriptor open for writing (EBADF), a regular
+      // file (ESPIPE, EISDIR, ENODEV). Mode 0 extends; KEEP_SIZE alone has nothing to do (no blocks to reserve
+      // here); PUNCH_HOLE and ZERO_RANGE write zeros, ZERO_RANGE extending unless KEEP_SIZE
+      int fd = (int)A0, mode = (int)A1;
+      int64_t off = (int64_t)A2, len = (int64_t)A3;
+      if (off < 0 || len <= 0) { r = -22; break; }
+      if ((mode & ~0x13) || ((mode & 2) && !(mode & 1)) || ((mode & 2) && (mode & 0x10))) { r = -95; break; }
+      int fl = fcntl(fd, F_GETFL);
+      if (fl < 0) { r = -9; break; }
+      if ((fl & O_ACCMODE) == O_RDONLY) { r = -9; break; }
+      struct stat st;
+      if (fstat(fd, &st) < 0) { r = R(-1); break; }
+      if (S_ISFIFO(st.st_mode) || S_ISSOCK(st.st_mode)) { r = -29; break; }
+      if (S_ISDIR(st.st_mode)) { r = -21; break; }
+      if (!S_ISREG(st.st_mode)) { r = -19; break; }
+      if (off > INT64_MAX - len) { r = -27; break; }  // EFBIG
+      int64_t end = off + len;
+      r = 0;
+      if (mode & 0x12) {  // zeros over the range (to the file's end, with KEEP_SIZE)
+        int64_t stop = (mode & 1) && end > st.st_size ? st.st_size : end;
+        static const char zero[65536];
+        for (int64_t at = off; at < stop && !r;) {
+          size_t n = stop - at < (int64_t)sizeof zero ? (size_t)(stop - at) : sizeof zero;
+          ssize_t w = pwrite(fd, zero, n, at);
+          if (w <= 0) r = R(-1); else at += w;
+        }
+      } else if (!(mode & 1) && end > st.st_size) r = R(tmpfs_truncate(fd, end, 1));
       break;
     }
     case 71: { // sendfile
@@ -949,7 +972,13 @@ void sys_dispatch(ctx_t *c) {
       if (!fstat((int)A0, &st) && (S_ISFIFO(st.st_mode) || S_ISSOCK(st.st_mode))) { r = -29; break; }
       r = R(fsync((int)A0)); break;
     }
-    case 223: r = fcntl((int)A0, F_GETFD) < 0 ? -9 : 0; break;  // fadvise64: advice only, taken as read
+    case 223: {  // fadvise64: advice only, taken as read (a pipe's: ESPIPE; advice there is none of, or a negative length: EINVAL)
+      struct stat st;
+      if (fstat((int)A0, &st) < 0) { r = -9; break; }
+      if (S_ISFIFO(st.st_mode)) { r = -29; break; }
+      r = (uint64_t)A3 > 5 || (int64_t)A2 < 0 ? -22 : 0;
+      break;
+    }
     case 88: { // utimensat
       struct timespec tsv[2], *tp = NULL;
       if (A2) { memcpy(tsv, c->args->times, sizeof tsv); tp = tsv;
