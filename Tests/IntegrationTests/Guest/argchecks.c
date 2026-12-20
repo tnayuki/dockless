@@ -40,6 +40,7 @@ int main(void) {
   printf("clock gettime %s getres %s cpu %s", e(S(SYS_clock_gettime, 10, &ts)), e(S(SYS_clock_getres, -1, &ts)),
          e(S(SYS_clock_gettime, (int)((~99999u << 3) | 2), &ts)));
   struct timespec half = {0, 1000};
+  printf(" nullreq %s %s", e(S(SYS_clock_nanosleep, -1, 0, NULL, NULL)), e(S(SYS_clock_nanosleep, 9, 0, NULL, NULL)));
   printf(" sleep %s timer %s notify %s", e(S(SYS_clock_nanosleep, CLOCK_THREAD_CPUTIME_ID, 0, &half, NULL)),
          e(S(SYS_timer_create, CLOCK_MONOTONIC_RAW, NULL, &tid)), e(S(SYS_timer_create, CLOCK_REALTIME, &sev, &tid)));
   sev.sigev_notify = SIGEV_THREAD;
@@ -53,6 +54,8 @@ int main(void) {
   printf(" epoll %s op %s self %s notep %s wait %s neg %s\n", e(S(SYS_epoll_create1, -1)), e(epoll_ctl(ep, 9, p[0], &ev)),
          e(epoll_ctl(ep, EPOLL_CTL_ADD, ep, &ev)), e(epoll_ctl(p[0], EPOLL_CTL_ADD, p[1], &ev)), e(epoll_wait(p[0], &ev, 1, 0)),
          e(epoll_wait(-1, &ev, 1, 0)));
+  struct timespec bts = {0, -1};  // epoll_pwait2 (441 on both): the timeout is checked before the fd
+  printf("pwait2 %s %s ", e(S(441, -1, &ev, 1, &bts, NULL, 8)), e(S(441, -1, &ev, 0, NULL, NULL, 8)));
   sigset_t m;
   sigemptyset(&m);
   struct itimerspec its = {0};

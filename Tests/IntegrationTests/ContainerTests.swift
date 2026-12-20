@@ -1356,9 +1356,9 @@ import Testing
     @Test func argumentsRefusedAsLinuxDoes() throws {
         let r = try F.dockless(["/tmp/dockless-tests/argchecks"], timeout: 30)
         let want = """
-            clock gettime EINVAL getres EINVAL cpu EINVAL sleep EOPNOTSUPP timer EINVAL notify EINVAL thread ok
+            clock gettime EINVAL getres EINVAL cpu EINVAL nullreq EFAULT EFAULT sleep EOPNOTSUPP timer EOPNOTSUPP notify EINVAL thread ok
             dup3 EINVAL EINVAL range EINVAL EINVAL epoll EINVAL op EINVAL self EINVAL notep EINVAL wait EINVAL neg EBADF
-            signalfd EBADF notsfd EINVAL flags EINVAL timerfd EBADF EBADF sendfile EBADF
+            pwait2 EINVAL EINVAL signalfd EBADF notsfd EINVAL flags EINVAL timerfd EBADF EBADF sendfile EBADF
             faccessat2 EINVAL getrandom EINVAL EINVAL rusage EINVAL altstack EINVAL wait4 EINVAL memfd EINVAL EINVAL sfr EINVAL EINVAL ESPIPE
             readlink EINVAL notlink EINVAL unlink EISDIR mknod EINVAL
             socket EAFNOSUPPORT EINVAL EPROTONOSUPPORT EPROTONOSUPPORT EPROTONOSUPPORT EPROTONOSUPPORT EPROTONOSUPPORT ESOCKTNOSUPPORT pair EAFNOSUPPORT EINVAL EOPNOTSUPP EOPNOTSUPP EFAULT

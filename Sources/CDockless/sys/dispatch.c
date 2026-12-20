@@ -1117,9 +1117,13 @@ void sys_dispatch(ctx_t *c) {
     case 293: r = -38; break;
     case 101: case 115: {  // nanosleep, clock_nanosleep (a thread's CPU clock: EOPNOTSUPP, as Linux's)
       struct timespec ts, rem = {0};
-      if (nr == 115 && (r = linux_clock_check((int)A0))) break;
-      if (nr == 115 && ((int)A0 == 3 || ((int)A0 < 0 && ((int)A0 & 4)))) { r = -95; break; }
+      // (Linux's order: a clock it has no table entry for, one that cannot sleep, the request, then
+      // what the clock itself refuses: a CPU clock's id, an alarm clock without an RTC)
+      if (nr == 115 && (int)A0 >= 0 && (r = linux_clock_check((int)A0))) break;
+      if (nr == 115 && (int)A0 == 3) { r = -95; break; }
       if (copy_from_guest(nr == 101 ? A0 : A2, &ts, sizeof ts)) { r = -14; break; }
+      if (nr == 115 && (int)A0 < 0 && (r = linux_clock_check((int)A0))) break;
+      if (nr == 115 && (((int)A0 < 0 && ((int)A0 & 4)) || (int)A0 == 8 || (int)A0 == 9)) { r = -95; break; }
       if (ts.tv_sec < 0 || ts.tv_nsec < 0 || ts.tv_nsec >= 1000000000) { r = -22; break; }
       uint64_t out = nr == 101 ? A1 : A3;
       if (nr == 115 && (A1 & 1)) {

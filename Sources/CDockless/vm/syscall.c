@@ -963,9 +963,10 @@ int vm_syscall(vtask_t *t) {
       }
       // (SIGEV_SIGNAL, SIGEV_NONE, SIGEV_THREAD_ID; SIGEV_THREAD as SIGEV_SIGNAL, as Linux's: what libc does with it is its own)
       int clk = (int)a[0];
-      if (cpu_clock_check(p, clk) || clk == 4 || clk == 5 || clk == 6) { r = -EINVAL; break; }  // (no timers on the raw and coarse ones)
-      if ((clk == 8 || clk == 9) && !dkl_cap(&t->caps, 35)) { r = -EPERM; break; }  // the alarm ones: CAP_WAKE_ALARM
+      if (cpu_clock_check(p, clk)) { r = -EINVAL; break; }
+      if (clk == 4 || clk == 5 || clk == 6) { r = -95; break; }  // EOPNOTSUPP: the raw and coarse ones: clocks without timers
       if ((notify != 0 && notify != 1 && notify != 2 && notify != 4) || (notify != 1 && (signo < 1 || signo > 64))) { r = -EINVAL; break; }
+      if (clk == 8 || clk == 9) { r = -95; break; }  // EOPNOTSUPP: the alarm ones: no RTC to wake the machine, as on a VM without one
       if (notify == 4) {
         pthread_mutex_lock(&proc_lock);
         int mine = 0;
@@ -1271,6 +1272,11 @@ int vm_syscall(vtask_t *t) {
       uint64_t saved[6];
       memcpy(saved, a, sizeof saved);
       int pinned[6], npin = 0;
+      if (nr == 22 || nr == 441) {  // epoll waits: the timeout and maxevents come before the fd, as Linux checks them
+        int64_t ts[2];
+        if (nr == 441 && a[3] && user_read(m, a[3], ts, sizeof ts)) { r = -EFAULT; break; }
+        if ((nr == 441 && a[3] && (ts[0] < 0 || ts[1] < 0 || ts[1] >= 1000000000)) || (int)a[2] <= 0) { r = -EINVAL; break; }
+      }
       if (nr >= 0 && nr < 460 && fdargs[nr]) {
         pthread_mutex_lock(&proc_lock);
         int bad = 0;
