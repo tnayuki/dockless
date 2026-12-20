@@ -211,6 +211,7 @@ int64_t do_getdents64(int fd, char *buf, size_t n);
 int64_t do_splice(int in, int64_t *oi, int out, int64_t *oo, size_t len, unsigned flags);
 int64_t sys_lease(int fd, int set, int type);
 void epoll_fd_closed(int fd);
+void epoll_created(int ep);  // (sys/event.c: a new epoll instance's serial)
 int efd_flags(int fd, int set, int nonblock);  // (sys/event.c: an eventfd's or timerfd's F_GETFL, F_SETFL; -1: none)  // (sys/event.c: an fd gone from the epoll instances' interest lists)  // F_SETLEASE (set) and F_GETLEASE
 int device_pipe(int fd);  // a pipe standing for a device (eventfd, a PCM, a GPU fence): its bytes the device's
 int sockaddr_unnamed(const struct sockaddr_storage *ss, socklen_t dl);

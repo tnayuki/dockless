@@ -392,12 +392,26 @@ uint64_t mono_ns(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); 
 static void vtimer_fire(void *arg) {
   vtimer_t *v = arg;
   pthread_mutex_lock(&proc_lock);
-  if (v->used && !v->p->zombie && v->notify != 1) {  // not SIGEV_NONE
-    v->expires_ns = v->interval_ns ? mono_ns() + v->interval_ns : 0;
-    struct sinfo si = {-2, (int32_t)(v - vtimers), 0, 0, v->value};  // SI_TIMER: si_tid, si_overrun, si_value
+  if (v->used && !v->p->zombie) {
+    // the periods gone by since the one due (the host's timer fires no oftener than every 100 us): overruns,
+    // as Linux's hrtimer_forward counts them
+    uint64_t now = mono_ns();
+    if (v->interval_ns) {
+      uint64_t extra = v->expires_ns && now > v->expires_ns ? (now - v->expires_ns) / v->interval_ns : 0;
+      v->overrun_acc += extra;
+      v->expires_ns += (extra + 1) * v->interval_ns;
+    } else v->expires_ns = 0;
     vtask_t *target = NULL;
     if (v->notify == 4) for (vtask_t *t = v->p->tasks; t; t = t->next) if (t->tid == v->tid) target = t;  // SIGEV_THREAD_ID
-    if (target) signal_task_from(target, v->signo, &si); else signal_proc_from(v->p, v->signo, &si);
+    uint64_t pending = v->p->pending | (target ? target->pending : 0);
+    if (v->notify == 1) {}  // SIGEV_NONE
+    else if (pending & SIGBIT(v->signo)) v->overrun_acc++;  // its signal not taken yet: one more overrun, no second signal (Linux's)
+    else {
+      v->overrun_last = v->overrun_acc > 0x7fffffff ? 0x7fffffff : (int)v->overrun_acc;  // (DELAYTIMER_MAX)
+      v->overrun_acc = 0;
+      struct sinfo si = {-2, (int32_t)(v - vtimers), v->overrun_last, 0, v->value};  // SI_TIMER: si_tid, si_overrun, si_value
+      if (target) signal_task_from(target, v->signo, &si); else signal_proc_from(v->p, v->signo, &si);
+    }
   }
   pthread_mutex_unlock(&proc_lock);
 }
@@ -429,8 +443,10 @@ void vtimer_set(int i, uint64_t value_ns, uint64_t interval_ns, uint64_t *old_iv
   if (old_left) *old_left = v->expires_ns > now ? v->expires_ns - now : 0;
   v->interval_ns = interval_ns;
   v->expires_ns = value_ns ? now + value_ns : 0;
+  v->overrun_acc = 0; v->overrun_last = 0;
+  uint64_t every = interval_ns && interval_ns < 100000 ? 100000 : interval_ns;  // (a shorter period's expirations counted as overruns)
   if (!value_ns) dispatch_source_set_timer(v->src, DISPATCH_TIME_FOREVER, DISPATCH_TIME_FOREVER, 0);
-  else dispatch_source_set_timer(v->src, dispatch_time(DISPATCH_TIME_NOW, (int64_t)value_ns), interval_ns ? interval_ns : DISPATCH_TIME_FOREVER, 1000000);
+  else dispatch_source_set_timer(v->src, dispatch_time(DISPATCH_TIME_NOW, (int64_t)value_ns), every ? every : DISPATCH_TIME_FOREVER, 1000000);
 }
 
 int64_t do_setitimer(proc_t *p, int which, const int64_t *nv, int64_t *ov) {
