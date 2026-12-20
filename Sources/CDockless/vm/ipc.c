@@ -23,7 +23,6 @@
 #define L_E2BIG 7
 #define L_EFBIG 27
 
-struct iperm { int key; uint32_t uid, gid, cuid, cgid, mode; uint16_t seq; };
 
 typedef struct ipcmsg { struct ipcmsg *next; int64_t type; size_t len; char data[]; } msg_t;
 typedef struct {
@@ -58,9 +57,9 @@ static undo_t *undos;
 enum { T_MSG, T_SEM };
 static void mq_exit(proc_t *p);
 
-static int ipc_cap(int c) { return !dkl_caps_cur || dkl_cap(dkl_caps_cur, c); }
-static uint32_t ipc_euid(void) { return dkl_ids_cur ? dkl_ids_cur->e_uid : 0; }
-static uint32_t ipc_egid(void) { return dkl_ids_cur ? dkl_ids_cur->e_gid : 0; }
+int ipc_cap(int c) { return !dkl_caps_cur || dkl_cap(dkl_caps_cur, c); }
+uint32_t ipc_euid(void) { return dkl_ids_cur ? dkl_ids_cur->e_uid : 0; }
+uint32_t ipc_egid(void) { return dkl_ids_cur ? dkl_ids_cur->e_gid : 0; }
 static int ipc_in_group(uint32_t g) {
   if (!dkl_ids_cur) return 1;
   if (dkl_ids_cur->e_gid == g) return 1;
@@ -71,22 +70,22 @@ static int ipc_pid(void) { return self ? self->proc->pid : 0; }
 static int ipc_x86(void) { return self && self->mm && self->mm->x86; }  // (an x86-64 program's structures where they differ)
 
 // Linux's ipcperms: flag's rwx bits (any of its three triples) against what the caller is granted
-static int ipc_perms(const struct iperm *p, int flag) {
+int ipc_perms(const struct iperm *p, int flag) {
   int want = (flag >> 6 | flag >> 3 | flag) & 7, granted = (int)p->mode;
   uint32_t eu = ipc_euid();
   if (eu == p->cuid || eu == p->uid) granted >>= 6;
   else if (ipc_in_group(p->cgid) || ipc_in_group(p->gid)) granted >>= 3;
   return (want & ~granted & 7) && !ipc_cap(15) ? -EACCES : 0;  // CAP_IPC_OWNER
 }
-static int ipc_owner(const struct iperm *p) {
+int ipc_owner(const struct iperm *p) {
   uint32_t eu = ipc_euid();
   return eu == p->uid || eu == p->cuid || ipc_cap(21) ? 0 : -EPERM;  // CAP_SYS_ADMIN
 }
-static void perm_new(struct iperm *p, int key, int flg, uint16_t seq) {
+void ipc_perm_new(struct iperm *p, int key, int flg, uint16_t seq) {
   p->key = key; p->uid = p->cuid = ipc_euid(); p->gid = p->cgid = ipc_egid(); p->mode = (uint32_t)flg & 0777; p->seq = seq;
 }
 // struct ipc64_perm, the 64-bit one (arm64 and x86-64 alike): 48 bytes
-static void perm_out(uint8_t *d, const struct iperm *p) {
+void ipc_perm_out(uint8_t *d, const struct iperm *p) {
   *(int32_t *)d = p->key;
   *(uint32_t *)(d + 4) = p->uid; *(uint32_t *)(d + 8) = p->gid; *(uint32_t *)(d + 12) = p->cuid; *(uint32_t *)(d + 16) = p->cgid;
   *(uint32_t *)(d + 20) = p->mode; *(uint16_t *)(d + 24) = p->seq;
@@ -157,7 +156,7 @@ int64_t do_msgget(int key, int flg) {
     msq_t *q = calloc(1, sizeof *q);
     if (!q) r = -ENOMEM;
     else {
-      perm_new(&q->perm, key, flg, msq_seq[free_slot]);
+      ipc_perm_new(&q->perm, key, flg, msq_seq[free_slot]);
       q->qbytes = MSGMNB;
       q->ctime = time(NULL);
       msqs[free_slot] = q;
@@ -295,7 +294,7 @@ int64_t do_msgctl(int id, int cmd, uint64_t buf) {
   else if (cmd == 2 || cmd == 11 || cmd == 13) {  // IPC_STAT: struct msqid64_ds, 120 bytes
     if (cmd != 13 && (r = ipc_perms(&q->perm, 0444))) goto out;
     _Alignas(8) uint8_t d[120] = {0};
-    perm_out(d, &q->perm);
+    ipc_perm_out(d, &q->perm);
     *(int64_t *)(d + 48) = q->stime; *(int64_t *)(d + 56) = q->rtime; *(int64_t *)(d + 64) = q->ctime;
     *(uint64_t *)(d + 72) = q->bytes; *(uint64_t *)(d + 80) = q->num; *(uint64_t *)(d + 88) = q->qbytes;
     *(int32_t *)(d + 96) = q->lspid; *(int32_t *)(d + 100) = q->lrpid;
@@ -384,7 +383,7 @@ int64_t do_semget(int key, int nsems, int flg) {
     if (s) s->sems = calloc((size_t)nsems, sizeof *s->sems);
     if (!s || !s->sems) { free(s); r = -ENOMEM; }
     else {
-      perm_new(&s->perm, key, flg, set_seq[free_slot]);
+      ipc_perm_new(&s->perm, key, flg, set_seq[free_slot]);
       s->nsems = nsems;
       s->ctime = time(NULL);
       sets[free_slot] = s;
@@ -496,7 +495,7 @@ int64_t do_semctl(int id, int semnum, int cmd, uint64_t arg) {
       if (cmd != 20 && (r = ipc_perms(&s->perm, 0444))) break;
       _Alignas(8) uint8_t d[104] = {0};
       int x86 = ipc_x86();
-      perm_out(d, &s->perm);
+      ipc_perm_out(d, &s->perm);
       *(int64_t *)(d + 48) = s->otime; *(int64_t *)(d + (x86 ? 64 : 56)) = s->ctime; *(uint64_t *)(d + (x86 ? 80 : 64)) = (uint64_t)s->nsems;
       uint16_t seq = s->perm.seq;
       pthread_mutex_unlock(&ipc_lock);

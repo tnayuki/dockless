@@ -1366,6 +1366,18 @@ import Testing
         #expect(r.status == 0 && r.stdout == want, "\(r.stdout) \(r.stderr)")
     }
 
+    // SysV shared memory as Linux keeps it: IPC_SET, IPC_INFO, SHM_LOCK, a removed segment kept while attached
+    @Test func sysvSharedMemoryAsLinux() throws {
+        let r = try F.dockless(["/tmp/dockless-tests/sysvshm"], timeout: 30)
+        let want = """
+            mode 600 size 4096 set 640 locked 2000 info ok used ok 1
+            removed key 0 dest 1000 nattch 1 again kept bykey ENOENT gone EINVAL
+            zero EINVAL excl ok EEXIST bigger EINVAL
+
+            """
+        #expect(r.status == 0 && r.stdout == want, "\(r.stdout) \(r.stderr)")
+    }
+
     // a misaligned exclusive load: SIGBUS, BUS_ADRALN (1), at that address
     @Test func misalignedExclusiveIsSIGBUS() throws {
         let r = try F.dockless(["/tmp/dockless-tests/unaligned"], timeout: 30)

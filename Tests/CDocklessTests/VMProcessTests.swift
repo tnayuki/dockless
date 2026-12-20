@@ -283,17 +283,21 @@ extension Engine {
             #expect(ds.load(fromByteOffset: 48, as: UInt64.self) == 10000)
             #expect(ds.load(fromByteOffset: 88, as: UInt64.self) == 2)  // attached twice
             #expect(do_shmctl(Int32(id), 13, addr(ds)) == id)  // SHM_STAT
-            #expect(do_shmctl(Int32(id), 1, 0) == 0)  // IPC_SET
+            #expect(do_shmctl(Int32(id), 1, 0) == -14)  // IPC_SET: no struct to read
+            #expect(do_shmctl(Int32(id), 1, addr(ds)) == 0)
             #expect(do_shmctl(Int32(id), 99, 0) == -22)
             #expect(do_shmat(t1, Int32(id), 0x1000_1000, 0) == -22)  // not on a boundary
             #expect(do_shmat(t1, Int32(id), 0x1000_1000, 0o20000) == 0x1000_0000)  // SHM_RND
             #expect(do_shmdt(t1, 0x1000_0000) == 0)
             #expect(do_shmdt(t1, 0x1000_0000) == -22)
             #expect(do_shmdt(t2, a2) == 0)
-            #expect(do_shmctl(Int32(id), 0, 0) == 0)  // IPC_RMID: gone from the namespace
-            #expect(do_shmctl(Int32(id), 2, addr(ds)) == -22)
+            #expect(do_shmctl(Int32(id), 0, 0) == 0)  // IPC_RMID: gone from the namespace, kept while attached
+            #expect(do_shmctl(Int32(id), 2, addr(ds)) == 0)
+            #expect(ds.load(as: Int32.self) == 0 && ds.load(fromByteOffset: 20, as: UInt32.self) & 0o1000 != 0)  // key private, SHM_DEST
             #expect(do_shmget(key, 100, 0) == -2)
             #expect(fault_in(m1, a1 + 8, 0) == 0)  // still mapped where attached
+            #expect(do_shmdt(t1, a1) == 0)
+            #expect(do_shmctl(Int32(id), 2, addr(ds)) == -22)  // its last attachment gone: so is it
             #expect(do_shmat(t1, -1, 0, 0) == -22)
             #expect(do_shmctl(-1, 2, 0) == -22)
             let priv = do_shmget(0, 100, 0)  // IPC_PRIVATE
