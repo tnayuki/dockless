@@ -330,7 +330,7 @@ struct sigframe {
 };
 #define MAXVTIMERS 512
 typedef struct { int used; proc_t *p; int tid, notify, signo; uint64_t value, interval_ns, expires_ns; dispatch_source_t src; } vtimer_t;
-#define MAXSEGS 256
+#define MAXSEGS 4096  // (Linux's SHMMNI; /proc/sys/kernel/shmmni)
 #define IN_ACCESS 0x1
 #define IN_MODIFY 0x2
 #define IN_ATTRIB 0x4
