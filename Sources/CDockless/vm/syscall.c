@@ -120,6 +120,22 @@ static void proc_fresh_at(int dirfd, const char *name, int follow) {
 // the calls an O_PATH descriptor is good for (Linux's fdget_raw): closing and duplicating it, fstat, fstatfs,
 // fchdir, fcntl's F_DUPFD, F_GETFD, F_SETFD, F_GETFL and F_DUPFD_CLOEXEC, and as the directory of an *at call;
 // every other one's EBADF
+// whether a live process runs the program at guest path g (last: only its last name compared)
+static int exe_named(const char *g, int last) {
+  const char *b = strrchr(g, '/');
+  b = b ? b + 1 : g;
+  int found = 0;
+  pthread_mutex_lock(&proc_lock);
+  for (int i = 0; i < MAXPROC && !found; i++) {
+    proc_t *q = procs[i];
+    if (!q || q->reaped || !q->tasks || !q->exe[0]) continue;
+    const char *e = strrchr(q->exe, '/');
+    found = last ? !strcmp(e ? e + 1 : q->exe, b) : !strcmp(q->exe, g);
+  }
+  pthread_mutex_unlock(&proc_lock);
+  return found;
+}
+
 static int opath_takes(int nr, const uint64_t *a) {
   switch (nr) {
     case 23: case 24: case 57: case 80: case 44: case 50:
@@ -1380,6 +1396,15 @@ int vm_syscall(vtask_t *t) {
       int pe = io_plan(m, nr, a, &io);
       if (!pe) pe = sys_prepare_args(&args, nr, a);
       if (!pe) pe = strict_args(m, nr, a);
+      // (a running program's file to open for writing, by its name from here: ETXTBSY before anything of it, O_TRUNC's
+      // truncation too, changes; one by a directory descriptor is looked at once opened, below)
+      if (!pe && nr == 56 && (saved[2] & 3) && !(saved[2] & 010000000) && args.path[1] && (args.path[1][0] == '/' || (int)saved[0] == -100) &&
+          exe_named(args.path[1], 1)) {
+        char g[4096];
+        strlcpy(g, args.path[1], sizeof g);
+        exe_canon(p->cwd, p->gcwd, g, sizeof g);
+        if (exe_named(g, 0)) pe = -26;
+      }
       if (pe) {
         r = pe;
         guest_io_done(&io, 0);
@@ -1503,6 +1528,13 @@ int vm_syscall(vtask_t *t) {
         // to write it (O_TRUNC too): its process's owner, or root (Linux's 0644, its owner the process's)
         if (to && ((saved[2] & 3) || (saved[2] & 01000)) && t->ids.e_uid && t->ids.e_uid != to->ids.e_uid) { proc_closed_fd((int)r); close((int)r); r = -EACCES; }
         pthread_mutex_unlock(&proc_lock);
+      }
+      // a running program's file opened for writing: ETXTBSY, as Linux's deny_write_access (any process's program,
+      // by the name /proc/<pid>/exe gives; its last name first, the opened file's guest path only then)
+      if (r >= 0 && nr == 56 && (saved[2] & 3) && !(saved[2] & 010000000) && args.path[1] && exe_named(args.path[1], 1)) {
+        struct stat st;
+        char g[1024];
+        if (!fstat((int)r, &st) && S_ISREG(st.st_mode) && !sys_fd_guest((int)r, g, sizeof g) && exe_named(g, 0)) { sys_fd_close((int)r); r = -26; }
       }
       if (r >= 0 && nr < 460 && newfd[nr]) {
         int hr = (int)r;
