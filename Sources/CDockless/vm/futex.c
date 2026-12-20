@@ -16,6 +16,7 @@ static unsigned fhash(uint64_t a, uint64_t b) { return (unsigned)((a ^ (b >> 2) 
 // The mm lock precedes a bucket lock. Translate, test and enqueue before dropping either
 // lock. A waiter holds the shared object (including any GPU backing) until it leaves the
 // queue, so unmapping it cannot recycle the frame as a different futex.
+static int pa_ok(mm_t *m, uint64_t va) { return guest_pa_locked(m, va, 0) != 0; }
 static int key_locked(mm_t *m, uint64_t va, int shared, fkey_t *key, uint32_t **word, int write) {
   if (va & 3) return -EINVAL;
   if (va >= mm_limit(m)) return -EFAULT;
@@ -26,6 +27,9 @@ static int key_locked(mm_t *m, uint64_t va, int shared, fkey_t *key, uint32_t **
     if (!(pa = guest_pa_locked(m, va, write))) return -EFAULT;
     if (word) *word = pa_host(pa);
   }
+  // a shared futex's word must be there (Linux's get_user_pages: an address unmapped, PROT_NONE, or past a
+  // file's end is EFAULT); a private one's need not be
+  else if (shared && !pa_ok(m, va)) return -EFAULT;
   if (by_frame) *key = (fkey_t){0, pa, v->obj};
   else *key = (fkey_t){(uint64_t)m | (shared != 0), va, NULL};
   return 0;
@@ -112,6 +116,7 @@ int64_t futex_wake(mm_t *m, uint64_t va, int n, int shared, uint32_t bits) {
 static int64_t futex_requeue(mm_t *m, uint64_t va, int nwake, int nmove, uint64_t va2, int shared, int cmp, uint32_t val) {
   fkey_t key, dest;
   uint32_t *word;
+  if (nwake < 0 || nmove < 0) return -EINVAL;  // (Linux's futex_requeue: counts that are negative)
   pthread_mutex_lock(&m->lock);
   int err = key_locked(m, va, shared, &key, &word, 0);
   if (!err) err = key_locked(m, va2, shared, &dest, NULL, 0);
@@ -519,11 +524,20 @@ int64_t robust_get(vtask_t *t, int tid, uint64_t head_out, uint64_t len_out) {
   if (tid && tid != t->tid) {  // (another's: Linux asks for ptrace access; a container's tasks may look)
     int found = 0;
     pthread_mutex_lock(&proc_lock);
+    int may = 0;
     for (int i = 0; i < MAXPROC && !found; i++)
       for (vtask_t *u = procs[i] ? procs[i]->tasks : NULL; u && !found; u = u->next)
-        if (u->tid == tid && !u->dead) { found = 1; head = u->robust; }
+        if (u->tid == tid && !u->dead) {
+          found = 1; head = u->robust;
+          // ptrace's read access (Linux's PTRACE_MODE_READ_REALCREDS): the caller's real ids every id of the
+          // target's, or CAP_SYS_PTRACE
+          const struct dkl_ids *a = &t->ids, *b = &u->ids;
+          may = dkl_cap(&t->caps, 19) || (a->r_uid == b->r_uid && a->r_uid == b->e_uid && a->r_uid == b->s_uid &&
+                                          a->r_gid == b->r_gid && a->r_gid == b->e_gid && a->r_gid == b->s_gid);
+        }
     pthread_mutex_unlock(&proc_lock);
     if (!found) return -ESRCH;
+    if (!may) return -EPERM;
   }
   int w = t->mm->x86 == X86_32 ? 4 : 8;
   if (user_write(t->mm, head_out, &head, w) || user_write(t->mm, len_out, &len, w)) return -EFAULT;

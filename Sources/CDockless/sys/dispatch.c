@@ -924,6 +924,10 @@ void sys_dispatch(ctx_t *c) {
       break;
     }
     case 71: { // sendfile
+      // (in not open for reading, out not for writing: EBADF; out appending: EINVAL; Linux's order)
+      int ifl = sys_fd_getfl((int)A1), ofl = sys_fd_getfl((int)A0);
+      if (ifl < 0 || (ifl & O_ACCMODE) == O_WRONLY || ofl < 0 || (ofl & O_ACCMODE) == O_RDONLY) { r = -9; break; }
+      if (ofl & O_APPEND) { r = -22; break; }
       char buf[65536]; int64_t total = 0; size_t left = A3;
       off_t pos = A2 ? c->args->in : lseek((int)A1, 0, SEEK_CUR);
       int err = 0;
@@ -1074,12 +1078,16 @@ void sys_dispatch(ctx_t *c) {
       break;
     }
     case 80: { struct stat s; if (stat_host((int)A0, NULL, &s) < 0) { r = R(-1); break; } struct lstat l; stat_d2l(&s, &l, NULL, (int)A0); r = copy_to_guest(A1, &l, sizeof l); break; }
-    case 82: case 83: r = R(fsync((int)A0)); break;
+    case 82: case 83: {  // fsync, fdatasync: a pipe, FIFO or socket has nothing to sync, EINVAL (the Mac's says 0)
+      struct stat st;
+      if (!fstat((int)A0, &st) && (S_ISFIFO(st.st_mode) || S_ISSOCK(st.st_mode))) { r = -22; break; }
+      r = R(fsync((int)A0)); break;
+    }
     case 84: {  // sync_file_range: the whole file (macOS has no range); Linux's checks first (its three flags, no
-      // negative offset or length, nothing past the largest offset; a pipe or socket ESPIPE)
+      // negative offset or length, nothing past the largest offset; what is no file, directory, link or block device ESPIPE)
       struct stat st;
       if ((A3 & ~7ull) || (int64_t)A1 < 0 || (int64_t)A2 < 0 || (int64_t)(A1 + A2) < (int64_t)A1) { r = -22; break; }
-      if (!fstat((int)A0, &st) && (S_ISFIFO(st.st_mode) || S_ISSOCK(st.st_mode))) { r = -29; break; }
+      if (!fstat((int)A0, &st) && !S_ISREG(st.st_mode) && !S_ISDIR(st.st_mode) && !S_ISLNK(st.st_mode) && !S_ISBLK(st.st_mode)) { r = -29; break; }
       r = R(fsync((int)A0)); break;
     }
     case 223: {  // fadvise64: advice only, taken as read (a pipe's: ESPIPE; advice there is none of, or a negative length: EINVAL)
