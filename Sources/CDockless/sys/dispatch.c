@@ -252,11 +252,11 @@ static int64_t sys_prctl(const uint64_t *x) {
     case 36: return 0;  // PR_SET_CHILD_SUBREAPER: vm/'s (sys/ alone: no children of its own)
     case 37: return copy_to_guest(A1, &(int32_t){0}, 4);
     case 38: if (A1 != 1 || A2 || A3 || A4) return -22; IDS->no_new_privs = 1; return 0;  // PR_SET_NO_NEW_PRIVS: no set-ID exec from now on
-    case 39: return IDS->no_new_privs;
+    case 39: return A1 || A2 || A3 || A4 ? -22 : (int64_t)IDS->no_new_privs;
     case 40: return copy_to_guest(A1, &(uint64_t){0}, 8);  // PR_GET_TID_ADDRESS: vm/'s
     case 41: if (A2 || A3 || A4) return -22; ids_pflags()->thp_disable = A1 != 0; return 0;  // PR_SET_THP_DISABLE
     case 42: if (A1 || A2 || A3 || A4) return -22; return ids_pflags()->thp_disable;
-    case 52: return A1 == 0 ? 2 : -19;  // PR_GET_SPECULATION_CTRL: store bypass on and not to be changed (PR_SPEC_ENABLE); others ENODEV
+    case 52: return A2 || A3 || A4 ? -22 : A1 == 0 ? 2 : -19;  // PR_GET_SPECULATION_CTRL: store bypass on and not to be changed (PR_SPEC_ENABLE); others ENODEV
     case 53: return A1 == 0 ? -6 : -19;  // PR_SET_SPECULATION_CTRL: ENXIO, not controllable
     case 57: case 58: {  // PR_SET_IO_FLUSHER, PR_GET_IO_FLUSHER: CAP_SYS_RESOURCE's
       struct dkl_caps *c = ids_caps_cur();

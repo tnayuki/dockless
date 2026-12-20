@@ -24,7 +24,8 @@ int main(void) {
   int p[2], s[2];
   pipe(p);
   socketpair(AF_UNIX, SOCK_STREAM, 0, s);
-  printf("fsync %s %s", e(fsync(p[0])), e(fdatasync(s[0])));
+  printf("fsync %s", e(fsync(p[0])));
+  printf(" %s", e(fdatasync(s[0])));
   int null = open("/dev/null", O_RDWR);
   printf(" range %s\n", e(sync_file_range(null, 0, 0, 0)));
   int in = open("/etc/passwd", O_RDONLY), wo = open("/tmp/sendout", O_WRONLY | O_CREAT | O_TRUNC, 0600);
@@ -38,7 +39,7 @@ int main(void) {
   munmap(m, 4096);
   printf("futex %s", e(syscall(SYS_futex, m, FUTEX_WAKE, 1, NULL, NULL, 0)));
   int w = 0, w2 = 0;
-  printf(" %s %s\n", e(syscall(SYS_futex, &w, FUTEX_CMP_REQUEUE, -1, 1, &w2, 0)),
-         e(syscall(SYS_futex, &w, FUTEX_CMP_REQUEUE, 1, (void *)-1L, &w2, 0)));
+  printf(" %s", e(syscall(SYS_futex, &w, FUTEX_CMP_REQUEUE, -1, 1, &w2, 0)));
+  printf(" %s\n", e(syscall(SYS_futex, &w, FUTEX_CMP_REQUEUE, 1, (void *)-1L, &w2, 0)));
   return 0;
 }

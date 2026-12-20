@@ -85,6 +85,7 @@ typedef struct vma {
   uint64_t filesz;  // bytes of file behind start; the rest reads as zero
   int special;      // VMA_*: a page the engine fills, not memory the program asked for
   int locked;       // mlock's, mlockall's (VM_LOCKED): only counted (VmLck, RLIMIT_MEMLOCK), nothing here is swapped out
+  int nowrite;      // a shared mapping of a file not open for writing (Linux's VM_MAYWRITE unset): mprotect's PROT_WRITE EACCES
   struct sobj *obj; // MAP_SHARED file or SysV segment: its pages are the object's, shared by every mapping
   uint64_t obj_off; // object offset of start
   int skew;         // the object's area at an address its 16 KB chunks do not line up with (another 4 KB phase in a
@@ -496,6 +497,7 @@ int64_t vm_brk(mm_t *m, uint64_t want);
 int64_t vm_brk_prot(mm_t *m, uint64_t want, int prot);
 int64_t vm_mincore(mm_t *m, uint64_t start, uint64_t len, uint64_t vec);
 int64_t vm_madvise(mm_t *m, uint64_t addr, uint64_t len, int advice);
+int64_t mm_msync(mm_t *m, uint64_t addr, uint64_t len, int flags);  // (m->lock held)
 int vsfd_of(int h);
 int vino_of(int h);
 void proc_set_args(proc_t *p, const char *exe, char **av, char **ev);

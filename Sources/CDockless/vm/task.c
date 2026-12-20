@@ -147,6 +147,18 @@ int64_t vm_mmap(mm_t *m, uint64_t addr, uint64_t len, int prot, int lflags, int 
   if (!len || (off & (PG - 1))) return -EINVAL;
   if (len > mm_limit(m) - PG) return -ENOMEM;
   len = PG_ROUND(len);
+  // the mapping's type (MAP_SHARED_VALIDATE a file's: MAP_SHARED, no flag Linux's legacy mask lacks, else EOPNOTSUPP;
+  // MAP_DROPPABLE anonymous memory's, private here) and the file's access (one open for reading, a shared writable
+  // one for writing too, else EACCES; a shared one not open for writing never made writable)
+  int type = lflags & 0xf, nowrite = 0;
+  if (lflags & 0x20 ? type != 1 && type != 2 && type != 8 : type != 1 && type != 2 && type != 3) return -EINVAL;
+  if (!(lflags & 0x20)) {
+    if (type == 3 && (lflags & ~0x407f933)) return -95;  // (EOPNOTSUPP)
+    int acc = sys_fd_getfl(fd) & O_ACCMODE;
+    if (acc == O_WRONLY || (type != 2 && (prot & PROT_WRITE) && acc != O_RDWR)) return -EACCES;
+    nowrite = type != 2 && acc != O_RDWR;
+  }
+  lflags = (lflags & ~0xf) | (type == 3 ? MAP_SHARED : type == 8 ? MAP_PRIVATE : type);
   int noreplace = lflags & 0x100000;  // MAP_FIXED_NOREPLACE
   int fixed = (lflags & 0x10) || noreplace, anon = lflags & 0x20;
   if (fixed && ((addr & (PG - 1)) || !mm_range_ok(m, addr, len))) return -EINVAL;
@@ -213,6 +225,7 @@ int64_t vm_mmap(mm_t *m, uint64_t addr, uint64_t len, int prot, int lflags, int 
       // (the object's offset of start: its chunk of va16, obj_off + va16 - start, when lined up)
       vma_add_obj(m, addr, addr + len, prot & 7, o, (uint64_t)((int64_t)off - sobj_base(o)), !lined);
       vma_find(m, addr)->pad = len - PG_ROUND(requested);
+      vma_find(m, addr)->nowrite = nowrite;
       return addr;
     }
   }

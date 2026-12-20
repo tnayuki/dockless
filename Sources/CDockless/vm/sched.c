@@ -241,6 +241,7 @@ int64_t do_sched(vtask_t *t, int nr, const uint64_t *a) {
       if (nr == 123) return user_write(t->mm, a[2], &all, sizeof all) ? -EFAULT : 8;
       uint64_t m = 0;
       if (user_read(t->mm, a[2], &m, a[1] < 8 ? (size_t)a[1] : 8)) return -EFAULT;
+      if (!may_change(t, &g, 0)) return -EPERM;  // (another's: its owner's, or CAP_SYS_NICE)
       return (m & all) ? 0 : -EINVAL;
     }
   }

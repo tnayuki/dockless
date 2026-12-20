@@ -544,7 +544,9 @@ int vm_syscall(vtask_t *t) {
       if ((t->persona & 0x0400000) && (a[2] & PROT_READ)) a[2] |= PROT_EXEC;  // (READ_IMPLIES_EXEC)
       pthread_mutex_lock(&m->lock); r = vm_mprotect(m, a[0], a[1], (int)a[2]); pthread_mutex_unlock(&m->lock); break;
     case 232: r = vm_mincore(m, a[0], a[1], a[2]); break;
-    case 233: pthread_mutex_lock(&m->lock); r = vm_madvise(m, a[0], a[1], (int)a[2]); pthread_mutex_unlock(&m->lock); break;
+    case 233:  // (MADV_HWPOISON, MADV_SOFT_OFFLINE: CAP_SYS_ADMIN, else EPERM)
+      if ((a[2] == 100 || a[2] == 101) && a[1] && !dkl_cap(&t->caps, 21)) { r = -EPERM; break; }
+      pthread_mutex_lock(&m->lock); r = vm_madvise(m, a[0], a[1], (int)a[2]); pthread_mutex_unlock(&m->lock); break;
     case 216: {  // mremap: a locked area grown within RLIMIT_MEMLOCK (Linux's vma_to_resize)
       uint64_t lim = lock_limit(t);
       pthread_mutex_lock(&m->lock);
@@ -552,7 +554,7 @@ int vm_syscall(vtask_t *t) {
       pthread_mutex_unlock(&m->lock);
       break;
     }
-    case 227: if (!mm_range_ok(m, a[0], a[1])) { r = -ENOMEM; break; } pthread_mutex_lock(&m->lock); writeback(m, a[0], a[0] + a[1]); pthread_mutex_unlock(&m->lock); r = 0; break;  // msync
+    case 227: pthread_mutex_lock(&m->lock); r = mm_msync(m, a[0], a[1], (int)a[2]); pthread_mutex_unlock(&m->lock); break;
     case 96: t->clear_tid = a[0]; r = t->tid; break;  // set_tid_address
     case 99: r = robust_set(t, a[0], a[1]); break;
     case 100: r = robust_get(t, (int)a[0], a[1], a[2]); break;

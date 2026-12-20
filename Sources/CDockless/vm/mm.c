@@ -901,7 +901,7 @@ static int64_t vma_covered(mm_t *m, uint64_t addr, uint64_t end, int prot) {
   uint64_t covered = addr;
   for (vma_t *v = vma_from(m, addr); v && covered < end; v = v->next) {
     if (v->start > covered) return -ENOMEM;
-    if (v->special == VMA_VVAR && (prot & PROT_WRITE)) return -EACCES;  // (the engine's page: Linux's VM_MAYWRITE unset)
+    if ((v->special == VMA_VVAR || v->nowrite) && (prot & PROT_WRITE)) return -EACCES;  // (Linux's VM_MAYWRITE unset)
     covered = v->end;
   }
   return covered < end ? -ENOMEM : 0;
@@ -1000,11 +1000,56 @@ int64_t vm_mincore(mm_t *m, uint64_t start, uint64_t len, uint64_t vec) {
 
 // MADV_DONTNEED: private anonymous pages read as zero afterwards; the vDSO's and the signal return page read as
 // they did (Linux faults its special mapping's pages in again), and [vvar] is refused (VM_PFNMAP's EINVAL)
+// msync: Linux's checks (its three flags, MS_ASYNC or MS_SYNC, a page-aligned start; MS_INVALIDATE of a locked
+// area EBUSY, a hole ENOMEM), then what is shared written back
+int64_t mm_msync(mm_t *m, uint64_t addr, uint64_t len, int flags) {
+  if ((flags & ~7) || (addr & (PG - 1)) || ((flags & 1) && (flags & 4))) return -EINVAL;
+  uint64_t last = addr + PG_ROUND(len);
+  if (last < addr || (len && !PG_ROUND(len))) return -ENOMEM;
+  if (last == addr) return 0;
+  int64_t r = 0;
+  uint64_t at = addr;
+  for (vma_t *w = vma_from(m, addr); at < last; w = w->next) {
+    if (!w || w->start >= last) { r = -ENOMEM; break; }
+    if (w->start > at) r = -ENOMEM;
+    if ((flags & 2) && w->locked) return -EBUSY;
+    at = w->end;
+  }
+  writeback(m, addr, last < mm_limit(m) ? last : mm_limit(m));
+  return r;
+}
+
+// Linux's checks first: advice it knows (no KSM here, so not MADV_MERGEABLE or MADV_UNMERGEABLE), a page-aligned
+// start, no wrap; then each area's (MADV_REMOVE a shared mapping's, MADV_DONTNEED, MADV_FREE, MADV_COLD and
+// MADV_PAGEOUT none locked or [vvar], MADV_FREE and MADV_WIPEONFORK private anonymous memory's), and a hole ENOMEM
+static int64_t madv_area(const vma_t *w, int advice) {
+  int anon = !w->file && !w->obj && !(w->flags & MAP_SHARED);
+  switch (advice) {
+    case 9: return w->locked || (!w->file && !w->obj) ? -EINVAL : !(w->flags & MAP_SHARED) ? -EACCES : 0;  // REMOVE
+    case 4: case 8: case 20: case 21:  // DONTNEED, FREE, COLD, PAGEOUT
+      if (w->locked || w->special == VMA_VVAR) return -EINVAL;
+      return advice == 8 && !anon ? -EINVAL : 0;
+    case 24: return w->special == VMA_VVAR ? -EINVAL : 0;  // DONTNEED_LOCKED
+    case 18: return w->file || w->obj || (w->flags & MAP_SHARED) ? -EINVAL : 0;  // WIPEONFORK
+    default: return 0;
+  }
+}
 int64_t vm_madvise(mm_t *m, uint64_t addr, uint64_t len, int advice) {
-  if (!mm_range_ok(m, addr, len)) return -EINVAL;
-  if (advice != 4 || (addr & (PG - 1))) return 0;
-  for (vma_t *w = vma_from(m, addr); w && w->start < PG_ROUND(addr + len); w = w->next)
-    if (w->special == VMA_VVAR && w->end > addr) return -EINVAL;
+  if (!((advice >= 0 && advice <= 4) || (advice >= 8 && advice <= 25 && advice != 12 && advice != 13) ||
+        advice == 100 || advice == 101))
+    return -EINVAL;
+  if ((addr & (PG - 1)) || (len && !PG_ROUND(len)) || addr + PG_ROUND(len) < addr) return -EINVAL;
+  if (!len) return 0;
+  int64_t hole = 0;
+  uint64_t at = addr, last = addr + PG_ROUND(len);
+  for (vma_t *w = vma_from(m, addr); at < last; w = w->next) {
+    if (!w || w->start >= last) { hole = -ENOMEM; break; }
+    if (w->start > at) hole = -ENOMEM;
+    int64_t err = madv_area(w, advice);
+    if (err) return err;
+    at = w->end;
+  }
+  if (advice != 4) return hole;
   fex_invalidate(m->fex, addr, PG_ROUND(addr + len));
   bt_mm_invalidate(m, addr, PG_ROUND(addr + len));
   uint64_t end = PG_ROUND(addr + len);
@@ -1020,5 +1065,5 @@ int64_t vm_madvise(mm_t *m, uint64_t addr, uint64_t len, int advice) {
     if (v->special) pages_init(v, va, *e & PTE_ADDR, PG);  // (no file behind it: it cannot fail)
     else memset(pa_host(*e & PTE_ADDR), 0, PG);
   }
-  return 0;
+  return hole;
 }
