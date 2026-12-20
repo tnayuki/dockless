@@ -236,6 +236,7 @@ static int may_wait(int nr, const uint64_t *a, const sys_args_t *args) {
     case 441: return !a[3] || args->times[0] || args->times[1];                                             // epoll_pwait2
     case 72: case 101: case 115: case 203: case 137: case 98: return 1;                                    // pselect, sleeps, connect
     case 76: return !(a[5] & 2);  // splice: either end may wait unless SPLICE_F_NONBLOCK
+    case 75: return !(a[3] & 2);  // vmsplice: likewise
   }
   return 0;
 }
@@ -248,6 +249,7 @@ void fd_tables_init(void) {
                            205, 206, 207, 208, 209, 210, 211, 212, 243, 269, 223, 286, 287, 33, 34, 35, 48, 439, 53, 54, 56,
                            78, 79, 80, 88, 291, 25, 202, 242, 441, 7, 10, 13, 16};
   for (unsigned k = 0; k < sizeof a0 / sizeof *a0; k++) fdargs[a0[k]] |= 1;
+  fdargs[75] |= 1;
   fdargs[21] = fdargs[37] = fdargs[38] = fdargs[76] = fdargs[276] = fdargs[285] = 1 | 4;
   fdargs[36] = 2;
   fdargs[71] = fdargs[77] = 1 | 2;

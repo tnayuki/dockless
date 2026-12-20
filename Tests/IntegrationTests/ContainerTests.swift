@@ -1367,6 +1367,19 @@ import Testing
         #expect(r.status == 0 && r.stdout == want, "\(r.stdout) \(r.stderr)")
     }
 
+    // vmsplice: into a pipe as much as has room, out of one into memory, a full pipe, its errors
+    @Test func vmspliceAsLinux() throws {
+        let r = try F.dockless(["/tmp/dockless-tests/vmsplice"], timeout: 30)
+        let want = """
+            to pipe 11 read 11 hello world
+            to memory 7 abc defg
+            fill 65536 full EAGAIN
+            badfd EBADF file EBADF many EINVAL flags EINVAL
+
+            """
+        #expect(r.status == 0 && r.stdout == want, "\(r.stdout) \(r.stderr)")
+    }
+
     // SysV shared memory as Linux keeps it: IPC_SET, IPC_INFO, SHM_LOCK, a removed segment kept while attached
     @Test func sysvSharedMemoryAsLinux() throws {
         let r = try F.dockless(["/tmp/dockless-tests/sysvshm"], timeout: 30)
