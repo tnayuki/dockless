@@ -502,6 +502,7 @@ int vsfd_of(int h);
 int vino_of(int h);
 void proc_set_args(proc_t *p, const char *exe, char **av, char **ev);
 void exe_canon(const char *cwd, const char *gcwd, char *ran, size_t n);  // /proc/<pid>/exe's path, as d_path (no proc_lock held)
+void exe_path(const char *cwd, const char *gcwd, const char *exe, char *out, size_t n);  // a path made absolute from the working directory, . and doubled slashes gone
 // writes to coredump_filter and oom_score_adj (vm/procfs.c; proc_lock held): a host fd opened on one noted, closed, written
 extern int proc_dump_fds, proc_dump_fd[HREF_MAX];
 int proc_noted_open(int h);  // its process's pid, 0 when h is not one

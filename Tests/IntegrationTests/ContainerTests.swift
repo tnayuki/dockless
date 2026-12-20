@@ -1379,6 +1379,12 @@ import Testing
         #expect(r.status == 0 && r.stdout == want, "\(r.stdout) \(r.stderr)")
     }
 
+    // a running program's file: ETXTBSY to open for writing while it runs, as Linux has it
+    @Test func runningProgramIsBusyAsLinux() throws {
+        let r = try F.dockless(["/tmp/dockless-tests/txtbusy"], timeout: 30)
+        #expect(r.status == 0 && r.stdout == "busy ETXTBSY ok ETXTBSY ETXTBSY kept 1 after ok\n", "\(r.stdout) \(r.stderr)")
+    }
+
     // RLIMIT_FSIZE: writes at its end EFBIG and SIGXFSZ, past it cut short; truncation and fallocate past it EFBIG
     @Test func fileSizeLimitAsLinux() throws {
         let r = try F.dockless(["/tmp/dockless-tests/fsizelimit"], timeout: 30)

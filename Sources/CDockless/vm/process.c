@@ -23,7 +23,7 @@ int vino_of(int h) { for (int i = 0; i < MAXINO; i++) if (vinos[i].used && vinos
 
 // the program's path as /proc shows it: absolute, a relative one from the working directory (. and
 // doubled slashes gone; .. kept, a symlink before it followed when the path is); too long, as given
-static void exe_path(const char *cwd, const char *gcwd, const char *exe, char *out, size_t n) {
+void exe_path(const char *cwd, const char *gcwd, const char *exe, char *out, size_t n) {
   char g[4096] = "";
   if (exe[0] != '/' && gcwd && gcwd[0] == '/') strlcpy(g, gcwd, sizeof g);  // (the place: a directory mounted twice)
   else if (exe[0] != '/') sys_host_to_guest(cwd, g, sizeof g);
