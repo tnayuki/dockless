@@ -683,6 +683,7 @@ int vm_syscall(vtask_t *t) {
     }
     case 134: {  // rt_sigaction
       int sig = (int)a[0];
+      if (a[3] != 8) { r = -EINVAL; break; }  // sigsetsize: Linux's sigset_t, first of all
       if (sig < 1 || sig > 64 || ((sig == 9 || sig == 19) && a[1])) { r = -EINVAL; break; }
       __typeof__(p->act[sig]) act;
       if (a[1] && user_read(m, a[1], &act, sizeof act)) { r = -EFAULT; break; }
@@ -704,6 +705,7 @@ int vm_syscall(vtask_t *t) {
     }
     case 135: {  // rt_sigprocmask
       uint64_t set;
+      if (a[3] != 8) { r = -EINVAL; break; }  // sigsetsize
       if (a[1] && user_read(m, a[1], &set, 8)) { r = -EFAULT; break; }
       if (a[1] && a[0] > 2) { r = -EINVAL; break; }
       pthread_mutex_lock(&proc_lock);
@@ -716,6 +718,7 @@ int vm_syscall(vtask_t *t) {
       break;
     }
     case 136: {
+      if (a[1] > 8) { r = -EINVAL; break; }  // sigsetsize: at most Linux's sigset_t
       pthread_mutex_lock(&proc_lock);
       uint64_t pending = (t->pending | p->pending) & t->blocked;
       pthread_mutex_unlock(&proc_lock);
@@ -724,6 +727,7 @@ int vm_syscall(vtask_t *t) {
     }
     case 133: {  // rt_sigsuspend
       uint64_t set;
+      if (a[1] != 8) { r = -EINVAL; break; }  // sigsetsize
       if (user_read(m, a[0], &set, 8)) { r = -EFAULT; break; }
       pthread_mutex_lock(&proc_lock);
       t->suspend_mask = t->blocked; t->in_suspend = 1;
@@ -739,6 +743,7 @@ int vm_syscall(vtask_t *t) {
     }
     case 137: {  // rt_sigtimedwait
       uint64_t set;
+      if (a[3] != 8) { r = -EINVAL; break; }  // sigsetsize
       int64_t ts[2] = {0, 0};
       if (user_read(m, a[0], &set, 8) || (a[2] && user_read(m, a[2], ts, 16))) { r = -EFAULT; break; }
       struct timespec dl; clock_gettime(CLOCK_REALTIME, &dl); dl.tv_sec += ts[0]; dl.tv_nsec += ts[1]; if (dl.tv_nsec >= 1000000000) { dl.tv_sec++; dl.tv_nsec -= 1000000000; }
@@ -765,6 +770,8 @@ int vm_syscall(vtask_t *t) {
       // the old one is written, as Linux's)
       int mode = a[0] ? (int)n[1] & ~(int)0x80000000 : 0;
       if (a[0] && mode != 0 && mode != 1 && mode != 2) { r = -EINVAL; break; }
+      // (a stack smaller than MINSIGSTKSZ, Linux's for the architecture: ENOMEM)
+      if (a[0] && !((int)n[1] & 2) && n[2] < (is_x86 ? 2048u : 5120u)) { r = -ENOMEM; break; }
       if (a[1] && user_write(m, a[1], old, sizeof old)) { r = -EFAULT; break; }
       if (a[0]) {
         if ((int)n[1] & 2) t->alt_sp = t->alt_size = 0;
