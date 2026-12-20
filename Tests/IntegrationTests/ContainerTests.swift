@@ -1367,6 +1367,18 @@ import Testing
         #expect(r.status == 0 && r.stdout == want, "\(r.stdout) \(r.stderr)")
     }
 
+    // epoll's interest list: EEXIST, ENOENT, EPOLLONESHOT armed again, nesting and loops, epoll_create1's close-on-exec
+    @Test func epollInterestListAsLinux() throws {
+        let r = try F.dockless(["/tmp/dockless-tests/epollctl"], timeout: 30)
+        let want = """
+            cloexec 0 1
+            add ok again EEXIST del ENOENT mod ENOENT oneshot 1 0 rearm ok 1
+            chain 1 deep ELOOP loop ELOOP
+
+            """
+        #expect(r.status == 0 && r.stdout == want, "\(r.stdout) \(r.stderr)")
+    }
+
     // signal calls' arguments: sigsetsize, a small alternate stack, rt_sigqueueinfo to a thread, RLIMIT_SIGPENDING
     @Test func signalCallsAsLinux() throws {
         let r = try F.dockless(["/tmp/dockless-tests/sigcalls"], timeout: 30)

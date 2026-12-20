@@ -245,6 +245,63 @@ int64_t do_timerfd_gettime(int fd, int64_t *cur) {
   return 0;
 }
 
+// What each epoll instance watches, by host fd numbers (ep << 32 | fd), as Linux keeps its interest list:
+// for EEXIST, and for the nesting of epoll instances in one another (ELOOP). A kqueue has no list to ask;
+// an fd closed goes from it as from the kqueue (fd_closed). One added through a dup of the instance is
+// kept under the number it came through.
+static uint64_t *regs;
+static int nregs, capregs;
+static pthread_mutex_t regs_lock = PTHREAD_MUTEX_INITIALIZER;
+static int reg_find(int ep, int fd) {
+  uint64_t k = (uint64_t)(uint32_t)ep << 32 | (uint32_t)fd;
+  for (int i = 0; i < nregs; i++) if (regs[i] == k) return i;
+  return -1;
+}
+static void reg_set(int ep, int fd, int on) {
+  int i = reg_find(ep, fd);
+  if (!on) { if (i >= 0) regs[i] = regs[--nregs]; return; }
+  if (i >= 0) return;
+  if (nregs == capregs) {
+    int c = capregs ? capregs * 2 : 64;
+    uint64_t *n = realloc(regs, (size_t)c * sizeof *n);
+    if (!n) return;
+    regs = n; capregs = c;
+  }
+  regs[nregs++] = (uint64_t)(uint32_t)ep << 32 | (uint32_t)fd;
+}
+void epoll_fd_closed(int fd) {
+  pthread_mutex_lock(&regs_lock);
+  for (int i = 0; i < nregs;)
+    if ((int)(regs[i] >> 32) == fd || (int)(uint32_t)regs[i] == fd) regs[i] = regs[--nregs]; else i++;
+  pthread_mutex_unlock(&regs_lock);
+}
+static int is_kqueue(int fd) {
+  return proc_pidfdinfo(getpid(), fd, PROC_PIDFDKQUEUEINFO, &(struct kqueue_fdinfo){0}, sizeof(struct kqueue_fdinfo)) > 0;
+}
+// the epoll instances in the longest chain from x down through those it watches (x one), -1 when ep is
+// among them (a loop); and up through those that watch x (regs_lock held)
+static int depth_down(int x, int ep, int lvl) {
+  if (lvl > 8) return lvl;
+  int best = 1;
+  for (int i = 0; i < nregs; i++) {
+    if ((int)(regs[i] >> 32) != x) continue;
+    int y = (int)(uint32_t)regs[i];
+    if (y == ep) return -1;
+    if (!is_kqueue(y)) continue;
+    int d = depth_down(y, ep, lvl + 1);
+    if (d < 0) return -1;
+    if (d + 1 > best) best = d + 1;
+  }
+  return best;
+}
+static int depth_up(int x, int lvl) {
+  if (lvl > 8) return lvl;
+  int best = 1;
+  for (int i = 0; i < nregs; i++)
+    if ((int)(uint32_t)regs[i] == x) { int d = depth_up((int)(regs[i] >> 32), lvl + 1) + 1; if (d > best) best = d; }
+  return best;
+}
+
 int64_t do_epoll_ctl(int ep, int op, int fd, struct lepoll_event *ev) {
   if (vfd_is(fd)) return -1;  // EPERM: a virtual file or directory cannot be watched
   int watch = gpu_dma_poll_fd(fd);
@@ -253,12 +310,17 @@ int64_t do_epoll_ctl(int ep, int op, int fd, struct lepoll_event *ev) {
   struct kevent k[2];
   int n = 0;
   if (op == 2 && proc_pidfdinfo(getpid(), ep, PROC_PIDFDKQUEUEINFO, &(struct kqueue_fdinfo){0}, sizeof(struct kqueue_fdinfo)) <= 0) return -22;
-  if (op == 2) {  // DEL
-    EV_SET(&k[0], fd, EVFILT_READ, EV_DELETE, 0, 0, 0);
-    EV_SET(&k[1], fd, EVFILT_WRITE, EV_DELETE, 0, 0, 0);
-    kevent(ep, &k[0], 1, NULL, 0, NULL);
-    kevent(ep, &k[1], 1, NULL, 0, NULL);
-    return 0;
+  if (op == 2) {  // DEL: one it does not watch, ENOENT (its interest list's, or the kqueue's own)
+    EV_SET(&k[0], fd, EVFILT_READ, EV_DELETE | EV_RECEIPT, 0, 0, 0);
+    EV_SET(&k[1], fd, EVFILT_WRITE, EV_DELETE | EV_RECEIPT, 0, 0, 0);
+    struct kevent got[2];
+    int n2 = kevent(ep, k, 2, got, 2, NULL), gone = 0;
+    for (int i = 0; i < n2; i++) gone += !(got[i].flags & EV_ERROR) || !got[i].data;
+    pthread_mutex_lock(&regs_lock);
+    int had = reg_find(ep, fd) >= 0;
+    reg_set(ep, fd, 0);
+    pthread_mutex_unlock(&regs_lock);
+    return had || gone ? 0 : -2;
   }
   // what Linux cannot watch, it refuses (EPERM): a regular file or a directory (an image's too), a device
   // without a poll of its own (/dev/null; the Mac's kqueue says EINVAL); a program falls back to poll
@@ -268,9 +330,18 @@ int64_t do_epoll_ctl(int ep, int op, int fd, struct lepoll_event *ev) {
   // then, as Linux's: an epoll instance watching itself, or ep none, EINVAL; an op it has none of, EINVAL
   if (fd == ep || proc_pidfdinfo(getpid(), ep, PROC_PIDFDKQUEUEINFO, &(struct kqueue_fdinfo){0}, sizeof(struct kqueue_fdinfo)) <= 0) return -22;
   if (op != 1 && op != 3) return -22;
+  pthread_mutex_lock(&regs_lock);
+  int had = reg_find(ep, fd) >= 0;
+  if (op == 1 && had) { pthread_mutex_unlock(&regs_lock); return -17; }  // EEXIST
+  if (op == 1 && is_kqueue(fd)) {  // an epoll instance in another: no loop, no more than 5 deep (Linux's EP_MAX_NESTS), else ELOOP
+    int down = depth_down(fd, ep, 0);
+    if (down < 0 || down + depth_up(ep, 0) > 5) { pthread_mutex_unlock(&regs_lock); return -40; }
+  }
+  pthread_mutex_unlock(&regs_lock);
   int chr = !fstat(fd, &st) && S_ISCHR(st.st_mode);
   uint32_t e = ev->events;
-  unsigned short extra = ((e & EPOLLET) ? EV_CLEAR : 0) | ((e & EPOLLONESHOT) ? EV_ONESHOT : 0);
+  // EPOLLONESHOT: the event disabled once it has come, registered still (EV_DISPATCH), for EPOLL_CTL_MOD to arm again
+  unsigned short extra = ((e & EPOLLET) ? EV_CLEAR : 0) | ((e & EPOLLONESHOT) ? EV_DISPATCH : 0);
   void *ud;
   memcpy(&ud, (char *)ev + (sys_x86 ? 4 : 8), sizeof ud);  // packed on x86-64
   struct kevent m[4], got[4];
@@ -284,12 +355,21 @@ int64_t do_epoll_ctl(int ep, int op, int fd, struct lepoll_event *ev) {
   if (e & (EPOLLIN | EPOLLPRI | EPOLLRDHUP)) EV_SET(&k[n++], fd, EVFILT_READ, EV_ADD | EV_ENABLE | EV_RECEIPT | extra, 0, 0, ud);
   if (e & EPOLLOUT) EV_SET(&k[n++], fd, EVFILT_WRITE, EV_ADD | EV_ENABLE | EV_RECEIPT | extra, 0, 0, ud);
   for (int i = 0; i < n; i++) m[nm++] = k[i];
-  if (!nm) return 0;
-  // EV_RECEIPT: every change answers in got (a delete of nothing too) rather than stopping the rest
-  int r = kevent(ep, m, nm, got, nm, NULL);
+  int r = nm ? kevent(ep, m, nm, got, nm, NULL) : 0;  // EV_RECEIPT: every change answers in got (a delete of nothing too) rather than stopping the rest
   if (r < 0) return R(-1);
-  for (int i = 0; i < r; i++)
-    if ((got[i].flags & EV_ERROR) && got[i].data && !(got[i].flags & EV_DELETE)) return chr && got[i].data == EINVAL ? -1 : -lerr((int)got[i].data);
+  int deleted = 0;
+  for (int i = 0; i < r; i++) {
+    if (got[i].flags & EV_DELETE) { deleted += !got[i].data; continue; }
+    if ((got[i].flags & EV_ERROR) && got[i].data) return chr && got[i].data == EINVAL ? -1 : -lerr((int)got[i].data);
+  }
+  // MOD of one it does not watch: ENOENT (what it asked for added just now goes again)
+  if (op == 3 && !had && !deleted) {
+    for (int i = 0; i < n; i++) { k[i].flags = EV_DELETE; kevent(ep, &k[i], 1, NULL, 0, NULL); }
+    return -2;
+  }
+  pthread_mutex_lock(&regs_lock);
+  reg_set(ep, fd, 1);
+  pthread_mutex_unlock(&regs_lock);
   return 0;
 }
 
