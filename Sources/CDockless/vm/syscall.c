@@ -1370,6 +1370,8 @@ int vm_syscall(vtask_t *t) {
         sys_pollfds = hpf;
       }
       dkl_cwd = p->cwd;
+      sys_fsize = p->rlim[1][0];
+      sys_xfsz = 0;
       sys_x86 = is_x86 ? m->x86 : 0;
       sys_x86_nr = is_x86 ? (int)x86_nr : -1;
       dkl_gcwd = p->gcwd;
@@ -1447,6 +1449,7 @@ int vm_syscall(vtask_t *t) {
       if (parked) { __atomic_store_n(&t->asleep, 0, __ATOMIC_RELAXED); unpark(t); }
       if (has_pts && !interrupted && (int64_t)c->x[0] != -EINVAL && (int64_t)c->x[0] != -EFAULT) timeout_left(m, saved[2], pts, w1 - w0, (int64_t)c->x[0] == 0, 0);
       r = (int64_t)c->x[0];
+      if (sys_xfsz) { pthread_mutex_lock(&proc_lock); signal_task_locked(t, 25); pthread_mutex_unlock(&proc_lock); }  // SIGXFSZ
       dkl_open_host[0] = 0;  // (one an open did not take: not the next's)
       // SO_PEERCRED's notes: a unix socket end made, connected or listening is this process's (r and hfd0: host fds)
       if (nr == 198 && r >= 0) peercred_made((int)r, p, 0);
