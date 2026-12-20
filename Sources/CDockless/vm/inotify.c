@@ -12,8 +12,12 @@ static void ino_callback(ConstFSEventStreamRef ref, void *info, size_t n, void *
 static void ino_restart(vino_t *v);
 
 static void ino_push(vino_t *v, int wd, uint32_t mask, uint32_t cookie, const char *name) {  // v->lock held
-  if (v->queued > 16384) return;
-  ino_ev_t *l = v->tail;  // (the same as the last one not read yet: one, as Linux merges them)
+  ino_ev_t *l = v->tail;
+  // a full queue (/proc/sys/fs/inotify/max_queued_events) takes one IN_Q_OVERFLOW, then nothing, as Linux's
+  if (v->queued >= 16384) {
+    if (l && l->mask == IN_Q_OVERFLOW) return;
+    wd = -1; mask = IN_Q_OVERFLOW; cookie = 0; name = NULL;
+  }  // (the same as the last one not read yet: one, as Linux merges them)
   if (l && l->wd == wd && l->mask == mask && l->cookie == cookie && !strcmp(l->name, name ? name : "")) return;
   ino_ev_t *e = calloc(1, sizeof *e);
   e->wd = wd; e->mask = mask; e->cookie = cookie;
