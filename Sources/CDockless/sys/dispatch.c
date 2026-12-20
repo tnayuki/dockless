@@ -1124,7 +1124,7 @@ void sys_dispatch(ctx_t *c) {
       if ((r = at_path_w((int)A0, c->args->path[1], p1, !(A3 & 0x100)))) break;
       r = R(utimensat(AT_FDCWD, p1, tp, NFA)); break;
     }
-    case 20: if (A0 & ~02000000ull) { r = -22; break; } r = R(kqueue()); if (r >= 0) fcntl((int)r, F_SETFD, (A0 & 02000000) ? FD_CLOEXEC : 0); break;  // (a Mac kqueue comes close-on-exec)
+    case 20: if (A0 & ~02000000ull) { r = -22; break; } r = R(kqueue()); if (r >= 0) { fcntl((int)r, F_SETFD, (A0 & 02000000) ? FD_CLOEXEC : 0); epoll_created((int)r); } break;  // (a Mac kqueue comes close-on-exec)
     case 21: {
       struct lepoll_event ev;
       // Both x86 ABIs pack the 64-bit data directly after the event mask.

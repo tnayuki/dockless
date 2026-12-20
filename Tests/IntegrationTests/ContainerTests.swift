@@ -1367,6 +1367,18 @@ import Testing
         #expect(r.status == 0 && r.stdout == want, "\(r.stdout) \(r.stderr)")
     }
 
+    // POSIX timers and timerfds: settings refused, overruns (capped), the order of timerfd's checks
+    @Test func timersAsLinux() throws {
+        let r = try F.dockless(["/tmp/dockless-tests/timercalls"], timeout: 60)
+        let want = """
+            null EINVAL range EINVAL overrun ok deleted EINVAL
+            past 1 capped 1
+            gettime EINVAL EFAULT settime EINVAL EINVAL
+
+            """
+        #expect(r.status == 0 && r.stdout == want, "\(r.stdout) \(r.stderr)")
+    }
+
     // eventfd: the counter's limit, bad writes, writable while it has room, its flags
     @Test func eventfdAsLinux() throws {
         let r = try F.dockless(["/tmp/dockless-tests/eventfdcalls"], timeout: 30)

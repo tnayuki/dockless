@@ -129,7 +129,7 @@ static uint64_t written_at(int h, int here, uint64_t pos, int64_t r) {
 static int strict_args(mm_t *m, int nr, const uint64_t *a) {
   switch (nr) {
     case 86: return user_rw(m, a[2], 32, 0) || (a[3] && user_rw(m, a[3], 32, 1)) ? -EFAULT : 0;  // timerfd_settime
-    case 87: return user_rw(m, a[1], 32, 1);                                                    // timerfd_gettime
+    // (timerfd_gettime: the fd first, a timerfd or EINVAL, then the buffer, as Linux's; sys/dispatch.c)
     // setsockopt and getsockopt: the value as far as sys/sockopt.c reads or writes it itself (no option's is
     // longer than 264 bytes: group_source_req), and getsockopt's length
     case 208: return a[4] && (uint32_t)a[4] <= 0x7fffffff && user_rw(m, a[3], (uint32_t)a[4] < 264 ? (uint32_t)a[4] : 264, 0) ? -EFAULT : 0;
@@ -999,21 +999,31 @@ int vm_syscall(vtask_t *t) {
       uint64_t out = nr == 108 ? a[1] : a[3];
       if (nr == 110) {
         int64_t nv[4];
+        if (!a[2]) { pthread_mutex_unlock(&proc_lock); r = -EINVAL; break; }  // no new setting: EINVAL, as Linux's
         if (user_read(m, a[2], nv, sizeof nv)) { pthread_mutex_unlock(&proc_lock); r = -EFAULT; break; }
-        uint64_t value = nv[2] * 1000000000ull + nv[3], iv = nv[0] * 1000000000ull + nv[1];
-        if (value && (a[1] & 1)) {  // TIMER_ABSTIME, against the realtime clock
+        if (nv[0] < 0 || nv[1] < 0 || nv[1] >= 1000000000 || nv[2] < 0 || nv[3] < 0 || nv[3] >= 1000000000) { pthread_mutex_unlock(&proc_lock); r = -EINVAL; break; }
+        uint64_t value = nv[2] * 1000000000ull + nv[3], iv = nv[0] * 1000000000ull + nv[1], missed = 0;
+        if (value && (a[1] & 1)) {  // TIMER_ABSTIME, against the realtime clock (one long past: its periods since, overruns)
           struct timespec rt; clock_gettime(CLOCK_REALTIME, &rt);
           uint64_t now = rt.tv_sec * 1000000000ull + rt.tv_nsec;
+          if (value <= now && iv) missed = (now - value) / iv;
           value = value > now ? value - now : 1;
         }
         vtimer_set(i, value, iv, &oiv, &oleft);
+        vtimers[i].overrun_acc = missed;
       } else { uint64_t now = mono_ns(); oiv = vtimers[i].interval_ns; oleft = vtimers[i].expires_ns > now ? vtimers[i].expires_ns - now : 0; }
       pthread_mutex_unlock(&proc_lock);
       uint64_t ov[4] = {oiv / 1000000000, oiv % 1000000000, oleft / 1000000000, oleft % 1000000000};
       r = out || nr == 108 ? user_write(m, out, ov, sizeof ov) : 0;
       break;
     }
-    case 109: r = 0; break;  // timer_getoverrun
+    case 109: {  // timer_getoverrun: the last signal's count
+      int i = (int)a[0];
+      pthread_mutex_lock(&proc_lock);
+      r = i < 0 || i >= MAXVTIMERS || !vtimers[i].used || vtimers[i].p != p ? -EINVAL : vtimers[i].overrun_last;
+      pthread_mutex_unlock(&proc_lock);
+      break;
+    }
     case 111: {
       pthread_mutex_lock(&proc_lock);
       int i = (int)a[0];

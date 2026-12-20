@@ -222,6 +222,8 @@ static void its_put(int64_t *o, uint64_t interval, uint64_t remaining) {
 int64_t do_timerfd_settime(int fd, int flags, const int64_t *nvp, int64_t *old) {
   int64_t nv[4];
   memcpy(nv, nvp, sizeof nv);  // read before old is written: they may be the same structure
+  // flags beyond TFD_TIMER_ABSTIME and TFD_TIMER_CANCEL_ON_SET, or a setting out of range: EINVAL, before the fd is looked at (Linux's)
+  if ((flags & ~3) || nv[1] < 0 || nv[1] >= 1000000000 || nv[3] < 0 || nv[3] >= 1000000000 || nv[0] < 0 || nv[2] < 0) return -22;
   pthread_mutex_lock(&efd_lock);
   int i = efd_index(fd);
   if (i < 0 || !efds[i].timer) { pthread_mutex_unlock(&efd_lock); return -22; }
@@ -268,34 +270,57 @@ int64_t do_timerfd_gettime(int fd, int64_t *cur) {
   return 0;
 }
 
-// What each epoll instance watches, by host fd numbers (ep << 32 | fd), as Linux keeps its interest list:
-// for EEXIST, and for the nesting of epoll instances in one another (ELOOP). A kqueue has no list to ask;
-// an fd closed goes from it as from the kqueue (fd_closed). One added through a dup of the instance is
-// kept under the number it came through.
-static uint64_t *regs;
+// What each epoll instance watches, by host fd numbers, as Linux keeps its interest list: for EEXIST, and
+// for the nesting of epoll instances in one another (ELOOP). A kqueue has no list to ask. An fd closed goes
+// from it as from the kqueue (fd_closed); one closed some other way leaves an entry that no longer matches:
+// the instance's serial (epoll_create1's) or the watched file's identity, and is dropped when looked at.
+// One added through a dup of the instance is kept under the number it came through.
+struct epreg { int ep, fd; uint32_t ser; dev_t dev; ino_t ino; };
+static struct epreg *regs;
 static int nregs, capregs;
 static pthread_mutex_t regs_lock = PTHREAD_MUTEX_INITIALIZER;
+#define KQ_SERIALS 65536
+static uint32_t kq_ser[KQ_SERIALS], kq_next;
+void epoll_created(int ep) {
+  pthread_mutex_lock(&regs_lock);
+  if (ep >= 0 && ep < KQ_SERIALS) kq_ser[ep] = ++kq_next;
+  pthread_mutex_unlock(&regs_lock);
+}
+static uint32_t ser_of(int ep) { return ep >= 0 && ep < KQ_SERIALS ? kq_ser[ep] : 0; }
+static int reg_live(const struct epreg *r) {
+  struct stat st;
+  return r->ser == ser_of(r->ep) && !fstat(r->fd, &st) && st.st_dev == r->dev && st.st_ino == r->ino;
+}
+static void reg_sweep(void) {  // (regs_lock held)
+  for (int i = 0; i < nregs;) if (!reg_live(&regs[i])) regs[i] = regs[--nregs]; else i++;
+}
 static int reg_find(int ep, int fd) {
-  uint64_t k = (uint64_t)(uint32_t)ep << 32 | (uint32_t)fd;
-  for (int i = 0; i < nregs; i++) if (regs[i] == k) return i;
+  for (int i = 0; i < nregs; i++)
+    if (regs[i].ep == ep && regs[i].fd == fd) {
+      if (reg_live(&regs[i])) return i;
+      regs[i] = regs[--nregs];
+      return -1;
+    }
   return -1;
 }
 static void reg_set(int ep, int fd, int on) {
   int i = reg_find(ep, fd);
   if (!on) { if (i >= 0) regs[i] = regs[--nregs]; return; }
   if (i >= 0) return;
+  struct stat st;
+  if (fstat(fd, &st)) return;
   if (nregs == capregs) {
     int c = capregs ? capregs * 2 : 64;
-    uint64_t *n = realloc(regs, (size_t)c * sizeof *n);
+    struct epreg *n = realloc(regs, (size_t)c * sizeof *n);
     if (!n) return;
     regs = n; capregs = c;
   }
-  regs[nregs++] = (uint64_t)(uint32_t)ep << 32 | (uint32_t)fd;
+  regs[nregs++] = (struct epreg){ep, fd, ser_of(ep), st.st_dev, st.st_ino};
 }
 void epoll_fd_closed(int fd) {
   pthread_mutex_lock(&regs_lock);
-  for (int i = 0; i < nregs;)
-    if ((int)(regs[i] >> 32) == fd || (int)(uint32_t)regs[i] == fd) regs[i] = regs[--nregs]; else i++;
+  for (int i = 0; i < nregs;) if (regs[i].ep == fd || regs[i].fd == fd) regs[i] = regs[--nregs]; else i++;
+  if (fd >= 0 && fd < KQ_SERIALS) kq_ser[fd] = 0;
   pthread_mutex_unlock(&regs_lock);
 }
 static int is_kqueue(int fd) {
@@ -307,8 +332,8 @@ static int depth_down(int x, int ep, int lvl) {
   if (lvl > 8) return lvl;
   int best = 1;
   for (int i = 0; i < nregs; i++) {
-    if ((int)(regs[i] >> 32) != x) continue;
-    int y = (int)(uint32_t)regs[i];
+    if (regs[i].ep != x) continue;
+    int y = regs[i].fd;
     if (y == ep) return -1;
     if (!is_kqueue(y)) continue;
     int d = depth_down(y, ep, lvl + 1);
@@ -321,7 +346,7 @@ static int depth_up(int x, int lvl) {
   if (lvl > 8) return lvl;
   int best = 1;
   for (int i = 0; i < nregs; i++)
-    if ((int)(uint32_t)regs[i] == x) { int d = depth_up((int)(regs[i] >> 32), lvl + 1) + 1; if (d > best) best = d; }
+    if (regs[i].fd == x) { int d = depth_up(regs[i].ep, lvl + 1) + 1; if (d > best) best = d; }
   return best;
 }
 
@@ -356,7 +381,8 @@ int64_t do_epoll_ctl(int ep, int op, int fd, struct lepoll_event *ev) {
   pthread_mutex_lock(&regs_lock);
   int had = reg_find(ep, fd) >= 0;
   if (op == 1 && had) { pthread_mutex_unlock(&regs_lock); return -17; }  // EEXIST
-  if (op == 1 && is_kqueue(fd)) {  // an epoll instance in another: no loop, no more than 5 deep (Linux's EP_MAX_NESTS), else ELOOP
+  if (op == 1 && is_kqueue(fd)) {  // (stale entries out first) an epoll instance in another: no loop, no more than 5 deep (Linux's EP_MAX_NESTS), else ELOOP
+    reg_sweep();
     int down = depth_down(fd, ep, 0);
     if (down < 0 || down + depth_up(ep, 0) > 5) { pthread_mutex_unlock(&regs_lock); return -40; }
   }
