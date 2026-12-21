@@ -341,6 +341,9 @@ typedef struct {
   int used; proc_t *p; int tid, notify, signo; uint64_t value, interval_ns, expires_ns; dispatch_source_t src;
   uint64_t overrun_acc; int overrun_last;  // expirations no signal went for since the last one; that one's count (timer_getoverrun)
   int inflight;  // its signal sent and not yet taken: expirations meanwhile are overruns, counted when it is (Linux's dequeue)
+  int clock, cpu_tid;  // its Linux clock; a CPU clock's thread (0: its process's)
+  uint64_t cpu_due;    // a CPU clock's: the process's or thread's CPU time it fires at (the host timer only a look)
+  unsigned gen;        // its slot's use: a host timer's firing for an earlier one (in flight as it went) is ignored
 } vtimer_t;
 #define MAXSEGS 4096  // (Linux's SHMMNI; /proc/sys/kernel/shmmni)
 #define IN_ACCESS 0x1
@@ -631,6 +634,7 @@ uint64_t mono_ns(void);
 int vtimer_new(proc_t *p, int notify, int signo, int tid, uint64_t value);
 void vtimer_free(int i);
 void vtimer_set(int i, uint64_t value_ns, uint64_t interval_ns, uint64_t *old_iv, uint64_t *old_left);
+uint64_t vtimer_clock_now(vtimer_t *v);  // (proc_lock held) its clock's time: a CPU clock's as the timer counts it
 int64_t do_setitimer(proc_t *p, int which, const int64_t *nv, int64_t *ov);
 int64_t do_shmget(int key, uint64_t size, int flags);
 int64_t do_shmat(vtask_t *t, int id, uint64_t addr, int flags);

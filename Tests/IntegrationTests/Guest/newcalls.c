@@ -680,6 +680,45 @@ int main(void) {
     read(pp3[0], sb3, 7);
     P("dgram %s %s splice %ld %s\n", de == EAGAIN ? "EAGAIN" : "?", dge, sp3, sb3);
   }
+  {
+    // timers on their own clocks: an absolute monotonic one fires at its time (not at once, as against the
+    // realtime clock); a CPU-time one once that much CPU is used, for the process and for the thread
+    sigset_t us2, was2;
+    sigemptyset(&us2);
+    sigaddset(&us2, SIGUSR2);
+    sigprocmask(SIG_BLOCK, &us2, &was2);
+    struct sigevent tev = {0};
+    tev.sigev_notify = SIGEV_SIGNAL;
+    tev.sigev_signo = SIGUSR2;
+    timer_t tm;
+    struct timespec t0, t1;
+    timer_create(CLOCK_MONOTONIC, &tev, &tm);
+    clock_gettime(CLOCK_MONOTONIC, &t0);
+    long long due = t0.tv_sec * 1000000000ll + t0.tv_nsec + 30000000;
+    struct itimerspec tit = {{0, 0}, {due / 1000000000, due % 1000000000}};
+    timer_settime(tm, TIMER_ABSTIME, &tit, NULL);
+    struct timespec onesec = {1, 0};
+    int tsig = sigtimedwait(&us2, NULL, &onesec);
+    clock_gettime(CLOCK_MONOTONIC, &t1);
+    long long at = t1.tv_sec * 1000000000ll + t1.tv_nsec;
+    timer_delete(tm);
+    int cpu_ok[2];
+    for (int k = 0; k < 2; k++) {
+      clockid_t ck = k ? CLOCK_THREAD_CPUTIME_ID : CLOCK_PROCESS_CPUTIME_ID;
+      timer_create(ck, &tev, &tm);
+      clock_gettime(ck, &t0);
+      struct itimerspec cit = {{0, 0}, {0, 50000000}};
+      timer_settime(tm, 0, &cit, NULL);
+      sigset_t pend;
+      for (;;) { sigpending(&pend); if (sigismember(&pend, SIGUSR2)) break; }
+      clock_gettime(ck, &t1);
+      sigtimedwait(&us2, NULL, &onesec);
+      cpu_ok[k] = (t1.tv_sec - t0.tv_sec) * 1000000000ll + (t1.tv_nsec - t0.tv_nsec) >= 50000000;
+      timer_delete(tm);
+    }
+    sigprocmask(SIG_SETMASK, &was2, NULL);
+    P("timers %d %d %d %d\n", tsig == SIGUSR2, at >= due && at < due + 20000000, cpu_ok[0], cpu_ok[1]);
+  }
 #ifdef __i386__
   struct { unsigned long cur, max; } orl;
   struct rlimit inf = {RLIM_INFINITY, RLIM_INFINITY};
