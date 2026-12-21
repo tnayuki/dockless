@@ -416,8 +416,16 @@ inodes. Watching an image entry first copies it up.
 - **Merging.** An `IN_MODIFY` of the inode the last event was about is left out while no reader has read
   that one yet, and a watch's queue drops an event the same as its last unread one, as Linux merges them.
 - **Delivery** follows Linux: a directory's watch hears its entries by name, a file's watch hears itself,
-  and an inode's last name gone ends its watch (`IN_DELETE_SELF`, `IN_IGNORED`). A watch in a bind mount
-  stays on FSEvents and the host path.
+  and an inode's last name gone ends its watch (`IN_DELETE_SELF`, `IN_IGNORED`). An `IN_ONESHOT` watch
+  ends with its first event. A read takes what the rings hold at once, without waiting for the next tick.
+- **A tmpfs mount** (`-v DIR:PATH:tmpfs=SIZE`) gets the same ring, in the engine's own memory since only it
+  changes the mount, made when the mount is first watched and written only while a watch is on it. Its
+  watches are by host inode. The engine writes every event Linux has for the calls it makes there: opens
+  (`IN_OPEN`, and `IN_CREATE` for a file the open made), reads (`IN_ACCESS`), writes and truncations
+  (`IN_MODIFY`), each descriptor's last close (`IN_CLOSE_WRITE` or `IN_CLOSE_NOWRITE`), names made, removed
+  and moved, and attributes changed. A file a rename replaces gets `IN_ATTRIB` and `IN_DELETE_SELF`.
+- **A bind mount's** watches stay on FSEvents and the host path, which merges flags, reports no opens,
+  reads or closes without a write, and comes about 20 ms late.
 
 ### Rules
 

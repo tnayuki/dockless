@@ -55,6 +55,38 @@ static const struct temporary_mount *lookup(const char *path, int fd) {
 }
 
 int tmpfs_holds(const char *path, int fd) { return lookup(path, fd) != NULL; }
+int tmpfs_index(const char *path, int fd) { const struct temporary_mount *m = lookup(path, fd); return m ? (int)(m - mounts) : -1; }
+const char *tmpfs_host(int i) { return i >= 0 && i < count ? mounts[i].host : NULL; }
+int tmpfs_watched(void) {
+  for (int i = 0; i < count; i++) if (ov_ev_watched(OV_TMP_T + i)) return 1;
+  return 0;
+}
+// what happened to a tmpfs file (path, else descriptor fd's; obj: its stat when it is gone already), for inotify:
+// an event in its mount's ring, with the directory it is named in and its name there (the mount's root: none)
+void tmpfs_event(uint32_t mask, const char *path, int fd, const struct stat *obj, uint32_t cookie, int last) {
+  char buf[PATH_MAX];
+  if (!path) {
+    if (fcntl(fd, F_GETPATH, buf) < 0) return;
+    path = buf;
+  }
+  const struct temporary_mount *m = lookup(path, -1);
+  if (!m) return;
+  int t = OV_TMP_T + (int)(m - mounts);
+  if (!ov_ev_watched(t)) return;
+  struct stat st, ds;
+  if (!obj && lstat(path, &st)) return;
+  if (!obj) obj = &st;
+  uint64_t tag = (uint64_t)t << NS_TSHIFT, low = (1ull << NS_TSHIFT) - 1, dir = 0;
+  const char *name = strrchr(path, '/');
+  size_t hl = strlen(m->host);
+  if (name && strlen(path) > hl) {
+    char d[PATH_MAX];
+    snprintf(d, sizeof d, "%.*s", (int)(name - path), path);
+    if (!stat(d, &ds)) dir = tag | ((uint64_t)ds.st_ino & low);
+    name++;
+  } else name = NULL;
+  ov_ev_put(mask, dir, dir ? name : NULL, dir ? strlen(name) : 0, tag | ((uint64_t)obj->st_ino & low), obj->st_mode, last, cookie);
+}
 
 // Do not follow symlinks or change the process cwd. Recount on growth so
 // deletes, renames and O_TRUNC immediately release space.

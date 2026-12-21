@@ -102,7 +102,31 @@ static struct ovring *ov_ring_open(const char *dir) {
 }
 static struct ovring *ov_ring0;
 __thread int ov_quiet;  // (a copy up: nothing the guest sees changes)
-static struct ovring *ov_ring(int t) { return !t ? ov_ring0 : t <= ov_ntrees ? ovt[t].ring : NULL; }
+// a tmpfs mount's ring: tree OV_TMP_T + its index (sys/tmpfs.c), its inodes the host's, made when first asked
+// for. The mount is this engine's alone, so the ring is its own memory, not a named one the sandbox would have
+// to let it make. Its header's first pad word counts the watches on it, so that nothing is written while none is
+static struct ovring *ov_tmprings[64];
+static struct ovring *ov_ring(int t) {
+  if (t >= OV_TMP_T && t < OV_TMP_T + 64) {
+    struct ovring *r = __atomic_load_n(&ov_tmprings[t - OV_TMP_T], __ATOMIC_ACQUIRE);
+    void *anon = r || !tmpfs_host(t - OV_TMP_T) ? MAP_FAILED : mmap(NULL, sizeof *r, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANON, -1, 0);
+    if (anon != MAP_FAILED) {
+      r = anon;
+      struct ovring *none = NULL;
+      if (!__atomic_compare_exchange_n(&ov_tmprings[t - OV_TMP_T], &none, r, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+        munmap(r, sizeof *r);
+        r = none;
+      }
+    }
+    return r;
+  }
+  return !t ? ov_ring0 : t <= ov_ntrees ? ovt[t].ring : NULL;
+}
+void ov_ev_watch(int t, int delta) { struct ovring *r = ov_ring(t); if (r) __atomic_add_fetch(&r->pad[0], (uint64_t)(int64_t)delta, __ATOMIC_ACQ_REL); }
+int ov_ev_watched(int t) {  // (a tmpfs mount's ring not made yet: none, as no watch made it)
+  struct ovring *r = t >= OV_TMP_T && t < OV_TMP_T + 64 ? __atomic_load_n(&ov_tmprings[t - OV_TMP_T], __ATOMIC_ACQUIRE) : ov_ring(t);
+  return r && (int64_t)__atomic_load_n(&r->pad[0], __ATOMIC_ACQUIRE) > 0;
+}
 void ov_ev_put(uint32_t mask, uint64_t dir, const char *name, size_t nl, uint64_t ino, uint32_t mode, int last, uint32_t cookie) {
   if (ov_quiet) return;
   uint64_t any = dir ? dir : ino, m = (1ull << NS_TSHIFT) - 1;
@@ -114,7 +138,7 @@ void ov_ev_put(uint32_t mask, uint64_t dir, const char *name, size_t nl, uint64_
     if (p && h > __atomic_load_n(&r->seen, __ATOMIC_ACQUIRE) && __atomic_load_n(&p->seq, __ATOMIC_ACQUIRE) == h && p->mask == 2 && p->ino == (ino & m)) return;
   }
   char pn[256];
-  if ((mask == 2 || mask == 8) && !dir && __atomic_load_n(&r->seen, __ATOMIC_ACQUIRE)) {  // (watched: the name it has now, gone by when the watcher looks)
+  if ((mask == 2 || mask == 8) && !dir && (any >> NS_TSHIFT) < OV_TMP_T && __atomic_load_n(&r->seen, __ATOMIC_ACQUIRE)) {  // (watched: the name it has now, gone by when the watcher looks)
     uint64_t d;
     if (!ns_parent(ov_ns(), ino, &d, pn, sizeof pn)) { dir = d; name = pn; nl = strlen(pn); }
   }

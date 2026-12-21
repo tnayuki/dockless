@@ -262,8 +262,8 @@ typedef struct {
   int queued;
   FSEventStreamRef stream;
   dispatch_source_t timer;  // with store watches: their stores' events read
-  uint64_t pos[64];         // (each store's next event to read; posset: read from)
-  uint8_t posset[64];
+  uint64_t pos[128];        // (each store's next event to read, a tmpfs mount's from OV_TMP_T; posset: read from)
+  uint8_t posset[128];
   pthread_mutex_t lock;
 } vino_t;
 
@@ -350,6 +350,8 @@ typedef struct {
 #define IN_MODIFY 0x2
 #define IN_ATTRIB 0x4
 #define IN_CLOSE_WRITE 0x8
+#define IN_CLOSE_NOWRITE 0x10
+#define IN_OPEN 0x20
 #define IN_MOVED_FROM 0x40
 #define IN_MOVED_TO 0x80
 #define IN_CREATE 0x100
@@ -397,6 +399,7 @@ extern int hrefs[HREF_MAX];
 extern uint64_t hwino[HREF_MAX];
 extern uint8_t hkind[HREF_MAX];
 extern uint8_t hopath[HREF_MAX];
+extern uint8_t htmp[HREF_MAX];
 extern uint8_t hfull[HREF_MAX];
 struct vsfds_entry { int used, rfd, wfd, fl; proc_t *p; uint64_t mask; };  // fl: as vino_t's
 extern struct vsfds_entry vsfds[MAXSFD];

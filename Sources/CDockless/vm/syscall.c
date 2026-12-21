@@ -224,6 +224,21 @@ static int rename_guest(proc_t *p, int raw, int h, const char *path, char *out) 
   snprintf(out, 4096, "%s/%s", strcmp(c, "/") ? c : "", slash + 1);
   return 0;
 }
+// a tmpfs change's file (inotify, sys/tmpfs.c's tmpfs_event): the host path a call names (raw: its dirfd as
+// given, h that descriptor's host fd), its last link followed or not; -1 when it has none
+static int tev_path(proc_t *p, int raw, int h, const char *path, int follow, char *out) {
+  char g[4096], dir[4096];
+  if (!path || !path[0]) return -1;
+  if (path[0] == '/' || raw == -100) exe_path(p->cwd, p->gcwd, path, g, sizeof g);
+  else if (!sys_fd_guest(h, dir, sizeof dir) && dir[0] == '/') {
+    snprintf(dir + strlen(dir), sizeof dir - strlen(dir), "/%s", path);
+    exe_path(p->cwd, p->gcwd, dir, g, sizeof g);
+  } else return -1;
+  return sys_resolve(g, out, follow) || tmpfs_index(out, -1) < 0 ? -1 : 0;
+}
+static void tev_fd(int h, uint32_t mask) {
+  if (h >= 0 && h < HREF_MAX && htmp[h] && tmpfs_watched()) tmpfs_event(mask, NULL, h, NULL, 0, 0);
+}
 // a directory renamed from guest path from to to (exchange: each to the other's): the working directories at
 // it or below follow it, as Linux's follow the directory itself
 static void cwd_follow(const char *from, const char *to, int exchange) {
@@ -1758,6 +1773,29 @@ int vm_syscall(vtask_t *t) {
         if (nr == 73) { sys_pollfds = NULL; pthread_mutex_lock(&proc_lock); for (int k = 0; k < npfd; k++) href_put(hpf[k].fd); pthread_mutex_unlock(&proc_lock); if (hpf != hpf_s) free(hpf); }
         break;
       }
+      // a change in a tmpfs mount someone watches: the paths it names, and what they were before (inotify)
+      int tev = 0, tev_had = 0;
+      char tev_a[4096], tev_b[4096];
+      struct stat tev_sa, tev_sb;
+      if (tmpfs_watched()) {
+        int fl = !(saved[3] & 0x100);
+        switch (nr) {
+          case 56: tev = (saved[2] & 0100) && !tev_path(p, (int)saved[0], (int)a[0], args.path[1], 0, tev_a); tev_had = tev && !lstat(tev_a, &tev_sa); break;
+          case 33: case 34: case 35: tev = !tev_path(p, (int)saved[0], (int)a[0], args.path[1], 0, tev_a); break;
+          case 36: tev = !tev_path(p, (int)saved[1], (int)a[1], args.path[2], 0, tev_a); break;
+          case 37: tev = !tev_path(p, (int)saved[2], (int)a[2], args.path[3], 0, tev_a); tev_had = !tev_path(p, (int)saved[0], (int)a[0], args.path[1], (saved[4] & 0x400) != 0, tev_b); break;
+          case 38: case 276:
+            tev = !tev_path(p, (int)saved[0], (int)a[0], args.path[1], 0, tev_a) && !tev_path(p, (int)saved[2], (int)a[2], args.path[3], 0, tev_b);
+            tev_had = tev && !lstat(tev_b, &tev_sb);
+            break;
+          case 53: case 452: tev = !tev_path(p, (int)saved[0], (int)a[0], args.path[1], nr == 53 || !(saved[3] & 0x100), tev_a); break;
+          case 54: tev = !tev_path(p, (int)saved[0], (int)a[0], args.path[1], !(saved[4] & 0x100), tev_a); break;
+          case 88: tev = args.path[1] && !tev_path(p, (int)saved[0], (int)a[0], args.path[1], fl, tev_a); break;
+          case 45: case 5: case 14: tev = !tev_path(p, -100, -1, args.path[0], 1, tev_a); break;
+          case 6: case 15: tev = !tev_path(p, -100, -1, args.path[0], 0, tev_a); break;
+        }
+        if (tev && (nr == 35 || nr == 38 || nr == 276) && lstat(tev_a, &tev_sa)) tev = 0;
+      }
       // a rename: its two guest paths, for the working directories that follow it
       char rn_from[4096], rn_to[4096];
       int rn = (nr == 38 || nr == 276) && args.path[1] && args.path[3] && !rename_guest(p, (int)saved[0], (int)a[0], args.path[1], rn_from) &&
@@ -1862,6 +1900,36 @@ int vm_syscall(vtask_t *t) {
       }
       if (dst >= 0 && dst < HREF_MAX && hwino[dst] && ((r > 0 && (nr == 64 || nr == 66 || nr == 68 || nr == 70 || nr == 287 || nr == 71 || inout)) || (r == 0 && (nr == 46 || nr == 47))))
         ov_ev_put(IN_MODIFY, 0, NULL, 0, hwino[dst], 0, 0, 0);
+      // a tmpfs file's (inotify): its open (made by it: IN_CREATE first), reads, writes, and the changes named above
+      if (nr == 56 && r >= 0 && r < HREF_MAX) {
+        htmp[r] = tmpfs_host(0) && tmpfs_index(NULL, (int)r) >= 0 ? 1 | ((saved[2] & 3) ? 2 : 0) : 0;
+        if (tev && !tev_had) tmpfs_event(IN_CREATE, NULL, (int)r, NULL, 0, 0);
+        if (htmp[r] && tmpfs_watched()) tmpfs_event(IN_OPEN, NULL, (int)r, NULL, 0, 0);
+        if (htmp[r] && tev_had && (saved[2] & 01000)) tev_fd((int)r, IN_MODIFY);
+      }
+      if (r > 0 && (nr == 63 || nr == 65 || nr == 67 || nr == 69 || nr == 286)) tev_fd(hfd0, IN_ACCESS);
+      if (dst >= 0 && ((r > 0 && (nr == 64 || nr == 66 || nr == 68 || nr == 70 || nr == 287 || nr == 71 || inout)) || (r == 0 && (nr == 46 || nr == 47))))
+        tev_fd(dst, IN_MODIFY);
+      if (r == 0 && (nr == 52 || nr == 55 || nr == 7 || nr == 16 || (nr == 88 && !args.path[1]))) tev_fd(hfd0, IN_ATTRIB);
+      if (tev && r == 0) {
+        static uint32_t cookies;
+        switch (nr) {
+          case 33: case 34: case 36: tmpfs_event(IN_CREATE, tev_a, -1, NULL, 0, 0); break;
+          case 37: if (tev_had) tmpfs_event(IN_ATTRIB, tev_b, -1, NULL, 0, 0); tmpfs_event(IN_CREATE, tev_a, -1, NULL, 0, 0); break;
+          case 35: tmpfs_event(IN_DELETE, tev_a, -1, &tev_sa, 0, S_ISDIR(tev_sa.st_mode) || tev_sa.st_nlink <= 1); break;
+          case 38: case 276: {
+            uint32_t ck = __atomic_add_fetch(&cookies, 1, __ATOMIC_RELAXED) | ((uint32_t)p->pid << 20);
+            tmpfs_event(IN_MOVED_FROM, tev_a, -1, &tev_sa, ck, 0);
+            tmpfs_event(IN_MOVED_TO, tev_b, -1, &tev_sa, ck, 0);
+            if (tev_had && tev_sb.st_ino != tev_sa.st_ino && !(nr == 276 && (saved[4] & 2)))  // (the one it replaced: gone with its name)
+              tmpfs_event(IN_DELETE_SELF, tev_b, -1, &tev_sb, 0, 1);
+            break;
+          }
+          case 45: tmpfs_event(IN_MODIFY, tev_a, -1, NULL, 0, 0); break;
+          case 56: break;  // (above)
+          default: tmpfs_event(IN_ATTRIB, tev_a, -1, NULL, 0, 0); break;
+        }
+      }
       if (nr == 73) {
         sys_pollfds = NULL;
         // Only revents is output. The application may have changed its descriptors while blocked.

@@ -8,6 +8,7 @@ int hrefs[HREF_MAX] = {0};
 uint64_t hwino[HREF_MAX] = {0};  // a name store's file opened to write: its inode (tagged, sys/overlay.c)
 uint8_t hfull[HREF_MAX] = {0};   // a host fd the guest opened as /dev/full (the Mac's /dev/zero): writes fail, ENOSPC
 uint8_t hopath[HREF_MAX] = {0};  // a host fd the guest opened with O_PATH (an ordinary read-only open on the Mac)
+uint8_t htmp[HREF_MAX] = {0};    // a tmpfs file opened (1; 2: for writing), its inotify events (vm/syscall.c)
 uint8_t hkind[HREF_MAX] = {0};  // 0: not looked at, 1: never makes a call wait (files, /dev/null...), 2: may
 
 // signalfd: a host pipe that holds a byte while one of its signals is pending; a read takes the
@@ -157,6 +158,7 @@ void href_put(int h) {
   if (h < 0 || h >= HREF_MAX || --hrefs[h] > 0) return;
   hrefs[h] = 0;
   if (hwino[h]) { ov_ev_put(IN_CLOSE_WRITE, 0, NULL, 0, hwino[h], 0, 0, 0); hwino[h] = 0; }
+  if (htmp[h]) { if (tmpfs_watched()) tmpfs_event(htmp[h] & 2 ? IN_CLOSE_WRITE : IN_CLOSE_NOWRITE, NULL, h, NULL, 0, 0); htmp[h] = 0; }
   hkind[h] = 0;
   hopath[h] = 0;
   hfull[h] = 0;
