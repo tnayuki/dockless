@@ -398,10 +398,52 @@ void do_sigreturn(vtask_t *t) {
 vtimer_t vtimers[MAXVTIMERS] = {0};
 uint64_t mono_ns(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return t.tv_sec * 1000000000ull + t.tv_nsec; }
 
+static int cpu_clock(int clock) { return clock == 2 || clock == 3 || clock < 0; }
+uint64_t vtimer_clock_now(vtimer_t *v) {
+  if (cpu_clock(v->clock)) {
+    uint64_t c[4] = {0, 0, 0, 0};
+    if (!v->cpu_tid) proc_cpu_locked(v->p, c);
+    else for (vtask_t *t = v->p->tasks; t; t = t->next) if (t->tid == v->cpu_tid) cpu_thread_add(t->mport, &c[0], &c[1]);
+    return c[0] + c[1];
+  }
+  struct timespec ts;
+  clock_gettime(linux_clock_mac(v->clock), &ts);
+  return ts.tv_sec * 1000000000ull + ts.tv_nsec;
+}
+
+// (proc_lock held) whether timer i's signal waits to be taken, its process's or a thread's: a standard one by its
+// bit (one instance only), a real-time one by an entry of this timer's own (each timer queues one of its own)
+static int sig_queued(uint64_t pending, const struct sinfo *at, const struct rtq *q, int sig, int i) {
+  if (!(pending & SIGBIT(sig))) return 0;
+  if (sig < 32 || (at->code == -2 && at->pid == i)) return 1;
+  for (int k = 0; k < q->n; k++) if (q->v[k].code == -2 && q->v[k].pid == i) return 1;
+  return 0;
+}
+static int timer_queued(vtimer_t *v, int i) {
+  int sig = v->signo, qi = sig >= 32 ? sig - 32 : 0;
+  if (sig <= 0 || sig > 64) return 0;
+  if (sig_queued(v->p->pending, &v->p->si[sig], &v->p->rtq[qi], sig, i)) return 1;
+  for (vtask_t *t = v->p->tasks; t; t = t->next) if (sig_queued(t->pending, &t->si[sig], &t->rtq[qi], sig, i)) return 1;
+  return 0;
+}
+
 static void vtimer_fire(void *arg) {
-  vtimer_t *v = arg;
+  uintptr_t ctx = (uintptr_t)arg;
+  vtimer_t *v = &vtimers[ctx & 0xffffffff];
   pthread_mutex_lock(&proc_lock);
-  if (v->used && !v->p->zombie) {
+  if (v->used && v->gen == (unsigned)(ctx >> 32) && !v->p->zombie && cpu_clock(v->clock) && v->cpu_due) {
+    // a CPU clock's timer: the host's counts wall time, which runs at least as fast as one thread's CPU time;
+    // not due yet, it looks again when it could be
+    uint64_t now = vtimer_clock_now(v);
+    if (now < v->cpu_due) {
+      uint64_t every = v->interval_ns && v->interval_ns < 100000 ? 100000 : v->interval_ns;
+      dispatch_source_set_timer(v->src, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(v->cpu_due - now)), every ? every : DISPATCH_TIME_FOREVER, 0);
+      pthread_mutex_unlock(&proc_lock);
+      return;
+    }
+    v->cpu_due = v->interval_ns ? now - (now - v->cpu_due) % v->interval_ns + v->interval_ns : 0;
+  }
+  if (v->used && v->gen == (unsigned)(ctx >> 32) && !v->p->zombie) {
     // the periods gone by since the one due (the host's timer fires no oftener than every 100 us): overruns,
     // as Linux's hrtimer_forward counts them
     uint64_t now = mono_ns();
@@ -412,13 +454,13 @@ static void vtimer_fire(void *arg) {
     } else v->expires_ns = 0;
     vtask_t *target = NULL;
     if (v->notify == 4) for (vtask_t *t = v->p->tasks; t; t = t->next) if (t->tid == v->tid) target = t;  // SIGEV_THREAD_ID
-    uint64_t pending = v->p->pending | (target ? target->pending : 0);
+    int i = (int)(v - vtimers);
     if (v->notify == 1) {}  // SIGEV_NONE
-    else if (v->inflight || (pending & SIGBIT(v->signo))) v->overrun_acc++;  // its signal not taken yet: one more overrun, no second signal (Linux's)
+    else if (timer_queued(v, i)) v->overrun_acc++;  // its signal not taken yet: one more overrun, no second signal (Linux's)
     else {
-      v->inflight = 1;  // (its overrun counted as it is taken: sig_take_locked)
-      struct sinfo si = {-2, (int32_t)(v - vtimers), 0, 0, v->value};  // SI_TIMER: si_tid, si_overrun, si_value
+      struct sinfo si = {-2, i, 0, 0, v->value};  // SI_TIMER: si_tid, si_overrun, si_value
       if (target) signal_task_from(target, v->signo, &si); else signal_proc_from(v->p, v->signo, &si);
+      v->inflight = timer_queued(v, i);  // (its overrun counted as it is taken: sig_take_locked; one dropped, ignored, isn't)
     }
   }
   pthread_mutex_unlock(&proc_lock);
@@ -429,11 +471,14 @@ int vtimer_new(proc_t *p, int notify, int signo, int tid, uint64_t value) {  // 
   for (i = 0; i < MAXVTIMERS && vtimers[i].used; i++) {}
   if (i == MAXVTIMERS) return -11;
   vtimer_t *v = &vtimers[i];
+  unsigned gen = v->gen + 1;
   memset(v, 0, sizeof *v);
+  v->gen = gen;
+  v->clock = 1;  // (CLOCK_MONOTONIC, timer_create's caller says which)
   v->used = 1; v->p = p; v->notify = notify; v->signo = signo; v->tid = tid; v->value = value;
   // (strict: no leeway past the one asked, 0 as Linux's timers keep to their time)
   v->src = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, DISPATCH_TIMER_STRICT, dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0));
-  dispatch_set_context(v->src, v);
+  dispatch_set_context(v->src, (void *)((uintptr_t)gen << 32 | (uintptr_t)i));
   dispatch_source_set_event_handler_f(v->src, vtimer_fire);
   dispatch_resume(v->src);
   return i;
@@ -472,6 +517,7 @@ void vtimer_set(int i, uint64_t value_ns, uint64_t interval_ns, uint64_t *old_iv
   v->interval_ns = interval_ns;
   v->expires_ns = value_ns ? now + value_ns : 0;
   v->overrun_acc = 0; v->overrun_last = 0; v->inflight = 0;
+  v->cpu_due = value_ns && cpu_clock(v->clock) ? vtimer_clock_now(v) + value_ns : 0;
   uint64_t every = interval_ns && interval_ns < 100000 ? 100000 : interval_ns;  // (a shorter period's expirations counted as overruns)
   if (!value_ns) dispatch_source_set_timer(v->src, DISPATCH_TIME_FOREVER, DISPATCH_TIME_FOREVER, 0);
   else dispatch_source_set_timer(v->src, dispatch_time(DISPATCH_TIME_NOW, (int64_t)value_ns), every ? every : DISPATCH_TIME_FOREVER, 0);

@@ -1504,6 +1504,12 @@ import Testing
             shut2 0 - EPIPE
             affinity 0 1 1 1 0
             dgram EAGAIN EAGAIN splice 7 spliced
+            timers 1 1 1 1
+            resolve 1 ELOOP 1 1 EXDEV ELOOP
+            kept EFAULT EDESTADDRREQ ENOSPC 5
+            more EDESTADDRREQ 30000
+            coherent abcdefX 1
+            caught 1
             old 7fffffff ok
 
             """

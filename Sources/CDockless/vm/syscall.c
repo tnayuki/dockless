@@ -1259,6 +1259,10 @@ int vm_syscall(vtask_t *t) {
       pthread_mutex_lock(&proc_lock);
       int i = vtimer_new(p, notify, signo, tid, a[1] ? value : 0);
       if (i >= 0 && !a[1]) vtimers[i].value = i;
+      if (i >= 0) {
+        vtimers[i].clock = clk;
+        vtimers[i].cpu_tid = clk == 3 ? t->tid : clk < 0 && (clk & 4) ? (~(clk >> 3) ? ~(clk >> 3) : t->tid) : 0;
+      }
       r = i < 0 ? i : user_write(m, a[2], &i, 4);
       if (i >= 0 && r) vtimer_free(i);
       pthread_mutex_unlock(&proc_lock);
@@ -1276,9 +1280,12 @@ int vm_syscall(vtask_t *t) {
         if (user_read(m, a[2], nv, sizeof nv)) { pthread_mutex_unlock(&proc_lock); r = -EFAULT; break; }
         if (nv[0] < 0 || nv[1] < 0 || nv[1] >= 1000000000 || nv[2] < 0 || nv[3] < 0 || nv[3] >= 1000000000) { pthread_mutex_unlock(&proc_lock); r = -EINVAL; break; }
         uint64_t value = nv[2] * 1000000000ull + nv[3], iv = nv[0] * 1000000000ull + nv[1], missed = 0;
-        if (value && (a[1] & 1)) {  // TIMER_ABSTIME, against the realtime clock (one long past: its periods since, overruns)
-          struct timespec rt; clock_gettime(CLOCK_REALTIME, &rt);
-          uint64_t now = rt.tv_sec * 1000000000ull + rt.tv_nsec;
+        if (value && (a[1] & 1)) {  // TIMER_ABSTIME, against the timer's clock as clock_gettime reads it (one long past: its periods since, overruns)
+          uint64_t now;
+          if (vdso_now(vtimers[i].clock, &now)) {
+            struct timespec ct; clock_gettime(linux_clock_mac(vtimers[i].clock), &ct);
+            now = ct.tv_sec * 1000000000ull + ct.tv_nsec;
+          }
           if (value <= now && iv) missed = (now - value) / iv;
           value = value > now ? value - now : 1;
         }
