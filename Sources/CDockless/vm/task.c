@@ -235,6 +235,23 @@ int64_t vm_mmap(mm_t *m, uint64_t addr, uint64_t len, int prot, int lflags, int 
   return err ? err : (int64_t)addr;
 }
 
+// pthread_cond_timedwait until dl on time: the Mac's timer for it may fire late by a quarter of the wait (up
+// to some 5 ms), more than Linux's timer slack (50 us) allows a futex's or a semaphore's timeout. Each wait aims
+// that much short of dl, so its late end still comes before it; the last few microseconds waited out alone.
+int cond_wait_until(pthread_cond_t *c, pthread_mutex_t *mu, const struct timespec *dl) {
+  for (;;) {
+    struct timespec now;
+    clock_gettime(CLOCK_REALTIME, &now);
+    int64_t left = (int64_t)(dl->tv_sec - now.tv_sec) * 1000000000 + (dl->tv_nsec - now.tv_nsec);
+    if (left <= 0) return ETIMEDOUT;
+    if (left > 86400ll * 1000000000) return pthread_cond_timedwait(c, mu, dl);
+    int64_t early = left < 20000 ? 0 : left / 5 < 5000000 ? left / 5 : 5000000, aim = left - early;
+    struct timespec rel = {(time_t)(aim / 1000000000), (long)(aim % 1000000000)};
+    int r = pthread_cond_timedwait_relative_np(c, mu, &rel);
+    if (r != ETIMEDOUT || !early) return r;
+  }
+}
+
 vtask_t *task_new(proc_t *p, mm_t *m, regs_t *start) {
   static uint64_t serials;
   vtask_t *t = calloc(1, sizeof *t);

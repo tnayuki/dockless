@@ -205,7 +205,7 @@ int64_t do_timerfd_create(int clock, int flags) {
   pthread_mutex_lock(&efd_lock);
   int i = efd_index((int)fd);
   efds[i].clock = clock; efds[i].next_ns = efds[i].interval_ns = 0;
-  efds[i].timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0));
+  efds[i].timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, DISPATCH_TIMER_STRICT, dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0));  // (no leeway: on time)
   int k = i;  // (its entry, while its timer is this one: its fds may change, SCM_RIGHTS bringing others back)
   dispatch_source_t self_timer = efds[i].timer;
   dispatch_source_set_event_handler(efds[i].timer, ^{
@@ -457,13 +457,29 @@ int64_t do_epoll_wait(int ep, struct lepoll_event *out, int max, int ms) {
   struct kevent k[256];
   if (max > 256) max = 256;
   struct timespec ts = {ms / 1000, (ms % 1000) * 1000000L};
-  int n = kevent(ep, NULL, 0, k, max, ms < 0 ? NULL : &ts);
+  uint64_t due = ms > 0 ? clock_gettime_nsec_np(CLOCK_UPTIME_RAW) + (uint64_t)ms * 1000000ull : 0;
+  int n, kq = ms > 0 ? exact_timer_arm((uint64_t)ms * 1000000ull) : -1;
+  if (kq >= 0) {
+    // a timeout on time (exact_timer_arm): the instance polled along with the timer's kqueue, its events
+    // then taken without a wait (none, when another thread took them first: waited for again)
+    for (;;) {
+      struct pollfd q[2] = {{ep, POLLIN, 0}, {kq, POLLIN, 0}};
+      int r = poll(q, 2, ms + ms / 4 + 2);
+      if (r < 0) { n = -1; break; }
+      n = kevent(ep, NULL, 0, k, max, &(struct timespec){0, 0});
+      if (n != 0 || q[1].revents || r == 0) break;
+    }
+    int e = errno;
+    exact_timer_disarm(kq);
+    errno = e;
+  } else {
+    n = kevent(ep, NULL, 0, k, max, ms < 0 ? NULL : &ts);
+  }
   if (n < 0 && errno == EBADF && fcntl(ep, F_GETFD) >= 0) return -22;  // an fd, but no epoll instance
   if (n < 0) return R(-1);
   int m = 0, asked = max;
   uintptr_t left[256];  // the pipes left out below, each once
   int nleft = 0;
-  uint64_t due = ms > 0 ? clock_gettime_nsec_np(CLOCK_UPTIME_RAW) + (uint64_t)ms * 1000000ull : 0;
   for (;;) {
     int fresh = 0;  // (one not seen before this round)
     for (int i = 0; i < n; i++) {
@@ -501,6 +517,7 @@ int64_t do_epoll_wait(int ep, struct lepoll_event *out, int max, int ms) {
     asked = max;
     n = kevent(ep, NULL, 0, k, max, &(struct timespec){0, 0});
     if (n == 0) {  // (gone from the kqueue meanwhile: the rest of the time waited there)
+      now = due ? clock_gettime_nsec_np(CLOCK_UPTIME_RAW) : 0;
       uint64_t rest = due > now ? due - now : 0;
       n = kevent(ep, NULL, 0, k, max, due ? &(struct timespec){(time_t)(rest / 1000000000), (long)(rest % 1000000000)} : NULL);
     }
