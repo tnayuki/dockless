@@ -1053,6 +1053,48 @@ int vm_syscall(vtask_t *t) {
       break;
     }
     case 53: sys_nofollow = 0; goto through;  // fchmodat
+    case 437: {  // openat2: struct open_how's checks as Linux's (its size, flags, mode, resolve), then openat; of
+      // resolve's restrictions RESOLVE_BENEATH (no absolute path, no "..": EXDEV), RESOLVE_IN_ROOT (an absolute path
+      // taken from the directory) and RESOLVE_NO_SYMLINKS (for the last component: O_NOFOLLOW) are kept
+      uint64_t how[3], size = a[3];
+      if (size < 24) { r = -EINVAL; break; }
+      if (size > PG) { r = -7; break; }  // (Linux's E2BIG)
+      if (user_read(m, a[2], how, sizeof how)) { r = -EFAULT; break; }
+      uint8_t rest[64];
+      r = 0;
+      for (uint64_t k = 24; k < size && !r; k += sizeof rest) {  // a bigger struct's tail: zero, or E2BIG
+        uint64_t n = size - k < sizeof rest ? size - k : sizeof rest;
+        if (user_read(m, a[2] + k, rest, n)) { r = -EFAULT; break; }
+        for (uint64_t j = 0; j < n; j++) if (rest[j]) { r = -7; break; }
+      }
+      if (r) break;
+      uint64_t fl = is_x86 ? x86_oflags(how[0]) : how[0], mode = how[1], res = how[2];
+      const uint64_t valid = 03 | 0100 | 0200 | 0400 | 01000 | 02000 | 04000 | 04010000 | 020000 | 040000 | 0100000 | 0200000 |
+                             0400000 | 01000000 | 02000000 | 010000000 | 020000000;
+      if ((fl >> 32) || (fl & ~valid)) { r = -EINVAL; break; }
+      if ((fl & (0100 | 020000000)) ? (mode & ~07777ull) != 0 : mode != 0) { r = -EINVAL; break; }
+      if ((res & ~0x3full) || (res & 0x18) == 0x18) { r = -EINVAL; break; }
+      if ((fl & 010000000) && (fl & ~(010000000ull | 040000 | 0100000 | 02000000))) { r = -EINVAL; break; }  // O_PATH's few
+      if (res & 0x18) {
+        char g[4096];
+        int e = user_str(m, a[1], g, sizeof g);
+        if (e) { r = e; break; }
+        if (res & 8) {  // RESOLVE_BENEATH
+          int up = g[0] == '/';
+          for (char *s = g; *s && !up; s = strchr(s, '/') ? strchr(s, '/') + 1 : s + strlen(s))
+            if (s[0] == '.' && s[1] == '.' && (!s[2] || s[2] == '/')) up = 1;
+          if (up) { r = -18; break; }  // (Linux's EXDEV)
+        } else {  // RESOLVE_IN_ROOT: the directory its root
+          uint64_t k = 0;
+          while (g[k] == '/') k++;
+          if (g[k]) a[1] += k;  // (the root alone: left as it is)
+        }
+      }
+      if (res & 4) fl |= 0100000;  // RESOLVE_NO_SYMLINKS
+      a[2] = fl; a[3] = mode;
+      nr = 56; a[8] = 56;
+      goto through;
+    }
     case 452:  // fchmodat2: fchmodat with flags (AT_SYMLINK_NOFOLLOW: EOPNOTSUPP for a symlink, as Linux's)
       if (a[3] & ~0x1100ull) { r = -EINVAL; break; }
       sys_nofollow = (a[3] & 0x100) != 0;
