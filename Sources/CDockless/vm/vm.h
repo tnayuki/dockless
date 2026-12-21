@@ -643,6 +643,8 @@ uint32_t ipc_egid(void);
 int ipc_perms(const struct iperm *p, int flag);      // Linux's ipcperms: 0 or -EACCES
 int ipc_owner(const struct iperm *p);                // IPC_SET and IPC_RMID's check: 0 or -EPERM
 void ipc_perm_new(struct iperm *p, int key, int flg, uint16_t seq);
+struct ipc_cycle { int last; uint16_t seq; };
+int ipc_cycle_slot(struct ipc_cycle *c, int n, int (*busy)(int));  // (the lock of its table held)
 void ipc_perm_out(uint8_t *d, const struct iperm *p);  // struct ipc64_perm, 48 bytes
 int64_t do_msgget(int key, int flg);  // SysV message queues and semaphores (vm/ipc.c)
 int64_t do_msgsnd(int id, uint64_t va, uint64_t sz, int flg);

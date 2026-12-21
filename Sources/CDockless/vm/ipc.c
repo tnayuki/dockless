@@ -51,7 +51,7 @@ typedef struct undo { struct undo *next; proc_t *p; int slot; uint16_t seq; int 
 static pthread_mutex_t ipc_lock = PTHREAD_MUTEX_INITIALIZER;
 static msq_t *msqs[IPC_MNI];
 static semset_t *sets[IPC_MNI];
-static uint16_t msq_seq[IPC_MNI], set_seq[IPC_MNI];
+static struct ipc_cycle msq_cyc = {-1, 0}, set_cyc = {-1, 0};
 static waiter_t *waiters;
 static undo_t *undos;
 enum { T_MSG, T_SEM };
@@ -91,6 +91,21 @@ void ipc_perm_out(uint8_t *d, const struct iperm *p) {
   *(uint32_t *)(d + 20) = p->mode; *(uint16_t *)(d + 24) = p->seq;
 }
 static int id_of(int slot, uint16_t seq) { return slot + SEQ_MUL * (int)seq; }
+// A new object's slot and sequence number, as Linux's ipc_idr_alloc gives them: the next free slot after the last
+// one given, round the table (idr_alloc_cyclic); the sequence, one for the whole table, moves on when that wraps
+// (so the first ids are 0, 1, 2..., MSG_STAT_ANY's and its kin's indexes too). -1: none free
+int ipc_cycle_slot(struct ipc_cycle *c, int n, int (*busy)(int)) {
+  for (int k = 1; k <= n; k++) {
+    int s = (c->last + k) % n;
+    if (s < 0 || busy(s)) continue;
+    if (s <= c->last) c->seq++;
+    c->last = s;
+    return s;
+  }
+  return -1;
+}
+static int msq_busy(int k) { return msqs[k] != NULL; }
+static int set_busy(int k) { return sets[k] != NULL; }
 
 // ipc_lock held: wake the waiters on a table's slot (all of them for slot -1)
 static void wake_slot(int table, int slot) {
@@ -134,7 +149,6 @@ static void msq_free(int slot) {
   for (msg_t *m = q->head, *n; m; m = n) { n = m->next; free(m); }
   free(q);
   msqs[slot] = NULL;
-  msq_seq[slot]++;
   wake_slot(T_MSG, slot);
 }
 
@@ -156,7 +170,8 @@ int64_t do_msgget(int key, int flg) {
     msq_t *q = calloc(1, sizeof *q);
     if (!q) r = -ENOMEM;
     else {
-      ipc_perm_new(&q->perm, key, flg, msq_seq[free_slot]);
+      free_slot = ipc_cycle_slot(&msq_cyc, IPC_MNI, msq_busy);
+      ipc_perm_new(&q->perm, key, flg, msq_cyc.seq);
       q->qbytes = MSGMNB;
       q->ctime = time(NULL);
       msqs[free_slot] = q;
@@ -340,7 +355,6 @@ static void set_free(int slot) {
   free(sets[slot]->sems);
   free(sets[slot]);
   sets[slot] = NULL;
-  set_seq[slot]++;
   wake_slot(T_SEM, slot);
 }
 // ipc_lock held: the calling process's undo record for a set (made if make), NULL if none
@@ -384,7 +398,8 @@ int64_t do_semget(int key, int nsems, int flg) {
     if (s) s->sems = calloc((size_t)nsems, sizeof *s->sems);
     if (!s || !s->sems) { free(s); r = -ENOMEM; }
     else {
-      ipc_perm_new(&s->perm, key, flg, set_seq[free_slot]);
+      free_slot = ipc_cycle_slot(&set_cyc, IPC_MNI, set_busy);
+      ipc_perm_new(&s->perm, key, flg, set_cyc.seq);
       s->nsems = nsems;
       s->ctime = time(NULL);
       sets[free_slot] = s;

@@ -1494,10 +1494,14 @@ import Testing
             pipe whole 500 0
             filled 65536 65536
             sysv 0 3 2 0 1 10 10 7 hello msg ENOMSG EFAULT
+            stat_any 1 1 1 1 1
             mq 4 32 1 6 posix 3 ok
             recvmmsg 2 3 5 EBADF
             iovec EINVAL EINVAL
             sock EINVAL EAFNOSUPPORT EPIPE EINVAL EMSGSIZE
+            shut0 0 - ok
+            shut1 -1 EAGAIN EPIPE
+            shut2 0 - EPIPE
             old 7fffffff ok
 
             """
