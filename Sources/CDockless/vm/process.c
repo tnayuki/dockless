@@ -380,6 +380,24 @@ int64_t do_execve(vtask_t *t, uint64_t gpath, uint64_t gargv, uint64_t genv) {
   int64_t r = user_str(t->mm, gpath, path, sizeof path);
   return r ? r : do_execve_path(t, path, gargv, genv);
 }
+// a program another descriptor of any process here has open for writing (deny_write_access's ETXTBSY)
+int exe_writers(int fd) {
+  struct stat me, st;
+  if (sys_fd_fstat(fd, &me)) return 0;
+  int busy = 0;
+  pthread_mutex_lock(&proc_lock);
+  for (int i = 0; i < MAXPROC && !busy; i++) {
+    proc_t *q = procs[i];
+    if (!q || q->reaped || !q->files) continue;
+    for (int g = 0; g < q->files->n && !busy; g++) {
+      int h = q->files->host[g], fl;
+      if (h < 0 || (fl = sys_fd_getfl(h)) < 0 || (fl & O_ACCMODE) == O_RDONLY) continue;
+      busy = !sys_fd_fstat(h, &st) && st.st_dev == me.st_dev && st.st_ino == me.st_ino;
+    }
+  }
+  pthread_mutex_unlock(&proc_lock);
+  return busy;
+}
 int64_t do_execve_path(vtask_t *t, const char *gp, uint64_t gargv, uint64_t genv) {
   // everything is copied out of the old address space before it goes, read as guest memory
   char path[4096];

@@ -1382,7 +1382,7 @@ import Testing
     // a running program's file: ETXTBSY to open for writing while it runs, as Linux has it
     @Test func runningProgramIsBusyAsLinux() throws {
         let r = try F.dockless(["/tmp/dockless-tests/txtbusy"], timeout: 30)
-        #expect(r.status == 0 && r.stdout == "busy ETXTBSY ok ETXTBSY ETXTBSY kept 1 after ok\n", "\(r.stdout) \(r.stderr)")
+        #expect(r.status == 0 && r.stdout == "busy ETXTBSY ok ETXTBSY ETXTBSY kept 1 after ok exec ETXTBSY\n", "\(r.stdout) \(r.stderr)")
     }
 
     // RLIMIT_FSIZE: writes at its end EFBIG and SIGXFSZ, past it cut short; truncation and fallocate past it EFBIG
@@ -1420,6 +1420,7 @@ import Testing
         let want = """
             sock EOPNOTSUPP EFAULT EFAULT ENOTTY ok ok ENOTSOCK EAFNOSUPPORT EACCES
             opath ok ok ok ok ok EBADF EBADF EBADF EBADF EBADF EBADF EBADF
+            nosignal EPIPE
             tcp EINVAL EINVAL EPIPE
 
             """

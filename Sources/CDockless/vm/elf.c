@@ -134,6 +134,7 @@ static int setup_depth(mm_t *m, const char *path, char **argv, char **envp, uint
   if (!depth) { from_fd = from_dir = -1; from_cloexec = from_nofollow = 0; }
   if (r) return r;
   if ((r = perm_exec(whole ? path : NULL, mode, fu, fg))) { sys_fd_close(fd); return r; }  // (the caller's x: sys/perm.c)
+  if (exe_writers(fd)) { sys_fd_close(fd); return -26; }  // ETXTBSY: open for writing somewhere
   // a script: its interpreter, with the script's path in front of the arguments
   char head[256] = {0};
   ssize_t hn = sys_fd_pread(fd, head, sizeof head - 1, 0);

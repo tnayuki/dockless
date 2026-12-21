@@ -4,7 +4,7 @@
 // socket bound to a unix address (EAFNOSUPPORT), connecting without write permission on the socket's file
 // (EACCES); an O_PATH descriptor good for fstat, fcntl and as a directory, EBADF for the rest; an internet
 // address too short for connect (EINVAL), recvmsg's negative name length (EINVAL), sendto on a TCP socket not
-// connected (EPIPE)
+// connected (EPIPE); MSG_NOSIGNAL's EPIPE with no SIGPIPE
 #define _GNU_SOURCE
 #include <errno.h>
 #include <fcntl.h>
@@ -96,6 +96,12 @@ int main(void) {
   P(fcntl(o, F_SETLK, &(struct flock){.l_type = F_RDLCK}));
   void *m = mmap(NULL, 4096, PROT_READ, MAP_PRIVATE, o, 0);
   printf(" %s\n", m == MAP_FAILED ? e(-1) : "ok");
+  int sv[2];
+  socketpair(AF_UNIX, SOCK_STREAM, 0, sv);
+  shutdown(sv[0], SHUT_WR);
+  printf("nosignal");
+  P(send(sv[0], "x", 1, MSG_NOSIGNAL));  // (SIGPIPE's default still in place: EPIPE alone)
+  printf("\n");
   signal(SIGPIPE, SIG_IGN);
   int tc = socket(AF_INET, SOCK_STREAM, 0);
   struct sockaddr_in lo = {.sin_family = AF_INET, .sin_addr.s_addr = htonl(INADDR_LOOPBACK), .sin_port = htons(9)};

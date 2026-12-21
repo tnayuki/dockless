@@ -642,6 +642,7 @@ int task_start(vtask_t *t);
 void proc_exit_locked(proc_t *p, int status);
 int64_t do_clone(vtask_t *t, uint64_t flags, uint64_t newsp, uint64_t ptid, uint64_t tls, uint64_t ctid);
 int64_t do_execve(vtask_t *t, uint64_t gpath, uint64_t gargv, uint64_t genv);
+int exe_writers(int fd);  // a descriptor here has the file fd has open for writing
 int64_t do_execve_path(vtask_t *t, const char *path, uint64_t gargv, uint64_t genv);
 int64_t do_wait4(vtask_t *t, int pid, uint64_t gstatus, int options);
 int64_t do_waitid(vtask_t *t, int idtype, int id, uint64_t infop, int options);
