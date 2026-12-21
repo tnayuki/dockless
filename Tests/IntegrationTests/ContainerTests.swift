@@ -1470,6 +1470,7 @@ import Testing
             wait ESRCH fadvise 0 EINVAL ok EINVAL
             futex EFAULT EINVAL EINVAL
             pwrite 1 6 poll 1 0x11 1 0x10
+            seek 524288 0
 
             """
         #expect(r.status == 0 && r.stdout == want, "\(r.stdout) \(r.stderr)")
