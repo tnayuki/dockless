@@ -309,6 +309,7 @@ int64_t i386_post(mm_t *m, uint64_t n, const uint64_t *orig, int64_t r) {
 int i386_call(vtask_t *t, uint64_t n, uint64_t *a) {
   mm_t *m = t->mm;
   temp.batch = temp.count = temp.used = 0;
+  if (n == 424 && a[2]) ARG(2, INFO, 0, IN);  // pidfd_send_signal's siginfo
   if (n >= 424 && n < 470) return (int)n;  // shared numbering
   if (n == 3) return 0;  // read
   if (n == 119) return 15;  // legacy sigreturn, distinguished from rt_sigreturn by FEX

@@ -142,6 +142,7 @@ int proc_add(proc_t *p) {
 // a zombie with no thread left, waited for (its parent's wait, or an exec's end: vm/exec.c): gone (proc_lock held)
 void proc_reap_locked(proc_t *c) {
   c->reaped = 1;
+  pidfd_reaped_locked(c);
   for (int i = 0; i < MAXPROC; i++) if (procs[i] == c) procs[i] = NULL;
   if (c->mm) mm_put(c->mm);
   free(c->cmdline);
@@ -161,6 +162,7 @@ void href_put(int h) {
   proc_closed_fd(h);
   int i = vsfd_of(h);
   if (i >= 0) { close(vsfds[i].wfd); vsfds[i].used = 0; }
+  pidfd_closed_locked(h);
   mq_closed(h);
   int n = vino_of(h);
   if (n >= 0) {
@@ -549,12 +551,21 @@ int64_t do_wait4(vtask_t *t, int pid, uint64_t gstatus, int options) {
 int64_t do_waitid(vtask_t *t, int idtype, int id, uint64_t infop, int options) {
   enum { WEXITED_ = 4, WSTOPPED_ = 2, WCONTINUED_ = 8, WNOHANG_ = 1, WNOWAIT_ = 0x1000000 };
   if (!(options & (WEXITED_ | WSTOPPED_ | WCONTINUED_)) || (options & ~(WEXITED_ | WSTOPPED_ | WCONTINUED_ | WNOHANG_ | WNOWAIT_ | 0xe0000000))) return -EINVAL;
-  if (idtype < 0 || idtype > 2 || (idtype == 1 && id <= 0) || (idtype == 2 && id < 0)) return -EINVAL;  // P_ALL, P_PID, P_PGID (no pidfds)
+  if (idtype < 0 || idtype > 3 || (idtype == 1 && id <= 0) || (idtype == 2 && id < 0)) return -EINVAL;  // P_ALL, P_PID, P_PGID, P_PIDFD
+  int nonblock = 0;
+  if (idtype == 3) {  // P_PIDFD: its process's pid (vm/pidfd.c), O_NONBLOCK on it a WNOHANG that is EAGAIN for nothing
+    int64_t pid = pidfd_wait_pid(t, id, &nonblock);
+    if (pid < 0) return pid;
+    idtype = 1; id = (int)pid;
+    if (nonblock && (options & WNOHANG_)) nonblock = 0;
+    if (nonblock) options |= WNOHANG_;
+  }
   int gid = idtype == 2 ? (id ? id : t->proc->pgid) : id;
   if (infop && user_ok(t->proc->mm, infop, 128)) return -EFAULT;  // before a child is consumed
   int st = 0;
   int64_t r = do_wait(t, idtype, gid, &st, options & (WNOHANG_ | WNOWAIT_ | WSTOPPED_ | WCONTINUED_), (options & WEXITED_) != 0);
   if (r < 0) return r;
+  if (!r && nonblock) return -11;  // (Linux's EAGAIN)
   if (infop) {
     _Alignas(8) uint8_t si[128] = {0};
     if (r > 0 && ((st & 0xff) == 0x7f || st == 0xffff)) {  // CLD_STOPPED with the stop signal, CLD_CONTINUED
@@ -610,24 +621,34 @@ static int init_shielded(proc_t *q, vtask_t *to, int sig) {
 int init_shields_tty_locked(proc_t *q, int sig) { return init_shielded(q, NULL, sig); }
 // kill among this engine's processes (proc_lock held): 0, -EPERM for targets none of which by may
 // signal, -ESRCH for none. -1: every process but pid 1 and by's, 0 for any there (Linux's, EPERM or not)
-static int kill_locked(proc_t *by, const struct dkl_caps *bc, int pid, int sig) {
+// kill's pid; or, with pgrp, process group pid itself (1 too: no broadcast)
+static int kill_locked(proc_t *by, const struct dkl_caps *bc, int pid, int sig, int pgrp) {
   int found = 0, sent = 0;
   for (int i = 0; i < MAXPROC; i++) {
     proc_t *p = procs[i];  // (a zombie too, until reaped: there, taking a signal and nothing coming of it)
     if (!p) continue;
-    if (pid > 0 ? p->pid != pid : pid == 0 ? p->pgid != by->pgid : pid == -1 ? p->pid == 1 || p == by : p->pgid != -pid) continue;
+    if (pgrp ? p->pgid != pid : pid > 0 ? p->pid != pid : pid == 0 ? p->pgid != by->pgid : pid == -1 ? p->pid == 1 || p == by : p->pgid != -pid) continue;
     found = 1;
     if (!may_signal(by, bc, p, sig)) continue;
     sent = 1;
     struct sinfo si = {0, by->pid, (int32_t)by->ids.r_uid, 0, 0};  // SI_USER, from by
     if (sig && !p->zombie && !init_shielded(p, NULL, sig)) signal_proc_from(p, sig, &si);
   }
-  return !found ? -3 : sent || pid == -1 ? 0 : -1;
+  return !found ? -3 : sent || (pid == -1 && !pgrp) ? 0 : -1;
 }
 int64_t do_kill(vtask_t *t, int pid, int sig) {
   if (sig < 0 || sig > 64) return -EINVAL;
   pthread_mutex_lock(&proc_lock);
-  int r = kill_locked(t->proc, &t->caps, pid, sig);
+  int r = kill_locked(t->proc, &t->caps, pid, sig, 0);
+  pthread_mutex_unlock(&proc_lock);
+  return r;
+}
+// the signal to process pid's process group (pidfd_send_signal's PIDFD_SIGNAL_PROCESS_GROUP)
+int64_t do_kill_pgrp_of(vtask_t *t, int pid, int sig) {
+  if (sig < 0 || sig > 64) return -EINVAL;
+  pthread_mutex_lock(&proc_lock);
+  proc_t *p = proc_by_pid(pid);
+  int r = p ? kill_locked(t->proc, &t->caps, p->pgid, sig, 1) : -3;
   pthread_mutex_unlock(&proc_lock);
   return r;
 }

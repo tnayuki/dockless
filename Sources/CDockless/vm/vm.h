@@ -574,6 +574,15 @@ void wake_waiters(void);
 // native AIO (vm/aio.c): arm64's io_* numbers; an mm's contexts gone with it; their waiters woken (a signal)
 int64_t do_aio(vtask_t *t, int nr, const uint64_t *a);
 void aio_mm_gone(mm_t *m);
+// pidfds (vm/pidfd.c; proc_lock held for the _locked ones and pidfd_of, pidfd_fl)
+int64_t do_pidfd_open(vtask_t *t, int pid, unsigned flags);
+int64_t do_pidfd_send_signal(vtask_t *t, int fd, int sig, uint64_t infova, unsigned flags);
+int64_t pidfd_wait_pid(vtask_t *t, int fd, int *nonblock);
+int pidfd_of(int h);
+int *pidfd_fl(int h);
+void pidfd_exited_locked(proc_t *p);
+void pidfd_reaped_locked(proc_t *p);
+void pidfd_closed_locked(int h);
 void aio_wake(void);
 unsigned aio_events_in_use(void);
 // a call on one of the calling task's descriptors (guest fd), as vm_syscall passes it to sys/: read, write,
@@ -663,6 +672,7 @@ int64_t do_execve_path(vtask_t *t, const char *path, uint64_t gargv, uint64_t ge
 int64_t do_wait4(vtask_t *t, int pid, uint64_t gstatus, int options);
 int64_t do_waitid(vtask_t *t, int idtype, int id, uint64_t infop, int options);
 int64_t do_kill(vtask_t *t, int pid, int sig);
+int64_t do_kill_pgrp_of(vtask_t *t, int pid, int sig);
 int64_t do_tkill(vtask_t *by, int tgid, int tid, int sig);
 int64_t do_sigqueue(vtask_t *by, int tgid, int tid, int sig, const uint8_t info[128]);
 // One guest byte through the PTE, with m->lock held, valid only to this page's end. NULL on fault.

@@ -2,7 +2,9 @@
 // readahead on a file, a pipe, a closed descriptor, cachestat's pages of a file and its bad flags, fchmodat2's
 // flags (AT_SYMLINK_NOFOLLOW on a file and on a symlink); native AIO: io_setup's checks, a write and a read
 // through io_submit and their events, io_submit's errors, RWF_NOWAIT on an empty pipe (the event's EAGAIN), an
-// eventfd told (IOCB_FLAG_RESFD), io_getevents, io_cancel and io_destroy on a bad context
+// eventfd told (IOCB_FLAG_RESFD), io_getevents, io_cancel and io_destroy on a bad context; pidfds: pidfd_open's
+// checks and close-on-exec, POLLIN once the process has exited, waitid(P_PIDFD) and its O_NONBLOCK EAGAIN,
+// pidfd_send_signal by a pidfd and by an open /proc/<pid> (the siginfo delivered) and its EINVAL and EBADF
 #define _GNU_SOURCE
 #include <errno.h>
 #include <fcntl.h>
@@ -10,6 +12,8 @@
 #include <stdio.h>
 #include <string.h>
 #include <linux/aio_abi.h>
+#include <poll.h>
+#include <signal.h>
 #include <sys/eventfd.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
@@ -20,6 +24,20 @@
 #if !defined(SYS_settimeofday) && defined(SYS_settimeofday_time32)
 #define SYS_settimeofday SYS_settimeofday_time32  // (i386's, its own struct timeval)
 #endif
+#ifndef SYS_pidfd_open
+#define SYS_pidfd_open 434
+#endif
+#ifndef SYS_pidfd_send_signal
+#define SYS_pidfd_send_signal 424
+#endif
+#ifndef PIDFD_NONBLOCK
+#define PIDFD_NONBLOCK O_NONBLOCK
+#endif
+#ifndef P_PIDFD
+#define P_PIDFD 3
+#endif
+static volatile int got_value;
+static void on_usr1(int sig, siginfo_t *si, void *uc) { (void)sig; (void)uc; got_value = si->si_value.sival_int; }
 #ifndef SYS_cachestat
 #define SYS_cachestat 451
 #endif
@@ -33,7 +51,7 @@ static const char *E(long r) {
   if (r >= 0) return "ok";
   char *s = b[k++ & 7];
   snprintf(s, 16, "%s", errno == EPERM ? "EPERM" : errno == EBADF ? "EBADF" : errno == EINVAL ? "EINVAL" :
-           errno == ENOENT ? "ENOENT" : errno == EFAULT ? "EFAULT" : errno == EAGAIN ? "EAGAIN" : errno == EOPNOTSUPP ? "EOPNOTSUPP" : errno == ENOSYS ? "ENOSYS" : "other");
+           errno == ENOENT ? "ENOENT" : errno == EFAULT ? "EFAULT" : errno == EAGAIN ? "EAGAIN" : errno == ESRCH ? "ESRCH" : errno == EOPNOTSUPP ? "EOPNOTSUPP" : errno == ENOSYS ? "ENOSYS" : "other");
   if (!strcmp(s, "other")) snprintf(s, 16, "e%d", errno);
   return s;
 }
@@ -154,5 +172,66 @@ int main(void) {
   const char *ex4 = E(x4);
   long x5 = syscall(SYS_io_destroy, ctx);
   P("aio errors %s %s %s %s %s\n", ex1, ex2, ex3, ex4, E(x5));
+
+  long d1 = syscall(SYS_pidfd_open, getpid(), 0);
+  int cloexec = d1 >= 0 && (fcntl((int)d1, F_GETFD) & FD_CLOEXEC);
+  char link[64], target[64] = {0};
+  snprintf(link, sizeof link, "/proc/self/fd/%ld", d1);
+  readlink(link, target, sizeof target - 1);
+  long d2 = syscall(SYS_pidfd_open, -1, 0);
+  const char *ed2 = E(d2);
+  long d3 = syscall(SYS_pidfd_open, getpid(), 1);
+  const char *ed3 = E(d3);
+  long d4 = syscall(SYS_pidfd_open, 99999, 0);
+  P("pidfd_open %d %s %s %s %s\n", cloexec, target, ed2, ed3, E(d4));
+
+  pid_t c = fork();
+  if (!c) { usleep(100000); _exit(3); }
+  int pf = (int)syscall(SYS_pidfd_open, c, 0);
+  struct pollfd pp = {pf, POLLIN, 0};
+  int before = poll(&pp, 1, 0);
+  int after = poll(&pp, 1, 5000);
+  siginfo_t si = {0};
+  long wr = waitid(P_PIDFD, pf, &si, WEXITED);
+  P("pidfd wait %d %d %#x %s %d %d\n", before, after, pp.revents, E(wr), si.si_pid == c, si.si_status);
+  close(pf);
+
+  int gate[2];
+  pipe(gate);
+  c = fork();
+  if (!c) { char b; read(gate[0], &b, 1); _exit(0); }
+  pf = (int)syscall(SYS_pidfd_open, c, PIDFD_NONBLOCK);
+  int nb = (fcntl(pf, F_GETFL) & O_NONBLOCK) != 0;
+  long w1 = waitid(P_PIDFD, pf, &si, WEXITED);
+  const char *ew1 = E(w1);
+  write(gate[1], "x", 1);
+  long w2;
+  for (int k = 0; (w2 = waitid(P_PIDFD, pf, &si, WEXITED)) < 0 && errno == EAGAIN && k < 500; k++) usleep(10000);
+  P("pidfd nonblock %d %s %s\n", nb, ew1, E(w2));
+  close(pf);
+
+  struct sigaction sa = {0};
+  sa.sa_sigaction = on_usr1;
+  sa.sa_flags = SA_SIGINFO;
+  sigaction(SIGUSR1, &sa, NULL);
+  int self = (int)syscall(SYS_pidfd_open, getpid(), 0), procself = open("/proc/self", O_DIRECTORY | O_CLOEXEC);
+  siginfo_t info = {0};
+  info.si_signo = SIGUSR1;
+  info.si_code = SI_QUEUE;
+  info.si_pid = getpid();
+  info.si_uid = getuid();
+  info.si_value.sival_int = 42;
+  long k1 = syscall(SYS_pidfd_send_signal, self, SIGUSR1, &info, 0);
+  int v1 = got_value;
+  info.si_value.sival_int = 43;
+  long k2 = syscall(SYS_pidfd_send_signal, procself, SIGUSR1, &info, 0);
+  int v2 = got_value;
+  const char *ek1 = E(k1), *ek2 = E(k2);
+  long k3 = syscall(SYS_pidfd_send_signal, self, SIGUSR2, &info, 0);
+  const char *ek3 = E(k3);
+  long k4 = syscall(SYS_pidfd_send_signal, self, SIGUSR1, NULL, 99999);
+  const char *ek4 = E(k4);
+  long k5 = syscall(SYS_pidfd_send_signal, fd, SIGUSR1, NULL, 0);
+  P("pidfd signal %s %d %s %d %s %s %s\n", ek1, v1, ek2, v2, ek3, ek4, E(k5));
   return 0;
 }
