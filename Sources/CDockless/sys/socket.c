@@ -447,6 +447,79 @@ static int msgf_d2l(int d) {
 }
 int dkl_test_msgf_d2l(int d) { return msgf_d2l(d); }  // tests only (dockless_testing.h)
 
+// MSG_MORE (0x8000), which the Mac lacks. A UDP socket's data is held here and goes out as one datagram with
+// the next send without it, to the first one's destination (Linux's corked datagram). A TCP socket's is held
+// back by TCP_NOPUSH until such a send. Kept by host fd and inode: a number reused is another socket's
+static struct cork { int fd, nopush; ino_t ino; size_t n; uint8_t *buf; struct sockaddr_storage to; socklen_t tl; } corks[64];
+static int ncork;
+static os_unfair_lock cork_lock = OS_UNFAIR_LOCK_INIT;
+
+static struct cork *cork_find(int fd, ino_t ino, int make) {  // (cork_lock held)
+  struct cork *free_k = NULL;
+  for (int k = 0; k < ncork; k++) {
+    if (corks[k].fd == fd && corks[k].ino == ino) return &corks[k];
+    if (corks[k].fd == fd || (corks[k].fd < 0 && !free_k)) {  // (a number reused: the old socket's held data gone with it)
+      free(corks[k].buf);
+      memset(&corks[k], 0, sizeof corks[k]);
+      corks[k].fd = -1;
+      if (!free_k) free_k = &corks[k];
+    }
+  }
+  if (!make) return NULL;
+  if (!free_k && ncork < 64) free_k = &corks[ncork++];
+  if (free_k) { memset(free_k, 0, sizeof *free_k); free_k->fd = fd; free_k->ino = ino; }
+  return free_k;
+}
+static void cork_drop(struct cork *k) { free(k->buf); memset(k, 0, sizeof *k); k->fd = -1; }
+
+int64_t cork_sendmsg(int fd, struct msghdr *m, int lflags) {
+  int more = (lflags & 0x8000) != 0;
+  if (!more && !__atomic_load_n(&ncork, __ATOMIC_RELAXED)) return R(sendmsg(fd, m, msgf_l2d(lflags)));
+  struct stat st;
+  int type = 0;
+  socklen_t tl = sizeof type;
+  struct sockaddr_storage me;
+  socklen_t ml = sizeof me;
+  if (fstat(fd, &st) || !S_ISSOCK(st.st_mode) || getsockopt(fd, SOL_SOCKET, SO_TYPE, &type, &tl) || getsockname(fd, (void *)&me, &ml) ||
+      (me.ss_family != AF_INET && me.ss_family != AF_INET6) || (type != SOCK_STREAM && type != SOCK_DGRAM))
+    return R(sendmsg(fd, m, msgf_l2d(lflags)));
+  size_t total = 0;
+  for (int k = 0; k < (int)m->msg_iovlen; k++) total += m->msg_iov[k].iov_len;
+  os_unfair_lock_lock(&cork_lock);
+  struct cork *k = cork_find(fd, st.st_ino, more);
+  if (type == SOCK_STREAM) {  // (held by the Mac's TCP, unpushed; the send without it pushes it all)
+    int on = more;
+    if (k && k->nopush != on) { setsockopt(fd, IPPROTO_TCP, TCP_NOPUSH, &on, sizeof on); k->nopush = on; }
+    if (k && !more) cork_drop(k);
+    os_unfair_lock_unlock(&cork_lock);
+    return R(sendmsg(fd, m, msgf_l2d(lflags)));
+  }
+  if (more && k) {
+    if (k->n + total > 65507) { cork_drop(k); os_unfair_lock_unlock(&cork_lock); return -90; }  // EMSGSIZE, the datagram too large
+    uint8_t *nb = realloc(k->buf, k->n + total + 1);
+    if (!nb) { os_unfair_lock_unlock(&cork_lock); return -12; }
+    k->buf = nb;
+    for (int j = 0; j < (int)m->msg_iovlen; j++) { memcpy(k->buf + k->n, m->msg_iov[j].iov_base, m->msg_iov[j].iov_len); k->n += m->msg_iov[j].iov_len; }
+    if (!k->tl && m->msg_name && m->msg_namelen <= sizeof k->to) { memcpy(&k->to, m->msg_name, m->msg_namelen); k->tl = m->msg_namelen; }
+    os_unfair_lock_unlock(&cork_lock);
+    return (int64_t)total;
+  }
+  if (!k) { os_unfair_lock_unlock(&cork_lock); return R(sendmsg(fd, m, msgf_l2d(lflags))); }
+  // the held data first, then this send's, one datagram
+  struct iovec iov[1025];
+  int n = 0;
+  iov[n++] = (struct iovec){k->buf, k->n};
+  for (int j = 0; j < (int)m->msg_iovlen && n < 1025; j++) iov[n++] = m->msg_iov[j];
+  struct msghdr h = *m;
+  h.msg_iov = iov;
+  h.msg_iovlen = n;
+  if (k->tl) { h.msg_name = &k->to; h.msg_namelen = k->tl; }
+  int64_t r = R(sendmsg(fd, &h, msgf_l2d(lflags)));
+  cork_drop(k);
+  os_unfair_lock_unlock(&cork_lock);
+  return r < 0 ? r : (int64_t)total;
+}
+
 int64_t guest_sockaddr_in(uint64_t addr, uint32_t len, struct sockaddr_storage *ss, socklen_t *dl) {
   uint8_t name[sizeof *ss];
   if (len > sizeof name) return -22;
@@ -624,7 +697,7 @@ static int64_t message(int fd, struct lmsghdr *lm, int flags, int send, guest_io
   if (send && m.msg_controllen) rights_sending(fd, to, &m, 1);
   int64_t n;
   if (sp_is(fd)) n = send ? sp_sendmsg(fd, &m, msgf_l2d(flags)) : sp_recvmsg(fd, &m, msgf_l2d(flags));  // a message whole (seqpacket.c)
-  else n = R(send ? sendmsg(fd, &m, msgf_l2d(flags)) : recvmsg(fd, &m, msgf_l2d(flags)));
+  else n = send ? cork_sendmsg(fd, &m, flags) : R(recvmsg(fd, &m, msgf_l2d(flags)));
   if (send && n == -2 && lm->name && ss.ss_family == AF_UNIX && sockaddr_abs_is((struct sockaddr_un *)&ss)) n = -111;  // nothing bound to the name: ECONNREFUSED, as sendto has it
   if (n < 0) {
     if (send && m.msg_controllen) rights_sending(fd, to, &m, -1);

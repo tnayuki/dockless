@@ -6,6 +6,7 @@ static int64_t do_wait(vtask_t *t, int kind, int id, int *status, int options, i
 
 int hrefs[HREF_MAX] = {0};
 uint64_t hwino[HREF_MAX] = {0};  // a name store's file opened to write: its inode (tagged, sys/overlay.c)
+uint8_t hfull[HREF_MAX] = {0};   // a host fd the guest opened as /dev/full (the Mac's /dev/zero): writes fail, ENOSPC
 uint8_t hopath[HREF_MAX] = {0};  // a host fd the guest opened with O_PATH (an ordinary read-only open on the Mac)
 uint8_t hkind[HREF_MAX] = {0};  // 0: not looked at, 1: never makes a call wait (files, /dev/null...), 2: may
 
@@ -158,6 +159,7 @@ void href_put(int h) {
   if (hwino[h]) { ov_ev_put(IN_CLOSE_WRITE, 0, NULL, 0, hwino[h], 0, 0, 0); hwino[h] = 0; }
   hkind[h] = 0;
   hopath[h] = 0;
+  hfull[h] = 0;
   reclock_released(h);  // (its OFD locks and flock)
   proc_closed_fd(h);
   int i = vsfd_of(h);

@@ -1036,6 +1036,10 @@ void sys_dispatch(ctx_t *c) {
             for (int k = 0; k < n; k++) { if (pv[k].iov_len > (uint64_t)room) pv[k].iov_len = (size_t)room; room -= (int64_t)pv[k].iov_len; }
           }
         }
+        if (c->io->size && c->io->size <= 4096 && !at) {  // a pipe's: whole, as Linux's PIPE_BUF (the Mac's 512)
+          int64_t w = pipe_write_whole(fd, pv, n, c->io->size);
+          if (w != -1000) { r = w; break; }
+        }
         // (RLIMIT_FSIZE: a regular file's write from at or past it EFBIG, one reaching past it cut short)
         struct stat st;
         if (sys_fsize != ~0ull && c->io->size && !fstat(fd, &st) && S_ISREG(st.st_mode)) {
@@ -1600,7 +1604,7 @@ void sys_dispatch(ctx_t *c) {
       if (to && tcp_unconnected((int)A0, -107) == -32) to = 0;  // (TCP's sendmsg never looks at an address)
       struct sockaddr_storage ss; socklen_t dl = 0; if (to) { if ((r = guest_sockaddr_in(to, (socklen_t)A5, &ss, &dl))) break; any_to_loopback(&ss); if (net_dest((int)A0, &ss)) { r = A2; break; } }
       struct msghdr mh = {.msg_name = to ? (void *)&ss : NULL, .msg_namelen = to ? dl : 0, .msg_iov = io_vec(c->io), .msg_iovlen = io_count(c->io)};
-      r = tcp_unconnected((int)A0, R(sendmsg((int)A0, &mh, msgf_l2d((int)A3))));
+      r = tcp_unconnected((int)A0, cork_sendmsg((int)A0, &mh, (int)A3));
       if (r == -2 && to && ss.ss_family == AF_UNIX && sockaddr_abs_is((struct sockaddr_un *)&ss)) r = -111;  // an abstract name nothing has: ECONNREFUSED
       break; }
     case 207: { if (A3 & 0x2000) { r = -11; break; }  // MSG_ERRQUEUE: nothing is ever queued there (no IP_RECVERR's errors, no SO_ZEROCOPY's completions)

@@ -1482,7 +1482,7 @@ int vm_syscall(vtask_t *t) {
     default: through: {
       uint64_t saved[6];
       memcpy(saved, a, sizeof saved);
-      int pinned[6], npin = 0;
+      int pinned[6], npin = 0, full = 0;
       if (nr == 22 || nr == 441) {  // epoll waits: the timeout and maxevents come before the fd, as Linux checks them
         int64_t ts[2];
         if (nr == 441 && a[3] && user_read(m, a[3], ts, sizeof ts)) { r = -EFAULT; break; }
@@ -1503,6 +1503,7 @@ int vm_syscall(vtask_t *t) {
           // (an O_PATH descriptor: EBADF but where Linux's fdget_raw takes it; an image's file's, sys/vfd.c's)
           else if (h < HREF_MAX && hopath[h] && !opath_takes(nr, a)) bad = 1;
           else if (npin < 6) { href_get(h); pinned[npin++] = h; }  // a close on another thread must not free the number mid-call
+          if (h >= 0 && h < HREF_MAX && hfull[h] && (k == 0 ? nr == 64 || nr == 66 || nr == 68 || nr == 70 || nr == 287 || nr == 71 : k == 2 && nr == 76)) full = h + 1;
           a[k] = (uint64_t)(int64_t)h;
         }
         if (bad) { while (npin) href_put(pinned[--npin]); }
@@ -1685,6 +1686,8 @@ int vm_syscall(vtask_t *t) {
         pthread_mutex_lock(&proc_lock); for (int k = 0; k < npfd; k++) href_put(hpf[k].fd); pthread_mutex_unlock(&proc_lock);
         if (hpf != hpf_s) free(hpf);
       }
+      // a write to /dev/full: ENOSPC once the call's own checks passed (the Mac's /dev/zero took it, to no effect)
+      if (full && r >= 0) r = -28;
       if (npin) { pthread_mutex_lock(&proc_lock); while (npin) href_put(pinned[--npin]); pthread_mutex_unlock(&proc_lock); }
       // the open went through a coredump_filter, or was relative to a directory of /proc's: it may be one
       int dump_open = nr == 56 && (proc_dump_looked(1) | in_proc) && r >= 0;
@@ -1709,6 +1712,7 @@ int vm_syscall(vtask_t *t) {
         r = fd_adopt(p, hr, 0);
         // (marked once it is the table's: one refused, EMFILE, is closed as it is, and its number another's next)
         if (r >= 0 && hr < HREF_MAX && nr == 56 && (saved[2] & 010000000)) hopath[hr] = 1;  // (a record lock's close: none dropped)
+        if (r >= 0 && hr < HREF_MAX && nr == 56 && args.path[1] && !strcmp(args.path[1], "/dev/full")) hfull[hr] = 1;
         if (r < 0 && dump_open) proc_closed_fd(hr);  // (closed by the failed adoption: its number may be another's next)
         pthread_mutex_unlock(&proc_lock);
       }
