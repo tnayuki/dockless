@@ -948,6 +948,7 @@ void sys_dispatch(ctx_t *c) {
       int n = io_count(c->io), fd = (int)A0;
       int rd = nr == 63 || nr == 65 || nr == 67 || nr == 69 || nr == 286;
       int at = nr >= 67 && (nr < 286 || (int64_t)A3 != -1);
+      if (at) { struct stat st; if (!fstat(fd, &st) && (S_ISFIFO(st.st_mode) || S_ISSOCK(st.st_mode))) { r = -29; break; } }
       int ei = !at && nefd ? efd_index(fd) : -1;
       int nli = !rd && !at && nnl ? nl_index(fd) : -1;
       if (ei >= 0) {
@@ -1361,6 +1362,10 @@ void sys_dispatch(ctx_t *c) {
       if (nr == 158) {
         r = ids_getgroups(n, n ? g : NULL);
         if (n && r > 0 && copy_to_guest(A1, g, (size_t)r * 4)) r = -14;
+      } else if (n > DKL_NGROUPS && n <= 65536) {  // (more than kept here, within NGROUPS_MAX: its checks, then ENOMEM)
+        r = ids_cap(6) ? -12 : -1;
+        for (int k = 0; r == -12 && k < n; k += DKL_NGROUPS)
+          if (copy_from_guest(A1 + (uint64_t)k * 4, g, (size_t)(n - k < DKL_NGROUPS ? n - k : DKL_NGROUPS) * 4)) r = -14;
       } else if (n > 0 && n <= DKL_NGROUPS && copy_from_guest(A1, g, (size_t)n * 4)) r = -14;
       else r = ids_setgroups(n, g);
       break;

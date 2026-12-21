@@ -1442,6 +1442,17 @@ import Testing
         #expect(r.status == 0 && r.stdout == want, "\(r.stdout) \(r.stderr)")
     }
 
+    // process and descriptor calls' errors in Linux's order: setgroups' list not readable, positioned calls on a
+    // pipe, SCHED_DEADLINE's parameters, setpgid on a child that has run exec
+    @Test(arguments: ["proccalls", "proccalls-x86", "proccalls-i386"]) func processCallErrorsAsLinux(program: String) throws {
+        let r = try F.dockless(["/tmp/dockless-tests/\(program)"], timeout: 30)
+        let want = """
+            groups EFAULT pipe ESPIPE ESPIPE deadline EINVAL EPERM setpgid EACCES
+
+            """
+        #expect(r.status == 0 && r.stdout == want, "\(r.stdout) \(r.stderr)")
+    }
+
     // sync, sendfile, wait and futex arguments: fsync on a pipe, sync_file_range on a device, sendfile's
     // descriptors, waitpid(INT_MIN), a shared futex not mapped, negative requeue counts
     @Test func syncAndFutexArgsAsLinux() throws {
