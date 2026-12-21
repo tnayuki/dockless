@@ -213,7 +213,13 @@ int64_t sys_lease(int fd, int set, int type);
 void epoll_fd_closed(int fd);
 void epoll_created(int ep);  // (sys/event.c: a new epoll instance's serial)
 int efd_flags(int fd, int set, int nonblock);  // (sys/event.c: an eventfd's or timerfd's F_GETFL, F_SETFL; -1: none)  // (sys/event.c: an fd gone from the epoll instances' interest lists)  // F_SETLEASE (set) and F_GETLEASE
-int device_pipe(int fd);  // a pipe standing for a device (eventfd, a PCM, a GPU fence): its bytes the device's
+int device_pipe(int fd);
+extern int npcaps;  // pipes F_SETPIPE_SZ made smaller (sys/file.c)
+uint32_t pipe_cap(int fd);
+void pipe_cap_set(int fd, uint32_t cap);
+void pipe_cap_forget(int fd);
+int64_t pipe_room(int fd, uint32_t cap, int nonblock, size_t len);
+int pipe_writable(int fd);  // a pipe standing for a device (eventfd, a PCM, a GPU fence): its bytes the device's
 int sockaddr_unnamed(const struct sockaddr_storage *ss, socklen_t dl);
 int64_t do_getdents64_room(int fd, char *buf, size_t n, size_t room);
 void fd_closed(int fd);

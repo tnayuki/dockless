@@ -123,7 +123,30 @@ static int poll_raw(struct pollfd *pf, unsigned int n, int now, const int64_t *t
 // a pipe whose writers are gone and that has nothing left says POLLHUP alone on Linux (the Mac's adds POLLIN);
 // a regular file is readable and writable, no more (DEFAULT_POLLMASK: the Mac's adds POLLPRI)
 static int poll_each(struct pollfd *pf, unsigned int n, int now, const int64_t *to) {
-  int r = poll_raw(pf, n, now, to);
+  int r;
+  // (a pipe made smaller with no buffer free: not writable, waited for again, within what is left of the timeout)
+  struct timespec t0;
+  if (to) clock_gettime(CLOCK_MONOTONIC, &t0);
+  int64_t left[2] = {to ? to[0] : 0, to ? to[1] : 0};
+  for (;;) {
+    r = poll_raw(pf, n, now, to ? left : NULL);
+    int dropped = 0;
+    for (unsigned k = 0; npcaps && r > 0 && k < n; k++)
+      if ((pf[k].revents & POLLOUT) && !pipe_writable(pf[k].fd)) {
+        pf[k].revents &= ~POLLOUT;
+        if (!pf[k].revents) { r--; dropped = 1; }
+      }
+    if (r != 0 || !dropped || now) break;
+    if (poll(NULL, 0, 5) < 0) return -1;  // (EINTR)
+    if (to) {
+      struct timespec t1;
+      clock_gettime(CLOCK_MONOTONIC, &t1);
+      int64_t gone = (t1.tv_sec - t0.tv_sec) * 1000000000ll + (t1.tv_nsec - t0.tv_nsec);
+      int64_t total = to[0] > INT64_MAX / 1000000000ll - 1 ? INT64_MAX : to[0] * 1000000000ll + to[1];
+      if (gone >= total) { r = 0; break; }
+      left[0] = (total - gone) / 1000000000ll; left[1] = (total - gone) % 1000000000ll;
+    }
+  }
   for (unsigned k = 0; r > 0 && k < n; k++) {
     int hup = (pf[k].revents & (POLLIN | POLLHUP)) == (POLLIN | POLLHUP), pri = (pf[k].revents & POLLPRI) != 0;
     if (!hup && !pri) continue;
@@ -568,7 +591,7 @@ void sys_dispatch(ctx_t *c) {
     }
   }
   switch (nr) {
-    case 59: { int fds[2]; r = R(pipe(fds)); if (!r) { if (A1 & 02000000) { fcntl(fds[0], F_SETFD, FD_CLOEXEC); fcntl(fds[1], F_SETFD, FD_CLOEXEC); }
+    case 59: { int fds[2]; r = R(pipe(fds)); if (!r) { pipe_cap_forget(fds[0]); if (A1 & 02000000) { fcntl(fds[0], F_SETFD, FD_CLOEXEC); fcntl(fds[1], F_SETFD, FD_CLOEXEC); }
         if (A1 & 04000) { fcntl(fds[0], F_SETFL, O_NONBLOCK); fcntl(fds[1], F_SETFL, O_NONBLOCK); }
         int g[2];
         if ((r = adopt(fds, 2, g))) break;  // (adopt closes both on failure)
@@ -620,17 +643,19 @@ void sys_dispatch(ctx_t *c) {
           }
           break;
         }
-        case 1031: case 1032: {  // F_SETPIPE_SZ, F_GETPIPE_SZ: a Mac pipe holds 64 KiB, Linux's default, and that
-          // stays: a size up to it is taken (the pipe keeps its 64 KiB), a larger one EPERM (pipe-max-size, /proc/sys)
+        case 1031: case 1032: {  // F_SETPIPE_SZ, F_GETPIPE_SZ: a Mac pipe holds 64 KiB, Linux's default, and the most
+          // here: a size up to it is taken, as Linux rounds it (a power of two of pages), and met by writes and poll
+          // (pipe_cap); a larger one EPERM (pipe-max-size, /proc/sys)
           struct stat st;
           if (fstat(fd, &st) || !S_ISFIFO(st.st_mode) || sys_fd_anon(fd) || device_stat(&st)) { r = -9; break; }  // EBADF: no pipe
-          if (cmd == 1031 && (uint32_t)A2 > 0x80000000u) { r = -22; break; }  // (no page-sized power of two holds it)
-          r = cmd == 1031 && (uint32_t)A2 > 65536 ? -1 : 65536;
-          if (cmd == 1031 && r > 0) {  // EBUSY: smaller, as Linux rounds it (a power of two of pages), than what it holds (the Mac's fstat: its count, either end)
-            uint64_t want = 4096;
-            while (want < (uint32_t)A2) want <<= 1;
-            if ((int64_t)want < st.st_size) r = -16;
-          }
+          if (cmd == 1032) { r = pipe_cap(fd); break; }
+          if ((uint32_t)A2 > 0x80000000u) { r = -22; break; }  // (no page-sized power of two holds it)
+          if ((uint32_t)A2 > 65536) { r = -1; break; }
+          uint64_t want = 4096;
+          while (want < (uint32_t)A2) want <<= 1;
+          if ((int64_t)want < st.st_size) { r = -16; break; }  // EBUSY: smaller than what it holds (the Mac's fstat: its count, either end)
+          pipe_cap_set(fd, (uint32_t)want);
+          r = (int64_t)want;
           break;
         }
         case 1024: case 1025: r = sys_lease(fd, cmd == 1024, (int)A2); break;  // F_SETLEASE, F_GETLEASE
@@ -1007,6 +1032,15 @@ void sys_dispatch(ctx_t *c) {
         }
       } else if (nli >= 0) { nl_request(nli, c->io); r = c->io->size; }
       else if (!rd) {
+        if (npcaps && c->io->size) {  // (a pipe F_SETPIPE_SZ made smaller: what it has room for)
+          uint32_t cap = pipe_cap(fd);
+          if (cap < 65536) {
+            int fl = sys_fd_getfl(fd);
+            int64_t room = pipe_room(fd, cap, fl >= 0 && (fl & O_NONBLOCK), c->io->size);
+            if (room < 0) { r = room; break; }
+            for (int k = 0; k < n; k++) { if (pv[k].iov_len > (uint64_t)room) pv[k].iov_len = (size_t)room; room -= (int64_t)pv[k].iov_len; }
+          }
+        }
         // (RLIMIT_FSIZE: a regular file's write from at or past it EFBIG, one reaching past it cut short)
         struct stat st;
         if (sys_fsize != ~0ull && c->io->size && !fstat(fd, &st) && S_ISREG(st.st_mode)) {
@@ -1099,10 +1133,10 @@ void sys_dispatch(ctx_t *c) {
       char buf[1 << 16];
       if (wr) {
         // room in the pipe (a Mac pipe's fstat: what it holds, of st_blksize; 64 KiB, F_GETPIPE_SZ's), waited for unless nonblocking
-        size_t room = 0;
+        size_t room = 0, cap = pipe_cap((int)A0);
         for (;;) {
           if (sys_fd_fstat((int)A0, &st)) { r = R(-1); goto vms_done; }
-          room = st.st_size < 65536 ? 65536 - (size_t)st.st_size : 0;
+          room = (size_t)st.st_size < cap ? cap - (size_t)st.st_size : 0;
           if (room) break;
           if (nb) { r = -11; goto vms_done; }
           struct pollfd p = {(int)A0, POLLOUT, 0};
