@@ -9,7 +9,7 @@
 // shared one); FUTEX_CMP_REQUEUE moving waiters (woken by a wake of the second futex); process_vm_readv and
 // process_vm_writev on a child, their EINVAL, EFAULT, ESRCH and EPERM; openat2's checks and RESOLVE_BENEATH,
 // RESOLVE_IN_ROOT; remap_file_pages: a file's pages in another order, its EINVALs, a removed segment's EIDRM;
-// the keyring calls' EPERM
+// the keyring calls' EPERM; RLIMIT_CPU's SIGXCPU at the soft limit, SIGKILL at the hard one
 #define _GNU_SOURCE
 #include <errno.h>
 #include <fcntl.h>
@@ -21,6 +21,7 @@
 #include <poll.h>
 #include <pthread.h>
 #include <sys/mman.h>
+#include <sys/resource.h>
 #include <sys/shm.h>
 #include <sys/uio.h>
 #include <signal.h>
@@ -47,6 +48,8 @@
 #define P_PIDFD 3
 #endif
 static volatile int got_value;
+static uint32_t *xcpu_seen;
+static void on_xcpu(int sig) { (void)sig; __atomic_add_fetch(xcpu_seen, 1, __ATOMIC_SEQ_CST); }
 static void on_usr1(int sig, siginfo_t *si, void *uc) { (void)sig; (void)uc; got_value = si->si_value.sival_int; }
 #ifndef SYS_remap_file_pages
 #define SYS_remap_file_pages 234
@@ -418,6 +421,19 @@ int main(void) {
   P("keyring %s", E(syscall(SYS_keyctl, 1, ".builtin_trusted_keys")));
   P(" %s", E(syscall(SYS_request_key, "dead", "abc", "abc", 0)));
   P(" %s\n", E(syscall(SYS_add_key, "user", "k", "v", 1, -3)));
+  xcpu_seen = &sh[10];
+  sh[10] = 0;
+  c = fork();
+  if (!c) {
+    signal(SIGXCPU, on_xcpu);
+    struct rlimit rl = {1, 2};
+    setrlimit(RLIMIT_CPU, &rl);
+    alarm(20);
+    for (volatile unsigned long n = 0;; n++) {}
+  }
+  int xst = 0;
+  waitpid(c, &xst, 0);
+  P("xcpu %d %d\n", WIFSIGNALED(xst) ? WTERMSIG(xst) : -1, sh[10] >= 1);
   P("remap %s %s %s %c %s %s %s %s %s %s\n", E(m1), E(m2), seen, back, rr[0], rr[1], rr[2], rr[3], E(g1), rr[4]);
   return 0;
 }

@@ -7,7 +7,8 @@
 // over them. A new soft one above its hard one is EINVAL, RLIMIT_NOFILE's hard above fs.nr_open (1048576)
 // EPERM, a hard one raised without CAP_SYS_RESOURCE EPERM; another process's only for one whose uids and
 // gids are all the caller's real ones, or with CAP_SYS_RESOURCE. RLIMIT_NOFILE is what descriptors meet (vm/process.c:
-// EMFILE, dup2's EBADF, F_DUPFD's EINVAL) and RLIMIT_MEMLOCK what locking does; the others are kept and answered only.
+// EMFILE, dup2's EBADF, F_DUPFD's EINVAL), RLIMIT_MEMLOCK what locking does and RLIMIT_CPU what a process's CPU time
+// meets (xcpu_watch); the others are kept and answered only.
 //
 // Locking: mlock, mlock2, munlock, mlockall and munlockall mark areas locked (VM_LOCKED) and count them (VmLck),
 // as Linux checks them against RLIMIT_MEMLOCK (CAP_IPC_LOCK: no limit); the memory is never swapped out here
@@ -92,6 +93,35 @@ static int target(vtask_t *t, int tid, proc_t **q) {
   return 1;
 }
 
+// RLIMIT_CPU, as Linux's check_process_timers: a process whose CPU time (its threads', vm/cputime.c) reaches its
+// soft limit gets SIGXCPU, the limit raised by a second (each second more another), and SIGKILL at its hard one.
+// Looked at ten times a second by one thread, started once a process first sets a finite limit
+static void *xcpu_watch(void *arg) {
+  (void)arg;
+  for (;;) {
+    usleep(100000);
+    pthread_mutex_lock(&proc_lock);
+    for (int i = 0; i < MAXPROC; i++) {
+      proc_t *p = procs[i];
+      if (!p || p->zombie || p->rlim[0][0] == ~0ull) continue;
+      uint64_t c[4];
+      proc_cpu_locked(p, c);
+      uint64_t secs = (c[0] + c[1]) / 1000000000ull;
+      if (p->rlim[0][1] != ~0ull && secs >= p->rlim[0][1]) signal_proc_locked(p, 9);
+      else if (secs >= p->rlim[0][0]) {
+        signal_proc_locked(p, 24);  // SIGXCPU
+        if (p->rlim[0][0] < p->rlim[0][1]) p->rlim[0][0]++;
+      }
+    }
+    pthread_mutex_unlock(&proc_lock);
+  }
+  return NULL;
+}
+static void xcpu_start(void) {
+  pthread_t th;
+  if (!pthread_create(&th, NULL, xcpu_watch, NULL)) pthread_detach(th);
+}
+
 int64_t do_rlimit(vtask_t *t, int nr, const uint64_t *a) {
   mm_t *m = t->mm;
   int res = (int)(nr == 261 ? a[1] : a[0]);
@@ -112,6 +142,10 @@ int64_t do_rlimit(vtask_t *t, int nr, const uint64_t *a) {
     if (want_new) { q->rlim[res][0] = nl[0]; q->rlim[res][1] = nl[1]; }
   }
   pthread_mutex_unlock(&proc_lock);
+  if (!r && want_new && res == 0 && nl[0] != ~0ull) {
+    static pthread_once_t once = PTHREAD_ONCE_INIT;
+    pthread_once(&once, xcpu_start);
+  }
   if (!r && want_old && user_write(m, want_old, ol, sizeof ol)) r = -EFAULT;
   return r;
 }
