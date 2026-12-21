@@ -47,6 +47,8 @@ static uint64_t oflags(uint64_t f, int to_arm) {
   return out;
 }
 
+uint64_t x86_oflags(uint64_t f) { return oflags(f, 1); }
+
 // a[]: the call's registers (x0..x5, x8 its number); made the arm64 call's in place: its number, or -1
 // (none: ENOSYS); *post: what x86_post does with the result (X86_*)
 int x86_call(uint64_t *a, int *post) {

@@ -22,6 +22,7 @@ __thread int sys_x86;
 __thread int sys_x86_nr = -1;
 char dkl_x86_cpuinfo[4096] = {0};
 __thread int sys_poll_timed;
+__thread const char *sys_path_override;
 __thread int64_t sys_poll_ts[2];
 
 // poll until ts (seconds, nanoseconds; none: NULL) is up, the timeout's end on the monotonic clock and
@@ -529,7 +530,8 @@ int sys_prepare_args(sys_args_t *args, int nr, const uint64_t *x) {
     default: return 0;
   }
   args->path[first] = args->names[0];
-  int r = guest_str(x[first], args->names[0], sizeof args->names[0]);
+  int r = sys_path_override && nr == 56 ? (strlcpy(args->names[0], sys_path_override, sizeof args->names[0]), 0)
+                                        : guest_str(x[first], args->names[0], sizeof args->names[0]);
   if (!r && nr == 291) r = path_flags(nr, x);  // (statx: its name read first)
   if (r || second < 0) return r;
   args->path[second] = args->names[1];

@@ -119,6 +119,83 @@ static void proc_fresh_at(int dirfd, const char *name, int follow) {
   else strlcpy(dkl_open_host, out, sizeof dkl_open_host);
 }
 
+// openat2's resolve restrictions (RESOLVE_NO_XDEV 1, NO_MAGICLINKS 2, NO_SYMLINKS 4, BENEATH 8, IN_ROOT 16), kept
+// as the path is walked a name at a time in the guest's view from dir (its guest path): ".." and links followed
+// here, the path they lead to in out (absolute) for the open. A mount crossed: into or out of /proc, /sys, /dev
+static int mnt_class(const char *g) {
+  static const char *const m[] = {"/proc", "/sys", "/dev/shm", "/dev/pts", "/dev"};
+  for (int k = 0; k < 5; k++) {
+    size_t l = strlen(m[k]);
+    if (!strncmp(g, m[k], l) && (!g[l] || g[l] == '/')) return k + 1;
+  }
+  return 0;
+}
+static int magic_link(const char *g) {  // /proc/<pid>/{exe,cwd,root}, /proc/<pid>/fd/<n> and its kin: no link's text
+  if (strncmp(g, "/proc/", 6)) return 0;
+  const char *s = strchr(g + 6, '/');
+  if (!s) return 0;
+  s++;
+  return !strcmp(s, "exe") || !strcmp(s, "cwd") || !strcmp(s, "root") || !strncmp(s, "fd/", 3) || !strncmp(s, "map_files/", 10) ||
+         (!strncmp(s, "task/", 5) && strchr(s + 5, '/') && (strstr(s, "/fd/") || strstr(s, "/exe") || strstr(s, "/cwd") || strstr(s, "/root")));
+}
+static int resolve_walk(const char *dir, const char *path, uint64_t res, int nofollow_last, char *out, size_t n) {
+  char rest[8192], cur[4096], R[4096];
+  strlcpy(R, dir, sizeof R);
+  int beneath = (res & 8) != 0, inroot = (res & 16) != 0, links = 0, cls = mnt_class(dir);
+  if (path[0] == '/' && beneath) return -18;  // (EXDEV)
+  strlcpy(cur, path[0] == '/' && !inroot ? "/" : dir, sizeof cur);
+  if ((res & 1) && mnt_class(cur) != cls) return -18;
+  if (strlcpy(rest, path, sizeof rest) >= sizeof rest) return -36;
+  char *p = rest;
+  for (;;) {
+    while (*p == '/') p++;
+    if (!*p) break;
+    char *e = strchr(p, '/');
+    size_t k = e ? (size_t)(e - p) : strlen(p);
+    char name[256];
+    if (k >= sizeof name) return -36;
+    memcpy(name, p, k); name[k] = 0;
+    p += k;
+    while (*p == '/') p++;
+    int last = !*p;
+    if (!strcmp(name, ".")) continue;
+    if (!strcmp(name, "..")) {
+      if ((beneath || inroot) && !strcmp(cur, R)) { if (beneath) return -18; continue; }
+      char *s = strrchr(cur, '/');
+      if (s && s != cur) *s = 0; else strlcpy(cur, "/", sizeof cur);
+    } else {
+      char next[4096];
+      if (snprintf(next, sizeof next, "%s%s%s", cur, strcmp(cur, "/") ? "/" : "", name) >= (int)sizeof next) return -36;
+      if (magic_link(next) && !(last && nofollow_last)) {
+        if (res & 2) return -40;   // (ELOOP)
+        if (beneath || inroot) return -18;
+      } else if (strncmp(next, "/proc/", 6)) {
+        char lt[4096];
+        int64_t l = sys_guest_readlink(next, lt, sizeof lt - 1);
+        if (l >= 0 && !(last && nofollow_last)) {
+          if (res & 4) return -40;
+          if (++links > 40) return -40;
+          lt[l] = 0;
+          if (lt[0] == '/') {
+            if (beneath) return -18;
+            strlcpy(cur, inroot ? R : "/", sizeof cur);
+          }
+          char more[8192];
+          if (snprintf(more, sizeof more, "%s/%s", lt, p) >= (int)sizeof more) return -36;
+          strlcpy(rest, more, sizeof rest);
+          p = rest;
+          if ((res & 1) && mnt_class(cur) != cls) return -18;
+          continue;
+        }
+      }
+      strlcpy(cur, next, sizeof cur);
+    }
+    if ((res & 1) && mnt_class(cur) != cls) return -18;
+  }
+  strlcpy(out, cur, n);
+  return 0;
+}
+
 // where a write of r bytes went: from the descriptor's offset (here), else at pos; an O_APPEND file's at its end,
 // a positioned one's too (sys/tmpfs.c appends it, as Linux's)
 static uint64_t written_at(int h, int here, uint64_t pos, int64_t r) {
@@ -418,6 +495,7 @@ int64_t vm_fdcall(vtask_t *t, int nr, int fd, uint64_t a1, uint64_t a2, uint64_t
 
 int vm_syscall(vtask_t *t) {
   ctx_t *c = &t->ctx;
+  sys_path_override = NULL;  // (openat2's, for its own open only: none left by one that stopped short of it)
   if (t->fex) {
     c->x[8] = DKL_X86 + fex_call(t->fex, c->x, &c->sp);
     c->pc = c->x[6];
@@ -1062,6 +1140,69 @@ int vm_syscall(vtask_t *t) {
       break;
     }
     case 53: sys_nofollow = 0; goto through;  // fchmodat
+    case 437: {  // openat2: struct open_how's checks as Linux's (its size, flags, mode, resolve), then openat; of
+      // resolve's restrictions RESOLVE_BENEATH (no absolute path, no "..": EXDEV), RESOLVE_IN_ROOT (an absolute path
+      // taken from the directory) and RESOLVE_NO_SYMLINKS (for the last component: O_NOFOLLOW) are kept
+      uint64_t how[3], size = a[3];
+      if (size < 24) { r = -EINVAL; break; }
+      if (size > PG) { r = -7; break; }  // (Linux's E2BIG)
+      if (user_read(m, a[2], how, sizeof how)) { r = -EFAULT; break; }
+      uint8_t rest[64];
+      r = 0;
+      for (uint64_t k = 24; k < size && !r; k += sizeof rest) {  // a bigger struct's tail: zero, or E2BIG
+        uint64_t n = size - k < sizeof rest ? size - k : sizeof rest;
+        if (user_read(m, a[2] + k, rest, n)) { r = -EFAULT; break; }
+        for (uint64_t j = 0; j < n; j++) if (rest[j]) { r = -7; break; }
+      }
+      if (r) break;
+      uint64_t fl = is_x86 ? x86_oflags(how[0]) : how[0], mode = how[1], res = how[2];
+      const uint64_t valid = 03 | 0100 | 0200 | 0400 | 01000 | 02000 | 04000 | 04010000 | 020000 | 040000 | 0100000 | 0200000 |
+                             0400000 | 01000000 | 02000000 | 010000000 | 020000000;
+      if ((fl >> 32) || (fl & ~valid)) { r = -EINVAL; break; }
+      if ((fl & (0100 | 020000000)) ? (mode & ~07777ull) != 0 : mode != 0) { r = -EINVAL; break; }
+      if ((res & ~0x3full) || (res & 0x18) == 0x18) { r = -EINVAL; break; }
+      if ((fl & 010000000) && (fl & ~(010000000ull | 040000 | 0100000 | 02000000))) { r = -EINVAL; break; }  // O_PATH's few
+      if (res & 0x1f) {  // the path walked here, as resolve has it, and opened by where it led
+        static __thread char resolved[4096];
+        char g[4096], dir[4096];
+        int e = user_str(m, a[1], g, sizeof g);
+        if (e) { r = e; break; }
+        if (!g[0]) { r = -ENOENT; break; }
+        if ((int)a[0] == -100) {
+          if (p->gcwd && p->gcwd[0] == '/') strlcpy(dir, p->gcwd, sizeof dir);
+          else sys_host_to_guest(p->cwd, dir, sizeof dir);
+        } else {
+          pthread_mutex_lock(&proc_lock);
+          int h = fd_host(p, (int)a[0]);
+          if (h >= 0) href_get(h);
+          pthread_mutex_unlock(&proc_lock);
+          struct stat st;
+          int bad = h < 0 ? -EBADF : sys_fd_fstat(h, &st) ? -EBADF : !S_ISDIR(st.st_mode) ? -ENOTDIR : 0;  // (sys/'s: an image's file too)
+          if (!bad && sys_fd_guest(h, dir, sizeof dir)) dir[0] = 0;  // (no guest path for it: a name store's directory)
+          if (h >= 0) { pthread_mutex_lock(&proc_lock); href_put(h); pthread_mutex_unlock(&proc_lock); }
+          if (bad && !(g[0] == '/' && !(res & 0x18))) { r = bad; break; }
+          if (bad) strlcpy(dir, "/", sizeof dir);
+        }
+        if (dir[0]) {
+          if ((r = resolve_walk(dir, g, res, (fl & 0100000) != 0, resolved, sizeof resolved))) break;
+          sys_path_override = resolved;
+          a[0] = (uint64_t)-100;
+        } else if (res & 0x18) {  // a directory walked from without its path: the name alone looked at, opened from it
+          if (g[0] == '/' && (res & 8)) { r = -18; break; }
+          int up = 0;
+          for (char *q = g; *q && !up; q = strchr(q, '/') ? strchr(q, '/') + 1 : q + strlen(q))
+            up = q[0] == '.' && q[1] == '.' && (!q[2] || q[2] == '/');
+          if (up && (res & 8)) { r = -18; break; }
+          uint64_t k = 0;
+          while (g[k] == '/') k++;
+          if (g[k]) a[1] += k;  // (IN_ROOT: an absolute name from the directory)
+        }
+      }
+      if (res & 4) fl |= 0100000;  // RESOLVE_NO_SYMLINKS
+      a[2] = fl; a[3] = mode;
+      nr = 56; a[8] = 56;
+      goto through;
+    }
     case 452:  // fchmodat2: fchmodat with flags (AT_SYMLINK_NOFOLLOW: EOPNOTSUPP for a symlink, as Linux's)
       if (a[3] & ~0x1100ull) { r = -EINVAL; break; }
       sys_nofollow = (a[3] & 0x100) != 0;
@@ -1526,6 +1667,7 @@ int vm_syscall(vtask_t *t) {
       sys_args_t args;
       int pe = io_plan(m, nr, a, &io);
       if (!pe) pe = sys_prepare_args(&args, nr, a);
+      sys_path_override = NULL;
       if (!pe) pe = strict_args(m, nr, a);
       // (a running program's file to open for writing: ETXTBSY before anything of it changes. One by its name from
       // here, or any to truncate, by the file the name leads to (its links followed, from its directory descriptor

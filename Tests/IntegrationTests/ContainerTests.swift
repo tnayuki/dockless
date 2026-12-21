@@ -1462,7 +1462,7 @@ import Testing
     }
 
     // later calls as Linux answers them: vhangup and settimeofday without capabilities, readahead, cachestat,
-    // fchmodat2's flags; native AIO; pidfds; futex_waitv, FUTEX_CMP_REQUEUE's move; process_vm_readv and _writev
+    // fchmodat2's flags; native AIO; pidfds; futex_waitv, FUTEX_CMP_REQUEUE's move; process_vm_readv and _writev; openat2
     @Test(arguments: ["newcalls", "newcalls-x86", "newcalls-i386"]) func laterCallsAsLinux(program: String) throws {
         let r = try F.dockless(["/tmp/dockless-tests/\(program)"], timeout: 30)
         let want = """
@@ -1483,6 +1483,7 @@ import Testing
             futex_waitv woken 2 1
             requeue 3 1 2 3
             process_vm 21 the child's own bytes 7 PARENT!ld's own bytes EINVAL EFAULT ESRCH EINVAL EPERM
+            openat2 ok ok EXDEV EXDEV EBADF EFAULT EINVAL EINVAL EINVAL EINVAL EINVAL E2BIG
 
             """
         #expect(r.status == 0 && r.stdout == want, "\(r.stdout) \(r.stderr)")

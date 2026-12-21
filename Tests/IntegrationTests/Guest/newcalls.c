@@ -7,7 +7,8 @@
 // pidfd_send_signal by a pidfd and by an open /proc/<pid> (the siginfo delivered) and its EINVAL and EBADF;
 // futex_waitv's checks, its timeout, the index of the futex woken (a thread's private one, another process's
 // shared one); FUTEX_CMP_REQUEUE moving waiters (woken by a wake of the second futex); process_vm_readv and
-// process_vm_writev on a child, their EINVAL, EFAULT, ESRCH and EPERM
+// process_vm_writev on a child, their EINVAL, EFAULT, ESRCH and EPERM; openat2's checks and RESOLVE_BENEATH,
+// RESOLVE_IN_ROOT
 #define _GNU_SOURCE
 #include <errno.h>
 #include <fcntl.h>
@@ -45,6 +46,10 @@
 #endif
 static volatile int got_value;
 static void on_usr1(int sig, siginfo_t *si, void *uc) { (void)sig; (void)uc; got_value = si->si_value.sival_int; }
+#ifndef SYS_openat2
+#define SYS_openat2 437
+#endif
+struct how { uint64_t flags, mode, resolve, pad; };
 #ifndef SYS_futex_waitv
 #define SYS_futex_waitv 449
 #endif
@@ -84,7 +89,7 @@ static const char *E(long r) {
   if (r >= 0) return "ok";
   char *s = b[k++ & 7];
   snprintf(s, 16, "%s", errno == EPERM ? "EPERM" : errno == EBADF ? "EBADF" : errno == EINVAL ? "EINVAL" :
-           errno == ENOENT ? "ENOENT" : errno == EFAULT ? "EFAULT" : errno == EAGAIN ? "EAGAIN" : errno == ESRCH ? "ESRCH" : errno == ETIMEDOUT ? "ETIMEDOUT" : errno == EOPNOTSUPP ? "EOPNOTSUPP" : errno == ENOSYS ? "ENOSYS" : "other");
+           errno == ENOENT ? "ENOENT" : errno == EFAULT ? "EFAULT" : errno == EAGAIN ? "EAGAIN" : errno == ESRCH ? "ESRCH" : errno == ETIMEDOUT ? "ETIMEDOUT" : errno == E2BIG ? "E2BIG" : errno == EXDEV ? "EXDEV" : errno == EOPNOTSUPP ? "EOPNOTSUPP" : errno == ENOSYS ? "ENOSYS" : "other");
   if (!strcmp(s, "other")) snprintf(s, 16, "e%d", errno);
   return s;
 }
@@ -361,5 +366,26 @@ int main(void) {
     _exit(0);
   }
   wait(NULL);
+
+  int tmp = open("/tmp", O_DIRECTORY | O_RDONLY);
+  struct how h = {O_RDWR | O_CREAT, 0600, 0, 0};
+  char o[12][16];
+#define O(i, call) snprintf(o[i], sizeof o[i], "%s", E(call))
+  long ofd;
+  h.resolve = 0x08; ofd = syscall(SYS_openat2, tmp, "newcalls.bin", &h, 24); O(0, ofd); if (ofd >= 0) close((int)ofd);
+  h.resolve = 0x10; ofd = syscall(SYS_openat2, tmp, "/newcalls.bin", &h, 24); O(1, ofd); if (ofd >= 0) close((int)ofd);
+  h.resolve = 0x08; O(2, syscall(SYS_openat2, tmp, "../tmp/newcalls.bin", &h, 24));
+  O(3, syscall(SYS_openat2, tmp, "/tmp/newcalls.bin", &h, 24));
+  h.resolve = 0; O(4, syscall(SYS_openat2, -1, "newcalls.bin", &h, 24));
+  O(5, syscall(SYS_openat2, tmp, NULL, &h, 24));
+  h.flags = O_RDONLY; O(6, syscall(SYS_openat2, tmp, "newcalls.bin", &h, 24));
+  h.flags = O_RDWR | O_CREAT; h.mode = (uint64_t)-1; O(7, syscall(SYS_openat2, tmp, "newcalls.bin", &h, 24));
+  h.mode = 0600; h.resolve = (uint64_t)-1; O(8, syscall(SYS_openat2, tmp, "newcalls.bin", &h, 24));
+  h.resolve = 0; O(9, syscall(SYS_openat2, tmp, "newcalls.bin", &h, 0));
+  O(10, syscall(SYS_openat2, tmp, "newcalls.bin", &h, 23));
+  h.pad = 0xdead; O(11, syscall(SYS_openat2, tmp, "newcalls.bin", &h, 32));
+  P("openat2");
+  for (int i = 0; i < 12; i++) P(" %s", o[i]);
+  P("\n");
   return 0;
 }

@@ -827,6 +827,7 @@ import Testing
             cd /x
             tar xf /t.tar
             cat build/a/b/f1
+            perl -e 'syscall(262, 0, 0)' || true
             """
         let body: [String: Any] = ["Image": image, "Cmd": ["/bin/sh", "-c", script]]
         try #require(try Self.call("POST", "/containers/create?name=tar-round-trip", body).status == 201)
@@ -837,7 +838,7 @@ import Testing
         #expect(log == "x\n")
         let unsupported = Fixture.run(Fixture.binary, ["unsupported", "tar-round-trip"], env: ["DOCKLESS_HOME": Self.home])
         #expect(unsupported.status == 0, "\(unsupported.stderr)")
-        #expect(unsupported.stdout.contains("syscall\topenat2\ttar"))
+        #expect(unsupported.stdout.contains("syscall\tfanotify_init\tperl"))  // (a call the engine lacks, by name)
     }
 
     @Test func archiveIntoRunningLegacyRoot() throws {
