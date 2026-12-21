@@ -830,6 +830,53 @@ int main(void) {
     P("caught %d\n", alrm_seen > 0);
   }
 #ifdef __i386__
+  {
+    // the 16-bit id calls: getresuid's three 16-bit words, 0xffff as -1 (setreuid, chown, setfsuid's query)
+    uint16_t ru[4] = {9, 9, 9, 0x5a5a};
+    long g1 = syscall(165, &ru[0], &ru[1], &ru[2]);
+    long g2 = syscall(70, 0xffff, 0xffff);
+    close(open("/tmp/r2/own16", O_CREAT | O_WRONLY, 0644));
+    long g3 = syscall(182, "/tmp/r2/own16", 0xffff, 0xffff);
+    long g4 = syscall(80, 0, NULL);
+    long g5 = syscall(138, 0xffff);
+    P("id16 %ld %u %u %u %x %ld %ld %d %ld\n", g1, ru[0], ru[1], ru[2], ru[3], g2, g3, g4 >= 0, g5);
+    // inodes in 32 bits, the same from stat, stat64 and statx (no EOVERFLOW from stat)
+    uint32_t os[16];
+    uint32_t s64[24];
+    struct statx sx;
+    long k1 = syscall(106, "/tmp/r2/own16", os);
+    long k2 = syscall(195, "/tmp/r2/own16", s64);
+    long k3 = statx(AT_FDCWD, "/tmp/r2/own16", 0, STATX_INO, &sx);
+    uint64_t i64;
+    memcpy(&i64, s64 + 22, 8);
+    P("ino32 %ld %ld %ld %d %d\n", k1, k2, k3, i64 == os[1], sx.stx_ino == os[1]);
+    // msgctl and semctl without IPC_64: the old msqid_ds and semid_ds (16-bit ids and counts)
+    int q = msgget(IPC_PRIVATE, 0600), sm = semget(IPC_PRIVATE, 3, 0600);
+    uint8_t old[64];
+    memset(old, 0, sizeof old);
+    long o1 = syscall(402, q, 2, old);
+    uint16_t mode, qb, nsems;
+    uint32_t lqb, set = 8000;
+    memcpy(&mode, old + 12, 2); memcpy(&qb, old + 48, 2); memcpy(&lqb, old + 40, 4);
+    memset(old + 48, 0, 2);
+    memcpy(old + 40, &set, 4);
+    long o2 = syscall(402, q, 1, old);  // IPC_SET: a zero msg_qbytes takes msg_lqbytes
+    struct msqid_ds md;
+    msgctl(q, IPC_STAT, &md);
+    long o3 = syscall(402, q, 2, (void *)-1);
+    long o4 = syscall(394, sm, 0, 2, old);
+    memcpy(&nsems, old + 40, 2);
+    P("oldipc %ld %o %u %u %ld %lu %s %ld %u\n", o1, mode, qb, lqb, o2, (unsigned long)md.msg_qbytes,
+      o3 < 0 ? strerror(errno) : "-", o4, nsems);
+    msgctl(q, IPC_RMID, 0);
+    semctl(sm, 0, IPC_RMID);
+  }
+#else
+  P("id16 0 0 0 0 5a5a 0 0 1 0\n");
+  P("ino32 0 0 0 1 1\n");
+  P("oldipc 0 600 16384 16384 0 8000 Bad address 0 3\n");
+#endif
+#ifdef __i386__
   struct { unsigned long cur, max; } orl;
   struct rlimit inf = {RLIM_INFINITY, RLIM_INFINITY};
   setrlimit(RLIMIT_FSIZE, &inf);

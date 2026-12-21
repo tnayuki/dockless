@@ -40,14 +40,15 @@ static const uint16_t numbers[424] = {
   [409] = 223, [410] = 287, [411] = 286, [412] = 280, [413] = 270, [414] = 271, [257] = 216, [286] = 248, [287] = 249, [288] = 250, [347] = 310, [348] = 311, [245] = 206, [246] = 207, [247] = 208, [248] = 209, [249] = 210, [421] = 128, [422] = 202, [423] = 148,
   [393] = 64,  [394] = 66,  [399] = 68,  [400] = 69,  [401] = 70,  [402] = 71,  [420] = 220, [277] = 240, [279] = 242,
   [280] = 243, [281] = 244, [282] = 245, [337] = 299, [417] = 299, [418] = 242, [419] = 243,
+  [80] = 115,  [81] = 116,  [164] = 117, [165] = 118, [170] = 119, [171] = 120, [182] = 92,  // the 16-bit id calls
 };
 
 // A converted pointer is an offset into this call's scratch space, never
 // a host address or a guest mapping. A 32-bit pointer cannot name it.
 // Keep the original guest range separate, including when an output aliases
 // an input. Nothing here survives as a guest pointer across a syscall.
-enum format { WORDS, TIME32, LIMIT, OLDLIMIT, ACTION, STAT, STAT64, INFO, SYSINFO, STATFS, STATFS64, SET, MSG, LOCK, LOCK64, SHM, SEM, MSQ, SIGEV };
-enum { IN = 1, OUT = 2, INOUT = 3, INTERRUPTED = 4 };
+enum format { WORDS, TIME32, LIMIT, OLDLIMIT, ACTION, STAT, STAT64, INFO, SYSINFO, STATFS, STATFS64, SET, MSG, LOCK, LOCK64, SHM, SEM, MSQ, OSHM, OSEM, OMSQ, SIGEV, U16, SHMINFO };
+enum { IN = 1, OUT = 2, INOUT = 3, INTERRUPTED = 4, FEWER = 8 };  // (FEWER: as many as the answer says)
 struct result32 {
   uint64_t va, *buf;
   enum format fmt;
@@ -79,6 +80,7 @@ static uint64_t *reserve(uint64_t *arg, size_t bytes) {
 }
 
 static uint64_t pair(uint64_t lo, uint64_t hi) { return (hi << 32) | (uint32_t)lo; }
+static uint64_t id16(uint64_t v) { return (uint16_t)v == 0xffff ? 0xffffffffull : (uint16_t)v; }
 
 static int vector32(mm_t *m, uint64_t *addr, uint64_t count) {
   if (count > 1024) return -EINVAL;
@@ -111,12 +113,22 @@ static int convert(mm_t *m, uint64_t *arg, enum format fmt, size_t count, int fl
     case SHM: bytes = 84; native = 112; break;
     case SEM: bytes = 64; native = 104; break;   // semid64_ds (x86-64's, a word unused after each time)
     case MSQ: bytes = 88; native = 120; break;   // msqid64_ds
+    case OSHM: bytes = 48; native = 112; break;  // without IPC_64: the old shmid_ds, semid_ds, msqid_ds
+    case OSEM: bytes = 44; native = 104; break;
+    case OMSQ: bytes = 56; native = 120; break;
     case SIGEV: bytes = native = 64; break;      // sigevent
+    case SHMINFO: native = 72; break;            // the old shminfo's five ints of shminfo64's nine longs
+    case U16: bytes = count * 2; native = count * 4; break;  // 16-bit ids, the calls' old uid_t and gid_t (32-bit ones here)
     default: break;
   }
   uint64_t *buf = reserve(arg, native);
   if (!buf || temp.count == sizeof temp.results / sizeof *temp.results) return -ENOMEM;
-  if (flags & IN) {
+  if (fmt == U16 && (flags & IN)) {  // 0xffff: -1, as Linux's low2highuid
+    uint16_t ids[4096];
+    if (count > 4096) return -EINVAL;
+    if (user_read(m, va, ids, bytes)) return -EFAULT;
+    for (size_t i = 0; i < count; i++) ((uint32_t *)buf)[i] = ids[i] == 0xffff ? 0xffffffffu : ids[i];
+  } else if (flags & IN) {
     uint32_t raw[32];
     if (bytes > sizeof raw || user_read(m, va, raw, bytes)) return -EFAULT;
     if (fmt == ACTION) {
@@ -136,6 +148,14 @@ static int convert(mm_t *m, uint64_t *arg, enum format fmt, size_t count, int fl
         buf[9] = raw[15]; buf[10] = raw[16]; buf[11] = raw[17];
         memcpy(d + 96, raw + 18, 8);  // lspid, lrpid
       }
+    } else if (fmt == OSHM || fmt == OSEM || fmt == OMSQ) {  // the old ipc_perm: 16-bit ids and mode
+      const uint16_t *h = (const uint16_t *)raw;
+      uint32_t *w = (uint32_t *)buf;
+      memset(buf, 0, native);
+      w[0] = raw[0];
+      for (int i = 0; i < 5; i++) w[1 + i] = h[2 + i];
+      ((uint16_t *)buf)[12] = h[7];
+      if (fmt == OMSQ) buf[11] = h[24] ? h[24] : raw[10];  // msg_qbytes, or msg_lqbytes when that is 0 (as Linux)
     } else if (fmt == SHM) {  // IPC_SET: ipc64_perm's first 28 bytes alike, all it reads
       memset(buf, 0, native);
       memcpy(buf, raw, 28);
@@ -157,7 +177,7 @@ static int convert(mm_t *m, uint64_t *arg, enum format fmt, size_t count, int fl
     }
   }
   if (flags & OUT) {
-    if (user_ok(m, va, bytes)) return -EFAULT;
+    if (!(flags & FEWER) && user_ok(m, va, bytes)) return -EFAULT;
     temp.results[temp.count++] = (struct result32){va, buf, fmt, count, flags};
   }
   return 0;
@@ -212,21 +232,25 @@ static int messages(mm_t *m, uint64_t *a, int receive, int batch) {
   return 0;
 }
 
+// An i386 program's inode numbers are 32 bits, folded from the engine's wider ones: an ext4 one fits, and
+// glibc's non-LFS stat (stat64, then narrowed) fails with EOVERFLOW on one that doesn't. stat, stat64, statx
+// and getdents all give the same (sys/file.c's linux_dirent too)
+static uint64_t ino32(uint64_t ino) { return (uint32_t)(ino ^ (ino >> 32)); }
 static int stat32(mm_t *m, uint64_t va, const struct lstat *s, int large) {
   uint32_t b[24] = {0};
+  uint64_t ino = ino32(s->ino);
   if (large) {
     memcpy(b, &s->dev, 8);
-    b[3] = (uint32_t)s->ino;  // the old inode field, repeated in full at offset 88
+    b[3] = (uint32_t)ino;  // the old inode field, repeated in full at offset 88
     b[4] = s->mode; b[5] = s->nlink; b[6] = s->uid; b[7] = s->gid;
     memcpy(b + 8, &s->rdev, 8);
     memcpy(b + 11, &s->size, 8);
     b[13] = s->blksize;
     memcpy(b + 14, &s->blocks, 8);
-    memcpy(b + 22, &s->ino, 8);
+    memcpy(b + 22, &ino, 8);
   } else {
     if (s->size > INT32_MAX || s->nlink > UINT16_MAX) return -75;
-    // (an inode past 32 bits folded into them: the engine's numbers are wide where Linux's ext4 ones are small)
-    b[0] = (uint32_t)s->dev; b[1] = (uint32_t)(s->ino ^ (s->ino >> 32));
+    b[0] = (uint32_t)s->dev; b[1] = (uint32_t)ino;
     b[2] = (s->mode & 65535) | (s->nlink << 16);
     b[3] = (s->uid > 65535 ? 65534 : s->uid) | ((s->gid > 65535 ? 65534 : s->gid) << 16);
     b[4] = (uint32_t)s->rdev; b[5] = (uint32_t)s->size;
@@ -245,6 +269,11 @@ static int copyout32(mm_t *m, const struct result32 *o) {
   size_t bytes = o->count * 4;
   switch (o->fmt) {
     case SET: return user_write(m, o->va, v, bytes);
+    case U16: {  // one past 16 bits: the overflow id, 65534 (high2lowuid)
+      uint16_t ids[4096];
+      for (size_t i = 0; i < o->count && i < 4096; i++) { uint32_t id = ((const uint32_t *)v)[i]; ids[i] = id > 0xffff ? 65534 : (uint16_t)id; }
+      return user_write(m, o->va, ids, o->count * 2);
+    }
     case SHM:  // ipc64_perm, segment size, split timestamps, creator and last pid, attachment count
       memcpy(b, v, 28);
       b[9] = (uint32_t)v[6];
@@ -265,6 +294,28 @@ static int copyout32(mm_t *m, const struct result32 *o) {
         bytes = 88;
       }
       break;
+    case OSHM: case OSEM: case OMSQ: {  // the old ipc_perm, then the fields each one held, 16-bit ones capped
+      const uint32_t *w = (const uint32_t *)v;
+      uint16_t *h = (uint16_t *)b;
+      b[0] = w[0];
+      for (int i = 0; i < 4; i++) h[2 + i] = w[1 + i] > 0xffff ? 65534 : (uint16_t)w[1 + i];
+      h[6] = (uint16_t)w[5]; h[7] = ((const uint16_t *)v)[12];
+      if (o->fmt == OSEM) {
+        b[4] = (uint32_t)v[6]; b[5] = (uint32_t)v[8]; h[20] = (uint16_t)v[10];
+        bytes = 44;
+      } else if (o->fmt == OMSQ) {
+        for (int i = 0; i < 3; i++) b[6 + i] = (uint32_t)v[6 + i];
+        b[9] = (uint32_t)v[9]; b[10] = (uint32_t)v[11];  // msg_lcbytes, msg_lqbytes: in full
+        for (int i = 0; i < 3; i++) h[22 + i] = v[9 + i] > 0xffff ? 0xffff : (uint16_t)v[9 + i];
+        h[25] = (uint16_t)w[24]; h[26] = (uint16_t)w[25];
+        bytes = 56;
+      } else {
+        for (int i = 0; i < 4; i++) b[4 + i] = (uint32_t)v[6 + i];
+        h[16] = (uint16_t)w[20]; h[17] = (uint16_t)w[21]; h[18] = (uint16_t)v[11];
+        bytes = 48;
+      }
+      break;
+    }
     case MSG:
       if (user_write(m, o->va + 4, v + 1, 4) || user_write(m, o->va + 20, v + 5, 4)) return -EFAULT;
       return user_write(m, o->va + 24, v + 6, 4);
@@ -317,7 +368,7 @@ static int copyout32(mm_t *m, const struct result32 *o) {
     }
     default:
       for (size_t i = 0; i < o->count; ++i)
-        b[i] = o->fmt == LIMIT && v[i] > UINT32_MAX ? UINT32_MAX : o->fmt == OLDLIMIT && v[i] > INT32_MAX ? INT32_MAX : (uint32_t)v[i];
+        b[i] = o->fmt == LIMIT && v[i] > UINT32_MAX ? UINT32_MAX : (o->fmt == OLDLIMIT || o->fmt == SHMINFO) && v[i] > INT32_MAX ? INT32_MAX : (uint32_t)v[i];
       break;
   }
   return user_write(m, o->va, b, bytes);
@@ -325,8 +376,9 @@ static int copyout32(mm_t *m, const struct result32 *o) {
 
 int64_t i386_post(mm_t *m, uint64_t n, const uint64_t *orig, int64_t r) {
   for (size_t i = 0; i < temp.count; ++i) {
-    const struct result32 *o = &temp.results[i];
+    struct result32 *o = &temp.results[i];
     if (r < 0 && !(r == -4 && (o->flags & INTERRUPTED))) continue;
+    if (o->flags & FEWER) o->count = (size_t)r;
     int err = copyout32(m, o);
     if (err) return err;
   }
@@ -338,6 +390,15 @@ int64_t i386_post(mm_t *m, uint64_t n, const uint64_t *orig, int64_t r) {
   if (temp.msgbuf) {  // msgrcv: the type, a word here, and the bytes received
     int32_t type = (int32_t)temp.msg[0];
     if (user_write(m, temp.msgbuf, &type, 4) || user_write(m, temp.msgbuf + 4, temp.msg + 1, (size_t)r)) return -EFAULT;
+  }
+  // the 16-bit id calls' answers: one past 16 bits the overflow id (getuid, getgid, geteuid, getegid; setfsuid's
+  // and setfsgid's old one)
+  if ((n == 24 || n == 47 || n == 49 || n == 50 || n == 138 || n == 139) && r > 0xffff) return 65534;
+  if (n == 383 && orig[4]) {  // statx: its inode as stat's
+    uint64_t ino;
+    if (user_read(m, orig[4] + 32, &ino, 8)) return -EFAULT;
+    ino = ino32(ino);
+    if (user_write(m, orig[4] + 32, &ino, 8)) return -EFAULT;
   }
   if (n == 140) return user_write(m, orig[3], &r, 8);  // _llseek
   if (n == 117 && (orig[0] & 65535) == 21) return user_write(m, orig[3], &r, 4);  // ipc(SHMAT)
@@ -369,7 +430,6 @@ int i386_call(vtask_t *t, uint64_t n, uint64_t *a) {
       case 22: a[0] = a[4]; n = 398; break;
       case 23: a[0] = a[1]; a[1] = a[2]; a[2] = a[3]; n = 395; break;
       case 24:
-        if (a[2] == 2 || a[2] == 13) return -EINVAL;  // pre-IPC_64 layouts
         a[0] = a[1]; a[1] = a[2]; a[2] = a[4]; n = 396; break;
       case 1: a[0] = a[1]; a[1] = a[4]; a[3] = 0; n = 420; break;  // SEMOP: semtimedop, no timeout
       case 2: a[0] = a[1]; a[1] = a[2]; a[2] = a[3]; n = 393; break;
@@ -408,6 +468,17 @@ int i386_call(vtask_t *t, uint64_t n, uint64_t *a) {
   }
   if (n >= 424 || !numbers[n]) return -38;
   switch (n) {
+    // the 16-bit id calls: an id of 0xffff is -1 (left alone), the ids read and written 16 bits each
+    case 16: case 95: case 182: a[1] = id16(a[1]); a[2] = id16(a[2]); break;  // lchown, fchown, chown
+    case 23: case 46: case 138: case 139: a[0] = id16(a[0]); break;            // setuid, setgid, setfsuid, setfsgid
+    case 70: case 71: a[0] = id16(a[0]); a[1] = id16(a[1]); break;             // setreuid, setregid
+    case 164: case 170: for (int i = 0; i < 3; i++) a[i] = id16(a[i]); break;  // setresuid, setresgid
+    case 165: case 171: for (int i = 0; i < 3; i++) ARG(i, U16, 1, OUT); break; // getresuid, getresgid
+    case 80: case 81:  // getgroups, setgroups
+      if ((int32_t)a[0] < 0) return -EINVAL;
+      if (a[0] > 4096) { if (n == 81) return -EINVAL; a[0] = 4096; }
+      if (a[0]) ARG(1, U16, a[0], n == 80 ? OUT | FEWER : IN);
+      break;
     case 7: a[3] = 0; break;  // waitpid
     case 19: case 92: case 93: a[1] = (uint64_t)(int32_t)a[1]; break;
     case 22: a[1] = 0; break;
@@ -485,25 +556,23 @@ int i386_call(vtask_t *t, uint64_t n, uint64_t *a) {
     case 324: a[2] = pair(a[2], a[3]); a[3] = pair(a[4], a[5]); break;
     case 335: ARG(3, INFO, 0, IN); break;
     case 396: {  // shmctl
-      int cmd = (int)a[1] & 255;
-      if (cmd == 2 || cmd == 13 || cmd == 15) ARG(2, SHM, 0, OUT);  // IPC_STAT, SHM_STAT, SHM_STAT_ANY
-      if (cmd == 1) ARG(2, SHM, 0, IN);                             // IPC_SET
-      if (cmd == 3) ARG(2, WORDS, 9, OUT);                          // IPC_INFO: shminfo64, nine longs
+      int cmd = (int)a[1] & 255, v64 = a[1] & 0x100;  // (without IPC_64: the old layouts)
+      if (cmd == 2 || cmd == 13 || cmd == 15) ARG(2, v64 ? SHM : OSHM, 0, OUT);  // IPC_STAT, SHM_STAT, SHM_STAT_ANY
+      if (cmd == 1) ARG(2, v64 ? SHM : OSHM, 0, IN);                             // IPC_SET
+      if (cmd == 3) ARG(2, v64 ? WORDS : SHMINFO, v64 ? 9 : 5, OUT);  // IPC_INFO: shminfo64's nine longs; shminfo's five ints
       if (cmd == 14) ARG(2, WORDS, 6, OUT);                         // SHM_INFO: an int, then five longs
       break;
     }
-    case 394: {  // semctl: IPC_STAT, SEM_STAT, SEM_STAT_ANY out; IPC_SET in (without IPC_64: the old layouts, none here)
-      int cmd = (int)a[2] & 255;
-      if ((cmd == 1 || cmd == 2 || cmd == 18 || cmd == 20) && !(a[2] & 0x100)) return -EINVAL;
-      if (cmd == 2 || cmd == 18 || cmd == 20) ARG(3, SEM, 0, OUT);
-      if (cmd == 1) ARG(3, SEM, 0, IN);
+    case 394: {  // semctl: IPC_STAT, SEM_STAT, SEM_STAT_ANY out; IPC_SET in (without IPC_64: the old layouts)
+      int cmd = (int)a[2] & 255, v64 = a[2] & 0x100;
+      if (cmd == 2 || cmd == 18 || cmd == 20) ARG(3, v64 ? SEM : OSEM, 0, OUT);
+      if (cmd == 1) ARG(3, v64 ? SEM : OSEM, 0, IN);
       break;
     }
     case 402: {  // msgctl: IPC_STAT, MSG_STAT, MSG_STAT_ANY out; IPC_SET in
-      int cmd = (int)a[1] & 255;
-      if ((cmd == 1 || cmd == 2 || cmd == 11 || cmd == 13) && !(a[1] & 0x100)) return -EINVAL;
-      if (cmd == 2 || cmd == 11 || cmd == 13) ARG(2, MSQ, 0, OUT);
-      if (cmd == 1) ARG(2, MSQ, 0, IN);
+      int cmd = (int)a[1] & 255, v64 = a[1] & 0x100;
+      if (cmd == 2 || cmd == 11 || cmd == 13) ARG(2, v64 ? MSQ : OMSQ, 0, OUT);
+      if (cmd == 1) ARG(2, v64 ? MSQ : OMSQ, 0, IN);
       break;
     }
     case 400: {  // msgsnd: a long type, a word here (the bytes too while the size can be right)
