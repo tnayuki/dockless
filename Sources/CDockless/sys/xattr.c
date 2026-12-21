@@ -6,17 +6,62 @@
 
 #define XATTR_MAX 65536  // XATTR_SIZE_MAX, XATTR_LIST_MAX
 
+// a tmpfs's file keeps its attributes as the host file's own, each name under this prefix (the Mac's names are
+// 127 bytes at most: a longer one has no room, ENOSPC)
+#define TMPX "dev.tnayuki.dockless.x."
+static int tmpx_name(const char *name, char out[128]) {
+  if (strlen(name) + sizeof TMPX > 128) return -28;
+  snprintf(out, 128, TMPX "%s", name);
+  return 0;
+}
+static int64_t tmpx_err(void) { return errno == ENOATTR ? -61 : errno == ERANGE ? -34 : -lerr(errno); }
+static int64_t tmpx_get(const struct xsrc *s, const char *name, void *out, size_t n) {
+  char hn[128];
+  if (tmpx_name(name, hn)) return -61;
+  ssize_t r = s->hp ? getxattr(s->hp, hn, out, n, 0, XATTR_NOFOLLOW) : fgetxattr(s->hfd, hn, out, n, 0, 0);
+  return r < 0 ? tmpx_err() : r;
+}
+static int64_t tmpx_list(const struct xsrc *s, char *out, size_t n) {
+  ssize_t len = s->hp ? listxattr(s->hp, NULL, 0, XATTR_NOFOLLOW) : flistxattr(s->hfd, NULL, 0, 0);
+  if (len <= 0) return len < 0 ? tmpx_err() : 0;
+  char *all = malloc((size_t)len);
+  if (!all) return -12;
+  len = s->hp ? listxattr(s->hp, all, (size_t)len, XATTR_NOFOLLOW) : flistxattr(s->hfd, all, (size_t)len, 0);
+  int64_t r = len < 0 ? tmpx_err() : 0;
+  for (ssize_t at = 0; r >= 0 && at < len; at += (ssize_t)strlen(all + at) + 1) {
+    if (strncmp(all + at, TMPX, sizeof TMPX - 1)) continue;
+    const char *nm = all + at + sizeof TMPX - 1;
+    size_t l = strlen(nm) + 1;
+    if (out && (size_t)r + l > n) { r = -34; break; }
+    if (out) memcpy(out + r, nm, l);
+    r += (int64_t)l;
+  }
+  free(all);
+  return r;
+}
+static int64_t tmpx_change(const struct xtgt *t, int set, const char *name, const uint8_t *v, size_t n, int flags) {
+  char hn[128];
+  int r = tmpx_name(name, hn);
+  if (r) return set ? r : -61;
+  int f = (flags & 1 ? XATTR_CREATE : 0) | (flags & 2 ? XATTR_REPLACE : 0);
+  if (t->hp) r = set ? setxattr(t->hp, hn, v, n, 0, f | XATTR_NOFOLLOW) : removexattr(t->hp, hn, XATTR_NOFOLLOW);
+  else r = set ? fsetxattr(t->hfd, hn, v, n, 0, f) : fremovexattr(t->hfd, hn, 0);
+  return r < 0 ? tmpx_err() : 0;
+}
+
 // ---- reading
 // a value of what s has, as getxattr gives it (n 0: its size), or its names, as listxattr gives them; a bind
 // mount's file has none, nor a place for any (EOPNOTSUPP)
 static int64_t src_get(const struct xsrc *s, const char *name, void *out, size_t n) {
   if (s->e) return idx_getxattr(s->e, name, out, n);
   if (s->ino) return ns_getxattr(ov_ns(), s->ino, name, out, n);
+  if (s->hp || s->hfd >= 0) return tmpx_get(s, name, out, n);
   return s->nox ? -95 : -61;
 }
 static int64_t src_list(const struct xsrc *s, char *out, size_t n) {
   if (s->e) return idx_listxattr(s->e, out, n);
   if (s->ino) return ns_listxattr(ov_ns(), s->ino, out, n);
+  if (s->hp || s->hfd >= 0) return tmpx_list(s, out, n);
   return s->nox ? -95 : 0;
 }
 
@@ -90,9 +135,11 @@ static int tgt_fd(int h, struct xtgt *t, struct xsrc *s) {
   int tro = 0;
   t->ino = sys_ns_on() ? ov_ns_object(h) : 0;
   t->ro = fd_read_only(h) || (t->ino && ov_ntrees && fcntl(h, F_GETPATH, hp) >= 0 && ov_tree_of_host(hp, &tro) && tro);
+  t->hfd = -1;
   if (t->ino) t->kind = XT_LAYERS;
+  else if (tmpfs_holds(NULL, h)) { t->kind = XT_TMP; t->hfd = h; }
   else if (in_host_mount(NULL, h)) t->kind = XT_HOST;
-  if (s) *s = (struct xsrc){NULL, t->ino, t->kind == XT_HOST};
+  if (s) *s = (struct xsrc){NULL, t->ino, t->kind == XT_HOST, NULL, t->hfd};
   return 0;
 }
 // the descriptor gp names, followed: /dev/fd/N or /proc/self/fd/N of a host descriptor (that file, as Linux
@@ -107,7 +154,8 @@ static int fd_path(const char *gp) {
 // a mount's file (a store's host object; a bind mount's, with none), a descriptor's; elsewhere (dockless's /proc, the
 // host's devices, a root without a store) one with no place for any. o: the lookup's, kept for t
 static int tgt_at(const char *gp, int follow, struct ovr *o, struct xtgt *t, struct xsrc *s) {
-  *s = (struct xsrc){NULL, 0, 0};
+  *s = (struct xsrc){NULL, 0, 0, NULL, -1};
+  t->hfd = -1;
   int h = follow ? fd_path(gp) : -1;
   if (h >= 0) return tgt_fd(h, t, s);
   int ir = 1;
@@ -123,6 +171,7 @@ static int tgt_at(const char *gp, int follow, struct ovr *o, struct xtgt *t, str
     t->ino = sys_ns_on() ? ov_ns_inode(o->host, -1) : 0;
     t->ro = read_only(o->host) || (ov_ntrees && ov_tree_of_host(o->host, &tro) && tro);
     if (t->ino) t->kind = XT_LAYERS;
+    else if (tmpfs_holds(o->host, -1)) { t->kind = XT_TMP; s->hp = t->hp = o->host; }
     else if (in_host_mount(o->host, -1)) { t->kind = XT_HOST; s->nox = 1; }
     s->ino = t->ino;
     return 0;
@@ -220,6 +269,10 @@ int64_t sys_xattr_apply(int set, struct xtgt *t, const char *name, uint8_t *v, s
   if ((r = perm_xattr_write(&t->l, name))) return r;
   if (kind == XN_BARE) return -22;
   if (kind == XN_NONE) return -95;
+  if (t->kind == XT_TMP && kind == XN_KEPT) {  // (a tmpfs keeps user., trusted. and security. ones, as Linux's)
+    if (set && (r = value_ok(name, v, n)) < 0) return r;
+    return tmpx_change(t, set, name, v, set ? (size_t)r : 0, flags);
+  }
   if (t->kind != XT_LAYERS) return -95;
   if (kind == XN_NTFS && !set) return -1;
   if (set && (r = value_ok(name, v, n)) < 0) return r;
