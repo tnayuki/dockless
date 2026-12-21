@@ -211,6 +211,7 @@ int sys_fd_layer(int h, int *fd, uint64_t *data, uint64_t *size);
 int sys_pipe_obj(int fds[2], int flags, struct stat *st);  // Linux open flags, optional read-end stat
 int sys_fd_fstat(int h, struct stat *st);
 int sys_fd_getfl(int h);
+uint64_t sys_fd_ino(int h);
 int sys_fd_cloexec(int h);
 int sys_fd_path(int h, char *out);
 int sys_fd_lockfile(int h);   // the host file fd h's record locks and flock are kept on (an image file's: its lock file); -1 none
@@ -226,6 +227,7 @@ void sys_fd_place(int h, const char *hp, char *out, size_t n);  // the same, its
 void sys_fd_place_note(int h, const char *host, const char *g);
 void sys_fd_place_copy(int to, int from);
 void sys_fd_place_clear(int h);
+int sys_guest_getfl(int h);  // F_GETFL's answer for host fd h (sys/dispatch.c)
 int sys_fd_marks(int h);  // the status flags its place's mark is in (hidden from the guest's F_GETFL, kept through F_SETFL)
 int64_t sys_fioasync(int h, int on);  // FIOASYNC, its int copied by the VM (sys/file.c)
 int sys_fd_setfl(int h, int want);  // the guest's F_SETFL (host flags): a place's mark kept, unless O_APPEND is asked for

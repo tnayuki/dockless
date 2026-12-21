@@ -423,7 +423,9 @@ inodes. Watching an image entry first copies it up.
   watches are by host inode. The engine writes every event Linux has for the calls it makes there: opens
   (`IN_OPEN`, and `IN_CREATE` for a file the open made), reads (`IN_ACCESS`), writes and truncations
   (`IN_MODIFY`), each descriptor's last close (`IN_CLOSE_WRITE` or `IN_CLOSE_NOWRITE`), names made, removed
-  and moved, and attributes changed. A file a rename replaces gets `IN_ATTRIB` and `IN_DELETE_SELF`.
+  and moved, and attributes changed. A file a rename replaces gets `IN_ATTRIB` and `IN_DELETE_SELF`. A file
+  still open after its last name is gone is told of by the name it was opened with, as Linux still finds
+  its directory, except to a watch with `IN_EXCL_UNLINK`. `/proc/<pid>/fdinfo` lists each watch's mask.
 - **dnotify** (`F_NOTIFY`) takes the same events as they are written, not from the ring, so its signal is
   pending before the call that made the change returns, as on Linux: `F_SETSIG`'s with `POLL_MSG` and the
   descriptor, or `SIGIO`. A directory hears its own inode's changes and its entries', `DN_RENAME` only for

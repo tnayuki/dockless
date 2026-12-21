@@ -272,7 +272,7 @@ static int tev_path(proc_t *p, int raw, int h, const char *path, int follow, cha
   return sys_resolve(g, out, follow) || tmpfs_index(out, -1) < 0 ? -1 : 0;
 }
 static void tev_fd(int h, uint32_t mask) {
-  if (h >= 0 && h < HREF_MAX && htmp[h] && tmpfs_watched()) tmpfs_event(mask, NULL, h, NULL, 0, 0);
+  htmp_event(h, mask);
 }
 // a directory renamed from guest path from to to (exchange: each to the other's): the working directories at
 // it or below follow it, as Linux's follow the directory itself
@@ -2017,7 +2017,8 @@ int vm_syscall(vtask_t *t) {
       if (nr == 56 && r >= 0 && r < HREF_MAX) {
         htmp[r] = tmpfs_host(0) && tmpfs_index(NULL, (int)r) >= 0 ? 1 | ((saved[2] & 3) ? 2 : 0) | (tev && !tev_had ? 4 : 0) : 0;
         if (tev && !tev_had && tmpfs_watched()) tmpfs_event(IN_CREATE, NULL, (int)r, NULL, 0, 0);
-        if (htmp[r] && tmpfs_watched()) tmpfs_event(IN_OPEN, NULL, (int)r, NULL, 0, 0);
+        htmp_opened((int)r);
+        htmp_event((int)r, IN_OPEN);
         if (htmp[r] && tev_had && (saved[2] & 01000)) tev_fd((int)r, IN_MODIFY);
       }
       if (r > 0 && (nr == 63 || nr == 65 || nr == 67 || nr == 69 || nr == 286)) tev_fd(hfd0, IN_ACCESS);

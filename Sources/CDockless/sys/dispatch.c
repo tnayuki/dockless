@@ -62,6 +62,14 @@ static int largefile(int fd) {
   return S_ISREG(st.st_mode) || S_ISDIR(st.st_mode) || S_ISBLK(st.st_mode) || (S_ISCHR(st.st_mode) && !isatty(fd)) ? 0400000 : 0;
 }
 
+// host fd h's status flags as the guest's F_GETFL has them (an eventfd's, a timerfd's own; a place's mark not)
+int sys_guest_getfl(int h) {
+  int r = efd_flags(h, 0, 0);
+  if (r >= 0) return r;
+  r = sys_fd_getfl(h);
+  return r < 0 ? -9 : oflags_d2l(r & ~sys_fd_marks(h)) | largefile(h);
+}
+
 int (*dkl_proc_hook)(const char *guest, char *out, int follow, const char *dir) = 0;  // vm/procfs.c: a VM's processes
 int (*dkl_fd_hook)(int fd) = 0;  // vm/: the host fd behind a guest fd number
 __thread char dkl_open_host[4096];  // vm/: the host path the open in this call opens, resolved already (else none)

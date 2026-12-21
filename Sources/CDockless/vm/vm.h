@@ -365,6 +365,7 @@ typedef struct {
 #define IN_DONT_FOLLOW 0x02000000
 #define IN_MASK_ADD 0x20000000
 #define IN_ONESHOT 0x80000000
+#define IN_EXCL_UNLINK 0x04000000
 
 // ---- /proc for the VM's processes (sys/procfs.c keeps the rest: meminfo, cpuinfo, sys/...)
 extern int (*dkl_proc_hook)(const char *guest, char *out, int follow, const char *dir);
@@ -401,6 +402,8 @@ extern uint8_t hkind[HREF_MAX];
 extern uint8_t hopath[HREF_MAX];
 extern uint8_t htmp[HREF_MAX];
 extern uint8_t hsig[HREF_MAX];
+void htmp_event(int h, uint32_t mask);
+void htmp_opened(int h);
 int64_t dn_notify(proc_t *p, int fd, int h, uint32_t mask);  // F_NOTIFY (vm/inotify.c)
 void dn_close(const files_t *f, int h);
 void dn_flush(void);
