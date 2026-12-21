@@ -1450,6 +1450,7 @@ import Testing
     @Test(arguments: ["proccalls", "proccalls-x86", "proccalls-i386"]) func processCallErrorsAsLinux(program: String) throws {
         let r = try F.dockless(["/tmp/dockless-tests/\(program)"], timeout: 30)
         let want = """
+            times 1 1 1 1 1
             capset ok EPERM
             adjtimex 0 EINVAL EPERM chroot ok ENOSYS ENOENT rnd 256 full EAGAIN sendfile EAGAIN
             groups EFAULT pipe ESPIPE ESPIPE deadline EINVAL EPERM setpgid EACCES EPERM

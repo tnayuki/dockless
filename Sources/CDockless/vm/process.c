@@ -381,6 +381,11 @@ int64_t do_execve(vtask_t *t, uint64_t gpath, uint64_t gargv, uint64_t genv) {
   int64_t r = user_str(t->mm, gpath, path, sizeof path);
   return r ? r : do_execve_path(t, path, gargv, genv);
 }
+void proc_cpu_locked(proc_t *p, uint64_t out[4]) {
+  out[0] = p->cpu[0]; out[1] = p->cpu[1]; out[2] = p->cpu[2]; out[3] = p->cpu[3];
+  for (vtask_t *t = p->tasks; t; t = t->next) cpu_thread_add(t->mport, &out[0], &out[1]);
+}
+
 // a program another descriptor of any process here has open for writing (deny_write_access's ETXTBSY)
 int exe_writers(int fd) {
   struct stat me, st;
@@ -509,7 +514,11 @@ static int64_t do_wait(vtask_t *t, int kind, int id, int *status, int options, i
       }
       if (exits && c->zombie && !c->ntasks) {
         int cpid = c->pid, st = c->status;
-        if (!(options & 0x1000000)) proc_reap_locked(c);  // not WNOWAIT
+        if (!(options & 0x1000000)) {  // not WNOWAIT: its time and its children's its parent's children's now
+          me->cpu[2] += c->cpu[0] + c->cpu[2];
+          me->cpu[3] += c->cpu[1] + c->cpu[3];
+          proc_reap_locked(c);
+        }
         pthread_mutex_unlock(&proc_lock);
         unpark(t);
         *status = st;
