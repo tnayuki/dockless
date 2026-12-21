@@ -2043,6 +2043,7 @@ int vm_syscall(vtask_t *t) {
         }
       }
       if (nr == 25 && saved[1] == 3 && r >= 0 && fasync_is(hfd0)) r |= 020000;  // (F_GETFL: O_ASYNC as set)
+      ino_drain();
       dn_flush();  // (dnotify's signals for what this call changed: before it returns, as Linux's)
       if (nr == 73) {
         sys_pollfds = NULL;

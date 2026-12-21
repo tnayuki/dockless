@@ -1771,6 +1771,32 @@ import Testing
         #expect(Self.text(try Self.call("GET", "/containers/tm/logs?stdout=1&stderr=1").body) == "tmpfs 256\ntmpfs 512\n")
     }
 
+    // the calls of Guest/tmpcalls.c and memseals.c in a container with --tmpfs: its root a name store, their
+    // answers those of a plain root (ContainerTests has what they are), i386's too
+    @Test func tmpfsAndMemfdCallsInANameStore() throws {
+        let server = try Self.startServer()
+        defer {
+            _ = try? Self.call("DELETE", "/containers/tc?force=1")
+            Self.stopServer(server)
+        }
+        try Self.alpine()
+        let programs = ["tmpcalls", "tmpcalls-i386", "memseals"]
+        let body: [String: Any] = [
+            "Image": "alpine:3.22", "Cmd": ["sh", "-c", programs.map { "/p/\($0); rm -rf /t/*" }.joined(separator: "; ")],
+            "HostConfig": ["Tmpfs": ["/t": "rw,exec,size=1m"], "CapAdd": ["SYS_ADMIN"], "Binds": ["\(Fixture.root)/tmp/dockless-tests:/p:ro"]],
+        ]
+        #expect(try Self.call("POST", "/containers/create?name=tc", body).status == 201)
+        #expect(try Self.call("POST", "/containers/tc/start").status == 204)
+        #expect(try Self.json("POST", "/containers/tc/wait")["StatusCode"] as? Int == 0)
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: false)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let calls = try Fixture.dockless(["/tmp/dockless-tests/tmpcalls"], options: ["-v", "\(dir.path):/t:tmpfs=1048576"], timeout: 30).stdout
+        let want = try calls + calls + Fixture.dockless(["/tmp/dockless-tests/memseals"]).stdout
+        let got = Self.text(try Self.call("GET", "/containers/tc/logs?stdout=1").body)
+        #expect(got == want, "\(got)")
+    }
+
     // inotify in a name store (the root, a volume): by inode, names' changes from the store's events, an open's,
     // a read's, a write's and a last close's from the engine; as Linux reports them
     @Test func watchesInNameStores() throws {

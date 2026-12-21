@@ -43,6 +43,7 @@ import Testing
             dnotify 0 0 0 0 1 chmodps renamep out file Not a directory sigio 1
             tmpfile ok ok 644 hello! No such file or directory Not a directory Invalid argument
             created 1 0 0
+            overflow 16384 1 1
 
             """
         #expect(r.status == 0 && r.stdout == want, "\(r.stdout) \(r.stderr)")
@@ -97,6 +98,7 @@ import Testing
             write Operation not permitted Operation not permitted Permission denied 1 Operation not permitted ok
             resize ok 14 Operation not permitted Operation not permitted ok Operation not permitted 4096
             grow 4096 Operation not permitted Operation not permitted Operation not permitted Operation not permitted
+            trunc 1 0 1 0 1 0
 
             """
         #expect(r.status == 0 && r.stdout == want, "\(r.stdout) \(r.stderr)")

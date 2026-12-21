@@ -410,6 +410,7 @@ void htmp_opened(int h);
 int64_t dn_notify(proc_t *p, int fd, int h, uint32_t mask);  // F_NOTIFY (vm/inotify.c)
 void dn_close(int h);
 void dn_flush(void);
+void ino_drain(void);
 int file_shared_writable(int h);  // (vm/mm.c)
 void fasync_set(int h, int fd, int on);  // (vm/fasync.c)
 int fasync_is(int h);

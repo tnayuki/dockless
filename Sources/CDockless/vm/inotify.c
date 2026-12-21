@@ -144,6 +144,12 @@ static void ino_tick(void *info) {
   oneshot_sweep(v);
   pthread_mutex_unlock(&v->lock);
 }
+// at a call's end, no lock held: calls that filled a good part of a ring within a tick have it read now, so that
+// nothing is lost and a queue takes its 16,384 events, then its IN_Q_OVERFLOW last, as Linux's
+void ino_drain(void) {
+  if (!__atomic_load_n(&ov_ev_filled, __ATOMIC_ACQUIRE) || !__atomic_exchange_n(&ov_ev_filled, 0, __ATOMIC_ACQ_REL)) return;
+  for (int i = 0; i < MAXINO; i++) if (vinos[i].used && vinos[i].timer) ino_tick(&vinos[i]);
+}
 
 static void ino_callback(ConstFSEventStreamRef ref, void *info, size_t n, void *paths, const FSEventStreamEventFlags flags[], const FSEventStreamEventId ids[]) {
   (void)ref; (void)ids;

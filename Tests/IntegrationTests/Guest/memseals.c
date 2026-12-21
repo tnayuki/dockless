@@ -7,6 +7,7 @@
 #include <stdio.h>
 #include <string.h>
 #include <sys/mman.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 #define E(call) ((call) < 0 ? strerror(errno) : "ok")
@@ -55,5 +56,17 @@ int main(void) {
   int ro = reopen(g, O_RDONLY);
   printf("grow %ld %s %s %s %s\n", (long)pwrite(g, buf, 4096, 0), E(pwrite(g, buf, 8192, 0)), E(fcntl(g, F_ADD_SEALS, F_SEAL_SHRINK)),
          E(fcntl(g, F_ADD_SEALS, 0)), E(fcntl(ro, F_ADD_SEALS, 0)));
+  // O_TRUNC by its /proc link where the seals let it: no seals but another's, F_SEAL_GROW, F_SEAL_WRITE's
+  printf("trunc");
+  for (int k = 0; k < 3; k++) {
+    int c = memfd_create("c", MFD_ALLOW_SEALING);
+    ftruncate(c, 4096);
+    if (k) fcntl(c, F_ADD_SEALS, k == 1 ? F_SEAL_GROW : F_SEAL_WRITE);
+    int cr = reopen(c, O_RDWR | O_CREAT | O_TRUNC);
+    struct stat st;
+    fstat(c, &st);
+    printf(" %d %ld", cr >= 0, (long)st.st_size);
+  }
+  printf("\n");
   return 0;
 }

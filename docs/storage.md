@@ -423,7 +423,7 @@ inodes. Watching an image entry first copies it up.
   closed (`IN_CLOSE_WRITE`). A copy up writes none, since nothing the guest sees changes. While an engine
   watches a store itself, it also writes its own opens (`IN_OPEN`), reads and directory listings
   (`IN_ACCESS`) and read-only closes (`IN_CLOSE_NOWRITE`), for descriptors opened since; another container's
-  on a shared volume are not told. A watching process reads the rings it watches every 20 ms. One too far behind gets `IN_Q_OVERFLOW`.
+  on a shared volume are not told. A watching process reads the rings it watches every 20 ms, and at the end of a call that filled a quarter of one. One too far behind gets `IN_Q_OVERFLOW`.
 - **Merging.** An `IN_MODIFY` or `IN_ACCESS` of the inode the last event was about is left out while no reader has read
   that one yet, and a watch's queue drops an event the same as its last unread one, as Linux merges them.
 - **Delivery** follows Linux: a directory's watch hears its entries by name, a file's watch hears itself,

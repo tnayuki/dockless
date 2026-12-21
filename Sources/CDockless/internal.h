@@ -297,6 +297,7 @@ struct ov_event { uint32_t mask, cookie, mode; int last; uint64_t dir, ino; char
 #define OV_TMP_T 64  // the event rings' trees from here: tmpfs and bind mounts' (sys/tmpfs.c's hostev; their inodes the host's)
 void ov_ev_watch(int t, int delta);  // a watch on tree t's events added (1) or gone (-1)
 int ov_ev_watched(int t);
+extern int ov_ev_filled;
 int ov_ns_watched(void);  // whether this engine watches any name store (its opens, reads and closes then told)
 const char *tmpfs_host(int i);  // tmpfs mount i's host directory, NULL past the last
 int tmpfs_index(const char *path, int fd);  // the tmpfs mount a host path's or descriptor's file is in, -1 none

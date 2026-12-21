@@ -139,6 +139,7 @@ int ov_ns_watched(void) {  // whether this engine watches any name store
   for (int t = 0; t <= ov_ntrees && t < OV_TMP_T; t++) if (__atomic_load_n(&ov_store_watches[t], __ATOMIC_ACQUIRE) > 0) return 1;
   return 0;
 }
+int ov_ev_filled;  // a quarter of a ring written since the last look: this engine's watchers to read theirs (ino_drain)
 void (*ov_ev_hook)(uint32_t mask, uint64_t dir, uint64_t ino, uint32_t mode, uint32_t cookie);
 void ov_ev_put(uint32_t mask, uint64_t dir, const char *name, size_t nl, uint64_t ino, uint32_t mode, int last, uint32_t cookie) {
   if (ov_quiet) return;
@@ -164,6 +165,7 @@ void ov_ev_put(uint32_t mask, uint64_t dir, const char *name, size_t nl, uint64_
   if (nl) memcpy(e->name, name, nl);
   e->name[nl] = 0;
   __atomic_store_n(&e->seq, i + 1, __ATOMIC_RELEASE);
+  if (i % (EVN / 4) == EVN / 4 - 1) __atomic_store_n(&ov_ev_filled, 1, __ATOMIC_RELEASE);
 }
 static void ov_notify(const struct ns_event *e) { ov_ev_put(e->mask, e->dir, e->name, e->nl, e->ino, e->mode, e->last, e->cookie); }
 uint64_t ov_ev_head(int t) { struct ovring *r = ov_ring(t); return r ? __atomic_load_n(&r->head, __ATOMIC_ACQUIRE) : 0; }
@@ -559,6 +561,14 @@ static void ov_proc_link(char *path, int follow) {
   ssize_t k = readlink(host, t, sizeof t - 1);
   if (k <= 0 || t[0] != '/') return;
   t[k] = 0;
+  // an open file with no name left (unlinked, an O_TMPFILE's, a memfd): the link kept, for the file itself (its
+  // text is no path; O_CREAT would make a file by it)
+  if (p[0] == 'f' && !p[n] && !proc_path(lp, host, 1) && !strncmp(host, "/dev/fd/", 8)) {
+    static const char gone[] = " (deleted)";
+    struct stat st;
+    if (!fstat(atoi(host + 8), &st) && S_ISREG(st.st_mode) &&
+        (!st.st_nlink || ((size_t)k > sizeof gone - 1 && !strcmp(t + k - (sizeof gone - 1), gone)))) return;
+  }
   if (strlcat(t, path + ll, sizeof t) >= sizeof t) return;
   strcpy(path, t);
 }
