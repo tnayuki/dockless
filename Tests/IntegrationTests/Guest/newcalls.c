@@ -24,6 +24,9 @@
 #include <sys/mman.h>
 #include <sys/resource.h>
 #include <sys/shm.h>
+#include <sys/msg.h>
+#include <sys/sem.h>
+#include <mqueue.h>
 #include <sys/uio.h>
 #include <signal.h>
 #include <sys/eventfd.h>
@@ -101,7 +104,7 @@ static const char *E(long r) {
   if (r >= 0) return "ok";
   char *s = b[k++ & 7];
   snprintf(s, 16, "%s", errno == EPERM ? "EPERM" : errno == EBADF ? "EBADF" : errno == EINVAL ? "EINVAL" :
-           errno == ENOENT ? "ENOENT" : errno == EFAULT ? "EFAULT" : errno == EAGAIN ? "EAGAIN" : errno == ESRCH ? "ESRCH" : errno == ETIMEDOUT ? "ETIMEDOUT" : errno == E2BIG ? "E2BIG" : errno == EXDEV ? "EXDEV" : errno == EIDRM ? "EIDRM" : errno == ENOSPC ? "ENOSPC" : errno == EOPNOTSUPP ? "EOPNOTSUPP" : errno == ENOSYS ? "ENOSYS" : "other");
+           errno == ENOENT ? "ENOENT" : errno == EFAULT ? "EFAULT" : errno == EAGAIN ? "EAGAIN" : errno == ESRCH ? "ESRCH" : errno == ETIMEDOUT ? "ETIMEDOUT" : errno == E2BIG ? "E2BIG" : errno == EXDEV ? "EXDEV" : errno == EIDRM ? "EIDRM" : errno == ENOSPC ? "ENOSPC" : errno == ENOMSG ? "ENOMSG" : errno == EOPNOTSUPP ? "EOPNOTSUPP" : errno == ENOSYS ? "ENOSYS" : "other");
   if (!strcmp(s, "other")) snprintf(s, 16, "e%d", errno);
   return s;
 }
@@ -538,5 +541,72 @@ int main(void) {
   }
   while (wait(NULL) > 0) {}
   P("pipe whole %d %d\n", recs, mixed);
+  // SysV semaphores and message queues, POSIX message queues, recvmmsg, a negative iovec length (i386's
+  // structures converted: semid_ds, msqid_ds, a msgbuf's long type, mq_attr, sigevent, mmsghdr)
+  {
+  int sem = semget(IPC_PRIVATE, 3, IPC_CREAT | 0600);
+  struct sembuf so = {1, 2, 0};
+  semop(sem, &so, 1);
+  struct semid_ds sds;
+  long sst = semctl(sem, 0, IPC_STAT, &sds);
+  int sv = semctl(sem, 1, GETVAL);
+  semctl(sem, 0, IPC_RMID);
+  int mq = msgget(IPC_PRIVATE, IPC_CREAT | 0600);
+  struct { long type; char text[16]; } mb = {7, "hello msg"}, mr = {0};
+  long ms = msgsnd(mq, &mb, 10, 0);
+  struct msqid_ds qds;
+  msgctl(mq, IPC_STAT, &qds);
+  long qn = (long)qds.msg_qnum, qb = (long)qds.msg_cbytes;
+  long mrn = msgrcv(mq, &mr, sizeof mr.text, 7, 0);
+  char sysv_e[2][16];
+  snprintf(sysv_e[0], 16, "%s", E(msgrcv(mq, &mr, sizeof mr.text, 0, IPC_NOWAIT)));
+  snprintf(sysv_e[1], 16, "%s", E(msgsnd(mq, (void *)1, 10, 0)));
+  msgctl(mq, IPC_RMID, NULL);
+  P("sysv %ld %lu %d %ld %ld %ld %ld %ld %s %s %s\n", sst, (unsigned long)sds.sem_nsems, sv, ms, qn, qb, mrn, mr.type, mr.text, sysv_e[0], sysv_e[1]);
+  struct mq_attr ma = {.mq_maxmsg = 4, .mq_msgsize = 32}, mg;
+  mq_unlink("/newcalls");
+  mqd_t pq = mq_open("/newcalls", O_RDWR | O_CREAT, 0600, &ma);
+  mq_send(pq, "posix", 6, 3);
+  mq_getattr(pq, &mg);
+  char pb[32];
+  unsigned prio = 0;
+  struct timespec pts = {time(NULL) + 5, 0};
+  long pn = mq_timedreceive(pq, pb, sizeof pb, &prio, &pts);
+  struct sigevent sev = {.sigev_notify = SIGEV_NONE};
+  long pnot = mq_notify(pq, &sev);
+  mq_close(pq);
+  mq_unlink("/newcalls");
+  P("mq %ld %ld %ld %ld %s %u %s\n", (long)mg.mq_maxmsg, (long)mg.mq_msgsize, (long)mg.mq_curmsgs, pn, pb, prio, E(pnot));
+  int us = socket(AF_INET, SOCK_DGRAM, 0), uc = socket(AF_INET, SOCK_DGRAM, 0);
+  struct sockaddr_in ua = {.sin_family = AF_INET, .sin_addr.s_addr = htonl(INADDR_LOOPBACK)};
+  socklen_t ul = sizeof ua;
+  bind(us, (void *)&ua, sizeof ua);
+  getsockname(us, (void *)&ua, &ul);
+  sendto(uc, "one", 3, 0, (void *)&ua, sizeof ua);
+  sendto(uc, "three", 5, 0, (void *)&ua, sizeof ua);
+  usleep(20000);
+  char m1[8], m2[8];
+  struct iovec mv[2] = {{m1, sizeof m1}, {m2, sizeof m2}};
+  struct mmsghdr mm[2] = {{.msg_hdr = {.msg_iov = &mv[0], .msg_iovlen = 1}}, {.msg_hdr = {.msg_iov = &mv[1], .msg_iovlen = 1}}};
+  long mmn = recvmmsg(us, mm, 2, MSG_DONTWAIT, NULL);
+  char mme[16];
+  snprintf(mme, 16, "%s", E(recvmmsg(-1, mm, 2, 0, NULL)));
+  P("recvmmsg %ld %u %u %s\n", mmn, mm[0].msg_len, mm[1].msg_len, mme);
+  close(us);
+  close(uc);
+  struct iovec badv = {zb, (size_t)-1};
+  P("iovec %s", E(readv(fr, &badv, 1)));
+  P(" %s\n", E(writev(fw, &badv, 1)));
+  }
+#ifdef __i386__
+  struct { unsigned long cur, max; } orl;
+  struct rlimit inf = {RLIM_INFINITY, RLIM_INFINITY};
+  setrlimit(RLIMIT_FSIZE, &inf);
+  syscall(SYS_getrlimit, RLIMIT_FSIZE, &orl);
+  char ost[64];
+  P("old %lx %s\n", orl.cur, E(syscall(SYS_stat, "/", ost)));
+#else
+  P("old 7fffffff ok\n");
+#endif
   return 0;
 }

@@ -1492,6 +1492,11 @@ import Testing
             udp more 16 -1 EAGAIN 17
             tcp more 16 -1 EAGAIN 17
             pipe whole 500 0
+            sysv 0 3 2 0 1 10 10 7 hello msg ENOMSG EFAULT
+            mq 4 32 1 6 posix 3 ok
+            recvmmsg 2 3 5 EBADF
+            iovec EINVAL EINVAL
+            old 7fffffff ok
 
             """
         #expect(r.status == 0 && r.stdout == want, "\(r.stdout) \(r.stderr)")
