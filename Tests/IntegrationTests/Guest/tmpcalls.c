@@ -163,6 +163,28 @@ int main(void) {
   close(open("/t/n/c1", O_CREAT | O_WRONLY, 0644));
   close(open("/t/n/c2", O_CREAT | O_WRONLY, 0644));
   printf(" sigio %d\n", dn_io);
+  // O_TMPFILE: no name in its directory (rmdir takes it), written and read; linkat from /proc/self/fd names it,
+  // with its mode (the umask's), the same file behind the descriptor after; O_EXCL's never named; not a directory
+  {
+    mkdir("/t/o", 0700);
+    umask(022);
+    int tf = open("/t/o", O_TMPFILE | O_RDWR, 0666), xf = open("/t/o", O_TMPFILE | O_RDWR | O_EXCL, 0600);
+    write(tf, "hello", 5);
+    char pp[64], rb[8] = {0};
+    snprintf(pp, sizeof pp, "/proc/self/fd/%d", tf);
+    const char *rd = E(rmdir("/t/o"));
+    mkdir("/t/o", 0700);
+    const char *ln = E(linkat(AT_FDCWD, pp, AT_FDCWD, "/t/o/named", AT_SYMLINK_FOLLOW));
+    write(tf, "!", 1);
+    struct stat ls;
+    stat("/t/o/named", &ls);
+    int nf = open("/t/o/named", O_RDONLY);
+    read(nf, rb, sizeof rb - 1);
+    snprintf(pp, sizeof pp, "/proc/self/fd/%d", xf);
+    const char *lx = E(linkat(AT_FDCWD, pp, AT_FDCWD, "/t/o/x", AT_SYMLINK_FOLLOW));
+    printf("tmpfile %s %s %o %s %s %s %s\n", rd, ln, ls.st_mode & 07777, rb, lx, E(open("/t/x", O_TMPFILE | O_RDWR, 0600)),
+           E(open("/t/o", O_TMPFILE | O_RDONLY, 0600)));
+  }
   // F_CREATED_QUERY (1028): the open that made the descriptor made its file, or not
   int c1 = open("/t/q", O_CREAT | O_RDONLY, 0600), c2 = open("/t/q", O_RDONLY), c3 = open("/t/q", O_CREAT | O_RDONLY, 0600);
   printf("created %d %d %d\n", fcntl(c1, 1028, 0), fcntl(c2, 1028, 0), fcntl(c3, 1028, 0));

@@ -1,5 +1,7 @@
 // The hooks vm/ gives this layer, its setup, and sys_dispatch: every call vm/ passes on.
 #include "sys.h"
+#include <copyfile.h>
+#include <sys/clonefile.h>
 #include <mach/thread_switch.h>
 #include <mach/mach_time.h>
 #include <sys/event.h>
@@ -68,6 +70,39 @@ int sys_guest_getfl(int h) {
   if (r >= 0) return r;
   r = sys_fd_getfl(h);
   return r < 0 ? -9 : oflags_d2l(r & ~sys_fd_marks(h)) | largefile(h);
+}
+
+// O_TMPFILE: an unnamed file in a directory, for a tmpfs mount's (another file system's EOPNOTSUPP, as Linux's
+// without it). Kept in dockless's private directory (sys/path.c memfd_tmpfile), so the directory stays empty (rmdir
+// takes it); linkat from its descriptor (/proc/self/fd/N followed, AT_EMPTY_PATH) moves it to its name. One opened
+// O_EXCL never takes a name (ENOENT)
+static int64_t tmpfile_open(int dirfd, const char *gp, int64_t flags, int64_t mode, char *p1) {
+  if (!(flags & 040000) || (flags & 0100) || !(flags & 3)) return -22;  // (with O_DIRECTORY, to write, never O_CREAT)
+  int r = at_path(dirfd, gp, p1, !(flags & 0100000));
+  if (r) return r;
+  struct stat ds;
+  if (stat(p1, &ds)) return R(-1);
+  if (!S_ISDIR(ds.st_mode)) return -20;
+  int tm = tmpfs_index(p1, -1);
+  if (tm < 0) return -95;
+  if (read_only(p1)) return -30;
+  struct stat ps;
+  if (!sys_private_dir() || stat(sys_private_dir(), &ps) || ps.st_dev != ds.st_dev) return -95;  // (a mount on another Mac volume: no rename to it)
+  char t[1100], g[4096];
+  snprintf(t, sizeof t, "%s/memfd.%d.XXXXXX", sys_private_dir(), getpid());
+  int made = mkstemp(t);
+  if (made < 0) return R(-1);
+  int fd = open(t, oflags_l2d((int)flags & ~(040000 | 0200 | 01000 | 0100000 | 020000000)));  // (as asked: the access, O_APPEND, O_CLOEXEC)
+  close(made);
+  if (fd < 0) { r = (int)R(-1); unlink(t); return r; }
+  if ((r = memfd_made(fd, t)) < 0) { close(fd); unlink(t); return r; }
+  tmpfs_to_guest(tm, p1, g, sizeof g);
+  memfd_tmpfile(fd, tm, (flags & 0200) != 0, g);
+  fchmod(fd, (mode_t)(mode & 07777 & ~__atomic_load_n(&ov_umask, __ATOMIC_RELAXED)));
+  guest_made_mode(NULL, fd, (mode_t)mode);
+  created_set_id(fd, (mode_t)mode);
+  owned_by_creator_in(p1, fd, (int)(mode & 07777));
+  return fd;
 }
 
 int (*dkl_proc_hook)(const char *guest, char *out, int follow, const char *dir) = 0;  // vm/procfs.c: a VM's processes
@@ -802,6 +837,15 @@ void sys_dispatch(ctx_t *c) {
           break;
         }
       }
+      if (memfd_tmpfile_any() && (((A4 & 0x1000) && !c->args->path[1][0]) || ((A4 & 0x400) && !strncmp(c->args->path[1], "/proc/", 6)))) {
+        // an O_TMPFILE file's descriptor, by AT_EMPTY_PATH or its /proc link followed (/dev/fd/N: vm/procfs.c)
+        int src = (int)A0;
+        if (c->args->path[1][0]) src = !at_path((int)A0, c->args->path[1], p1, 1) && !strncmp(p1, "/dev/fd/", 8) ? atoi(p1 + 8) : -1;
+        if (src >= 0 && memfd_tmpfile_mount(src) >= 0) {
+          if (!(r = at_path_w((int)A2, c->args->path[3], p2, OV_CREATE))) r = memfd_tmpfile_name(src, p2);
+          break;
+        }
+      }
       if (!(r = at_path((int)A0, c->args->path[1], p1, 0)) && !(r = at_path_w((int)A2, c->args->path[3], p2, OV_CREATE))) r = R(linkat(AT_FDCWD, p1, AT_FDCWD, p2, NFA));
       if (r == -1 && (!strncmp(c->args->path[1], "/proc/", 6) || !strncmp(c->args->path[1], "/sys/", 5))) r = -18;  // (another filesystem's: EXDEV)
       break;
@@ -917,6 +961,7 @@ void sys_dispatch(ctx_t *c) {
     case 55: r = fd_read_only((int)A0) ? -30 : R(set_owner(NULL, (int)A0, (int32_t)A1, (int32_t)A2)); break;
     case 56: { // openat
       DBG("open %s\n", c->args->path[1]);
+      if ((A2 & 020000000) && !(A2 & 010000000)) { r = tmpfile_open((int)A0, c->args->path[1], (int64_t)A2, (int64_t)A3, p1); break; }  // O_TMPFILE
       { const char *gp = c->args->path[1]; size_t gl = strlen(gp); if ((A2 & 0100) && gl && gp[gl - 1] == '/') { r = sys_create_slash((int)A0, gp); break; } }
       char place[4096] = "";  // (in a mount: the guest path it is opened by, for a directory mounted twice)
       // an image's file reopened by its descriptor (/dev/fd/N, ov_resolve's held): what is opened is
@@ -1858,7 +1903,7 @@ void sys_dispatch(ctx_t *c) {
       _Alignas(8) uint8_t o[256] = {0};
       *(uint32_t *)(o + 0) = 0x7ff;  // STATX_BASIC_STATS | STATX_BTIME
       *(uint32_t *)(o + 4) = st.st_blksize;
-      *(uint32_t *)(o + 16) = st.st_nlink; *(uint32_t *)(o + 20) = ou; *(uint32_t *)(o + 24) = og;
+      *(uint32_t *)(o + 16) = memfd_unnamed_at(byfd ? NULL : p1, (int)A0) ? 0 : st.st_nlink; *(uint32_t *)(o + 20) = ou; *(uint32_t *)(o + 24) = og;
       *(uint16_t *)(o + 28) = (uint16_t)guest_mode(&st, byfd ? NULL : p1, byfd ? (int)A0 : -1);
       *(uint64_t *)(o + 32) = st.st_ino; *(uint64_t *)(o + 40) = st.st_size; *(uint64_t *)(o + 48) = st.st_blocks;
       struct timespec ts[4] = {st.st_atimespec, st.st_birthtimespec, st.st_ctimespec, st.st_mtimespec};

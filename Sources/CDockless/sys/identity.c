@@ -570,7 +570,15 @@ void guest_made_mode(const char *path, int fd, mode_t asked) {
 void owned_by_creator(const char *path, int fd) { owned_by_creator_asked(path, fd, -1); }
 // (asked: the mode the call gave, before the umask: what decides a set-group-ID bit taken, as Linux's
 // vfs_prepare_mode strips it before the umask; -1: the mode the file has)
-void owned_by_creator_asked(const char *path, int fd, int asked) {
+static void owned_by(const char *path, int fd, const char *at, int asked);
+void owned_by_creator_asked(const char *path, int fd, int asked) { owned_by(path, fd, path, asked); }
+// (fd's file as if made in host directory dir: an O_TMPFILE's, which is elsewhere)
+void owned_by_creator_in(const char *dir, int fd, int asked) {
+  char at[4100];
+  snprintf(at, sizeof at, "%s/.", dir);
+  owned_by(NULL, fd, at, asked);
+}
+static void owned_by(const char *path, int fd, const char *at, int asked) {
   struct stat st;
   // a mode the Mac user could not work with (0400, 0555): recorded, the host's kept usable first (APFS takes
   // no attribute on a file its owner may not write)
@@ -582,7 +590,7 @@ void owned_by_creator_asked(const char *path, int fd, int asked) {
   pthread_mutex_unlock(&dkl_ids_mu);
   int in_sgid;
   uint32_t own_g = g;
-  g = new_group(path, fd, g, &in_sgid);
+  g = new_group(at, fd, g, &in_sgid);
   int member = g == own_g;  // (in_group_p: the fs gid, or a supplementary group)
   for (uint32_t k = 0; k < ng && !member; k++) member = groups[k] == g;
   if (u || g || in_caller_mount(path, fd)) record_owner(path, fd, u, g, &st);
@@ -663,7 +671,7 @@ void stat_d2l(const struct stat *s, struct lstat *l, const char *path, int fd) {
   memset(l, 0, sizeof *l);
   int have = dk_xattrs(s, path, fd);  // one listing for both
   if ((have & 4) && stat_ns(s, l, path, fd)) return;
-  l->dev = dev_d2l(s->st_dev); l->ino = s->st_ino; l->mode = guest_mode_m(s, path, fd, have); l->nlink = s->st_nlink;
+  l->dev = dev_d2l(s->st_dev); l->ino = s->st_ino; l->mode = guest_mode_m(s, path, fd, have); l->nlink = memfd_unnamed_at(path, fd) ? 0 : s->st_nlink;
   guest_owner_m(s, path, fd, &l->uid, &l->gid, have); l->rdev = rdev_d2l64(s->st_rdev); l->size = s->st_size;
   l->blksize = s->st_blksize; l->blocks = s->st_blocks;
   int minor = snd_minor(s->st_dev, s->st_ino);

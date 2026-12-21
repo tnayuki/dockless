@@ -134,6 +134,7 @@ void sys_set_caps(uint64_t bnd);  // the bounding set (Docker's default, CapAdd'
 const char *sys_private_dir(void);
 void memfd_cleanup(void);
 void memfd_copy(int from, int to);
+int memfd_unnamed(int fd);
 #define GPU_NODE_MAJOR 226
 #define GPU_NODE_MINOR 128
 #define GPU_NODE_MODE 020666

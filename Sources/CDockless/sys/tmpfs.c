@@ -44,6 +44,8 @@ static const struct temporary_mount *lookup(const char *path, int fd) {
   if (!count) return NULL;
   char buf[PATH_MAX];
   if (!path) {
+    int t = memfd_tmpfile_mount(fd);  // (an O_TMPFILE file: elsewhere until it is named)
+    if (t >= 0) return &mounts[t];
     if (fcntl(fd, F_GETPATH, buf) < 0) return NULL;
     path = buf;
   }
@@ -56,6 +58,8 @@ static const struct temporary_mount *lookup(const char *path, int fd) {
 
 int tmpfs_holds(const char *path, int fd) { return lookup(path, fd) != NULL; }
 int tmpfs_index(const char *path, int fd) { const struct temporary_mount *m = lookup(path, fd); return m ? (int)(m - mounts) : -1; }
+// the guest path of host path host, in tmpfs mount i (that mount's place, whatever other mount shows the directory)
+void tmpfs_to_guest(int i, const char *host, char *out, size_t n) { snprintf(out, n, "%s%s", mounts[i].guest, host + strlen(mounts[i].host)); }
 const char *tmpfs_host(int i) { return i >= 0 && i < count ? mounts[i].host : NULL; }
 int tmpfs_watched(void) {
   for (int i = 0; i < count; i++) if (ov_ev_watched(OV_TMP_T + i)) return 1;
@@ -94,7 +98,8 @@ static uint64_t available(const struct temporary_mount *m) {
   char *paths[] = {(char *)m->host, NULL};
   FTS *tree = fts_open(paths, FTS_PHYSICAL | FTS_NOCHDIR | FTS_XDEV, NULL);
   if (!tree) return 0;
-  uint64_t left = m->limit;
+  uint64_t left = m->limit, unnamed = memfd_tmpfile_used((int)(m - mounts));
+  left = unnamed >= left ? 0 : left - unnamed;
   ino_t *links = NULL;
   size_t n = 0;
   while (left) {

@@ -527,8 +527,11 @@ struct memfd_file {
   dev_t dev;
   ino_t ino;
   unsigned refs, flying;
+  int tmp, excl;  // an O_TMPFILE file without a name yet: its tmpfs mount + 1 (else 0), and whether O_EXCL keeps it so
+  char *dir;      // and the guest path of the directory it was opened in
   char path[];
 };
+static int ntmpfiles;  // (those with tmp set)
 static LIST_HEAD(, memfd_file) memfds[1024];
 static struct memfd_file *memfd_by_fd[65536];
 
@@ -560,14 +563,16 @@ void memfd_copy(int from, int to) {
 }
 static void memfd_unlink(struct memfd_file *f) {
   struct stat st;
-  if (!lstat(f->path, &st) && st.st_dev == f->dev && st.st_ino == f->ino) unlink(f->path);
+  if (f->path[0] && !lstat(f->path, &st) && st.st_dev == f->dev && st.st_ino == f->ino) unlink(f->path);
 }
 static void mseal_forget(const struct memfd_file *f);
 static void memfd_drop(struct memfd_file *f) {
   if (--f->refs) return;
   mseal_forget(f);
+  if (f->tmp) __atomic_store_n(&ntmpfiles, ntmpfiles - 1, __ATOMIC_RELAXED);
   LIST_REMOVE(f, link);
   memfd_unlink(f);
+  free(f->dir);
   free(f);
 }
 void memfd_closing(int fd) {
@@ -579,12 +584,14 @@ void memfd_closing(int fd) {
   if (f) memfd_drop(f);
   pthread_mutex_unlock(&memfd_lock);
 }
-// A right queued on a socket closed unread may keep its reference until memfd_cleanup.
+// A right queued on a socket closed unread may keep its reference until memfd_cleanup. (An O_TMPFILE file linkat
+// has named, its path empty, is a file like any other: not counted.)
 void memfd_sending(int fd, int sent) {
   if (!memfd_marked(fd)) return;
   pthread_mutex_lock(&memfd_lock);
   struct memfd_file *f = memfd_by_fd[fd];
-  if (f && sent > 0) { f->flying++; f->refs++; }
+  if (f && !f->path[0]) {}
+  else if (f && sent > 0) { f->flying++; f->refs++; }
   else if (f && f->flying) { f->flying--; memfd_drop(f); }
   pthread_mutex_unlock(&memfd_lock);
 }
@@ -607,12 +614,73 @@ void memfd_cleanup(void) {
     while ((f = LIST_FIRST(&memfds[i]))) {
       LIST_REMOVE(f, link);
       memfd_unlink(f);
+      free(f->dir);
       free(f);
     }
   }
   memset(memfd_by_fd, 0, sizeof memfd_by_fd);
   for (int i = 0; i < 65536 / 64; i++) __atomic_store_n(&memfd_linked[i], 0, __ATOMIC_RELAXED);
   pthread_mutex_unlock(&memfd_lock);
+}
+
+// O_TMPFILE's files (sys/dispatch.c): kept as a memfd's file is, in dockless's private directory, until linkat moves
+// it to its name (the file itself, so its descriptors and mappings stay on it) or its last reference goes
+void memfd_tmpfile(int fd, int mount, int excl, const char *dir) {
+  pthread_mutex_lock(&memfd_lock);
+  struct memfd_file *f = memfd_marked(fd) ? memfd_by_fd[fd] : NULL;
+  if (f) { f->tmp = mount + 1; f->excl = excl; f->dir = strdup(dir); __atomic_store_n(&ntmpfiles, ntmpfiles + 1, __ATOMIC_RELAXED); }
+  pthread_mutex_unlock(&memfd_lock);
+}
+int memfd_tmpfile_any(void) { return __atomic_load_n(&ntmpfiles, __ATOMIC_RELAXED) != 0; }
+// the tmpfs mount host fd fd's unnamed file is in, -1 another file
+int memfd_tmpfile_mount(int fd) {
+  if (!memfd_tmpfile_any() || !memfd_marked(fd)) return -1;
+  pthread_mutex_lock(&memfd_lock);
+  int m = memfd_by_fd[fd] ? memfd_by_fd[fd]->tmp - 1 : -1;
+  pthread_mutex_unlock(&memfd_lock);
+  return m;
+}
+// the bytes of a mount's unnamed files
+uint64_t memfd_tmpfile_used(int mount) {
+  uint64_t n = 0;
+  if (!memfd_tmpfile_any()) return 0;
+  pthread_mutex_lock(&memfd_lock);
+  for (int i = 0; i < 1024; i++) {
+    struct memfd_file *f;
+    struct stat st;
+    LIST_FOREACH(f, &memfds[i], link) if (f->tmp == mount + 1 && !lstat(f->path, &st)) n += (uint64_t)st.st_size;
+  }
+  pthread_mutex_unlock(&memfd_lock);
+  return n;
+}
+// host fd fd's unnamed file named host path to, in its own mount: 0 or -errno
+int memfd_tmpfile_name(int fd, const char *to) {
+  pthread_mutex_lock(&memfd_lock);
+  struct memfd_file *f = memfd_marked(fd) ? memfd_by_fd[fd] : NULL;
+  int r = 0;
+  if (!f || !f->tmp || f->excl) r = -2;
+  else if (tmpfs_index(to, -1) != f->tmp - 1) r = -18;
+  else if (renamex_np(f->path, to, RENAME_EXCL)) r = -lerr(errno);
+  else {  // (those on their way over a socket: received as any file, sys/socket.c received_file)
+    f->tmp = 0; f->path[0] = 0;
+    f->refs -= f->flying; f->flying = 0;
+    __atomic_store_n(&ntmpfiles, ntmpfiles - 1, __ATOMIC_RELAXED);
+  }
+  pthread_mutex_unlock(&memfd_lock);
+  return r;
+}
+// whether host fd fd's file has no name in the guest (a memfd's, an O_TMPFILE file's before linkat)
+int memfd_unnamed(int fd) {
+  if (!memfd_marked(fd)) return 0;
+  pthread_mutex_lock(&memfd_lock);
+  int r = memfd_by_fd[fd] && memfd_by_fd[fd]->path[0];
+  pthread_mutex_unlock(&memfd_lock);
+  return r;
+}
+
+// the same of a descriptor (path NULL), or its /proc link followed (/dev/fd/N)
+int memfd_unnamed_at(const char *path, int fd) {
+  return memfd_unnamed(!path ? fd : !strncmp(path, "/dev/fd/", 8) ? atoi(path + 8) : -1);
 }
 
 static int memfd_open_elsewhere(const char *path) {
@@ -765,6 +833,15 @@ static int memfd_guest(int h, char *out, size_t n) {
   struct stat st;
   char name[256];
   if (fstat(h, &st) || !S_ISREG(st.st_mode)) return -1;  // (its path kept a while: memfd_made)
+  int tm = memfd_tmpfile_mount(h);
+  if (tm >= 0) {
+    char dir[4096] = "";
+    pthread_mutex_lock(&memfd_lock);
+    if (memfd_by_fd[h] && memfd_by_fd[h]->dir) strlcpy(dir, memfd_by_fd[h]->dir, sizeof dir);
+    pthread_mutex_unlock(&memfd_lock);
+    snprintf(out, n, "%s/#%llu (deleted)", dir, (unsigned long long)st.st_ino);
+    return 0;
+  }
   ssize_t l = fgetxattr(h, MEMFD_XATTR, name, sizeof name - 1, 0, 0);
   if (l < 0) return -1;
   name[l] = 0;

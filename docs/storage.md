@@ -144,6 +144,14 @@ A bind mount's file has none and takes none (`EOPNOTSUPP`), as Docker Desktop's 
 attributes of the host file, each name prefixed `dev.tnayuki.dockless.x.`. A Mac name is at most 127 bytes,
 so a name too long for the prefix cannot be set there (`ENOSPC`).
 
+`O_TMPFILE` works in a tmpfs mount; elsewhere it is `EOPNOTSUPP`, as on a Linux file system without it.
+The file is made in dockless's private directory, as a memfd's is, so the directory stays empty and the
+file goes with its last reference; its bytes count against the mount's size. `linkat` from its descriptor
+(`/proc/self/fd/N` followed, or `AT_EMPTY_PATH`) renames the host file to its name in the mount, so its
+descriptors and mappings stay on it. A name in another mount is `EXDEV`. A mount whose host directory is on
+another Mac volume than the private directory has no `O_TMPFILE` (`EOPNOTSUPP`): the file could not be renamed
+to it. One opened `O_EXCL` never takes a name (`ENOENT`).
+
 `setxattr`, `lsetxattr`, `fsetxattr`, `removexattr`, `lremovexattr` and `fremovexattr` change them in the
 store, with Linux's checks in Linux's order (`fs/xattr.c`, `security/commoncap.c`):
 
