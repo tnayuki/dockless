@@ -481,7 +481,7 @@ int i386_call(vtask_t *t, uint64_t n, uint64_t *a) {
     case 314: a[1] = pair(a[1], a[2]); a[2] = pair(a[3], a[4]); a[3] = a[5]; break;
     case 324: a[2] = pair(a[2], a[3]); a[3] = pair(a[4], a[5]); break;
     case 335: ARG(3, INFO, 0, IN); break;
-    case 396: if ((a[1] & 255) == 2 || (a[1] & 255) == 13) ARG(2, SHM, 0, OUT); break;
+    case 396: if ((a[1] & 255) == 2 || (a[1] & 255) == 13 || (a[1] & 255) == 15) ARG(2, SHM, 0, OUT); break;  // (IPC_STAT, SHM_STAT, SHM_STAT_ANY)
     case 394: {  // semctl: IPC_STAT, SEM_STAT, SEM_STAT_ANY out; IPC_SET in (without IPC_64: the old layouts, none here)
       int cmd = (int)a[2] & 255;
       if ((cmd == 1 || cmd == 2 || cmd == 18 || cmd == 20) && !(a[2] & 0x100)) return -EINVAL;

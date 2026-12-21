@@ -563,6 +563,14 @@ int main(void) {
   snprintf(sysv_e[1], 16, "%s", E(msgsnd(mq, (void *)1, 10, 0)));
   msgctl(mq, IPC_RMID, NULL);
   P("sysv %ld %lu %d %ld %ld %ld %ld %ld %s %s %s\n", sst, (unsigned long)sds.sem_nsems, sv, ms, qn, qb, mrn, mr.type, mr.text, sysv_e[0], sysv_e[1]);
+  // ids as Linux gives them: the next slot round the table, so a new one after a removed one is an index still
+  int q2 = msgget(IPC_PRIVATE, IPC_CREAT | 0600), s2 = semget(IPC_PRIVATE, 1, IPC_CREAT | 0600), sg2 = shmget(IPC_PRIVATE, 4096, IPC_CREAT | 0600);
+  struct shmid_ds mds;
+  long qa = msgctl(q2, MSG_STAT_ANY, &qds), sa2 = semctl(s2, 0, SEM_STAT_ANY, &sds), ma2 = shmctl(sg2, SHM_STAT_ANY, &mds);
+  P("stat_any %d %d %d %d %d\n", q2 == mq + 1, s2 == sem + 1, qa == q2, sa2 == s2, ma2 == sg2);
+  msgctl(q2, IPC_RMID, NULL);
+  semctl(s2, 0, IPC_RMID);
+  shmctl(sg2, IPC_RMID, NULL);
   struct mq_attr ma = {.mq_maxmsg = 4, .mq_msgsize = 32}, mg;
   mq_unlink("/newcalls");
   mqd_t pq = mq_open("/newcalls", O_RDWR | O_CREAT, 0600, &ma);
@@ -620,6 +628,19 @@ int main(void) {
     rm.msg_iovlen = (size_t)-1;
     snprintf(ce[4], 16, "%s", E(recvmsg(t1, &rm, MSG_DONTWAIT)));
     P("sock %s %s %s %s %s\n", ce[0], ce[1], ce[2], ce[3], ce[4]);
+    signal(SIGPIPE, SIG_DFL);
+    for (int how = 0; how < 3; how++) {  // shutdown: SHUT_RD reads end, sends go on; SHUT_WR and RDWR sends EPIPE
+      int sp2[2];
+      socketpair(AF_UNIX, SOCK_STREAM, 0, sp2);
+      shutdown(sp2[0], how);
+      char sbf[8] = {0};
+      long rv = recv(sp2[0], sbf, sizeof sbf, MSG_DONTWAIT);
+      int re = errno;
+      long sv2 = send(sp2[0], sbf, sizeof sbf, MSG_NOSIGNAL);
+      P("shut%d %ld %s %s\n", how, rv, rv < 0 ? (re == EAGAIN ? "EAGAIN" : "?") : "-", E(sv2));
+      close(sp2[0]);
+      close(sp2[1]);
+    }
     close(t1);
     close(lsn);
   }

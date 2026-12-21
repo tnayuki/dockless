@@ -9,7 +9,7 @@ static int seg_nattch(sobj_t *o);
 #define SHM_LOCKED 02000
 #define SHMMAX (8ull << 30)
 static struct { int used, removed, locked; struct iperm perm; uint64_t size; sobj_t *obj; int cpid, lpid; int64_t atime, dtime, ctime; } segs[MAXSEGS];
-static uint16_t seg_seq[MAXSEGS];
+static struct ipc_cycle seg_cyc = {-1, 0};
 
 static int seg_nattch(sobj_t *o) {  // proc_lock held: address spaces with an attachment
   int n = 0;
@@ -33,7 +33,6 @@ int shm_obj_removed(sobj_t *o) {
 static void seg_free(int k) {
   sobj_put(segs[k].obj);
   segs[k].used = 0;
-  seg_seq[k]++;
 }
 // proc_lock held: removed segments no address space has attached any more, gone
 static void seg_sweep(void) {
@@ -46,6 +45,7 @@ static int seg_of(int id) {
   return k < MAXSEGS && segs[k].used && segs[k].perm.seq == (uint16_t)(id / 32768) ? k : -1;
 }
 static int seg_id(int k) { return k + 32768 * (int)segs[k].perm.seq; }
+static int seg_busy(int k) { return segs[k].used; }
 
 int64_t do_shmget(int key, uint64_t size, int flags) {
   pthread_mutex_lock(&proc_lock);
@@ -61,11 +61,11 @@ int64_t do_shmget(int key, uint64_t size, int flags) {
   } else if (key && !(flags & 01000)) r = -ENOENT;
   else if (size < 1 || size > SHMMAX) r = -EINVAL;
   else {
-    for (i = 0; i < MAXSEGS && segs[i].used; i++) {}
-    if (i == MAXSEGS) r = -ENOSPC;
+    i = ipc_cycle_slot(&seg_cyc, MAXSEGS, seg_busy);
+    if (i < 0) r = -ENOSPC;
     else {
       segs[i].used = 1; segs[i].removed = 0; segs[i].locked = 0;
-      ipc_perm_new(&segs[i].perm, key, flags, seg_seq[i]);
+      ipc_perm_new(&segs[i].perm, key, flags, seg_cyc.seq);
       segs[i].size = size; segs[i].obj = sobj_anon(); segs[i].obj->size = (size + CH - 1) & ~(CH - 1);
       segs[i].cpid = self ? self->proc->pid : 0; segs[i].lpid = 0;
       segs[i].atime = segs[i].dtime = 0; segs[i].ctime = time(NULL);
