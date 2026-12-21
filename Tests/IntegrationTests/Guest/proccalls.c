@@ -5,7 +5,8 @@
 // file (POLLIN and POLLOUT, no POLLPRI), a core signal's death (CLD_KILLED: no core is written); adjtimex's
 // read and its EINVAL and EPERM, chroot's checks (the container's root taken, another ENOSYS, EPERM without
 // CAP_SYS_CHROOT), RNDGETENTCNT, sendfile to a full nonblocking datagram socket (EAGAIN); a child's default timer
-// slack (its creator's current); capset of an inheritable capability out of the bounding set (EPERM)
+// slack (its creator's current); capset of an inheritable capability out of the bounding set (EPERM); times'
+// and getrusage's CPU time the process's own and its waited-for children's
 #define _GNU_SOURCE
 #include <errno.h>
 #include <fcntl.h>
@@ -22,7 +23,10 @@
 #include <sys/prctl.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <sys/resource.h>
 #include <sys/syscall.h>
+#include <sys/times.h>
+#include <time.h>
 #include <sys/uio.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -49,7 +53,30 @@ struct sattr {
   uint64_t runtime, deadline, period;
 };
 
+static void spin(int ms) {  // (user time: the clock checked every so often)
+  struct timespec a, b;
+  clock_gettime(CLOCK_MONOTONIC, &a);
+  volatile unsigned x = 0;
+  do {
+    for (int k = 0; k < 100000; k++) x += k;
+    clock_gettime(CLOCK_MONOTONIC, &b);
+  } while ((b.tv_sec - a.tv_sec) * 1000 + (b.tv_nsec - a.tv_nsec) / 1000000 < ms);
+}
+
 int main(void) {
+  struct tms t0, t1;
+  times(&t0);
+  spin(300);
+  times(&t1);
+  fflush(stdout);
+  if (!fork()) { spin(300); _exit(0); }
+  wait(NULL);
+  struct tms t2;
+  struct rusage ch;
+  times(&t2);
+  getrusage(RUSAGE_CHILDREN, &ch);
+  printf("times %d %d %d %d %d\n", t0.tms_utime <= 5, t1.tms_utime >= 10, t1.tms_cutime == 0, t2.tms_cutime >= 10,
+         ch.ru_utime.tv_sec * 1000 + ch.ru_utime.tv_usec / 1000 >= 100);
   fflush(stdout);
   if (!fork()) {  // capset: an inheritable capability the bounding set has dropped (EPERM)
     struct __user_cap_header_struct h = {0x20080522, 0};

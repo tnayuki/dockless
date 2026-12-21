@@ -1,7 +1,9 @@
 // The system call entry: answer the VM's own calls, translate descriptors and prepare
 // checked arguments and pinned buffers for calls passed to sys/ (sys_dispatch).
 #include "vm.h"
+#include <sys/resource.h>
 #include <sys/time.h>
+#include <sys/times.h>
 #include <sys/uio.h>
 
 static int fd_waits(int h, short ev);
@@ -1064,6 +1066,29 @@ int vm_syscall(vtask_t *t) {
       size_t n = strlen(g) + 1;
       if (n > a[1]) { r = -34; break; }
       r = user_write(m, a[0], g, n) ? -EFAULT : (int64_t)n; break;
+    }
+    case 153: case 165: {  // times, getrusage: the process's own threads' CPU time (vm/cputime.c), its children's
+      // as its waits took them in; getrusage's RUSAGE_THREAD the caller's alone; the rest the host's (maxrss)
+      if (nr == 165 && (int)a[0] != 0 && (int)a[0] != -1 && (int)a[0] != 1) { r = -EINVAL; break; }
+      uint64_t c4[4];
+      pthread_mutex_lock(&proc_lock);
+      proc_cpu_locked(p, c4);
+      pthread_mutex_unlock(&proc_lock);
+      if (nr == 153) {
+        struct tms h;
+        clock_t up = times(&h);
+        int64_t o[4] = {(int64_t)(c4[0] / 10000000), (int64_t)(c4[1] / 10000000), (int64_t)(c4[2] / 10000000), (int64_t)(c4[3] / 10000000)};
+        r = a[0] && user_write(m, a[0], o, sizeof o) ? -EFAULT : (int64_t)up;  // (an i386 program's: vm/i386.c's)
+        break;
+      }
+      uint64_t u = c4[0], s = c4[1];
+      if ((int)a[0] == -1) { u = c4[2]; s = c4[3]; }
+      if ((int)a[0] == 1) { u = s = 0; cpu_thread_add(t->mport, &u, &s); }
+      struct rusage ru;
+      getrusage((int)a[0] == -1 ? RUSAGE_CHILDREN : RUSAGE_SELF, &ru);
+      int64_t o[18] = {(int64_t)(u / 1000000000), (int64_t)(u % 1000000000 / 1000), (int64_t)(s / 1000000000), (int64_t)(s % 1000000000 / 1000), ru.ru_maxrss / 1024};
+      r = user_write(m, a[1], o, sizeof o) ? -EFAULT : 0;
+      break;
     }
     case 51: {  // chroot: Linux's checks (the path, a directory searchable on the way, then CAP_SYS_CHROOT); the
       // container's own root is taken as it is; another root for a process is not had here (ENOSYS)

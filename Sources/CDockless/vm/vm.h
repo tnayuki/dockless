@@ -172,6 +172,7 @@ struct sinfo { int32_t code, pid, uid, status; uint64_t value; };
 struct rtq { struct sinfo *v; int n, cap; };
 typedef struct vtask {
   int tid;
+  unsigned mport;      // its host thread's Mach port, once it runs: its CPU time (vm/cputime.c)
   uint64_t guest_sent;  // pid 1's threads': as its process's guest_sent, for what is pending on the thread
   proc_t *proc;
   mm_t *mm;
@@ -274,6 +275,7 @@ struct proc {
   char gcwd[4096];      // guest path (the place: a directory mounted twice has one host path)
   int zombie, reaped;
   int execed;           // exec has run in it (setpgid on it from its parent: EACCES)
+  uint64_t cpu[4];      // CPU time (ns): user and system of its ended threads; of its children waited for, theirs and their children's
   int status;           // wait status
   int exiting;
   vtask_t *vfork_parent;  // the task held by its vfork until this child execs or exits (vfork_release)
@@ -643,7 +645,10 @@ int task_start(vtask_t *t);
 void proc_exit_locked(proc_t *p, int status);
 int64_t do_clone(vtask_t *t, uint64_t flags, uint64_t newsp, uint64_t ptid, uint64_t tls, uint64_t ctid);
 int64_t do_execve(vtask_t *t, uint64_t gpath, uint64_t gargv, uint64_t genv);
-int exe_writers(int fd);  // a descriptor here has the file fd has open for writing
+int exe_writers(int fd);
+unsigned cpu_thread_self(void);
+void cpu_thread_add(unsigned port, uint64_t *u, uint64_t *s);
+void proc_cpu_locked(proc_t *p, uint64_t out[4]);  // its user, system, children's user and system time (ns)  // a descriptor here has the file fd has open for writing
 int64_t do_execve_path(vtask_t *t, const char *path, uint64_t gargv, uint64_t genv);
 int64_t do_wait4(vtask_t *t, int pid, uint64_t gstatus, int options);
 int64_t do_waitid(vtask_t *t, int idtype, int id, uint64_t infop, int options);
