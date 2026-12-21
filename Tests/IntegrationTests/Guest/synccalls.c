@@ -1,7 +1,8 @@
 // sync, sendfile, wait and futex arguments as Linux checks them: fsync on a pipe or socket (EINVAL),
 // sync_file_range on a character device (ESPIPE), sendfile's descriptors (EBADF, EINVAL), waitpid(INT_MIN)
 // (ESRCH), a shared futex on memory not mapped (EFAULT), a negative requeue count (EINVAL), pwrite on an
-// O_APPEND file (appends, the offset stays), poll on a pipe with no writers and nothing left (POLLHUP alone)
+// O_APPEND file (appends, the offset stays), poll on a pipe with no writers and nothing left (POLLHUP alone),
+// SEEK_DATA and SEEK_HOLE
 #define _GNU_SOURCE
 #include <errno.h>
 #include <fcntl.h>
@@ -64,5 +65,10 @@ int main(void) {
   read(pp[0], &ch, 1);
   n = poll(&pf, 1, -1);
   printf(" %d %#x\n", n, pf.revents);
+  int sp = open("/tmp/sparse", O_RDWR | O_CREAT | O_TRUNC, 0644);
+  ftruncate(sp, 1 << 20);
+  pwrite(sp, "x", 1, 1 << 19);
+  long data = lseek(sp, 0, SEEK_DATA);
+  printf("seek %ld %ld\n", data, (long)lseek(sp, 0, SEEK_HOLE));
   return 0;
 }

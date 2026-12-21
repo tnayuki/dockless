@@ -979,7 +979,12 @@ void sys_dispatch(ctx_t *c) {
       break;
     }
     case 61: r = do_getdents64_room((int)A0, c->io->flat.iov_base, c->io->size, A2 < 65536 ? A2 : 65536); break;
-    case 62: r = R(lseek((int)A0, (off_t)A1, (int)A2)); if (r == 0 && A1 == 0 && A2 == 0) dir_rewound((int)A0); break;
+    case 62: {  // lseek (Linux's SEEK_DATA 3 and SEEK_HOLE 4 the Mac's 4 and 3)
+      int wh = (int)A2 == 3 ? SEEK_DATA : (int)A2 == 4 ? SEEK_HOLE : (int)A2 > 4 ? -1 : (int)A2;
+      r = wh < 0 ? -22 : R(lseek((int)A0, (off_t)A1, wh));
+      if (r == 0 && A1 == 0 && A2 == 0) dir_rewound((int)A0);
+      break;
+    }
     case 63: case 64: case 65: case 66: case 67: case 68: case 69: case 70: case 286: case 287: {
       if (nr >= 286 && (A5 & ~0xffull)) { r = -95; break; }  // preadv2, pwritev2: RWF_ flags Linux has none of (EOPNOTSUPP)
       struct iovec *pv = io_vec(c->io);
