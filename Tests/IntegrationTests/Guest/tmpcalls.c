@@ -1,4 +1,5 @@
-// Calls on a tmpfs mount (/t), as Linux's tmpfs answers them: extended attributes kept.
+// Calls on a tmpfs mount (/t), as Linux's tmpfs answers them: extended attributes kept, a working directory
+// renamed followed.
 #include <errno.h>
 #include <fcntl.h>
 #include <stdio.h>
@@ -32,5 +33,13 @@ int main(void) {
   printf("xattr %s %s %s %s %ld %.5s %ld %ld %s %ld %s %ld %d %s %s\n", s1, s2, s3, s4, g1, v, g2, g3,
          strerror(ge3), g4, strerror(ge4), n, names, r1, r2);
   close(fd);
+  // the working directory renamed: it follows the directory (relative names, getcwd)
+  mkdir("/t/d", 0755);
+  chdir("/t/d");
+  rename("/t/d", "/t/e");
+  int rf = open("f", O_CREAT | O_WRONLY, 0644);
+  char cwd[256] = "";
+  getcwd(cwd, sizeof cwd);
+  printf("cwd %d %s %s\n", rf >= 0, cwd, E(access("/t/e/f", F_OK)));
   return 0;
 }
