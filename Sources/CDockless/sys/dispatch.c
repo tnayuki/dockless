@@ -1224,6 +1224,7 @@ void sys_dispatch(ctx_t *c) {
           ssize_t w = pwrite(fd, zero, n, at);
           if (w <= 0) r = R(-1); else at += w;
         }
+        if (stop > st.st_size) tmpfs_grown(fd);
       } else if (!(mode & 1) && end > st.st_size) r = R(tmpfs_truncate(fd, end, 1));
       break;
     }

@@ -258,6 +258,7 @@ int memfd_unnamed_at(const char *path, int fd);
 void tmpfs_to_guest(int i, const char *host, char *out, size_t n);
 int ov_node_now(const char *g, struct lstat *l);
 int memfd_mode_sealed(const struct stat *st, mode_t was, mode_t m);
+void tmpfs_grown(int fd);  // a file grown by other than tmpfs_write: its mount counted again
 void memfd_sending(int fd, int sent);
 void memfd_received(int fd, const struct stat *st, int peek);
 void memfd_closing(int fd);

@@ -6,6 +6,8 @@
 struct temporary_mount {
   char host[PATH_MAX], guest[PATH_MAX];
   uint64_t limit;
+  uint64_t used;  // bytes in it as last counted, plus each growth since (growth held): at least what it holds
+  int counted;
 };
 static struct temporary_mount mounts[64];
 static int count;
@@ -125,6 +127,26 @@ static uint64_t available(const struct temporary_mount *m) {
   return left;
 }
 
+// whether grow more bytes fit (growth held), noted if so. Counted again only when the last count plus what grew
+// since would not leave room: a growing write then costs no walk of the mount until it is nearly full
+static int fits(struct temporary_mount *m, uint64_t grow) {
+  if (m->counted && m->used <= m->limit && grow <= m->limit - m->used) { m->used += grow; return 1; }
+  uint64_t left = available(m);
+  m->used = m->limit - left;
+  m->counted = 1;
+  if (grow > left) return 0;
+  m->used += grow;
+  return 1;
+}
+
+void tmpfs_grown(int fd) {
+  struct temporary_mount *m = (struct temporary_mount *)lookup(NULL, fd);
+  if (!m || !m->limit) return;
+  pthread_mutex_lock(&growth);
+  m->counted = 0;
+  pthread_mutex_unlock(&growth);
+}
+
 void tmpfs_statfs(const char *path, int fd, uint64_t *out) {
   const struct temporary_mount *m = lookup(path, fd);
   if (!m) return;
@@ -142,7 +164,7 @@ int tmpfs_truncate(int fd, off_t len, int allocate) {
   struct stat st;
   int r;
   if ((limited || allocate) && fstat(fd, &st)) r = -1;
-  else if (limited && len > st.st_size && (uint64_t)(len - st.st_size) > available(m)) { errno = ENOSPC; r = -1; }
+  else if (limited && len > st.st_size && !fits((struct temporary_mount *)m, (uint64_t)(len - st.st_size))) { errno = ENOSPC; r = -1; }
   else if (allocate && len <= st.st_size) r = 0;
   else {
     if (allocate) {
@@ -196,7 +218,7 @@ ssize_t tmpfs_write(int fd, const void *buf, size_t len, const struct iovec *iov
       }
     }
     uint64_t end = (uint64_t)at + len;
-    if (len && at >= 0 && (len > INT64_MAX || (end > (uint64_t)st.st_size && end - st.st_size > available(m)))) {
+    if (len && at >= 0 && (len > INT64_MAX || (end > (uint64_t)st.st_size && !fits((struct temporary_mount *)m, end - st.st_size)))) {
       pthread_mutex_unlock(&growth);
       errno = ENOSPC;
       return -1;

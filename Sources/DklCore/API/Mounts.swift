@@ -49,7 +49,9 @@ struct ContainerMount {
             case "tmpfs": source = .tmpfs
             case let type: source = .unsupported(type)
             }
-            mounts.append(Self(source, target, readOnly: m["ReadOnly"] as? Bool ?? false))
+            // (a tmpfs's size, TmpfsOptions.SizeBytes: as --tmpfs's size= option)
+            let size = (m["TmpfsOptions"] as? [String: Any])?["SizeBytes"] as? Int
+            mounts.append(Self(source, target, mode: size.map { "size=\($0)" } ?? "", readOnly: m["ReadOnly"] as? Bool ?? false))
         }
         for (target, options) in config["Tmpfs"] as? [String: String] ?? [:] {
             mounts.append(Self(.tmpfs, target, mode: options))
@@ -105,12 +107,29 @@ extension API {
             case .volume(let name, let explicit):
                 if explicit { try ensureVolume(name, labels: [:], anonymous: anonymous.contains(name)) }
                 host = try Run.volumeSource(name, guest: mount.target, rootfs: c.rootfs, startwd: "/", lower: c.lower)
-            case .tmpfs: host = tmpfsDir(c, mount.target)
+            case .tmpfs:
+                // the engine's tmpfs (sys/tmpfs.c): Linux's tmpfs answers (statfs, xattrs, O_TMPFILE, inotify from
+                // the engine's own calls), within its size= if it has one (0: none). A read-only one stays a plain
+                // read-only directory (the engine's -v takes tmpfs= alone)
+                host = tmpfsDir(c, mount.target)
+                if !mount.readOnly { options.append("tmpfs=\(Self.tmpfsSize(mount.mode))") }
             case .unsupported(let type): throw APIError(400, "mount type \(type) is not supported")
             case .malformed(let spec): throw APIError(400, "invalid bind \(spec)")
             }
             return "\(host):\(mount.target)" + (options.isEmpty ? "" : ":" + options.joined(separator: ","))
         }
+    }
+
+    // a tmpfs's size= option (k, m, g, t suffixes, binary, as Docker's RAMInBytes), in bytes; 0 for none
+    static func tmpfsSize(_ options: String) -> UInt64 {
+        for option in options.split(separator: ",") where option.hasPrefix("size=") {
+            var digits = option.dropFirst(5).lowercased()
+            if digits.hasSuffix("b") { digits.removeLast() }
+            let shift: UInt64 = ["k": 10, "m": 20, "g": 30, "t": 40][digits.last.map(String.init) ?? ""] ?? 0
+            if shift > 0 { digits.removeLast() }
+            if let n = UInt64(digits), n <= UInt64.max >> shift { return n << shift }
+        }
+        return 0
     }
 
     static func tmpfsDir(_ c: Ctr, _ dst: String) -> String { "\(c.cdir)/tmpfs/\(Store.sha256(Data(dst.utf8)).prefix(12))" }
