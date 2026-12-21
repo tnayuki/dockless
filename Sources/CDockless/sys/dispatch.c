@@ -107,6 +107,7 @@ static int64_t tmpfile_open(int dirfd, const char *gp, int64_t flags, int64_t mo
 
 int (*dkl_proc_hook)(const char *guest, char *out, int follow, const char *dir) = 0;  // vm/procfs.c: a VM's processes
 int (*dkl_fd_hook)(int fd) = 0;  // vm/: the host fd behind a guest fd number
+__thread int dkl_open_created;  // set by an open: whether it made its file
 __thread char dkl_open_host[4096];  // vm/: the host path the open in this call opens, resolved already (else none)
 int (*dkl_adopt_hook)(const int *h, int n, int *g) = 0;  // vm/: host fds made inside a call become the process's, all or none
 void (*dkl_rights_hook)(int via, const char *to, const int *h, int n, int sent) = 0;  // vm/: host fds sent in SCM_RIGHTS on via (sent), or received (not)
@@ -961,6 +962,7 @@ void sys_dispatch(ctx_t *c) {
     case 55: r = fd_read_only((int)A0) ? -30 : R(set_owner(NULL, (int)A0, (int32_t)A1, (int32_t)A2)); break;
     case 56: { // openat
       DBG("open %s\n", c->args->path[1]);
+      dkl_open_created = 0;
       if ((A2 & 020000000) && !(A2 & 010000000)) { r = tmpfile_open((int)A0, c->args->path[1], (int64_t)A2, (int64_t)A3, p1); break; }  // O_TMPFILE
       { const char *gp = c->args->path[1]; size_t gl = strlen(gp); if ((A2 & 0100) && gl && gp[gl - 1] == '/') { r = sys_create_slash((int)A0, gp); break; } }
       char place[4096] = "";  // (in a mount: the guest path it is opened by, for a directory mounted twice)
@@ -1131,6 +1133,7 @@ void sys_dispatch(ctx_t *c) {
       }
       if (r >= 0) {
         fd_closed((int)r);
+        dkl_open_created = created || ns_new;
         if (hn >= 0) memfd_copy(hn, (int)r);
         if (place[0]) sys_fd_place_note((int)r, p1, place);
         if (created) { guest_made_mode(NULL, (int)r, (mode_t)A3); created_set_id((int)r, (mode_t)A3); owned_by_creator_asked(NULL, (int)r, (int)(A3 & 07777)); }
@@ -1729,7 +1732,7 @@ void sys_dispatch(ctx_t *c) {
       if (nr == 203 && abstract && r == -2) r = -111;  // nothing bound to the name: Linux's ECONNREFUSED, not its file's ENOENT
       if (nr == 200 && !r && un) sp_bound((int)A0, sun);
       if (nr == 200 && !r && un && sys_ns_on() && ov_ns_sock_bound()) {}  // (named in the name store, the binder's)
-      else if (nr == 200 && !r && un && sun[0] == '/') { guest_made_mode(sun, -1, 0777); owned_by_creator(sun, -1); }  // (its file the binder's)
+      else if (nr == 200 && !r && un && sun[0] == '/') { guest_made_mode(sun, -1, 0777); owned_by_creator(sun, -1); hostev_event(0x100, sun, -1, NULL, 0, 0); }  // (its file the binder's; IN_CREATE)
       if (nr == 200 && !r && !net_dir[0] && (ss.ss_family == AF_INET || ss.ss_family == AF_INET6)) net_asked((int)A0, wild);
       // a TCP connection under way has its own address, peer or not yet (or no more), as an accepted one does
       int st = 0; socklen_t sl = sizeof st;

@@ -256,8 +256,9 @@ typedef struct ino_ev { struct ino_ev *next; int wd; uint32_t mask, cookie; char
 typedef struct {
   int used, rfd, wfd, fl, next_wd, dirty;  // fl: the guest's file status flags (O_NONBLOCK, ...); atomic
   int nw;
-  // host paths, resolved; entries seen. Or (ino set) a name store's inode, tagged with its tree (sys/overlay.c)
-  struct { int wd; uint32_t mask; char path[1024]; char **known; int nknown, capknown; uint64_t ino; } w[MAXWATCH];
+  // host paths, resolved; entries seen. Or (ino set) a name store's inode, tagged with its tree (sys/overlay.c),
+  // or a tmpfs or bind mount's host inode; a bind mount's (fse) with its path too, for the Mac's own changes
+  struct { int wd; uint32_t mask; char path[1024]; char **known; int nknown, capknown; uint64_t ino; int fse; } w[MAXWATCH];
   ino_ev_t *head, *tail;
   int queued;
   FSEventStreamRef stream;
@@ -398,15 +399,21 @@ extern int vm_log;
 extern int vcpu_demand;
 extern int hrefs[HREF_MAX];
 extern uint64_t hwino[HREF_MAX];
+extern uint64_t hnino[HREF_MAX];
+extern uint8_t hndir[HREF_MAX];
 extern uint8_t hkind[HREF_MAX];
 extern uint8_t hopath[HREF_MAX];
 extern uint8_t htmp[HREF_MAX];
+extern uint8_t hmade[HREF_MAX];
 extern uint8_t hsig[HREF_MAX];
 void htmp_event(int h, uint32_t mask);
-void htmp_opened(int h);
+void htmp_opened(int h, int how);
+void href_refused(int h);
+int htmp_open(const struct stat *st, const char *path);
 int64_t dn_notify(proc_t *p, int fd, int h, uint32_t mask);  // F_NOTIFY (vm/inotify.c)
 void dn_close(const files_t *f, int h);
 void dn_flush(void);
+void ino_drain(void);
 int file_shared_writable(int h);  // (vm/mm.c)
 void fasync_set(int h, int fd, int on);  // (vm/fasync.c)
 int fasync_is(int h);
@@ -688,6 +695,7 @@ int mq_is(int h);
 void ipc_proc_print(FILE *f, int sem);  // /proc/sysvipc's msg (0) and sem (1)
 void shm_proc_print(FILE *f);           // and its shm (vm/shm.c)
 void known_free(vino_t *v, int i);
+void ino_unwatch(vino_t *v, int i);
 int64_t ino_init(proc_t *p, int flags);
 int64_t ino_add(proc_t *p, int fd, const char *guest, uint32_t mask);
 int64_t ino_rm(proc_t *p, int fd, int wd);

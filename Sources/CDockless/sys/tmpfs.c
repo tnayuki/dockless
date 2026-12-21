@@ -63,29 +63,67 @@ int tmpfs_index(const char *path, int fd) { const struct temporary_mount *m = lo
 // the guest path of host path host, in tmpfs mount i (that mount's place, whatever other mount shows the directory)
 void tmpfs_to_guest(int i, const char *host, char *out, size_t n) { snprintf(out, n, "%s%s", mounts[i].guest, host + strlen(mounts[i].host)); }
 const char *tmpfs_host(int i) { return i >= 0 && i < count ? mounts[i].host : NULL; }
-int tmpfs_watched(void) {
-  for (int i = 0; i < count; i++) if (ov_ev_watched(OV_TMP_T + i)) return 1;
+
+// The host trees whose changes inotify hears from this engine's own calls (vm/syscall.c): the tmpfs mounts
+// (slot i), then the bind mounts (slot count + j, sys/path.c's), each slot's events in ring OV_TMP_T + slot.
+// A bind mount's Mac-side changes come from FSEvents (vm/inotify.c), which leaves out this process's own.
+// Each tree's path as given and as the host resolves it (F_GETPATH's), both set before the first guest thread.
+static char canon[64][PATH_MAX];
+static pthread_once_t canon_once = PTHREAD_ONCE_INIT;
+static int slots(void) { int n = count + sys_mount_count(); return n > 64 ? 64 : n; }
+const char *hostev_host(int k) { return k < 0 || k >= slots() ? NULL : k < count ? mounts[k].host : sys_mount_host(k - count, NULL); }
+int hostev_bind(int k) { return k >= count && k < slots(); }
+static void canon_fill(void) {
+  for (int k = 0; k < slots(); k++) if (!realpath(hostev_host(k), canon[k])) canon[k][0] = 0;
+}
+static size_t prefix(const char *path, const char *dir) {
+  size_t n = strlen(dir);
+  return n && !strncmp(path, dir, n) && (!path[n] || path[n] == '/') ? n : 0;
+}
+int hostev_slot(const char *path, int fd) {
+  int n = slots();
+  if (!n) return -1;
+  pthread_once(&canon_once, canon_fill);
+  char buf[PATH_MAX];
+  if (!path) {
+    if (fcntl(fd, F_GETPATH, buf) < 0) return -1;
+    path = buf;
+  }
+  int best = -1;
+  size_t bl = 0;
+  for (int k = 0; k < n; k++) {  // (the innermost)
+    size_t l = prefix(path, hostev_host(k)), c = prefix(path, canon[k]);
+    if (c > l) l = c;
+    if (l > bl) { bl = l; best = k; }
+  }
+  return best;
+}
+static size_t slot_len(int k, const char *path) {
+  size_t l = prefix(path, hostev_host(k)), c = prefix(path, canon[k]);
+  return l > c ? l : c;
+}
+int hostev_watched(void) {
+  for (int k = 0, n = slots(); k < n; k++) if (ov_ev_watched(OV_TMP_T + k)) return 1;
   return 0;
 }
-// what happened to a tmpfs file (path, else descriptor fd's; obj: its stat when it is gone already), for inotify:
-// an event in its mount's ring, with the directory it is named in and its name there (the mount's root: none)
-void tmpfs_event(uint32_t mask, const char *path, int fd, const struct stat *obj, uint32_t cookie, int last) {
+// what happened to a tree's file (path, else descriptor fd's; obj: its stat when it is gone already), for inotify:
+// an event in the tree's ring, with the directory it is named in and its name there (the tree's root: none)
+void hostev_event(uint32_t mask, const char *path, int fd, const struct stat *obj, uint32_t cookie, int last) {
   char buf[PATH_MAX];
   if (!path) {
     if (fcntl(fd, F_GETPATH, buf) < 0) return;
     path = buf;
   }
-  const struct temporary_mount *m = lookup(path, -1);
-  if (!m) return;
-  int t = OV_TMP_T + (int)(m - mounts);
+  int k = hostev_slot(path, -1);
+  if (k < 0) return;
+  int t = OV_TMP_T + k;
   if (!ov_ev_watched(t)) return;
   struct stat st, ds;
   if (!obj && lstat(path, &st)) return;
   if (!obj) obj = &st;
   uint64_t tag = (uint64_t)t << NS_TSHIFT, low = (1ull << NS_TSHIFT) - 1, dir = 0;
   const char *name = strrchr(path, '/');
-  size_t hl = strlen(m->host);
-  if (name && strlen(path) > hl) {
+  if (name && strlen(path) > slot_len(k, path)) {
     char d[PATH_MAX];
     snprintf(d, sizeof d, "%.*s", (int)(name - path), path);
     if (!stat(d, &ds)) dir = tag | ((uint64_t)ds.st_ino & low);
@@ -94,8 +132,6 @@ void tmpfs_event(uint32_t mask, const char *path, int fd, const struct stat *obj
   ov_ev_put(mask, dir, dir ? name : NULL, dir ? strlen(name) : 0, tag | ((uint64_t)obj->st_ino & low), obj->st_mode, last, cookie);
 }
 
-// Do not follow symlinks or change the process cwd. Recount on growth so
-// deletes, renames and O_TRUNC immediately release space.
 static uint64_t available(const struct temporary_mount *m) {
   char *paths[] = {(char *)m->host, NULL};
   FTS *tree = fts_open(paths, FTS_PHYSICAL | FTS_NOCHDIR | FTS_XDEV, NULL);

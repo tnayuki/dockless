@@ -109,7 +109,7 @@ static struct ovring *ov_tmprings[64];
 static struct ovring *ov_ring(int t) {
   if (t >= OV_TMP_T && t < OV_TMP_T + 64) {
     struct ovring *r = __atomic_load_n(&ov_tmprings[t - OV_TMP_T], __ATOMIC_ACQUIRE);
-    void *anon = r || !tmpfs_host(t - OV_TMP_T) ? MAP_FAILED : mmap(NULL, sizeof *r, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANON, -1, 0);
+    void *anon = r || !hostev_host(t - OV_TMP_T) ? MAP_FAILED : mmap(NULL, sizeof *r, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANON, -1, 0);
     if (anon != MAP_FAILED) {
       r = anon;
       struct ovring *none = NULL;
@@ -122,11 +122,24 @@ static struct ovring *ov_ring(int t) {
   }
   return !t ? ov_ring0 : t <= ov_ntrees ? ovt[t].ring : NULL;
 }
-void ov_ev_watch(int t, int delta) { struct ovring *r = ov_ring(t); if (r) __atomic_add_fetch(&r->pad[0], (uint64_t)(int64_t)delta, __ATOMIC_ACQ_REL); }
+// A name store's watches are counted in this engine alone (its ring is shared, and an engine gone would leave
+// its count): what only its own watchers hear (opens, reads, closes) is written while this engine has some.
+static int64_t ov_store_watches[64];
+void ov_ev_watch(int t, int delta) {
+  if (t >= 0 && t < OV_TMP_T) { __atomic_add_fetch(&ov_store_watches[t], delta, __ATOMIC_ACQ_REL); return; }
+  struct ovring *r = ov_ring(t);
+  if (r) __atomic_add_fetch(&r->pad[0], (uint64_t)(int64_t)delta, __ATOMIC_ACQ_REL);
+}
 int ov_ev_watched(int t) {  // (a tmpfs mount's ring not made yet: none, as no watch made it)
+  if (t >= 0 && t < OV_TMP_T) return __atomic_load_n(&ov_store_watches[t], __ATOMIC_ACQUIRE) > 0;
   struct ovring *r = t >= OV_TMP_T && t < OV_TMP_T + 64 ? __atomic_load_n(&ov_tmprings[t - OV_TMP_T], __ATOMIC_ACQUIRE) : ov_ring(t);
   return r && (int64_t)__atomic_load_n(&r->pad[0], __ATOMIC_ACQUIRE) > 0;
 }
+int ov_ns_watched(void) {  // whether this engine watches any name store
+  for (int t = 0; t <= ov_ntrees && t < OV_TMP_T; t++) if (__atomic_load_n(&ov_store_watches[t], __ATOMIC_ACQUIRE) > 0) return 1;
+  return 0;
+}
+int ov_ev_filled;  // a quarter of a ring written since the last look: this engine's watchers to read theirs (ino_drain)
 void (*ov_ev_hook)(uint32_t mask, uint64_t dir, uint64_t ino, uint32_t mode, uint32_t cookie);
 void ov_ev_put(uint32_t mask, uint64_t dir, const char *name, size_t nl, uint64_t ino, uint32_t mode, int last, uint32_t cookie) {
   if (ov_quiet) return;
@@ -134,13 +147,13 @@ void ov_ev_put(uint32_t mask, uint64_t dir, const char *name, size_t nl, uint64_
   uint64_t any = dir ? dir : ino, m = (1ull << NS_TSHIFT) - 1;
   struct ovring *r = ov_ring((int)(any >> NS_TSHIFT));
   if (!r || nl > 255) return;
-  if (mask == 2 && !dir) {  // (IN_MODIFY of the inode the event before was too, and no one has read that yet: one, as Linux merges them)
+  if ((mask == 2 || mask == 1) && !dir) {  // (IN_MODIFY or IN_ACCESS of the inode the event before was too, and no one has read that yet: one, as Linux merges them)
     uint64_t h = __atomic_load_n(&r->head, __ATOMIC_ACQUIRE);
     struct ovev *p = h ? &r->ev[(h - 1) % EVN] : NULL;
-    if (p && h > __atomic_load_n(&r->seen, __ATOMIC_ACQUIRE) && __atomic_load_n(&p->seq, __ATOMIC_ACQUIRE) == h && p->mask == 2 && p->ino == (ino & m)) return;
+    if (p && h > __atomic_load_n(&r->seen, __ATOMIC_ACQUIRE) && __atomic_load_n(&p->seq, __ATOMIC_ACQUIRE) == h && p->mask == mask && p->ino == (ino & m)) return;
   }
   char pn[256];
-  if ((mask == 2 || mask == 8) && !dir && (any >> NS_TSHIFT) < OV_TMP_T && __atomic_load_n(&r->seen, __ATOMIC_ACQUIRE)) {  // (watched: the name it has now, gone by when the watcher looks)
+  if ((mask == 1 || mask == 2 || mask == 8 || mask == 0x10 || mask == 0x20) && !dir && (any >> NS_TSHIFT) < OV_TMP_T && __atomic_load_n(&r->seen, __ATOMIC_ACQUIRE)) {  // (watched: the name it has now, gone by when the watcher looks)
     uint64_t d;
     if (!ns_parent(ov_ns(), ino, &d, pn, sizeof pn)) { dir = d; name = pn; nl = strlen(pn); }
   }
@@ -152,6 +165,7 @@ void ov_ev_put(uint32_t mask, uint64_t dir, const char *name, size_t nl, uint64_
   if (nl) memcpy(e->name, name, nl);
   e->name[nl] = 0;
   __atomic_store_n(&e->seq, i + 1, __ATOMIC_RELEASE);
+  if (i % (EVN / 4) == EVN / 4 - 1) __atomic_store_n(&ov_ev_filled, 1, __ATOMIC_RELEASE);
 }
 static void ov_notify(const struct ns_event *e) { ov_ev_put(e->mask, e->dir, e->name, e->nl, e->ino, e->mode, e->last, e->cookie); }
 uint64_t ov_ev_head(int t) { struct ovring *r = ov_ring(t); return r ? __atomic_load_n(&r->head, __ATOMIC_ACQUIRE) : 0; }
@@ -194,6 +208,22 @@ uint64_t ov_ns_inode(const char *path, int fd) {
   return i && end == v + k ? (uint64_t)t << NS_TSHIFT | i : 0;
 }
 uint64_t ov_ns_object(int h) { return ov_ns_inode(NULL, h); }
+// the same for any descriptor: a directory, which has no object, by the guest path it was opened at (0: none in a
+// store, or an image's not copied up, which no one watches). *mode: the inode's
+uint64_t ov_ns_opened(int h, uint32_t *mode) {
+  char g[4096];
+  int ro;
+  struct stat st;
+  uint64_t ino = ov_ns_object(h);
+  if (!ino) {
+    if (sys_fd_guest(h, g, sizeof g) || g[0] != '/') return 0;
+    int b = sys_guest_mount(g, &ro);
+    if ((b >= 0 && b < MNT_TREE) || ov_ns_walk(g, strlen(g), &ino)) return 0;
+  }
+  if (ov_ns_getattr(ino, &st)) return 0;
+  *mode = st.st_mode;
+  return ino;
+}
 // one name of inode ino (its directory, the name) and its mode
 int ov_ns_name(uint64_t ino, uint64_t *dir, char *name, size_t n, uint32_t *mode) {
   struct ns_attr a;

@@ -188,5 +188,26 @@ int main(void) {
   // F_CREATED_QUERY (1028): the open that made the descriptor made its file, or not
   int c1 = open("/t/q", O_CREAT | O_RDONLY, 0600), c2 = open("/t/q", O_RDONLY), c3 = open("/t/q", O_CREAT | O_RDONLY, 0600);
   printf("created %d %d %d\n", fcntl(c1, 1028, 0), fcntl(c2, 1028, 0), fcntl(c3, 1028, 0));
+  // more events than a queue takes (max_queued_events), written faster than anything reads: the first 16,384 and
+  // then IN_Q_OVERFLOW, last
+  {
+    int fd = open("/t/many", O_CREAT | O_RDWR, 0644), in3 = inotify_init1(IN_NONBLOCK), n = 0, last = 0, over = 0;
+    char c = 'x';
+    pwrite(fd, &c, 1, 0);
+    inotify_add_watch(in3, "/t/many", IN_ACCESS | IN_MODIFY);
+    for (int k = 0; k < 10000; k++) { pread(fd, &c, 1, 0); pwrite(fd, &c, 1, 0); }
+    static char many[65536];
+    for (long got; (got = read(in3, many, sizeof many)) > 0;)
+      for (long at = 0; at < got;) {
+        struct inotify_event *e = (struct inotify_event *)(many + at);
+        last = e->mask == IN_Q_OVERFLOW && e->wd == -1;
+        if (last) over++; else n++;
+        at += (long)sizeof *e + e->len;
+      }
+    printf("overflow %d %d %d\n", n, over, last);
+    close(fd);
+    close(in3);
+    unlink("/t/many");
+  }
   return 0;
 }

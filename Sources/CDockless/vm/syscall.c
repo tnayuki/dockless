@@ -259,7 +259,7 @@ static int seal_refuses(int nr, uint64_t *a, const uint64_t *saved, uint64_t siz
   }
   return 0;
 }
-// a tmpfs change's file (inotify, sys/tmpfs.c's tmpfs_event): the host path a call names (raw: its dirfd as
+// a tmpfs or bind mount change's file (inotify, sys/tmpfs.c's hostev_event): the host path a call names (raw: its dirfd as
 // given, h that descriptor's host fd), its last link followed or not; -1 when it has none
 static int tev_path(proc_t *p, int raw, int h, const char *path, int follow, char *out) {
   char g[4096], dir[4096];
@@ -269,7 +269,7 @@ static int tev_path(proc_t *p, int raw, int h, const char *path, int follow, cha
     snprintf(dir + strlen(dir), sizeof dir - strlen(dir), "/%s", path);
     exe_path(p->cwd, p->gcwd, dir, g, sizeof g);
   } else return -1;
-  return sys_resolve(g, out, follow) || tmpfs_index(out, -1) < 0 ? -1 : 0;
+  return sys_resolve(g, out, follow) || hostev_slot(out, -1) < 0 ? -1 : 0;
 }
 static void tev_fd(int h, uint32_t mask) {
   htmp_event(h, mask);
@@ -1692,11 +1692,11 @@ int vm_syscall(vtask_t *t) {
         pthread_mutex_lock(&proc_lock); href_put(h); pthread_mutex_unlock(&proc_lock);
         break;
       }
-      if (a[1] == 1028) {  // F_CREATED_QUERY: whether the open that made this descriptor made its file (a tmpfs mount's known)
+      if (a[1] == 1028) {  // F_CREATED_QUERY: whether the open that made this descriptor made its file
         pthread_mutex_lock(&proc_lock);
         int h = fd_host(p, (int)a[0]);
         pthread_mutex_unlock(&proc_lock);
-        r = h < 0 ? -9 : h < HREF_MAX && (htmp[h] & 4) ? 1 : 0;
+        r = h < 0 ? -9 : h < HREF_MAX && hmade[h];
         break;
       }
       if (a[1] == 10 || a[1] == 11 || a[1] == 1026) {  // F_SETSIG, F_GETSIG (the signal a descriptor's notices send), F_NOTIFY
@@ -1883,15 +1883,11 @@ int vm_syscall(vtask_t *t) {
         if (nr == 73) { sys_pollfds = NULL; pthread_mutex_lock(&proc_lock); for (int k = 0; k < npfd; k++) href_put(hpf[k].fd); pthread_mutex_unlock(&proc_lock); if (hpf != hpf_s) free(hpf); }
         break;
       }
-      // a change in a tmpfs mount someone watches: the paths it names, and what they were before (inotify)
+      // a change in a tmpfs or bind mount someone watches: the paths it names, and what they were before (inotify)
       int tev = 0, tev_had = 0;
       char tev_a[4096], tev_b[4096];
       struct stat tev_sa, tev_sb;
-      // (an open that may make its file, in any tmpfs mount: whether it did, for F_CREATED_QUERY too)
-      if (nr == 56 && (saved[2] & 0100) && tmpfs_host(0)) {
-        tev = !tev_path(p, (int)saved[0], (int)a[0], args.path[1], 0, tev_a);
-        tev_had = tev && !lstat(tev_a, &tev_sa);
-      } else if (tmpfs_watched()) {
+      if (nr != 56 && hostev_watched()) {
         int fl = !(saved[3] & 0x100);
         switch (nr) {
           case 33: case 34: case 35: tev = !tev_path(p, (int)saved[0], (int)a[0], args.path[1], 0, tev_a); break;
@@ -1908,6 +1904,7 @@ int vm_syscall(vtask_t *t) {
           case 6: case 15: tev = !tev_path(p, -100, -1, args.path[0], 0, tev_a); break;
         }
         if (tev && (nr == 35 || nr == 38 || nr == 276) && lstat(tev_a, &tev_sa)) tev = 0;
+        if (tev && (nr == 38 || nr == 276) && tev_had && tev_sb.st_ino == tev_sa.st_ino && tev_sb.st_dev == tev_sa.st_dev) tev = 0;  // (two names of one file: nothing happens)
       }
       // a rename: its two guest paths, for the working directories that follow it
       char rn_from[4096], rn_to[4096];
@@ -2006,42 +2003,59 @@ int vm_syscall(vtask_t *t) {
         }
       }
       guest_io_done(&io, r);
-      // a name store's file written (inotify's IN_MODIFY; IN_CLOSE_WRITE when its last descriptor goes, href_put)
-      if (nr == 56 && r >= 0 && r < HREF_MAX && (saved[2] & 3) && sys_ns_on()) {
-        hwino[r] = ov_ns_object((int)r);
-        if (hwino[r] && (saved[2] & 01000)) ov_ev_put(IN_MODIFY, 0, NULL, 0, hwino[r], 0, 0, 0);
+      // a name store's file opened (inotify's IN_OPEN, when a store is watched), written (IN_MODIFY; IN_CLOSE_WRITE
+      // when its last descriptor goes, href_put), read (IN_ACCESS; IN_CLOSE_NOWRITE)
+      if (nr == 56 && r >= 0 && r < HREF_MAX && sys_ns_on() && !(saved[2] & 010000000) && ((saved[2] & 3) || ov_ns_watched())) {
+        uint32_t mode = 0;
+        int heard = ov_ns_watched();
+        uint64_t o = heard ? ov_ns_opened((int)r, &mode) : ov_ns_object((int)r);
+        hwino[r] = (saved[2] & 3) ? o : 0;
+        hnino[r] = heard ? o : 0;
+        hndir[r] = heard && S_ISDIR(mode);
+        if (heard && o && ov_ev_watched((int)(o >> 40))) ov_ev_put(IN_OPEN, 0, NULL, 0, o, mode, 0, 0);
+        if (hwino[r] && (saved[2] & 01000) && !dkl_open_created) ov_ev_put(IN_MODIFY, 0, NULL, 0, hwino[r], 0, 0, 0);
       }
+      if (r >= 0 && (nr == 63 || nr == 65 || nr == 67 || nr == 69 || nr == 286 || nr == 61) && hfd0 >= 0 && hfd0 < HREF_MAX && hnino[hfd0] &&
+          (r > 0 || nr == 61) && ov_ev_watched((int)(hnino[hfd0] >> 40)))
+        ov_ev_put(IN_ACCESS, 0, NULL, 0, hnino[hfd0], hndir[hfd0] ? S_IFDIR : 0, 0, 0);
       if (dst >= 0 && dst < HREF_MAX && hwino[dst] && ((r > 0 && (nr == 64 || nr == 66 || nr == 68 || nr == 70 || nr == 287 || nr == 71 || inout)) || (r == 0 && (nr == 46 || nr == 47))))
         ov_ev_put(IN_MODIFY, 0, NULL, 0, hwino[dst], 0, 0, 0);
-      // a tmpfs file's (inotify): its open (made by it: IN_CREATE first), reads, writes, and the changes named above
+      // a tmpfs or bind mount file's (inotify; hostev_event leaves out the rest, looked at only while watched): its open (made by it: IN_CREATE first), reads, writes, and the changes named above
       if (nr == 56 && r >= 0 && r < HREF_MAX) {
-        htmp[r] = tmpfs_host(0) && tmpfs_index(NULL, (int)r) >= 0 ? 1 | ((saved[2] & 3) ? 2 : 0) | (tev && !tev_had ? 4 : 0) : 0;
-        if (tev && !tev_had && tmpfs_watched()) tmpfs_event(IN_CREATE, NULL, (int)r, NULL, 0, 0);
-        htmp_opened((int)r);
+        struct stat ost;
+        hmade[r] = (uint8_t)dkl_open_created;
+        if (dkl_open_created && hostev_watched()) hostev_event(IN_CREATE, NULL, (int)r, NULL, 0, 0);
+        htmp_opened((int)r, hostev_host(0) && !(saved[2] & 010000000) ? 1 | ((saved[2] & 3) ? 2 : 0) : 0);
         htmp_event((int)r, IN_OPEN);
-        if (htmp[r] && tev_had && (saved[2] & 01000)) tev_fd((int)r, IN_MODIFY);
+        if (htmp[r] && !dkl_open_created && (saved[2] & 01000) && hostev_watched() && !fstat((int)r, &ost) && S_ISREG(ost.st_mode)) tev_fd((int)r, IN_MODIFY);
       }
-      if (r > 0 && (nr == 63 || nr == 65 || nr == 67 || nr == 69 || nr == 286)) tev_fd(hfd0, IN_ACCESS);
+      if ((r > 0 && (nr == 63 || nr == 65 || nr == 67 || nr == 69 || nr == 286)) || (r >= 0 && nr == 61)) tev_fd(hfd0, IN_ACCESS);
       if (dst >= 0 && ((r > 0 && (nr == 64 || nr == 66 || nr == 68 || nr == 70 || nr == 287 || nr == 71 || inout)) || (r == 0 && (nr == 46 || nr == 47))))
         tev_fd(dst, IN_MODIFY);
       if (r == 0 && (nr == 52 || nr == 55 || nr == 7 || nr == 16 || (nr == 88 && !args.path[1]))) tev_fd(hfd0, IN_ATTRIB);
       if (tev && r == 0) {
         static uint32_t cookies;
         switch (nr) {
-          case 33: case 34: case 36: tmpfs_event(IN_CREATE, tev_a, -1, NULL, 0, 0); break;
-          case 37: if (tev_had) tmpfs_event(IN_ATTRIB, tev_b, -1, NULL, 0, 0); tmpfs_event(IN_CREATE, tev_a, -1, NULL, 0, 0); break;
-          case 35: tmpfs_event(IN_DELETE, tev_a, -1, &tev_sa, 0, S_ISDIR(tev_sa.st_mode) || tev_sa.st_nlink <= 1); break;
+          case 33: case 34: case 36: hostev_event(IN_CREATE, tev_a, -1, NULL, 0, 0); break;
+          case 37: if (tev_had) hostev_event(IN_ATTRIB, tev_b, -1, NULL, 0, 0); hostev_event(IN_CREATE, tev_a, -1, NULL, 0, 0); break;
+          // (a file still open somewhere is gone, IN_DELETE_SELF, only with its last descriptor: href_put)
+          case 35: hostev_event(IN_DELETE, tev_a, -1, &tev_sa, 0, S_ISDIR(tev_sa.st_mode) || (tev_sa.st_nlink <= 1 && !htmp_open(&tev_sa, tev_a))); break;
           case 38: case 276: {
+            int swap = nr == 276 && (saved[4] & 2);
             uint32_t ck = __atomic_add_fetch(&cookies, 1, __ATOMIC_RELAXED) | ((uint32_t)p->pid << 20);
-            tmpfs_event(IN_MOVED_FROM, tev_a, -1, &tev_sa, ck, 0);
-            tmpfs_event(IN_MOVED_TO, tev_b, -1, &tev_sa, ck, 0);
-            if (tev_had && tev_sb.st_ino != tev_sa.st_ino && !(nr == 276 && (saved[4] & 2)))  // (the one it replaced: gone with its name)
-              tmpfs_event(IN_DELETE_SELF, tev_b, -1, &tev_sb, 0, 1);
+            hostev_event(IN_MOVED_FROM, tev_a, -1, &tev_sa, ck, 0);
+            hostev_event(IN_MOVED_TO, tev_b, -1, &tev_sa, ck, 0);
+            if (tev_had && !swap)  // (the one it replaced: a link less, and gone if that was its last and nothing has it open)
+              hostev_event(IN_DELETE_SELF, tev_b, -1, &tev_sb, 0, S_ISDIR(tev_sb.st_mode) || (tev_sb.st_nlink <= 1 && !htmp_open(&tev_sb, tev_b)));
+            if (tev_had && swap) {  // (RENAME_EXCHANGE: the other one's move too)
+              ck = __atomic_add_fetch(&cookies, 1, __ATOMIC_RELAXED) | ((uint32_t)p->pid << 20);
+              hostev_event(IN_MOVED_FROM, tev_b, -1, &tev_sb, ck, 0);
+              hostev_event(IN_MOVED_TO, tev_a, -1, &tev_sb, ck, 0);
+            }
             break;
           }
-          case 45: tmpfs_event(IN_MODIFY, tev_a, -1, NULL, 0, 0); break;
-          case 56: break;  // (above)
-          default: tmpfs_event(IN_ATTRIB, tev_a, -1, NULL, 0, 0); break;
+          case 45: hostev_event(IN_MODIFY, tev_a, -1, NULL, 0, 0); break;
+          default: hostev_event(IN_ATTRIB, tev_a, -1, NULL, 0, 0); break;
         }
       }
       // F_SETFL's O_ASYNC, once it took the rest: the engine's (vm/fasync.c), the host's own left alone (sys/path.c's
@@ -2051,6 +2065,7 @@ int vm_syscall(vtask_t *t) {
         if (!sys_fd_fstat(hfd0, &fst) && !S_ISREG(fst.st_mode) && !S_ISDIR(fst.st_mode)) fasync_set(hfd0, (int)saved[0], (saved[2] & 020000) != 0);
       }
       if (nr == 25 && saved[1] == 3 && r >= 0 && fasync_is(hfd0)) r |= 020000;  // (F_GETFL: O_ASYNC as set)
+      ino_drain();
       dn_flush();  // (dnotify's signals for what this call changed: before it returns, as Linux's)
       if (nr == 73) {
         sys_pollfds = NULL;
@@ -2070,7 +2085,7 @@ int vm_syscall(vtask_t *t) {
         proc_t *to = proc_by_pid(proc_noted_open((int)r));
         if (to) proc_dump_mode((int)r, (int)(saved[2] & 3));  // (what the guest opened it for: the host fd may be read-write)
         // to write it (O_TRUNC too): its process's owner, or root (Linux's 0644, its owner the process's)
-        if (to && ((saved[2] & 3) || (saved[2] & 01000)) && t->ids.e_uid && t->ids.e_uid != to->ids.e_uid) { proc_closed_fd((int)r); close((int)r); r = -EACCES; }
+        if (to && ((saved[2] & 3) || (saved[2] & 01000)) && t->ids.e_uid && t->ids.e_uid != to->ids.e_uid) { proc_closed_fd((int)r); href_refused((int)r); close((int)r); r = -EACCES; }
         pthread_mutex_unlock(&proc_lock);
       }
       // a running program's file opened for writing: ETXTBSY, as Linux's deny_write_access (any process's program,
@@ -2078,7 +2093,10 @@ int vm_syscall(vtask_t *t) {
       if (r >= 0 && nr == 56 && (saved[2] & 3) && !(saved[2] & 010000000) && args.path[1]) {
         struct stat st;
         char g[4096];
-        if (!fstat((int)r, &st) && S_ISREG(st.st_mode) && !sys_fd_guest((int)r, g, sizeof g) && exe_named(g, 0)) { sys_fd_close((int)r); r = -26; }
+        if (!fstat((int)r, &st) && S_ISREG(st.st_mode) && !sys_fd_guest((int)r, g, sizeof g) && exe_named(g, 0)) {
+          pthread_mutex_lock(&proc_lock); href_refused((int)r); pthread_mutex_unlock(&proc_lock);
+          sys_fd_close((int)r); r = -26;
+        }
       }
       if (r >= 0 && nr < 460 && newfd[nr]) {
         int hr = (int)r;

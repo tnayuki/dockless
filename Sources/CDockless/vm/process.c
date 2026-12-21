@@ -6,23 +6,77 @@ static int64_t do_wait(vtask_t *t, int kind, int id, int *status, int options, i
 
 int hrefs[HREF_MAX] = {0};
 uint64_t hwino[HREF_MAX] = {0};  // a name store's file opened to write: its inode (tagged, sys/overlay.c)
+uint64_t hnino[HREF_MAX] = {0};  // a name store's file opened while a store is watched: its inode (opens, reads, closes)
+uint8_t hndir[HREF_MAX] = {0};   // and whether that is a directory
 uint8_t hfull[HREF_MAX] = {0};   // a host fd the guest opened as /dev/full (the Mac's /dev/zero): writes fail, ENOSPC
 uint8_t hopath[HREF_MAX] = {0};  // a host fd the guest opened with O_PATH (an ordinary read-only open on the Mac)
 uint8_t hsig[HREF_MAX] = {0};    // a host fd's F_SETSIG signal (0: SIGIO)
-uint8_t htmp[HREF_MAX] = {0};    // a tmpfs file opened (1; 2: for writing; 4: made by the open), its inotify events (vm/syscall.c)
+uint8_t htmp[HREF_MAX] = {0};    // a file opened where there are tmpfs or bind mounts (1; 2: for writing), its inotify events (vm/syscall.c)
+uint8_t hmade[HREF_MAX] = {0};   // a file its open made (F_CREATED_QUERY)
 static char *htpath[HREF_MAX];   // its host path as opened while watched: the name an unlinked one's events come by
-// an event of tmpfs file h's (its open, a read, a write, a last close): by the name it has, or, its last name gone,
+// an event of a tmpfs or bind mount file h's (its open, a read, a write, a last close): by the name it has, or, its last name gone,
 // the one it had (Linux's fsnotify_parent still finds the directory; IN_EXCL_UNLINK's watch is told nothing)
 void htmp_event(int h, uint32_t mask) {
-  if (h < 0 || h >= HREF_MAX || !htmp[h] || !tmpfs_watched()) return;
+  if (h < 0 || h >= HREF_MAX || !htmp[h] || !hostev_watched()) return;
   struct stat st;
-  if (htpath[h] && !fstat(h, &st) && st.st_nlink == 0) tmpfs_event(mask, htpath[h], -1, &st, 0, 1);
-  else tmpfs_event(mask, NULL, h, NULL, 0, 0);
+  if (htpath[h] && !fstat(h, &st) && st.st_nlink == 0) hostev_event(mask, htpath[h], -1, &st, 0, 1);
+  else hostev_event(mask, NULL, h, NULL, 0, 0);
 }
-void htmp_opened(int h) {
-  char p[PATH_MAX];
+static uint64_t htino[HREF_MAX];  // its inode, once looked for (0: not yet)
+static int htmp_top;              // (one past the highest h of them so far)
+// the next host fd from h on that has the file st open, -1 none (proc_lock held)
+static int htmp_next(const struct stat *st, int h) {
+  struct stat s;
+  for (int top = __atomic_load_n(&htmp_top, __ATOMIC_ACQUIRE); h < top; h++) {
+    if (!htmp[h] || (htino[h] && htino[h] != st->st_ino) || fstat(h, &s)) continue;
+    htino[h] = s.st_ino;
+    if (s.st_ino == st->st_ino && s.st_dev == st->st_dev) return h;
+  }
+  return -1;
+}
+// whether a file whose last name, host path path, just went is open still: its IN_DELETE_SELF comes with its last
+// close then (href_put), by that name
+int htmp_open(const struct stat *st, const char *path) {
+  int open = 0;
+  pthread_mutex_lock(&proc_lock);
+  for (int h = -1; (h = htmp_next(st, h + 1)) >= 0;) {
+    open = 1;
+    if (!htpath[h]) htpath[h] = strdup(path);
+  }
+  pthread_mutex_unlock(&proc_lock);
+  return open;
+}
+static void htmp_closed(int h) {
+  struct stat st;
+  int o;
+  htmp_event(h, htmp[h] & 2 ? IN_CLOSE_WRITE : IN_CLOSE_NOWRITE);
+  if (htpath[h] && hostev_watched() && !fstat(h, &st) && st.st_nlink == 0 && !S_ISDIR(st.st_mode) &&
+      ((o = htmp_next(&st, 0)) < 0 || (o == h && htmp_next(&st, h + 1) < 0)))
+    hostev_event(IN_DELETE_SELF, htpath[h], -1, &st, 1, 1);
+  htmp[h] = 0;
   free(htpath[h]);
-  htpath[h] = htmp[h] && tmpfs_watched() && fcntl(h, F_GETPATH, p) >= 0 ? strdup(p) : NULL;
+  htpath[h] = NULL;
+}
+void htmp_opened(int h, int how) {
+  char p[PATH_MAX];
+  // (one with no name yet, an O_TMPFILE's: linkat's is found once it has it)
+  char *path = how && hostev_watched() && !memfd_unnamed(h) && fcntl(h, F_GETPATH, p) >= 0 ? strdup(p) : NULL;
+  pthread_mutex_lock(&proc_lock);
+  free(htpath[h]);
+  htpath[h] = path;
+  htino[h] = 0;
+  htmp[h] = (uint8_t)how;
+  if (how && h < MAXHOSTFD && h >= htmp_top) __atomic_store_n(&htmp_top, h + 1, __ATOMIC_RELEASE);
+  pthread_mutex_unlock(&proc_lock);
+}
+// an open whose host fd becomes no process's after all (EMFILE, ETXTBSY), about to be closed: nothing noted of it
+// left to its number's next (proc_lock held)
+void href_refused(int h) {
+  if (h < 0 || h >= HREF_MAX) return;
+  hwino[h] = hnino[h] = 0;
+  hmade[h] = htmp[h] = 0;
+  free(htpath[h]);
+  htpath[h] = NULL;
 }
 uint8_t hkind[HREF_MAX] = {0};  // 0: not looked at, 1: never makes a call wait (files, /dev/null...), 2: may
 
@@ -172,11 +226,14 @@ void href_get(int h) { if (h >= 0 && h < HREF_MAX) hrefs[h]++; }
 void href_put(int h) {
   if (h < 0 || h >= HREF_MAX || --hrefs[h] > 0) return;
   hrefs[h] = 0;
-  if (hwino[h]) { ov_ev_put(IN_CLOSE_WRITE, 0, NULL, 0, hwino[h], 0, 0, 0); hwino[h] = 0; }
+  if (hwino[h]) ov_ev_put(IN_CLOSE_WRITE, 0, NULL, 0, hwino[h], 0, 0, 0);
+  else if (hnino[h] && ov_ev_watched((int)(hnino[h] >> 40))) ov_ev_put(IN_CLOSE_NOWRITE, 0, NULL, 0, hnino[h], hndir[h] ? S_IFDIR : 0, 0, 0);
+  hwino[h] = hnino[h] = 0;
   hsig[h] = 0;
   dn_close(NULL, h);
   fasync_close(h);
-  if (htmp[h]) { htmp_event(h, htmp[h] & 2 ? IN_CLOSE_WRITE : IN_CLOSE_NOWRITE); htmp[h] = 0; free(htpath[h]); htpath[h] = NULL; }
+  if (htmp[h]) htmp_closed(h);
+  hmade[h] = 0;
   hkind[h] = 0;
   hopath[h] = 0;
   hfull[h] = 0;
@@ -194,7 +251,7 @@ void href_put(int h) {
     if (v->timer) { dispatch_source_cancel(v->timer); dispatch_release(v->timer); v->timer = NULL; }
     memset(v->posset, 0, sizeof v->posset);
     for (ino_ev_t *e = v->head; e;) { ino_ev_t *x = e->next; free(e); e = x; }
-    for (int k = 0; k < v->nw; k++) known_free(v, k);
+    for (int k = 0; k < v->nw; k++) { ino_unwatch(v, k); known_free(v, k); }
     v->head = v->tail = NULL; v->queued = 0; v->used = 0; v->nw = 0;
     close(v->wfd);
     pthread_mutex_unlock(&v->lock);
@@ -250,7 +307,7 @@ void fd_drop(proc_t *p, int g) {
 int fd_adopt(proc_t *p, int h, int min) {
   if (h < 0) return -9;
   int g = h >= MAXHOSTFD && !(h >= VFD_BASE && h < HREF_MAX) ? -24 : fd_install(p, h, min, sys_fd_cloexec(h));
-  if (g < 0) { snd_closed(h); gpu_closed(h); sys_close(h); return g; }
+  if (g < 0) { href_refused(h); snd_closed(h); gpu_closed(h); sys_close(h); return g; }
   gpu_dma_adopt(h);
   hrefs[h] = 1;
   return g;

@@ -296,13 +296,19 @@ struct stat;
 int sys_ns_on(void);
 int ov_ns_entry(int dirfd, const char *guest, int follow, uint64_t *ino, struct stat *st);
 struct ov_event { uint32_t mask, cookie, mode; int last; uint64_t dir, ino; char name[256]; };
-#define OV_TMP_T 64  // the event rings' trees from here: tmpfs mounts' (their inodes the host's)
+#define OV_TMP_T 64  // the event rings' trees from here: tmpfs and bind mounts' (sys/tmpfs.c's hostev; their inodes the host's)
 void ov_ev_watch(int t, int delta);  // a watch on tree t's events added (1) or gone (-1)
 int ov_ev_watched(int t);
+extern int ov_ev_filled;
+int ov_ns_watched(void);  // whether this engine watches any name store (its opens, reads and closes then told)
 const char *tmpfs_host(int i);  // tmpfs mount i's host directory, NULL past the last
 int tmpfs_index(const char *path, int fd);  // the tmpfs mount a host path's or descriptor's file is in, -1 none
-void tmpfs_event(uint32_t mask, const char *path, int fd, const struct stat *obj, uint32_t cookie, int last);
-int tmpfs_watched(void);  // whether any tmpfs mount's events are watched
+// the host trees (tmpfs mounts, then bind mounts) whose changes inotify hears from the engine's own calls
+int hostev_slot(const char *path, int fd);  // the tree a host path's or descriptor's file is in (ring OV_TMP_T + it), -1 none
+const char *hostev_host(int k);  // tree k's host path, NULL past the last
+int hostev_bind(int k);  // whether tree k is a bind mount (its Mac-side changes from FSEvents)
+void hostev_event(uint32_t mask, const char *path, int fd, const struct stat *obj, uint32_t cookie, int last);
+int hostev_watched(void);  // whether any tree's events are watched
 uint64_t ov_ev_head(int t);
 // memfd seals (sys/path.c): F_SEAL_*
 enum { MS_SEAL = 1, MS_SHRINK = 2, MS_GROW = 4, MS_WRITE = 8, MS_FUTURE_WRITE = 0x10, MS_EXEC = 0x20 };
@@ -314,6 +320,7 @@ int memfd_seal_check(int h, int kind, int64_t to);
 extern void (*ov_ev_hook)(uint32_t mask, uint64_t dir, uint64_t ino, uint32_t mode, uint32_t cookie);
 void ov_ev_put(uint32_t mask, uint64_t dir, const char *name, size_t nl, uint64_t ino, uint32_t mode, int last, uint32_t cookie);
 uint64_t ov_ns_object(int h);
+uint64_t ov_ns_opened(int h, uint32_t *mode);
 int ov_ev_get(int t, uint64_t *pos, struct ov_event *out);
 int ov_ns_name(uint64_t ino, uint64_t *dir, char *name, size_t n, uint32_t *mode);
 const char *ov_store_dir(int t);  // inotify_add_watch's: read (0, or -EACCES)
@@ -338,6 +345,7 @@ int64_t sys_guest_readlink(const char *guest, char *out, size_t n);  // readlink
 int sys_guest_canon(const char *path, char *out, size_t n);
 extern __thread const char *sys_path_override;  // openat's path, in place of the guest's (openat2's resolved one)
 int proc_path(const char *guest, char *out, int follow);
+extern __thread int dkl_open_created;  // whether this call's open made its file
 extern __thread char dkl_open_host[4096];  // the host path this call's open opens, resolved already by vm/ (sys/dispatch.c)  // a /proc path's file, written fresh (sys/procfs.c)  // as Linux's d_path has it: links followed, no . or ..
 uint32_t net_my_ip(void);  // the container's address (host byte order), 0 without one (sys/net.c)
 int sys_tmpfs_add(const char *host, const char *guest, const char *size);
