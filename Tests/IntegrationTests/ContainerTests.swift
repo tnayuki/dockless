@@ -1528,6 +1528,9 @@ import Testing
             oldmask 0 0 200 200 2000 0 2000 1
             cpuid 1 No such device
             old 7fffffff ok
+            statflags EINVAL 8 selfmem
+            epollet 4096 1 1 1 1
+            pipewait 4096 S 9
 
             """
         #expect(r.status == 0 && r.stdout == want, "\(r.stdout) \(r.stderr)")

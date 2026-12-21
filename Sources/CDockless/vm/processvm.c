@@ -1,7 +1,8 @@
 // process_vm_readv and process_vm_writev, as Linux's mm/process_vm_access.c answers them: another process's
 // memory read or written through its page tables, as far as the first part that faults (the bytes moved so
 // far, EFAULT for none). The caller needs ptrace's attach access (PTRACE_MODE_ATTACH_REALCREDS): its real ids
-// every id of the target's and the target dumpable, or CAP_SYS_PTRACE.
+// every id of the target's and the target dumpable, or CAP_SYS_PTRACE; its own process it always has (an
+// undumpable one too, as Linux's same_thread_group).
 #include "vm.h"
 
 #define UIO_MAXIOV 1024
@@ -39,7 +40,7 @@ int64_t do_process_vm(vtask_t *t, int write, int pid, uint64_t lva, uint64_t ln,
   int may = 0;
   if (qm) {
     const struct dkl_ids *a = &t->ids, *b = &q->ids;
-    may = dkl_cap(&t->caps, 19) ||
+    may = q == t->proc || dkl_cap(&t->caps, 19) ||
           (!__atomic_load_n(&q->pflags.undumpable, __ATOMIC_RELAXED) && a->r_uid == b->r_uid && a->r_uid == b->e_uid &&
            a->r_uid == b->s_uid && a->r_gid == b->r_gid && a->r_gid == b->e_gid && a->r_gid == b->s_gid);
     if (may) __atomic_add_fetch(&qm->users, 1, __ATOMIC_SEQ_CST);

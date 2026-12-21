@@ -1328,9 +1328,10 @@ void sys_dispatch(ctx_t *c) {
       if (copy_to_guest(A2, p2, (size_t)r)) r = -14;
       break;
     }
-    case 79: { // newfstatat
+    case 79: { // newfstatat (flags past AT_SYMLINK_NOFOLLOW, AT_NO_AUTOMOUNT, AT_EMPTY_PATH and the sync type: EINVAL, as vfs_statx's)
       const char *gp = c->args->path[1];
       struct lstat l;
+      if ((uint32_t)A3 & ~0x7900u) { r = -22; break; }
       r = sys_stat_at((int)A0, gp, (int)A3, &l, NULL);
       if (!r) r = copy_to_guest(A2, &l, sizeof l);
       break;
