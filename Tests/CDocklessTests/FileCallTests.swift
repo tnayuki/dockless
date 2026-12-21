@@ -768,7 +768,11 @@ extension Engine {
             #expect(sys(76, reg(r), 0, reg(w), 0, 3, 2) == -22)  // one pipe's two ends
             var sv: [Int32] = [0, 0]
             socketpair(AF_UNIX, SOCK_STREAM, 0, &sv)
-            #expect(sys(76, reg(r), 0, reg(sv[0]), 0, 3, 0) == -22)  // a pipe into a socket: the caller's to move
+            #expect(sys(76, reg(r), 0, reg(sv[0]), 0, 3, 2) == -11)  // a pipe into a socket: nothing there yet (EAGAIN)
+            _ = write(w, "xyz", 3)
+            #expect(sys(76, reg(r), 0, reg(sv[0]), 0, 3, 0) == 3)  // what the pipe has, all of it sent
+            var got = [UInt8](repeating: 0, count: 3)
+            #expect(read(sv[1], &got, 3) == 3 && got == Array("xyz".utf8))
             close(sv[0])
             close(sv[1])
             mkfifo(b.host("/fifo"), 0o644)
