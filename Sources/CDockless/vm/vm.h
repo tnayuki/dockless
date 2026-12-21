@@ -570,6 +570,15 @@ int64_t robust_set(vtask_t *t, uint64_t head, uint64_t len);
 int64_t robust_get(vtask_t *t, int tid, uint64_t head_out, uint64_t len_out);
 uint64_t deliverable(vtask_t *t);
 void wake_waiters(void);
+// native AIO (vm/aio.c): arm64's io_* numbers; an mm's contexts gone with it; their waiters woken (a signal)
+int64_t do_aio(vtask_t *t, int nr, const uint64_t *a);
+void aio_mm_gone(mm_t *m);
+void aio_wake(void);
+unsigned aio_events_in_use(void);
+// a call on one of the calling task's descriptors (guest fd), as vm_syscall passes it to sys/: read, write,
+// pread64, pwrite64, fcntl, fsync, fdatasync, with the buffer the program's
+int64_t vm_fdcall(vtask_t *t, int nr, int fd, uint64_t a1, uint64_t a2, uint64_t a3);
+int64_t vm_munmap(mm_t *m, uint64_t addr, uint64_t len);
 // record locks and flock (vm/reclock.c)
 int64_t reclock_fcntl(vtask_t *t, int g, int cmd, uint64_t va);
 int64_t reclock_flock(vtask_t *t, int g, int op);

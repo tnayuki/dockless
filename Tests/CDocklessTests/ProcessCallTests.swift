@@ -399,7 +399,7 @@ extension Engine {
             #expect(dir("/proc/sys/vm") == ["overcommit_memory"])
             #expect(
                 dir("/proc/sys/fs") == [
-                    "inotify", "mqueue", "pipe-max-size", "pipe-user-pages-hard", "pipe-user-pages-soft", "protected_fifos", "protected_hardlinks",
+                    "aio-max-nr", "inotify", "mqueue", "pipe-max-size", "pipe-user-pages-hard", "pipe-user-pages-soft", "protected_fifos", "protected_hardlinks",
                     "protected_regular", "protected_symlinks",
                 ])
             #expect(dir("/proc/sys/fs/inotify") == ["max_queued_events", "max_user_instances", "max_user_watches"])

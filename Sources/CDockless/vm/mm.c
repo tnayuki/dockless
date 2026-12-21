@@ -871,6 +871,7 @@ mm_t *mm_fork(mm_t *p) {
 
 void mm_put(mm_t *m) {
   if (__atomic_sub_fetch(&m->users, 1, __ATOMIC_SEQ_CST)) return;
+  aio_mm_gone(m);
   writeback(m, 0, VA_SIZE);
   fex_destroy(m->fex);
   bt_mm_destroy(m);

@@ -1,12 +1,16 @@
 // later calls LTP reaches, as Linux answers them: vhangup and settimeofday without their capabilities (EPERM),
 // readahead on a file, a pipe, a closed descriptor, cachestat's pages of a file and its bad flags, fchmodat2's
-// flags (AT_SYMLINK_NOFOLLOW on a file and on a symlink)
+// flags (AT_SYMLINK_NOFOLLOW on a file and on a symlink); native AIO: io_setup's checks, a write and a read
+// through io_submit and their events, io_submit's errors, RWF_NOWAIT on an empty pipe (the event's EAGAIN), an
+// eventfd told (IOCB_FLAG_RESFD), io_getevents, io_cancel and io_destroy on a bad context
 #define _GNU_SOURCE
 #include <errno.h>
 #include <fcntl.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
+#include <linux/aio_abi.h>
+#include <sys/eventfd.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
 #include <sys/time.h>
@@ -29,7 +33,7 @@ static const char *E(long r) {
   if (r >= 0) return "ok";
   char *s = b[k++ & 7];
   snprintf(s, 16, "%s", errno == EPERM ? "EPERM" : errno == EBADF ? "EBADF" : errno == EINVAL ? "EINVAL" :
-           errno == ENOENT ? "ENOENT" : errno == EOPNOTSUPP ? "EOPNOTSUPP" : errno == ENOSYS ? "ENOSYS" : "other");
+           errno == ENOENT ? "ENOENT" : errno == EFAULT ? "EFAULT" : errno == EAGAIN ? "EAGAIN" : errno == EOPNOTSUPP ? "EOPNOTSUPP" : errno == ENOSYS ? "ENOSYS" : "other");
   if (!strcmp(s, "other")) snprintf(s, 16, "e%d", errno);
   return s;
 }
@@ -90,5 +94,65 @@ int main(void) {
   struct stat st2;
   stat("/tmp/newcalls.bin", &st2);
   P("fchmodat2 %s %o %s %s %s %s %o\n", ef1, st.st_mode & 0777, ef2, ef3, ef4, ef5, st2.st_mode & 0777);
+
+  aio_context_t ctx = 0, bad = 1;
+  long s1 = syscall(SYS_io_setup, 1, NULL);
+  const char *es1 = E(s1);
+  long s2 = syscall(SYS_io_setup, 1, &bad);
+  const char *es2 = E(s2);
+  long s3 = syscall(SYS_io_setup, (long)-1, &ctx);
+  const char *es3 = E(s3);
+  long s4 = syscall(SYS_io_setup, 65537, &ctx);
+  const char *es4 = E(s4);
+  long s5 = syscall(SYS_io_setup, 4, &ctx);
+  P("io_setup %s %s %s %s %s\n", es1, es2, es3, es4, E(s5));
+
+  char wbuf[16] = "hello aio", rbuf[16] = {0};
+  struct iocb w = {0}, rd = {0};
+  w.aio_data = 7; w.aio_fildes = fd; w.aio_lio_opcode = IOCB_CMD_PWRITE; w.aio_buf = (uintptr_t)wbuf; w.aio_nbytes = 9; w.aio_offset = 100;
+  rd.aio_data = 8; rd.aio_fildes = fd; rd.aio_lio_opcode = IOCB_CMD_PREAD; rd.aio_buf = (uintptr_t)rbuf; rd.aio_nbytes = 9; rd.aio_offset = 100;
+  struct iocb *list[2] = {&w, &rd};
+  long n = syscall(SYS_io_submit, ctx, 2, list);
+  struct io_event ev[4];
+  struct timespec ts = {1, 0};
+  long g = syscall(SYS_io_getevents, ctx, 2, 4, ev, &ts);
+  P("aio %ld %ld %llu %lld %llu %lld %d %s\n", n, g, (unsigned long long)ev[0].data, (long long)ev[0].res, (unsigned long long)ev[1].data,
+    (long long)ev[1].res, ev[1].obj == (uintptr_t)&rd, rbuf);
+
+  int ro = open("/tmp/newcalls.bin", O_RDONLY);
+  struct iocb bw = w, bf = w, *one[1] = {&bw}, *nul[1] = {NULL}, *bfl[1] = {&bf};
+  bw.aio_fildes = ro;
+  bf.aio_fildes = 999;
+  long b1 = syscall(SYS_io_submit, bad, 1, list);
+  const char *eb1 = E(b1);
+  long b2 = syscall(SYS_io_submit, ctx, (long)-1, list);
+  const char *eb2 = E(b2);
+  long b3 = syscall(SYS_io_submit, ctx, 1, nul);
+  const char *eb3 = E(b3);
+  long b4 = syscall(SYS_io_submit, ctx, 1, bfl);
+  const char *eb4 = E(b4);
+  long b5 = syscall(SYS_io_submit, ctx, 1, one);
+  P("submit %s %s %s %s %s\n", eb1, eb2, eb3, eb4, E(b5));
+
+  struct iocb pr = {0}, *pl[1] = {&pr};
+  pr.aio_fildes = pfd[0]; pr.aio_lio_opcode = IOCB_CMD_PREAD; pr.aio_buf = (uintptr_t)rbuf; pr.aio_nbytes = 4; pr.aio_rw_flags = RWF_NOWAIT;
+  int efd = eventfd(0, EFD_NONBLOCK);
+  pr.aio_flags = IOCB_FLAG_RESFD; pr.aio_resfd = efd;
+  long pn = syscall(SYS_io_submit, ctx, 1, pl);
+  long pg = syscall(SYS_io_getevents, ctx, 1, 1, ev, &ts);
+  uint64_t cnt = 0;
+  read(efd, &cnt, 8);
+  P("nowait %ld %ld %s resfd %llu\n", pn, pg, ev[0].res == -EAGAIN ? "EAGAIN" : "other", (unsigned long long)cnt);
+
+  long x1 = syscall(SYS_io_getevents, bad, 0, 0, NULL, NULL);
+  const char *ex1 = E(x1);
+  long x2 = syscall(SYS_io_cancel, ctx, NULL, NULL);
+  const char *ex2 = E(x2);
+  long x3 = syscall(SYS_io_destroy, bad);
+  const char *ex3 = E(x3);
+  long x4 = syscall(SYS_io_destroy, ctx);
+  const char *ex4 = E(x4);
+  long x5 = syscall(SYS_io_destroy, ctx);
+  P("aio errors %s %s %s %s %s\n", ex1, ex2, ex3, ex4, E(x5));
   return 0;
 }
