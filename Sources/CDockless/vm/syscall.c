@@ -305,6 +305,8 @@ static int fd_waits(int h, short ev) {
     hkind[h] = never ? 1 : 2;
   }
   if (h < HREF_MAX && hkind[h] == 1) return 0;
+  // (a pipe F_SETPIPE_SZ made smaller: the Mac's says writable while its own 64 KiB have room, sys/file.c waits)
+  if (ev == POLLOUT && __atomic_load_n(&npcaps, __ATOMIC_RELAXED) && pipe_cap(h) < 65536) return 1;
   struct pollfd pf = {h, ev, 0};
   return poll(&pf, 1, 0) == 0;
 }

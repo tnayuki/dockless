@@ -323,6 +323,8 @@ int proc_path(const char *guest, char *out, int follow);
 extern __thread char dkl_open_host[4096];  // the host path this call's open opens, resolved already by vm/ (sys/dispatch.c)  // a /proc path's file, written fresh (sys/procfs.c)  // as Linux's d_path has it: links followed, no . or ..
 uint32_t net_my_ip(void);  // the container's address (host byte order), 0 without one (sys/net.c)
 int sys_tmpfs_add(const char *host, const char *guest, const char *size);
+extern int npcaps;  // pipes F_SETPIPE_SZ made smaller (sys/file.c)
+uint32_t pipe_cap(int fd);
 void sys_mounts_print(FILE *f, int info);
 int sys_mount(const char *host, const char *guest, int flags);  // before sys_init's root is used: bind mounts
 int sys_mount_count(void);

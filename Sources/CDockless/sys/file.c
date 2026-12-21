@@ -66,6 +66,8 @@ int64_t pipe_room(int fd, uint32_t cap, int nonblock, size_t len) {
     struct pollfd p = {fd, POLLOUT, 0};
     if (poll(&p, 1, 5) < 0 && errno == EINTR) return -4;
     if (p.revents & (POLLHUP | POLLERR)) return len;  // (no reader: the write's EPIPE)
+    // (the Mac's POLLOUT: room in its own 64 KiB, not in this size: a sleep, which a signal's kick ends, not a spin)
+    if ((p.revents & POLLOUT) && usleep(500) < 0 && errno == EINTR) return -4;
   }
 }
 // A write of up to PIPE_BUF (4096) to a pipe goes in whole, never mixed with another's, as Linux has it: put in
@@ -93,7 +95,7 @@ int64_t pipe_write_whole(int fd, const struct iovec *pv, int n, size_t len) {
     struct pollfd p = {fd, POLLOUT, 0};
     if (poll(&p, 1, 5) < 0 && errno == EINTR) return -4;
     if (p.revents & (POLLHUP | POLLERR)) return R(writev(fd, pv, n));  // (no reader: the write's EPIPE)
-    if (p.revents & POLLOUT) usleep(500);  // (Darwin's POLLOUT: room for 512 bytes, not for this write)
+    if ((p.revents & POLLOUT) && usleep(500) < 0 && errno == EINTR) return -4;  // (Darwin's POLLOUT: room for 512 bytes, not for this write)
   }
 }
 int pipe_writable(int fd) {

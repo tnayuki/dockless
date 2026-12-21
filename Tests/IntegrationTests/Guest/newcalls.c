@@ -28,6 +28,8 @@
 #include <sys/msg.h>
 #include <sys/sem.h>
 #include <mqueue.h>
+#include <sys/epoll.h>
+#include <sys/prctl.h>
 #include <sys/uio.h>
 #include <signal.h>
 #include <sys/eventfd.h>
@@ -900,5 +902,60 @@ int main(void) {
 #else
   P("old 7fffffff ok\n");
 #endif
+  // fstatat's unknown flags EINVAL; process_vm_readv of its own memory, undumpable too
+  struct stat fst;
+  const char *fs1 = E(fstatat(AT_FDCWD, "/", &fst, 9999));
+  prctl(PR_SET_DUMPABLE, 0);
+  char src[8] = "selfmem", dst[8] = {0};
+  struct iovec plv = {dst, 8}, prv = {src, 8};
+  long pv = process_vm_readv(getpid(), &plv, 1, &prv, 1, 0);
+  prctl(PR_SET_DUMPABLE, 1);
+  P("statflags %s %ld %s\n", fs1, pv, dst);
+  // epoll, edge-triggered, a full pipe: its write end left out (not writable), the read end given in its place
+  {
+    int ep2[2];
+    pipe2(ep2, O_NONBLOCK);
+    fcntl(ep2[1], F_SETPIPE_SZ, 4096);
+    int epf = epoll_create1(0);
+    struct epoll_event ee = {EPOLLIN | EPOLLET, {.fd = ep2[0]}}, got = {0};
+    epoll_ctl(epf, EPOLL_CTL_ADD, ep2[0], &ee);
+    ee = (struct epoll_event){EPOLLOUT | EPOLLET, {.fd = ep2[1]}};
+    epoll_ctl(epf, EPOLL_CTL_ADD, ep2[1], &ee);
+    char page[4096];
+    memset(page, 'a', sizeof page);
+    long w1 = write(ep2[1], page, sizeof page);
+    int e1 = epoll_wait(epf, &got, 1, 0);
+    int first = got.data.fd == ep2[0];
+    read(ep2[0], page, 4096);
+    int e3 = epoll_wait(epf, &got, 1, 0);
+    P("epollet %ld %d %d %d %d\n", w1, e1, first, e3, got.data.fd == ep2[1]);
+  }
+  {  // a write blocked on a pipe F_SETPIPE_SZ made smaller: asleep (S), and killed there
+    int bp[2];
+    pipe2(bp, O_NONBLOCK);
+    fcntl(bp[0], F_SETPIPE_SZ, 0);
+    char fill[4096] = {0};
+    long put = write(bp[1], fill, sizeof fill);
+    pid_t c = fork();
+    if (!c) {
+      fcntl(bp[1], F_SETFL, 0);
+      write(bp[1], "x", 1);
+      _exit(0);
+    }
+    char sp[64], st[256] = {0}, state = '?';
+    snprintf(sp, sizeof sp, "/proc/%d/stat", c);
+    for (int k = 0; k < 100 && state != 'S'; k++) {
+      usleep(10000);
+      int sf = open(sp, O_RDONLY);
+      long n = sf >= 0 ? read(sf, st, sizeof st - 1) : -1;
+      if (sf >= 0) close(sf);
+      char *rp = n > 0 ? strrchr(st, ')') : NULL;
+      if (rp) state = rp[2];
+    }
+    kill(c, SIGKILL);
+    int ws = 0;
+    waitpid(c, &ws, 0);
+    P("pipewait %ld %c %d\n", put, state, WIFSIGNALED(ws) ? WTERMSIG(ws) : -1);
+  }
   return 0;
 }

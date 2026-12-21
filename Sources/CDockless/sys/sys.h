@@ -215,8 +215,6 @@ void epoll_fd_closed(int fd);
 void epoll_created(int ep);  // (sys/event.c: a new epoll instance's serial)
 int efd_flags(int fd, int set, int nonblock);  // (sys/event.c: an eventfd's or timerfd's F_GETFL, F_SETFL; -1: none)  // (sys/event.c: an fd gone from the epoll instances' interest lists)  // F_SETLEASE (set) and F_GETLEASE
 int device_pipe(int fd);
-extern int npcaps;  // pipes F_SETPIPE_SZ made smaller (sys/file.c)
-uint32_t pipe_cap(int fd);
 void pipe_cap_set(int fd, uint32_t cap);
 void pipe_cap_forget(int fd);
 int64_t pipe_room(int fd, uint32_t cap, int nonblock, size_t len);
