@@ -226,6 +226,7 @@ void sys_fd_place(int h, const char *hp, char *out, size_t n);  // the same, its
 void sys_fd_place_note(int h, const char *host, const char *g);
 void sys_fd_place_copy(int to, int from);
 void sys_fd_place_clear(int h);
+int sys_guest_getfl(int h);  // F_GETFL's answer for host fd h (sys/dispatch.c)
 int sys_fd_marks(int h);  // the status flags its place's mark is in (hidden from the guest's F_GETFL, kept through F_SETFL)
 int64_t sys_fioasync(int h, int on);  // FIOASYNC, its int copied by the VM (sys/file.c)
 int sys_fd_setfl(int h, int want);  // the guest's F_SETFL (host flags): a place's mark kept, unless O_APPEND is asked for

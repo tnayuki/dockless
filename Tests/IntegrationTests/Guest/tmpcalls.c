@@ -106,6 +106,37 @@ int main(void) {
   close(open("/t/w/i", O_CREAT | O_WRONLY, 0644));
   printf("oneshot %d", ow == dw);
   events(in);
+  // an unlinked file still open: its writes told to the directory's watch by the name it had, not with IN_EXCL_UNLINK;
+  // /proc/self/fdinfo's lines (an inotify descriptor's watch masks; a file's position and flags)
+  {
+    int in2 = inotify_init1(IN_NONBLOCK);
+    int uw = inotify_add_watch(in2, "/t/w", IN_MODIFY), xw = -1;
+    int uf = open("/t/w/u", O_CREAT | O_RDWR | O_CLOEXEC, 0644);
+    unlink("/t/w/u");
+    write(uf, "ab", 2);
+    printf("unlinked %d", uw);
+    events(in2);
+    inotify_rm_watch(in2, uw);
+    xw = inotify_add_watch(in2, "/t/w", IN_MODIFY | IN_EXCL_UNLINK | IN_ONESHOT);
+    write(uf, "c", 1);
+    printf("excl %d", xw);
+    events(in2);
+    char fi[128], line[256];
+    snprintf(fi, sizeof fi, "/proc/self/fdinfo/%d", in2);
+    FILE *f = fopen(fi, "r");
+    unsigned mk = 0;
+    while (f && fgets(line, sizeof line, f)) if (sscanf(line, "inotify wd:%*x ino:%*x sdev:%*x mask:%x", &mk) == 1) break;
+    if (f) fclose(f);
+    snprintf(fi, sizeof fi, "/proc/self/fdinfo/%d", uf);
+    f = fopen(fi, "r");
+    long long pos = -1;
+    unsigned fl = 0;
+    while (f && fgets(line, sizeof line, f)) { sscanf(line, "pos: %lld", &pos); sscanf(line, "flags: %o", &fl); }
+    if (f) fclose(f);
+    printf("fdinfo %x %lld %o\n", mk, pos, fl & 03777777);
+    close(uf);
+    close(in2);
+  }
   // dnotify: F_SETSIG's signal with the descriptor, a directory's own change and its entries'; DN_RENAME only
   // for a rename within it; without DN_MULTISHOT once, and SIGIO without F_SETSIG
   struct sigaction sa = {0};

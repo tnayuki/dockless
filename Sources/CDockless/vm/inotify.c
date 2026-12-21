@@ -88,8 +88,9 @@ static void ino_store_event(vino_t *v, const struct ov_event *e) {
   if (e->mask == IN_ATTRIB || e->mask == IN_MODIFY || e->mask == IN_CLOSE_WRITE || e->mask == IN_OPEN || e->mask == IN_ACCESS ||
       e->mask == IN_CLOSE_NOWRITE) {
     if (!e->dir) { ino_self(v, e->ino, e->mask); return; }
-    for (int i = 0; i < v->nw; i++)  // (the name it had when written: the directory's first, then its own)
-      if (v->w[i].ino == e->dir && (v->w[i].mask & e->mask)) ino_push(v, v->w[i].wd, e->mask | isdir, 0, e->name);
+    for (int i = 0; i < v->nw; i++)  // (the name it had when written: the directory's first, then its own; one unlinked
+                                     // since, last, not to a watch with IN_EXCL_UNLINK)
+      if (v->w[i].ino == e->dir && (v->w[i].mask & e->mask) && !(e->last && (v->w[i].mask & IN_EXCL_UNLINK))) ino_push(v, v->w[i].wd, e->mask | isdir, 0, e->name);
     for (int i = 0; i < v->nw; i++)
       if (v->w[i].ino == e->ino && (v->w[i].mask & e->mask)) ino_push(v, v->w[i].wd, e->mask | isdir, 0, NULL);
     return;

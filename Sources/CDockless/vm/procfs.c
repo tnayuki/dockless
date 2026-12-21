@@ -221,6 +221,35 @@ static FILE *proc_file(const char *dir, int pid, const char *name, char *out) {
   return fopen(out, "w");
 }
 
+// /proc/<pid>/fdinfo/<fd>: its position, status flags (close-on-exec the guest fd's), mount and inode; an inotify
+// descriptor's watches after, a line each as Linux's (its wd in hex; inode, device; the mask as given, IN_ONESHOT
+// and IN_EXCL_UNLINK with it). proc_lock held
+static void fdinfo_lines(FILE *f, proc_t *p, int g, int h) {
+  struct stat st;
+  int ok = !sys_fd_fstat(h, &st), ino = vino_of(h), sfd = ino < 0 ? vsfd_of(h) : -1;
+  off_t pos = lseek(h, 0, SEEK_CUR);
+  int fl = ino >= 0 ? __atomic_load_n(&vinos[ino].fl, __ATOMIC_RELAXED) : sfd >= 0 ? __atomic_load_n(&vsfds[sfd].fl, __ATOMIC_RELAXED) | 02 : sys_guest_getfl(h);
+  if (fl < 0) fl = 0;
+  if (fasync_is(h)) fl |= 020000;
+  if (p->files->cloexec[g]) fl |= 02000000;
+  int tm = tmpfs_index(NULL, h);
+  fprintf(f, "pos:\t%lld\nflags:\t0%o\nmnt_id:\t%d\nino:\t%llu\n", (long long)(pos < 0 ? 0 : pos), fl, tm >= 0 ? tm + 2 : 1,
+          ok ? (unsigned long long)st.st_ino : 0ull);
+  if (ino < 0) return;
+  vino_t *v = &vinos[ino];
+  pthread_mutex_lock(&v->lock);
+  for (int i = 0; i < v->nw; i++) {
+    uint64_t wi = v->w[i].ino & ((1ull << 40) - 1);
+    struct stat ws;
+    uint32_t dev = ok ? (uint32_t)st.st_dev : 0;
+    if (!v->w[i].ino && !stat(v->w[i].path, &ws)) { wi = ws.st_ino; dev = (uint32_t)ws.st_dev; }
+    uint32_t m = v->w[i].mask;
+    fprintf(f, "inotify wd:%x ino:%llx sdev:%x mask:%x ignored_mask:0\n", v->w[i].wd, (unsigned long long)wi, dev & 0xfffff,
+            (m & 0xfff) | (m & (IN_ONESHOT | IN_EXCL_UNLINK)));
+  }
+  pthread_mutex_unlock(&v->lock);
+}
+
 static void maps_lines(FILE *f, proc_t *p, int smaps) {
   mm_t *m = p->mm;
   if (!m) return;
@@ -525,6 +554,27 @@ int vm_proc(const char *guest, char *out, int follow, const char *dir) {
     snprintf(out, 4096, "%s/%d/%s", dir, pid, name);
     unlink(out);
     if (symlink(target, out)) r = -2;
+  } else if (!strcmp(name, "fdinfo") || !strncmp(name, "fdinfo/", 7)) {  // each fd's file, written as it is asked for
+    char d[4096], x[4096];
+    snprintf(d, sizeof d, "%s/%d", dir, pid); mkdir(d, 0700);
+    snprintf(d, sizeof d, "%s/%d/fdinfo", dir, pid); mkdir(d, 0700);
+    DIR *dd = opendir(d); struct dirent *de;
+    while (dd && (de = readdir(dd))) if (de->d_name[0] != '.') { snprintf(x, sizeof x, "%s/%s", d, de->d_name); unlink(x); }
+    if (dd) closedir(dd);
+    int want = name[6] == '/' && name[7] && strspn(name + 7, "0123456789") == strlen(name + 7) ? atoi(name + 7) : -1;
+    for (int g = 0; p->files && g < p->files->n; g++) {
+      int h = p->files->host[g];
+      if (h < 0) continue;
+      snprintf(x, sizeof x, "%s/%d", d, g);
+      FILE *ff = fopen(x, "w");
+      if (!ff) continue;
+      if (g == want) fdinfo_lines(ff, p, g, h);  // (the others there, to be listed: empty)
+      fclose(ff);
+    }
+    if (name[6] == '/') {
+      if (want < 0 || fd_host(p, want) < 0) r = -2;
+      else snprintf(out, 4096, "%s/%d", d, want);
+    } else strlcpy(out, d, 4096);
   } else if (!strcmp(name, "fd") || !strncmp(name, "fd/", 3)) {
     char d[4096];
     snprintf(d, sizeof d, "%s/%d", dir, pid); mkdir(d, 0700);

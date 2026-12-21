@@ -37,6 +37,9 @@ import Testing
             inotify 1 2 3 1:C:f 1:O:f 2:O 1:M:f 2:M 1:A:f 2:A 1:CW:f 2:CW 1:O:f 2:O 1:CN:f 2:CN 1:T:f 2:T
             inotify 1:MF:f# 1:MT:g= 2:MS 1:MF:g# 1:MT:k= 2:MS 3:T 3:DS 3:I 1:C/:s 2:T 2:DS 2:I 1:D:k 1:D/:s
             oneshot 1 1:C:h 1:I
+            unlinked 1 1:M:u
+            excl 2 1:I
+            fdinfo 84000002 3 2400002
             dnotify 0 0 0 0 1 chmodps renamep out file Not a directory sigio 1
             created 1 0 0
 

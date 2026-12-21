@@ -9,7 +9,21 @@ uint64_t hwino[HREF_MAX] = {0};  // a name store's file opened to write: its ino
 uint8_t hfull[HREF_MAX] = {0};   // a host fd the guest opened as /dev/full (the Mac's /dev/zero): writes fail, ENOSPC
 uint8_t hopath[HREF_MAX] = {0};  // a host fd the guest opened with O_PATH (an ordinary read-only open on the Mac)
 uint8_t hsig[HREF_MAX] = {0};    // a host fd's F_SETSIG signal (0: SIGIO)
-uint8_t htmp[HREF_MAX] = {0};    // a tmpfs file opened (1; 2: for writing), its inotify events (vm/syscall.c)
+uint8_t htmp[HREF_MAX] = {0};    // a tmpfs file opened (1; 2: for writing; 4: made by the open), its inotify events (vm/syscall.c)
+static char *htpath[HREF_MAX];   // its host path as opened while watched: the name an unlinked one's events come by
+// an event of tmpfs file h's (its open, a read, a write, a last close): by the name it has, or, its last name gone,
+// the one it had (Linux's fsnotify_parent still finds the directory; IN_EXCL_UNLINK's watch is told nothing)
+void htmp_event(int h, uint32_t mask) {
+  if (h < 0 || h >= HREF_MAX || !htmp[h] || !tmpfs_watched()) return;
+  struct stat st;
+  if (htpath[h] && !fstat(h, &st) && st.st_nlink == 0) tmpfs_event(mask, htpath[h], -1, &st, 0, 1);
+  else tmpfs_event(mask, NULL, h, NULL, 0, 0);
+}
+void htmp_opened(int h) {
+  char p[PATH_MAX];
+  free(htpath[h]);
+  htpath[h] = htmp[h] && tmpfs_watched() && fcntl(h, F_GETPATH, p) >= 0 ? strdup(p) : NULL;
+}
 uint8_t hkind[HREF_MAX] = {0};  // 0: not looked at, 1: never makes a call wait (files, /dev/null...), 2: may
 
 // signalfd: a host pipe that holds a byte while one of its signals is pending; a read takes the
@@ -162,7 +176,7 @@ void href_put(int h) {
   hsig[h] = 0;
   fasync_close(h);
   dn_close(h);
-  if (htmp[h]) { if (tmpfs_watched()) tmpfs_event(htmp[h] & 2 ? IN_CLOSE_WRITE : IN_CLOSE_NOWRITE, NULL, h, NULL, 0, 0); htmp[h] = 0; }
+  if (htmp[h]) { htmp_event(h, htmp[h] & 2 ? IN_CLOSE_WRITE : IN_CLOSE_NOWRITE); htmp[h] = 0; free(htpath[h]); htpath[h] = NULL; }
   hkind[h] = 0;
   hopath[h] = 0;
   hfull[h] = 0;
