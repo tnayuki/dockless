@@ -1452,6 +1452,7 @@ import Testing
             adjtimex 0 EINVAL EPERM chroot ok ENOSYS ENOENT rnd 256 full EAGAIN sendfile EAGAIN
             groups EFAULT pipe ESPIPE ESPIPE deadline EINVAL EPERM setpgid EACCES EPERM
             unshare 0 ok poll 1 0x5 core 2 3
+            slack 70000 70000
 
             """
         #expect(r.status == 0 && r.stdout == want, "\(r.stdout) \(r.stderr)")

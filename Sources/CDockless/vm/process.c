@@ -320,6 +320,7 @@ int64_t do_clone(vtask_t *t, uint64_t flags, uint64_t newsp, uint64_t ptid, uint
   vtask_t *nt = task_new(np, m, r);  // the task's reference
   nt->tid = tid;
   nt->caps = t->caps;  // (its creator's capabilities, as Linux's: a thread's own from then on)
+  nt->caps.slack_default = nt->caps.timerslack;  // (its default timer slack its creator's current one, copy_process's)
   pthread_mutex_lock(&dkl_ids_mu); nt->ids = t->ids; pthread_mutex_unlock(&dkl_ids_mu);  // (its ids too)
   sched_fork(t, nt);   // (its scheduling and I/O priorities)
   seccomp_fork(t, nt);  // (and its seccomp mode and filters)

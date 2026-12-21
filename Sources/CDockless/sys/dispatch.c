@@ -299,7 +299,7 @@ static int64_t sys_prctl(const uint64_t *x) {
       return 0;
     }  // (vm/'s: the thread's)
     case 16: return copy_to_guest(A1, name, 16);
-    case 29: { struct dkl_caps *c = ids_caps_cur(); if (c) c->timerslack = (int64_t)A1 <= 0 ? 0 : A1; return 0; }  // PR_SET_TIMERSLACK (0 or less: the default)
+    case 29: { struct dkl_caps *c = ids_caps_cur(); if (c) c->timerslack = (int64_t)A1 <= 0 ? c->slack_default : A1; return 0; }  // PR_SET_TIMERSLACK (0 or less: the thread's default)
     case 30: { struct dkl_caps *c = ids_caps_cur(); return c && c->timerslack ? (int64_t)c->timerslack : 50000; }
     case 31: case 32: return 0;  // PR_TASK_PERF_EVENTS_DISABLE, _ENABLE: none to count
     case 33: {  // PR_MCE_KILL: CLEAR (0), SET (1: LATE 0, EARLY 1, DEFAULT 2)
