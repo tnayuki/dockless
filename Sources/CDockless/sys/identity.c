@@ -216,6 +216,7 @@ int64_t ids_capset(uint64_t eff, uint64_t prm, uint64_t inh) {
   uint64_t p0 = CAP_ALL & ~c->noprm, e0 = CAP_ALL & ~c->noeff;
   int setpcap = (e0 >> 8) & 1;
   int64_t r = (prm & ~p0) || (eff & ~prm) || (!setpcap && (inh & ~(c->inh | p0))) || ((eff | prm | inh) & ~CAP_ALL) ? -1 : 0;
+  if (inh & ~(c->inh | (CAP_ALL & ~c->nobnd))) r = -1;  // (the inheritable set within the old one and the bounding set, CAP_SETPCAP or not)
   if (!r) { c->noprm = CAP_ALL & ~prm; c->noeff = CAP_ALL & ~eff; c->inh = inh; c->amb &= prm & inh; }
   pthread_mutex_unlock(&dkl_ids_mu);
   return r;

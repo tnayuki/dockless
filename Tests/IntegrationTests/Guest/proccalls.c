@@ -5,13 +5,14 @@
 // file (POLLIN and POLLOUT, no POLLPRI), a core signal's death (CLD_KILLED: no core is written); adjtimex's
 // read and its EINVAL and EPERM, chroot's checks (the container's root taken, another ENOSYS, EPERM without
 // CAP_SYS_CHROOT), RNDGETENTCNT, sendfile to a full nonblocking datagram socket (EAGAIN); a child's default timer
-// slack (its creator's current)
+// slack (its creator's current); capset of an inheritable capability out of the bounding set (EPERM)
 #define _GNU_SOURCE
 #include <errno.h>
 #include <fcntl.h>
 #include <poll.h>
 #include <sched.h>
 #include <grp.h>
+#include <linux/capability.h>
 #include <linux/random.h>
 #include <sys/ioctl.h>
 #include <sys/sendfile.h>
@@ -49,6 +50,22 @@ struct sattr {
 };
 
 int main(void) {
+  fflush(stdout);
+  if (!fork()) {  // capset: an inheritable capability the bounding set has dropped (EPERM)
+    struct __user_cap_header_struct h = {0x20080522, 0};
+    struct __user_cap_data_struct d[2] = {{0}};
+    unsigned c1 = 1u << CAP_NET_RAW | 1u << CAP_CHOWN | 1u << CAP_SETPCAP;
+    d[0].effective = d[0].permitted = d[0].inheritable = c1;
+    long a = syscall(SYS_capset, &h, d);
+    prctl(PR_CAPBSET_DROP, CAP_KILL);
+    d[0].inheritable = c1 | 1u << CAP_KILL;
+    printf("capset %s", e(a));
+    P(syscall(SYS_capset, &h, d));
+    printf("\n");
+    fflush(stdout);
+    _exit(0);
+  }
+  wait(NULL);
   struct timex tx = {0};
   printf("adjtimex %d", adjtimex(&tx));
   tx.modes = 0x8000;  // ADJ_ADJTIME alone
