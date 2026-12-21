@@ -8,7 +8,8 @@
 // futex_waitv's checks, its timeout, the index of the futex woken (a thread's private one, another process's
 // shared one); FUTEX_CMP_REQUEUE moving waiters (woken by a wake of the second futex); process_vm_readv and
 // process_vm_writev on a child, their EINVAL, EFAULT, ESRCH and EPERM; openat2's checks and RESOLVE_BENEATH,
-// RESOLVE_IN_ROOT; remap_file_pages: a file's pages in another order, its EINVALs, a removed segment's EIDRM
+// RESOLVE_IN_ROOT; remap_file_pages: a file's pages in another order, its EINVALs, a removed segment's EIDRM;
+// the keyring calls' EPERM
 #define _GNU_SOURCE
 #include <errno.h>
 #include <fcntl.h>
@@ -414,6 +415,9 @@ int main(void) {
   shmctl(sid, IPC_RMID, NULL);
   snprintf(rr[4], 16, "%s", E(syscall(SYS_remap_file_pages, seg, 4096, 0, 0, 0)));
   shmdt(seg);
+  P("keyring %s", E(syscall(SYS_keyctl, 1, ".builtin_trusted_keys")));
+  P(" %s", E(syscall(SYS_request_key, "dead", "abc", "abc", 0)));
+  P(" %s\n", E(syscall(SYS_add_key, "user", "k", "v", 1, -3)));
   P("remap %s %s %s %c %s %s %s %s %s %s\n", E(m1), E(m2), seen, back, rr[0], rr[1], rr[2], rr[3], E(g1), rr[4]);
   return 0;
 }
