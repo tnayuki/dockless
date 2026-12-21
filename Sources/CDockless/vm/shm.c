@@ -24,6 +24,11 @@ static int seg_nattch(sobj_t *o) {  // proc_lock held: address spaces with an at
 }
 
 
+// proc_lock held: whether o is a segment IPC_RMID has removed (remap_file_pages on it: EIDRM, as Linux's shm_mmap)
+int shm_obj_removed(sobj_t *o) {
+  for (int k = 0; k < MAXSEGS; k++) if (segs[k].used && segs[k].obj == o) return segs[k].removed;
+  return 0;
+}
 // proc_lock held: segment k's slot given back (a removed one, with no attachment left)
 static void seg_free(int k) {
   sobj_put(segs[k].obj);

@@ -448,6 +448,44 @@ static int obj_lines_up(mm_t *m, uint64_t start, uint64_t len, uint64_t ooff) {
   return !(end & (CH - 1)) || !vma_overlaps(m, end, CH_TRUNC(end + CH - 1));
 }
 
+// remap_file_pages, as Linux has emulated it since 4.0: part of a shared file or SysV segment mapping made
+// that object's pages from pgoff on, as an mmap of it with MAP_FIXED would (prot 0 only; flags ignored); a
+// removed SysV segment's EIDRM. The object looked at under the mm's lock, its segment's state under proc_lock
+// (not both at once), then mapped if the area is still its
+int64_t vm_remap_file_pages(mm_t *m, uint64_t start, uint64_t size, uint64_t prot, uint64_t pgoff) {
+  if (prot) return -EINVAL;
+  start &= ~(uint64_t)(PG - 1);
+  size = PG_ROUND(size);
+  if (!size || start + size <= start || pgoff + (size >> 12) < pgoff || pgoff > (UINT64_MAX >> 13)) return -EINVAL;
+  pthread_mutex_lock(&m->lock);
+  vma_t *v = vma_find(m, start);
+  // (within the program's mapping: not the pad mmap added for whole chunks)
+  sobj_t *o = v && v->obj && (v->flags & MAP_SHARED) && !v->special && start + size <= v->end - v->pad ? v->obj : NULL;
+  if (o) sobj_get(o);
+  pthread_mutex_unlock(&m->lock);
+  if (!o) return -EINVAL;
+  pthread_mutex_lock(&proc_lock);
+  int gone = shm_obj_removed(o);
+  pthread_mutex_unlock(&proc_lock);
+  if (gone) { sobj_put(o); return -43; }  // (Linux's EIDRM)
+  pthread_mutex_lock(&m->lock);
+  v = vma_find(m, start);
+  int64_t r = -EINVAL;
+  if (v && v->obj == o && (v->flags & MAP_SHARED) && !v->special && start + size <= v->end - v->pad) {
+    int vprot = v->prot, locked = v->locked, nowrite = v->nowrite;
+    uint64_t ooff = (uint64_t)((int64_t)(pgoff << 12) - sobj_base(o));
+    vma_add_obj(m, start, start + size, vprot, o, ooff, !obj_lines_up(m, start, size, ooff));  // (o's reference its)
+    o = NULL;
+    vma_t *n = vma_find(m, start);
+    n->locked = locked;
+    n->nowrite = nowrite;
+    r = 0;
+  }
+  pthread_mutex_unlock(&m->lock);
+  if (o) sobj_put(o);
+  return r;
+}
+
 // [end, nend) free: the mapping whose last piece is last (ending at end) grown into it
 static void remap_grow(mm_t *m, vma_t *last, uint64_t end, uint64_t nend) {
   int prot = last->prot, vflags = last->flags, locked = last->locked;

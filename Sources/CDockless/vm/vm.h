@@ -500,6 +500,8 @@ int64_t vm_mremap_lim(mm_t *m, uint64_t old, uint64_t olen, uint64_t nlen, int f
 // the end of an munmap of [.., end): past an area's pad when end is where the program's part of it ends
 uint64_t vma_pad_end(mm_t *m, uint64_t end);
 int64_t vm_mprotect(mm_t *m, uint64_t addr, uint64_t len, int prot);
+int64_t vm_remap_file_pages(mm_t *m, uint64_t start, uint64_t size, uint64_t prot, uint64_t pgoff);
+int shm_obj_removed(sobj_t *o);  // (proc_lock held) a SysV segment removed (vm/shm.c)
 int64_t vm_brk(mm_t *m, uint64_t want);
 int64_t vm_brk_prot(mm_t *m, uint64_t want, int prot);
 int64_t vm_mincore(mm_t *m, uint64_t start, uint64_t len, uint64_t vec);
