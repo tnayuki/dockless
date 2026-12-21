@@ -337,11 +337,20 @@ static int copyout32(mm_t *m, const struct result32 *o) {
       memcpy(b + 3, v + 3, 8);
       bytes = 20;
       break;
-    case INFO:
+    case INFO: {
       memcpy(b, v, 12);
       memcpy(b + 3, v + 2, 112);
+      // a POLL_* code's (SIGIO's, F_SETSIG's: Linux's SIL_POLL for a signal with no codes of its own): si_band a
+      // long, then si_fd, each a word here
+      int32_t sig = (int32_t)v[0], code = (int32_t)(v[1] & 0xffffffff);
+      if (code >= 1 && code <= 6 && sig != 4 && sig != 5 && sig != 7 && sig != 8 && sig != 11 && sig != 17 && sig != 31) {
+        b[3] = (uint32_t)v[2];
+        b[4] = (uint32_t)v[3];
+        memset(b + 5, 0, 128 - 20);
+      }
       bytes = 128;
       break;
+    }
     case SYSINFO: {
       // sysinfo on 32-bit Linux scales large memory counts with mem_unit.
       uint32_t scale = 1;

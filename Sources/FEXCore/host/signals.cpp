@@ -185,6 +185,8 @@ static int deliver(fex_thread *t, int sig, U handler, U flags, U restorer, U mas
     memcpy(f.info, src, 12);
     memcpy(f.info + 3, src + 16, 112);
     if (sig == 31 && f.info[2] == 1) memcpy(f.info + 4, src + 24, 8);  // SIGSYS
+    // a POLL_* code's (SIGIO's, F_SETSIG's; vm/i386.c's INFO the same): si_band a word, then si_fd
+    else if (f.info[2] >= 1 && f.info[2] <= 6 && sig != 4 && sig != 5 && sig != 7 && sig != 8 && sig != 11 && sig != 17 && sig != 31) memcpy(f.info + 4, src + 24, 4);
     f.uc.flags = 1;
     f.uc.stack = alt; f.uc.status = size ? on_alt : 2; f.uc.size = size;
     f.uc.mc = mc;

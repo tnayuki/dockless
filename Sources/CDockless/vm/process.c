@@ -161,6 +161,7 @@ void href_put(int h) {
   if (hwino[h]) { ov_ev_put(IN_CLOSE_WRITE, 0, NULL, 0, hwino[h], 0, 0, 0); hwino[h] = 0; }
   hsig[h] = 0;
   dn_close(NULL, h);
+  fasync_close(h);
   if (htmp[h]) { if (tmpfs_watched()) tmpfs_event(htmp[h] & 2 ? IN_CLOSE_WRITE : IN_CLOSE_NOWRITE, NULL, h, NULL, 0, 0); htmp[h] = 0; }
   hkind[h] = 0;
   hopath[h] = 0;

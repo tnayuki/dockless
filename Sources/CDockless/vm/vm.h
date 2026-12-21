@@ -405,6 +405,11 @@ int64_t dn_notify(proc_t *p, int fd, int h, uint32_t mask);  // F_NOTIFY (vm/ino
 void dn_close(const files_t *f, int h);
 void dn_flush(void);
 int file_shared_writable(int h);  // (vm/mm.c)
+void fasync_set(int h, int fd, int on);  // (vm/fasync.c)
+int fasync_is(int h);
+void fasync_close(int h);
+int64_t fown_set(int h, int type, int pid);
+void fown_get(int h, int *type, int *pid);
 extern uint8_t hfull[HREF_MAX];
 struct vsfds_entry { int used, rfd, wfd, fl; proc_t *p; uint64_t mask; };  // fl: as vino_t's
 extern struct vsfds_entry vsfds[MAXSFD];

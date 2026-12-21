@@ -1553,6 +1553,7 @@ import Testing
             statflags EINVAL 8 selfmem
             epollet 4096 1 1 1 1
             pipewait 4096 S 9
+            fasync 0 1 0 0 3 usr1:1 usr1:1 usr1:1 io:1 pgrp 1
 
             """
         #expect(r.status == 0 && r.stdout == want, "\(r.stdout) \(r.stderr)")

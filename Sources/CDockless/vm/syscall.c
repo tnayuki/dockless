@@ -1070,6 +1070,26 @@ int vm_syscall(vtask_t *t) {
     case 29: {  // ioctl: a terminal's (vm/tty.c); FIONREAD on an inotify fd is the size of its queued records
       if (snd_ioctl(t, (int)a[0], a[1], a[2], &r)) break;
       if (gpu_ioctl(t, (int)a[0], a[1], a[2], &r)) break;  // the GPU's node, a sync file (vm/gpu.c)
+      if (a[1] == 0x5452 || a[1] == 0x8901 || a[1] == 0x8902 || a[1] == 0x8903 || a[1] == 0x8904) {
+        // FIOASYNC, and FIOSETOWN, SIOCSPGRP, FIOGETOWN, SIOCGPGRP: O_ASYNC and the owner, the engine's (vm/fasync.c)
+        int32_t v = 0;
+        if (a[1] <= 0x8902 && user_read(m, a[2], &v, 4)) { r = -EFAULT; break; }
+        pthread_mutex_lock(&proc_lock);
+        int h = fd_host(p, (int)a[0]);
+        if (h >= 0) href_get(h);
+        if (h >= 0 && (a[1] == 0x8901 || a[1] == 0x8902)) r = fown_set(h, v < 0 ? 2 : 1, v < 0 ? -v : v);
+        else if (h >= 0 && a[1] != 0x5452) { int ty, pid; fown_get(h, &ty, &pid); v = ty == 2 ? -pid : pid; r = 0; }
+        pthread_mutex_unlock(&proc_lock);
+        if (h < 0) { r = -EBADF; break; }
+        struct stat st;
+        if (a[1] == 0x5452) {  // (a directory or a regular file: no input to tell of, ENOTTY, as Linux's without fasync)
+          if (!sys_fd_fstat(h, &st) && (S_ISDIR(st.st_mode) || S_ISREG(st.st_mode))) r = v ? -25 : 0;
+          else { fasync_set(h, (int)a[0], v != 0); r = 0; }
+        }
+        if (r == 0 && (a[1] == 0x8903 || a[1] == 0x8904) && user_write(m, a[2], &v, 4)) r = -EFAULT;
+        pthread_mutex_lock(&proc_lock); href_put(h); pthread_mutex_unlock(&proc_lock);
+        break;
+      }
       if (a[1] == 0x8912) {  // SIOCGIFCONF on a socket: lo and eth0 as sys/file.c answers for them, a struct ifreq
                              // each; struct ifconf {int len; char *buf} read once, the buffer checked as it is used
         pthread_mutex_lock(&proc_lock);
@@ -1637,11 +1657,30 @@ int vm_syscall(vtask_t *t) {
         r = reclock_fcntl(t, (int)a[0], (int)a[1], a[2]);
         break;
       }
+      if (a[1] == 4 || (a[1] >= 8 && a[1] <= 11) || a[1] == 15 || a[1] == 16 || a[1] == 1026 || (a[1] >= 1031 && a[1] <= 1034)) {
+        pthread_mutex_lock(&proc_lock);  // (an O_PATH descriptor takes none of these: EBADF, as opath_takes has the rest)
+        int h = fd_host(p, (int)a[0]), path = h >= 0 && h < HREF_MAX && hopath[h];
+        pthread_mutex_unlock(&proc_lock);
+        if (path) { r = -9; break; }
+      }
       if (a[1] == 1031 || a[1] == 1032) {  // F_SETPIPE_SZ, F_GETPIPE_SZ: a signalfd or inotify fd is no pipe (EBADF),
         pthread_mutex_lock(&proc_lock);     // whatever its host fd is; a pipe's: sys/dispatch.c
         int h = fd_host(p, (int)a[0]), other = h >= 0 && (vsfd_of(h) >= 0 || vino_of(h) >= 0);
         pthread_mutex_unlock(&proc_lock);
         if (h < 0 || other) { r = -9; break; }
+      }
+      if (a[1] == 8 || a[1] == 9 || a[1] == 15 || a[1] == 16) {  // F_SETOWN, F_GETOWN, F_SETOWN_EX, F_GETOWN_EX (vm/fasync.c)
+        int32_t ex[2] = {0, 0};
+        if (a[1] == 15 && user_read(m, a[2], ex, sizeof ex)) { r = -EFAULT; break; }
+        pthread_mutex_lock(&proc_lock);
+        int h = fd_host(p, (int)a[0]), ty, pid;
+        if (h < 0) r = -9;
+        else if (a[1] == 8) r = (int32_t)a[2] == INT32_MIN ? -EINVAL : fown_set(h, (int32_t)a[2] < 0 ? 2 : 1, abs((int32_t)a[2]));
+        else if (a[1] == 15) r = fown_set(h, ex[0], ex[1]);
+        else { fown_get(h, &ty, &pid); r = a[1] == 9 ? (ty == 2 ? -pid : pid) : 0; ex[0] = pid ? ty : 1; ex[1] = pid; }
+        pthread_mutex_unlock(&proc_lock);
+        if (r == 0 && a[1] == 16 && user_write(m, a[2], ex, sizeof ex)) r = -EFAULT;
+        break;
       }
       if (a[1] == 1033 || a[1] == 1034) {  // F_ADD_SEALS, F_GET_SEALS: a memfd's (sys/path.c)
         pthread_mutex_lock(&proc_lock);
@@ -2004,6 +2043,13 @@ int vm_syscall(vtask_t *t) {
           default: tmpfs_event(IN_ATTRIB, tev_a, -1, NULL, 0, 0); break;
         }
       }
+      // F_SETFL's O_ASYNC, once it took the rest: the engine's (vm/fasync.c), the host's own left alone (sys/path.c's
+      // mark); a regular file or a directory has none, and Linux lets it be
+      if (nr == 25 && saved[1] == 4 && r == 0) {
+        struct stat fst;
+        if (!sys_fd_fstat(hfd0, &fst) && !S_ISREG(fst.st_mode) && !S_ISDIR(fst.st_mode)) fasync_set(hfd0, (int)saved[0], (saved[2] & 020000) != 0);
+      }
+      if (nr == 25 && saved[1] == 3 && r >= 0 && fasync_is(hfd0)) r |= 020000;  // (F_GETFL: O_ASYNC as set)
       dn_flush();  // (dnotify's signals for what this call changed: before it returns, as Linux's)
       if (nr == 73) {
         sys_pollfds = NULL;
