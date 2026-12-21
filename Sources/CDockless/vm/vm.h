@@ -400,6 +400,10 @@ extern uint64_t hwino[HREF_MAX];
 extern uint8_t hkind[HREF_MAX];
 extern uint8_t hopath[HREF_MAX];
 extern uint8_t htmp[HREF_MAX];
+extern uint8_t hsig[HREF_MAX];
+int64_t dn_notify(proc_t *p, int fd, int h, uint32_t mask);  // F_NOTIFY (vm/inotify.c)
+void dn_close(int h);
+void dn_flush(void);
 extern uint8_t hfull[HREF_MAX];
 struct vsfds_entry { int used, rfd, wfd, fl; proc_t *p; uint64_t mask; };  // fl: as vino_t's
 extern struct vsfds_entry vsfds[MAXSFD];

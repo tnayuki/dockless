@@ -301,6 +301,7 @@ int tmpfs_index(const char *path, int fd);  // the tmpfs mount a host path's or 
 void tmpfs_event(uint32_t mask, const char *path, int fd, const struct stat *obj, uint32_t cookie, int last);
 int tmpfs_watched(void);  // whether any tmpfs mount's events are watched
 uint64_t ov_ev_head(int t);
+extern void (*ov_ev_hook)(uint32_t mask, uint64_t dir, uint64_t ino, uint32_t mode, uint32_t cookie);
 void ov_ev_put(uint32_t mask, uint64_t dir, const char *name, size_t nl, uint64_t ino, uint32_t mode, int last, uint32_t cookie);
 uint64_t ov_ns_object(int h);
 int ov_ev_get(int t, uint64_t *pos, struct ov_event *out);

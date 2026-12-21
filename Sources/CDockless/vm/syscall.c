@@ -1600,6 +1600,16 @@ int vm_syscall(vtask_t *t) {
         pthread_mutex_unlock(&proc_lock);
         if (h < 0 || other) { r = -9; break; }
       }
+      if (a[1] == 10 || a[1] == 11 || a[1] == 1026) {  // F_SETSIG, F_GETSIG (the signal a descriptor's notices send), F_NOTIFY
+        pthread_mutex_lock(&proc_lock);
+        int h = fd_host(p, (int)a[0]);
+        pthread_mutex_unlock(&proc_lock);
+        if (h < 0 || h >= HREF_MAX) r = -9;
+        else if (a[1] == 11) r = hsig[h];
+        else if (a[1] == 10) { if (a[2] > 64) r = -EINVAL; else { hsig[h] = (uint8_t)a[2]; r = 0; } }
+        else r = dn_notify(p, (int)a[0], h, (uint32_t)a[2]);
+        break;
+      }
       if (a[1] == 0 || a[1] == 1030) {
         pthread_mutex_lock(&proc_lock);
         int h = fd_host(p, (int)a[0]);
@@ -1930,6 +1940,7 @@ int vm_syscall(vtask_t *t) {
           default: tmpfs_event(IN_ATTRIB, tev_a, -1, NULL, 0, 0); break;
         }
       }
+      dn_flush();  // (dnotify's signals for what this call changed: before it returns, as Linux's)
       if (nr == 73) {
         sys_pollfds = NULL;
         // Only revents is output. The application may have changed its descriptors while blocked.

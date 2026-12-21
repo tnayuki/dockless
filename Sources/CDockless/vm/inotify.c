@@ -371,3 +371,121 @@ int64_t ino_read(vtask_t *t, int n, uint64_t buf, uint64_t size) {
     if (pr < 0 && errno == EINTR) return -4;
   }
 }
+
+// ---- dnotify (fcntl's F_NOTIFY): a directory's changes as a signal to the process that asked, sent within the
+// call that made them, as Linux's comes before that call returns. Only where the engine sees each change as it
+// is made: a name store's (its events, sys/overlay.c) and a tmpfs mount's (sys/tmpfs.c); elsewhere none comes
+#define DN_ACCESS 0x1
+#define DN_MODIFY 0x2
+#define DN_CREATE 0x4
+#define DN_DELETE 0x8
+#define DN_RENAME 0x10
+#define DN_ATTRIB 0x20
+#define DN_MULTISHOT 0x80000000u
+struct dn { int pid, fd, h; uint64_t ino; uint32_t mask; };
+static struct dn dns[64];
+static int ndn;
+// what the changes made in a call owe: each a signal for a process, sent as the call ends (dn_flush), where no
+// lock is held (an event can come with proc_lock held: a descriptor's last close)
+static struct { int pid, fd, sig; } dn_owed[64];
+static int nowed;
+static pthread_mutex_t dn_lock = PTHREAD_MUTEX_INITIALIZER;
+static uint64_t dn_from_dir;  // a rename's first half: the directory it left (its second's cookie the same)
+static uint32_t dn_from_cookie;
+
+static int dn_tree(uint64_t ino) { return (int)(ino >> 40); }
+static void dn_drop(int i) {  // dn_lock held
+  if (dn_tree(dns[i].ino) >= OV_TMP_T) ov_ev_watch(dn_tree(dns[i].ino), -1);
+  dns[i] = dns[--ndn];
+}
+static void dn_owe(int i, uint32_t bits) {  // dn_lock held; entry i hit by bits: owed, and gone if it was once only
+  if (!(dns[i].mask & bits)) return;
+  if (nowed < 64) {
+    dn_owed[nowed].pid = dns[i].pid; dn_owed[nowed].fd = dns[i].fd;
+    dn_owed[nowed].sig = dns[i].h >= 0 && dns[i].h < HREF_MAX ? hsig[dns[i].h] : 0;
+    nowed++;
+  }
+  if (!(dns[i].mask & DN_MULTISHOT)) dns[i].mask = 0;
+}
+static void dn_event(uint32_t mask, uint64_t dir, uint64_t ino, uint32_t mode, uint32_t cookie) {
+  if (!__atomic_load_n(&ndn, __ATOMIC_ACQUIRE)) return;
+  (void)mode;
+  uint32_t on_dir = 0, on_self = 0;  // a name's changes the directory's; an inode's its own and its directory's
+  switch (mask) {
+    case IN_ACCESS: on_self = DN_ACCESS; break;
+    case IN_MODIFY: on_self = DN_MODIFY; break;
+    case IN_ATTRIB: on_self = DN_ATTRIB; break;
+    case IN_CREATE: on_dir = DN_CREATE; break;
+    case IN_DELETE: on_dir = DN_DELETE; break;
+    case IN_MOVED_FROM: on_dir = DN_DELETE; break;
+    case IN_MOVED_TO: on_dir = DN_CREATE; break;
+    default: return;
+  }
+  if (on_self && !dir && ino && (int)(ino >> 40) < OV_TMP_T) {  // (a store's: the directory it is named in)
+    char name[256];
+    uint32_t m;
+    if (ov_ns_name(ino, &dir, name, sizeof name, &m)) dir = 0;
+  }
+  pthread_mutex_lock(&dn_lock);
+  uint64_t renamed = 0;  // (a rename within one directory: DN_RENAME there, as Linux's fsnotify_move)
+  if (mask == IN_MOVED_FROM) { dn_from_dir = dir; dn_from_cookie = cookie; }
+  else if (mask == IN_MOVED_TO && cookie && cookie == dn_from_cookie && dir == dn_from_dir) renamed = dir;
+  for (int i = 0; i < ndn; i++) {
+    if (dir && dns[i].ino == dir) dn_owe(i, on_dir | on_self);
+    if (renamed && dns[i].ino == renamed) dn_owe(i, DN_RENAME);
+    if (on_self && ino && dns[i].ino == ino) dn_owe(i, on_self);
+  }
+  for (int i = 0; i < ndn; i++) if (!(dns[i].mask & ~DN_MULTISHOT)) dn_drop(i--);  // (once only, and that was it)
+  pthread_mutex_unlock(&dn_lock);
+}
+void dn_flush(void) {
+  if (!__atomic_load_n(&nowed, __ATOMIC_ACQUIRE)) return;
+  pthread_mutex_lock(&dn_lock);
+  int n = nowed;
+  __typeof__(dn_owed[0]) owed[64];
+  memcpy(owed, dn_owed, sizeof owed[0] * (size_t)n);
+  nowed = 0;
+  pthread_mutex_unlock(&dn_lock);
+  pthread_mutex_lock(&proc_lock);
+  for (int k = 0; k < n; k++) {
+    proc_t *q = proc_by_pid(owed[k].pid);
+    if (!q || q->zombie) continue;
+    // F_SETSIG's signal: POLL_MSG, its band and the descriptor (si_band, si_fd); else SIGIO, the kernel's
+    struct sinfo si = owed[k].sig ? (struct sinfo){3, POLLIN | POLLRDNORM | 0x400, 0, 0, (uint64_t)owed[k].fd} : (struct sinfo){0x80, 0, 0, 0, 0};
+    signal_proc_from(q, owed[k].sig ? owed[k].sig : 29, &si);
+  }
+  pthread_mutex_unlock(&proc_lock);
+}
+// F_NOTIFY on guest fd (host fd h) of process p: mask added to what p has there (0: removed)
+int64_t dn_notify(proc_t *p, int fd, int h, uint32_t mask) {
+  struct stat st;
+  if (fstat(h, &st)) return -9;
+  if (!S_ISDIR(st.st_mode)) return -20;
+  uint64_t ino = 0;
+  int tm = tmpfs_index(NULL, h);
+  if (tm >= 0) ino = ((uint64_t)(OV_TMP_T + tm) << 40) | ((uint64_t)st.st_ino & ((1ull << 40) - 1));
+  else if (sys_ns_on()) ino = ov_ns_object(h);
+  static int hooked;
+  if (!__atomic_exchange_n(&hooked, 1, __ATOMIC_ACQ_REL)) ov_ev_hook = dn_event;
+  pthread_mutex_lock(&dn_lock);
+  int i;
+  for (i = 0; i < ndn && !(dns[i].pid == p->pid && dns[i].h == h); i++) {}
+  if (!(mask & ~DN_MULTISHOT)) {
+    if (i < ndn) dn_drop(i);
+  } else if (i < ndn) {
+    dns[i].mask |= mask;
+    dns[i].fd = fd;
+  } else if (ino) {  // (nowhere the engine sees changes: taken, and nothing comes)
+    if (ndn == 64) { pthread_mutex_unlock(&dn_lock); return -28; }
+    dns[ndn++] = (struct dn){p->pid, fd, h, ino, mask};
+    if (dn_tree(ino) >= OV_TMP_T) ov_ev_watch(dn_tree(ino), 1);
+  }
+  pthread_mutex_unlock(&dn_lock);
+  return 0;
+}
+void dn_close(int h) {  // host fd h's last descriptor closed: its notices gone (Linux's dnotify_flush)
+  if (!__atomic_load_n(&ndn, __ATOMIC_ACQUIRE)) return;
+  pthread_mutex_lock(&dn_lock);
+  for (int i = 0; i < ndn; i++) if (dns[i].h == h) dn_drop(i--);
+  pthread_mutex_unlock(&dn_lock);
+}
