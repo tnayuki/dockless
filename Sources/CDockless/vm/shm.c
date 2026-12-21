@@ -130,7 +130,8 @@ int64_t do_shmctl(int id, int cmd, uint64_t buf) {
     for (int k = 0; k < MAXSEGS; k++) if (segs[k].used) { top = k; used++; pages += PG_ROUND(segs[k].size) / PG; }
     pthread_mutex_unlock(&proc_lock);
     uint64_t info[9] = {SHMMAX, 1, MAXSEGS, MAXSEGS * 32, SHMMAX / PG * MAXSEGS};
-    if (cmd == 14) { memset(info, 0, sizeof info); *(int32_t *)info = used; info[1] = pages; info[2] = pages; }
+    // (SHM_INFO's resident pages: none counted, as /proc/sysvipc/shm's rss column shows none; the total all of them)
+    if (cmd == 14) { memset(info, 0, sizeof info); *(int32_t *)info = used; info[1] = pages; }
     return copy_to_guest(buf, info, cmd == 3 ? 72 : 48) ? -EFAULT : top;
   }
   pthread_mutex_lock(&proc_lock);
