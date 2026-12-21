@@ -9,7 +9,8 @@
 // shared one); FUTEX_CMP_REQUEUE moving waiters (woken by a wake of the second futex); process_vm_readv and
 // process_vm_writev on a child, their EINVAL, EFAULT, ESRCH and EPERM; openat2's checks and RESOLVE_BENEATH,
 // RESOLVE_IN_ROOT; remap_file_pages: a file's pages in another order, its EINVALs, a removed segment's EIDRM;
-// the keyring calls' EPERM; RLIMIT_CPU's SIGXCPU at the soft limit, SIGKILL at the hard one
+// the keyring calls' EPERM; RLIMIT_CPU's SIGXCPU at the soft limit, SIGKILL at the hard one; mlock's pages
+// present, mincore and smaps on them; /dev/full; MSG_MORE on UDP and TCP; pipe writes of PIPE_BUF kept whole
 #define _GNU_SOURCE
 #include <errno.h>
 #include <fcntl.h>
@@ -26,6 +27,9 @@
 #include <sys/uio.h>
 #include <signal.h>
 #include <sys/eventfd.h>
+#include <sys/socket.h>
+#include <netinet/in.h>
+#include <arpa/inet.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
 #include <sys/time.h>
@@ -97,7 +101,7 @@ static const char *E(long r) {
   if (r >= 0) return "ok";
   char *s = b[k++ & 7];
   snprintf(s, 16, "%s", errno == EPERM ? "EPERM" : errno == EBADF ? "EBADF" : errno == EINVAL ? "EINVAL" :
-           errno == ENOENT ? "ENOENT" : errno == EFAULT ? "EFAULT" : errno == EAGAIN ? "EAGAIN" : errno == ESRCH ? "ESRCH" : errno == ETIMEDOUT ? "ETIMEDOUT" : errno == E2BIG ? "E2BIG" : errno == EXDEV ? "EXDEV" : errno == EIDRM ? "EIDRM" : errno == EOPNOTSUPP ? "EOPNOTSUPP" : errno == ENOSYS ? "ENOSYS" : "other");
+           errno == ENOENT ? "ENOENT" : errno == EFAULT ? "EFAULT" : errno == EAGAIN ? "EAGAIN" : errno == ESRCH ? "ESRCH" : errno == ETIMEDOUT ? "ETIMEDOUT" : errno == E2BIG ? "E2BIG" : errno == EXDEV ? "EXDEV" : errno == EIDRM ? "EIDRM" : errno == ENOSPC ? "ENOSPC" : errno == EOPNOTSUPP ? "EOPNOTSUPP" : errno == ENOSYS ? "ENOSYS" : "other");
   if (!strcmp(s, "other")) snprintf(s, 16, "e%d", errno);
   return s;
 }
@@ -467,5 +471,84 @@ int main(void) {
   mincore(fm, 2 * 4096, vec);
   snprintf(res[3], 8, "%d%d", vec[0] & 1, vec[1] & 1);
   P("mlock %s %s %s %s rss %s locked %s\n", res[0], res[1], res[2], res[3], smrss[0], smrss[1]);
+  // /dev/full: zeros to read (splice too), ENOSPC to write, EBADF open read-only
+  int fr = open("/dev/full", O_RDONLY), fw = open("/dev/full", O_WRONLY);
+  char zb[64];
+  memset(zb, 7, sizeof zb);
+  long zn = read(fr, zb, sizeof zb);
+  int zero = 1;
+  for (int k = 0; k < (int)sizeof zb; k++) zero &= zb[k] == 0;
+  int zp[2];
+  pipe(zp);
+  long sp = splice(fr, NULL, zp[1], NULL, 1009, 0);
+  char fe[3][16];
+  snprintf(fe[0], 16, "%s", E(write(fw, "x", 1)));
+  snprintf(fe[1], 16, "%s", E(write(fr, "x", 1)));
+  struct iovec fv = {"xy", 2};
+  snprintf(fe[2], 16, "%s", E(writev(fw, &fv, 1)));
+  P("full %ld %d %ld %s %s %s\n", zn, zero, sp, fe[0], fe[1], fe[2]);
+  // MSG_MORE: held until a send without it (UDP: one datagram, to the first's address; TCP: then pushed)
+  for (int tcp = 0; tcp < 2; tcp++) {
+    struct sockaddr_in sa = {.sin_family = AF_INET, .sin_addr.s_addr = htonl(INADDR_LOOPBACK)};
+    socklen_t sl = sizeof sa;
+    int ls = socket(AF_INET, tcp ? SOCK_STREAM : SOCK_DGRAM, 0);
+    bind(ls, (void *)&sa, sizeof sa);
+    getsockname(ls, (void *)&sa, &sl);
+    if (tcp) listen(ls, 1);
+    int cs = socket(AF_INET, tcp ? SOCK_STREAM : SOCK_DGRAM, 0);
+    if (tcp) connect(cs, (void *)&sa, sizeof sa);
+    int ds = tcp ? accept(ls, NULL, NULL) : ls;
+    char sb[16], rb[64];
+    memset(sb, 0x42, sizeof sb);
+    sendto(cs, sb, 16, 0, tcp ? NULL : (void *)&sa, tcp ? 0 : sizeof sa);
+    usleep(20000);
+    long a1 = recv(ds, rb, sizeof rb, MSG_DONTWAIT);
+    sendto(cs, sb, 16, MSG_MORE, tcp ? NULL : (void *)&sa, tcp ? 0 : sizeof sa);
+    usleep(20000);
+    long a2 = recv(ds, rb, sizeof rb, MSG_DONTWAIT);
+    int e2 = errno;
+    sendto(cs, sb, 1, 0, tcp ? NULL : (void *)&sa, tcp ? 0 : sizeof sa);
+    usleep(20000);
+    long a3 = recv(ds, rb, sizeof rb, MSG_DONTWAIT);
+    P("%s more %ld %ld %s %ld\n", tcp ? "tcp" : "udp", a1, a2, a2 < 0 && e2 == EAGAIN ? "EAGAIN" : "?", a3);
+    close(cs);
+    if (ds != ls) close(ds);
+    close(ls);
+  }
+  // writes of up to PIPE_BUF from several processes come out whole
+  int ap[2];
+  pipe(ap);
+  for (int w = 0; w < 5; w++)
+    if (!fork()) {
+      close(ap[0]);
+      char rec[4090];
+      memset(rec, 'a' + w, sizeof rec);
+      for (int k = 0; k < 100; k++) write(ap[1], rec, sizeof rec);
+      _exit(0);
+    }
+  close(ap[1]);
+  char rec[4090];
+  int recs = 0, mixed = 0;
+  for (;;) {
+    size_t got = 0;
+    while (got < sizeof rec) { long g = read(ap[0], rec + got, sizeof rec - got); if (g <= 0) break; got += g; }
+    if (got < sizeof rec) break;
+    recs++;
+    for (int k = 1; k < (int)sizeof rec; k++) if (rec[k] != rec[0]) { mixed++; break; }
+  }
+  while (wait(NULL) > 0) {}
+  P("pipe whole %d %d\n", recs, mixed);
+  {
+    // a pipe filled to F_GETPIPE_SZ by page-sized writes, no reader yet: each one whole, none waiting
+    int fp[2];
+    pipe(fp);
+    int fsz = fcntl(fp[1], F_GETPIPE_SZ);
+    static char page[4096];
+    int filled = 0;
+    fcntl(fp[1], F_SETFL, O_NONBLOCK);
+    while (filled < fsz && write(fp[1], page, sizeof page) == (ssize_t)sizeof page) filled += sizeof page;
+    close(fp[0]); close(fp[1]);
+    P("filled %d %d\n", fsz, filled);
+  }
   return 0;
 }

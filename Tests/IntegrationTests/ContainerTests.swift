@@ -1488,6 +1488,11 @@ import Testing
             xcpu 9 1
             remap ok ok FABDEFGH z EINVAL EINVAL EINVAL EINVAL ok EIDRM
             mlock 000000 110000 111 11 rss 8 locked 8
+            full 64 1 1009 ENOSPC EBADF ENOSPC
+            udp more 16 -1 EAGAIN 17
+            tcp more 16 -1 EAGAIN 17
+            pipe whole 500 0
+            filled 65536 65536
 
             """
         #expect(r.status == 0 && r.stdout == want, "\(r.stdout) \(r.stderr)")

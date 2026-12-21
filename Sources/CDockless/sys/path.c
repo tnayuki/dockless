@@ -299,8 +299,10 @@ int resolve_at(const char *base_host, const char *guest, char *out, int follow, 
   if (!strncmp(guest, "/sys/devices/system/cpu/", 24)) return sys_cpu_path(guest + 24, out);
   if (gpu_path(guest, out)) return 0;
   if (guest[0] == '/' && !strncmp(guest, "/dev/", 5)) {  // a fixed set of host devices; the rest of /dev is the image's
-    static const char *pass[] = {"null", "zero", "full", "random", "urandom", NULL};
+    static const char *pass[] = {"null", "zero", "random", "urandom", NULL};
     const char *d = guest + 5;
+    // (/dev/full, which the Mac lacks: its /dev/zero, reads its zeros; a write ENOSPC, vm/syscall.c hfull)
+    if (!strcmp(d, "full")) { strlcpy(out, "/dev/zero", 4096); return 0; }
     // the terminal (-t), by its own names. Without one, /dev/tty is still there (the Mac's, which
     // openat refuses with ENXIO, as for a process with no controlling terminal); the others, ENXIO
     // An exec's (-t) is /dev/pts/1 on, as devpts numbers them; /dev/tty the caller's own; /dev/console the container's

@@ -66,6 +66,36 @@ int64_t pipe_room(int fd, uint32_t cap, int nonblock, size_t len) {
     struct pollfd p = {fd, POLLOUT, 0};
     if (poll(&p, 1, 5) < 0 && errno == EINTR) return -4;
     if (p.revents & (POLLHUP | POLLERR)) return len;  // (no reader: the write's EPIPE)
+    // (the Mac's POLLOUT: room in its own 64 KiB, not in this size: a sleep, which a signal's kick ends, not a spin)
+    if ((p.revents & POLLOUT) && usleep(500) < 0 && errno == EINTR) return -4;
+  }
+}
+// A write of up to PIPE_BUF (4096) to a pipe goes in whole, never mixed with another's, as Linux has it: put in
+// only once the pipe has room for all of it (Darwin's atomic writes are 512 bytes; a larger one is cut where it
+// fills the buffer). The room is looked at and the bytes written under one lock (with room, the write never
+// waits); a wait is outside it. -1000: not a pipe, written as any other
+static pthread_mutex_t pw_lock = PTHREAD_MUTEX_INITIALIZER;
+int64_t pipe_write_whole(int fd, const struct iovec *pv, int n, size_t len) {
+  struct stat st;
+  if (fstat(fd, &st) || !S_ISFIFO(st.st_mode) || device_pipe(fd)) return -1000;
+  int fl = sys_fd_getfl(fd);
+  uint32_t cap = pipe_cap(fd);
+  for (;;) {
+    pthread_mutex_lock(&pw_lock);
+    if (fstat(fd, &st)) { pthread_mutex_unlock(&pw_lock); return -1000; }
+    // (a Mac pipe's buffer, st_blksize, starts at 16 KiB and grows to 64 KiB for a write that doesn't fit: one
+    // within the pipe's size is written, the buffer then made big enough to take it whole)
+    if ((uint64_t)st.st_size + len <= cap) {
+      int64_t r = R(writev(fd, pv, n));
+      pthread_mutex_unlock(&pw_lock);
+      return r;
+    }
+    pthread_mutex_unlock(&pw_lock);
+    if (fl >= 0 && (fl & O_NONBLOCK)) return -11;
+    struct pollfd p = {fd, POLLOUT, 0};
+    if (poll(&p, 1, 5) < 0 && errno == EINTR) return -4;
+    if (p.revents & (POLLHUP | POLLERR)) return R(writev(fd, pv, n));  // (no reader: the write's EPIPE)
+    if ((p.revents & POLLOUT) && usleep(500) < 0 && errno == EINTR) return -4;  // (Darwin's POLLOUT: room for 512 bytes, not for this write)
   }
 }
 int pipe_writable(int fd) {
@@ -333,6 +363,7 @@ void fd_closed(int fd) {
   }
   sys_fd_place_clear(fd);
   so_forget(fd);
+  cork_closed(fd);
   epoll_fd_closed(fd);
 }
 

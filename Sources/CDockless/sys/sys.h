@@ -214,11 +214,10 @@ void epoll_fd_closed(int fd);
 void epoll_created(int ep);  // (sys/event.c: a new epoll instance's serial)
 int efd_flags(int fd, int set, int nonblock);  // (sys/event.c: an eventfd's or timerfd's F_GETFL, F_SETFL; -1: none)  // (sys/event.c: an fd gone from the epoll instances' interest lists)  // F_SETLEASE (set) and F_GETLEASE
 int device_pipe(int fd);
-extern int npcaps;  // pipes F_SETPIPE_SZ made smaller (sys/file.c)
-uint32_t pipe_cap(int fd);
 void pipe_cap_set(int fd, uint32_t cap);
 void pipe_cap_forget(int fd);
 int64_t pipe_room(int fd, uint32_t cap, int nonblock, size_t len);
+int64_t pipe_write_whole(int fd, const struct iovec *pv, int n, size_t len);
 int pipe_writable(int fd);  // a pipe standing for a device (eventfd, a PCM, a GPU fence): its bytes the device's
 int sockaddr_unnamed(const struct sockaddr_storage *ss, socklen_t dl);
 int64_t do_getdents64_room(int fd, char *buf, size_t n, size_t room);
@@ -269,6 +268,8 @@ int guest_sockaddr_out(uint64_t addr, uint32_t *len, struct sockaddr_storage *ss
 int nl_index(int fd);
 void nl_request(int i, guest_io_t *io);
 int64_t do_msg(int fd, struct lmsghdr *lm, int flags, int send);
+void cork_closed(int fd);
+int64_t cork_sendmsg(int fd, struct msghdr *m, int lflags);  // sendmsg with Linux's MSG_MORE
 // AF_UNIX SOCK_SEQPACKET on stream sockets (seqpacket.c)
 extern int sp_count;
 int sp_new(int h);
