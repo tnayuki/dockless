@@ -1762,7 +1762,7 @@ void sys_dispatch(ctx_t *c) {
       if (nr == 203 && abstract && r == -2) r = -111;  // nothing bound to the name: Linux's ECONNREFUSED, not its file's ENOENT
       if (nr == 200 && !r && un) sp_bound((int)A0, sun);
       if (nr == 200 && !r && un && sys_ns_on() && ov_ns_sock_bound()) {}  // (named in the name store, the binder's)
-      else if (nr == 200 && !r && un && sun[0] == '/') { guest_made_mode(sun, -1, 0777); owned_by_creator(sun, -1); }  // (its file the binder's)
+      else if (nr == 200 && !r && un && sun[0] == '/') { guest_made_mode(sun, -1, 0777); owned_by_creator(sun, -1); hostev_event(0x100, sun, -1, NULL, 0, 0); }  // (its file the binder's; IN_CREATE)
       if (nr == 200 && !r && !net_dir[0] && (ss.ss_family == AF_INET || ss.ss_family == AF_INET6)) net_asked((int)A0, wild);
       // a TCP connection under way has its own address, peer or not yet (or no more), as an accepted one does
       int st = 0; socklen_t sl = sizeof st;

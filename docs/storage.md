@@ -420,9 +420,11 @@ inodes. Watching an image entry first copies it up.
   its directory>`), written by every process that changes it: a name made, removed or moved (with the
   directory, the name and the entry's inode; a rename's two halves share a cookie), an inode's attributes
   changed, a file written (`IN_MODIFY`, with the name it has then) and its last descriptor opened to write
-  closed (`IN_CLOSE_WRITE`). A copy up writes none, since nothing the guest sees changes. A watching
-  process reads the rings it watches every 20 ms. One too far behind gets `IN_Q_OVERFLOW`.
-- **Merging.** An `IN_MODIFY` of the inode the last event was about is left out while no reader has read
+  closed (`IN_CLOSE_WRITE`). A copy up writes none, since nothing the guest sees changes. While an engine
+  watches a store itself, it also writes its own opens (`IN_OPEN`), reads and directory listings
+  (`IN_ACCESS`) and read-only closes (`IN_CLOSE_NOWRITE`), for descriptors opened since; another container's
+  on a shared volume are not told. A watching process reads the rings it watches every 20 ms. One too far behind gets `IN_Q_OVERFLOW`.
+- **Merging.** An `IN_MODIFY` or `IN_ACCESS` of the inode the last event was about is left out while no reader has read
   that one yet, and a watch's queue drops an event the same as its last unread one, as Linux merges them.
 - **Delivery** follows Linux: a directory's watch hears its entries by name, a file's watch hears itself,
   and an inode's last name gone ends its watch (`IN_DELETE_SELF`, `IN_IGNORED`). An `IN_ONESHOT` watch
@@ -438,10 +440,14 @@ inodes. Watching an image entry first copies it up.
 - **dnotify** (`F_NOTIFY`) takes the same events as they are written, not from the ring, so its signal is
   pending before the call that made the change returns, as on Linux: `F_SETSIG`'s with `POLL_MSG` and the
   descriptor, or `SIGIO`. A directory hears its own inode's changes and its entries', `DN_RENAME` only for
-  a rename within it, and once unless `DN_MULTISHOT`. A bind mount's directory takes the call and hears
-  nothing.
-- **A bind mount's** watches stay on FSEvents and the host path, which merges flags, reports no opens,
-  reads or closes without a write, and comes about 20 ms late.
+  a rename within it, and once unless `DN_MULTISHOT`. In a bind mount it hears the container's own
+  changes, not the Mac's.
+- **A bind mount** has a tmpfs mount's ring for the container's own calls, with the same events in the same
+  order. What the Mac, or another container, changes there comes from FSEvents by the host path, with this
+  engine's own changes marked (`MarkSelf`) and left out, so each is told once. FSEvents merges flags, reports
+  no opens, reads or closes without a write (a write is `IN_MODIFY` and `IN_CLOSE_WRITE`), gives a rename's
+  halves no cookie, and comes about 20 ms late. A change of the Mac's that FSEvents merges with one of the
+  container's to the same file is left out with it.
 
 ### Rules
 

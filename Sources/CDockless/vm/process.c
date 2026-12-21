@@ -6,23 +6,25 @@ static int64_t do_wait(vtask_t *t, int kind, int id, int *status, int options, i
 
 int hrefs[HREF_MAX] = {0};
 uint64_t hwino[HREF_MAX] = {0};  // a name store's file opened to write: its inode (tagged, sys/overlay.c)
+uint64_t hnino[HREF_MAX] = {0};  // a name store's file opened while a store is watched: its inode (opens, reads, closes)
+uint8_t hndir[HREF_MAX] = {0};   // and whether that is a directory
 uint8_t hfull[HREF_MAX] = {0};   // a host fd the guest opened as /dev/full (the Mac's /dev/zero): writes fail, ENOSPC
 uint8_t hopath[HREF_MAX] = {0};  // a host fd the guest opened with O_PATH (an ordinary read-only open on the Mac)
 uint8_t hsig[HREF_MAX] = {0};    // a host fd's F_SETSIG signal (0: SIGIO)
-uint8_t htmp[HREF_MAX] = {0};    // a tmpfs file opened (1; 2: for writing; 4: made by the open), its inotify events (vm/syscall.c)
+uint8_t htmp[HREF_MAX] = {0};    // a file opened where there are tmpfs or bind mounts (1; 2: for writing; 4: made by the open), its inotify events (vm/syscall.c)
 static char *htpath[HREF_MAX];   // its host path as opened while watched: the name an unlinked one's events come by
-// an event of tmpfs file h's (its open, a read, a write, a last close): by the name it has, or, its last name gone,
+// an event of a tmpfs or bind mount file h's (its open, a read, a write, a last close): by the name it has, or, its last name gone,
 // the one it had (Linux's fsnotify_parent still finds the directory; IN_EXCL_UNLINK's watch is told nothing)
 void htmp_event(int h, uint32_t mask) {
-  if (h < 0 || h >= HREF_MAX || !htmp[h] || !tmpfs_watched()) return;
+  if (h < 0 || h >= HREF_MAX || !htmp[h] || !hostev_watched()) return;
   struct stat st;
-  if (htpath[h] && !fstat(h, &st) && st.st_nlink == 0) tmpfs_event(mask, htpath[h], -1, &st, 0, 1);
-  else tmpfs_event(mask, NULL, h, NULL, 0, 0);
+  if (htpath[h] && !fstat(h, &st) && st.st_nlink == 0) hostev_event(mask, htpath[h], -1, &st, 0, 1);
+  else hostev_event(mask, NULL, h, NULL, 0, 0);
 }
 void htmp_opened(int h) {
   char p[PATH_MAX];
   free(htpath[h]);
-  htpath[h] = htmp[h] && tmpfs_watched() && fcntl(h, F_GETPATH, p) >= 0 ? strdup(p) : NULL;
+  htpath[h] = htmp[h] && hostev_watched() && fcntl(h, F_GETPATH, p) >= 0 ? strdup(p) : NULL;
 }
 uint8_t hkind[HREF_MAX] = {0};  // 0: not looked at, 1: never makes a call wait (files, /dev/null...), 2: may
 
@@ -172,7 +174,9 @@ void href_get(int h) { if (h >= 0 && h < HREF_MAX) hrefs[h]++; }
 void href_put(int h) {
   if (h < 0 || h >= HREF_MAX || --hrefs[h] > 0) return;
   hrefs[h] = 0;
-  if (hwino[h]) { ov_ev_put(IN_CLOSE_WRITE, 0, NULL, 0, hwino[h], 0, 0, 0); hwino[h] = 0; }
+  if (hwino[h]) ov_ev_put(IN_CLOSE_WRITE, 0, NULL, 0, hwino[h], 0, 0, 0);
+  else if (hnino[h] && ov_ev_watched((int)(hnino[h] >> 40))) ov_ev_put(IN_CLOSE_NOWRITE, 0, NULL, 0, hnino[h], hndir[h] ? S_IFDIR : 0, 0, 0);
+  hwino[h] = hnino[h] = 0;
   hsig[h] = 0;
   fasync_close(h);
   dn_close(h);
@@ -194,7 +198,7 @@ void href_put(int h) {
     if (v->timer) { dispatch_source_cancel(v->timer); dispatch_release(v->timer); v->timer = NULL; }
     memset(v->posset, 0, sizeof v->posset);
     for (ino_ev_t *e = v->head; e;) { ino_ev_t *x = e->next; free(e); e = x; }
-    for (int k = 0; k < v->nw; k++) known_free(v, k);
+    for (int k = 0; k < v->nw; k++) { ino_unwatch(v, k); known_free(v, k); }
     v->head = v->tail = NULL; v->queued = 0; v->used = 0; v->nw = 0;
     close(v->wfd);
     pthread_mutex_unlock(&v->lock);

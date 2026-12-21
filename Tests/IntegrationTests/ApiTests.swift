@@ -1771,8 +1771,8 @@ import Testing
         #expect(Self.text(try Self.call("GET", "/containers/tm/logs?stdout=1&stderr=1").body) == "tmpfs 256\ntmpfs 512\n")
     }
 
-    // inotify in a name store (the root, a volume): by inode, names' changes from the store's events, a write's
-    // and a last close's from the engine; as Linux reports them
+    // inotify in a name store (the root, a volume): by inode, names' changes from the store's events, an open's,
+    // a read's, a write's and a last close's from the engine; as Linux reports them
     @Test func watchesInNameStores() throws {
         let server = try Self.startServer()
         defer {
@@ -1801,9 +1801,13 @@ import Testing
                 unlinkwatched: [\(d)/f ATTRIB] [\(d)/f DELETE_SELF] [\(d)/f IGNORED] [\(d) DELETE f2]
                 rmdir: [\(d)/sub DELETE_SELF] [\(d)/sub IGNORED] [\(d) DELETE ISDIR sub]
                 etc: [/etc CREATE newone] [/etc DELETE newone]
+                rfile: [\(d) CREATE r] [\(d) MODIFY r] [\(d) CLOSE_WRITE r]
+                read: [\(d) OPEN r] [\(d)/r OPEN] [\(d) ACCESS r] [\(d)/r ACCESS] [\(d) CLOSE_NOWRITE r] [\(d)/r CLOSE_NOWRITE]
+                readdir: [\(d) OPEN ISDIR] [\(d) ACCESS ISDIR] [\(d) CLOSE_NOWRITE ISDIR]
 
                 """
-            #expect(Self.text(try Self.call("GET", "/containers/\(name)/logs?stdout=1").body) == want)
+            let got = Self.text(try Self.call("GET", "/containers/\(name)/logs?stdout=1").body)
+            #expect(got == want, "\(got)")
         }
     }
 

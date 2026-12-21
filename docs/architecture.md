@@ -42,7 +42,8 @@ use files directly on the Mac and release its memory when it exits.
   calls of arm64 and x86 programs from a data page, without a system call.
 - **System calls.** The [system call layer](../Sources/CDockless/sys) converts
   Linux errors, flags, signals and structures. It implements epoll with kqueue,
-  eventfd with a pipe, timerfd with dispatch timers and inotify with FSEvents.
+  eventfd with a pipe, timerfd with dispatch timers and inotify with the
+  engine's own events and, for the Mac's changes, FSEvents.
   This is how a container can see edits to a project on the Mac. `O_ASYNC`
   [watches](../Sources/CDockless/vm/fasync.c) its descriptors with one kqueue and
   signals the owner `F_SETOWN` gave, kept as guest ids, whoever wrote the input.

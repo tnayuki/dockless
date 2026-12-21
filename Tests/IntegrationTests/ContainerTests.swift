@@ -48,6 +48,45 @@ import Testing
         #expect(r.status == 0 && r.stdout == want, "\(r.stdout) \(r.stderr)")
     }
 
+    // the same calls in a bind mount: inotify's events from the engine's own calls, as in a tmpfs mount
+    @Test func bindMountCallsAsLinux() throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: false)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let r = try F.dockless(["/tmp/dockless-tests/tmpcalls"], options: ["-v", "\(dir.path):/t"], timeout: 30)
+        let lines = r.stdout.split(separator: "\n").filter { ["inotify", "oneshot", "unlinked", "excl", "dnotify"].contains($0.split(separator: " ").first ?? "") }
+        let want = [
+            "inotify 1 2 3 1:C:f 1:O:f 2:O 1:M:f 2:M 1:A:f 2:A 1:CW:f 2:CW 1:O:f 2:O 1:CN:f 2:CN 1:T:f 2:T",
+            "inotify 1:MF:f# 1:MT:g= 2:MS 1:MF:g# 1:MT:k= 2:MS 3:T 3:DS 3:I 1:C/:s 2:T 2:DS 2:I 1:D:k 1:D/:s",
+            "oneshot 1 1:C:h 1:I", "unlinked 1 1:M:u", "excl 2 1:I",
+            "dnotify 0 0 0 0 1 chmodps renamep out file Not a directory sigio 1",
+        ]
+        #expect(r.status == 0 && lines == want[...].map { Substring($0) }, "\(r.stdout) \(r.stderr)")
+    }
+
+    // a bind mount the Mac changes while watched (Guest/macwatch.c): the Mac's changes, from FSEvents, and the
+    // container's own once, from the engine (FSEvents' own marked and left out)
+    @Test func bindMountWatchedWhileTheMacChangesIt() throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: false)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let fm = FileManager.default
+        DispatchQueue.global().async {
+            for _ in 0..<300 where !fm.fileExists(atPath: dir.appendingPathComponent("ready").path) { usleep(100_000) }
+            usleep(500_000)
+            let step = { _ = usleep(500_000) }
+            try? Data("hi".utf8).write(to: dir.appendingPathComponent("mac"))  // (in place: createFile's renames a copy in)
+            step()
+            try? fm.moveItem(at: dir.appendingPathComponent("mac"), to: dir.appendingPathComponent("mac2"))
+            step()
+            try? fm.removeItem(at: dir.appendingPathComponent("mac2"))
+            step()
+            try? Data().write(to: dir.appendingPathComponent("done"))
+        }
+        let r = try F.dockless(["/tmp/dockless-tests/macwatch"], options: ["-v", "\(dir.path):/t"], timeout: 60)
+        #expect(r.status == 0 && r.stdout == "events C:ready CW:ready C:sock C:mac M:mac CW:mac MF:mac MT:mac2 D:mac2 C:done\n", "\(r.stdout) \(r.stderr)")
+    }
+
     // memfd seals (Guest/memseals.c), as Linux's
     @Test func memfdSealsAsLinux() throws {
         let r = try F.dockless(["/tmp/dockless-tests/memseals"])
