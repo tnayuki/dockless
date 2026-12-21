@@ -173,6 +173,7 @@ int tmpfs_truncate(int fd, off_t len, int allocate);
 ssize_t tmpfs_splice_room(int fd, off_t offset, size_t len);
 ssize_t tmpfs_write(int fd, const void *buf, size_t len, const struct iovec *iov, int n, off_t offset, int positioned);
 void tmpfs_statfs(const char *path, int fd, uint64_t *out);
+int tmpfs_holds(const char *path, int fd);  // a host path's or descriptor's file in a tmpfs mount
 int truncate_nfa(const char *p, off_t len);
 int fd_read_only(int fd);
 int in_host_mount(const char *path, int fd);
@@ -378,8 +379,9 @@ int ov_ns_entry_of(const struct ovr *o, uint64_t *ino);
 // no place for any, nox a bind mount's file, which has none: EOPNOTSUPP), and what a change is made to
 // (XT_LAYERS: the store's inode ino, the entry o names or up gives, copied up first; XT_HOST: a bind mount's
 // file, EOPNOTSUPP; XT_NONE: none), its stat l as the guest sees it, ro in a read-only mount
-struct xsrc { const struct idx_ent *e; uint64_t ino; int nox; };
-enum { XT_NONE, XT_LAYERS, XT_HOST };
+// (XT_TMP: a tmpfs's file, by its host path hp or descriptor hfd, its attributes the host file's, under a prefix)
+struct xsrc { const struct idx_ent *e; uint64_t ino; int nox; const char *hp; int hfd; };
+enum { XT_NONE, XT_LAYERS, XT_HOST, XT_TMP };
 struct xtgt {
   int kind, ro;
   uint64_t ino;
@@ -387,6 +389,8 @@ struct xtgt {
   int (*up)(struct xtgt *t, uint64_t *ino);
   void *ctx;
   const struct idx_ent *e;  // the image's entry, while not copied up
+  const char *hp;           // XT_TMP: the host path (NULL: hfd's)
+  int hfd;
   struct lstat l;
   char canon[4096];
 };

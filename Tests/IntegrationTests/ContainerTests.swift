@@ -25,6 +25,18 @@ import Testing
         #expect(result.status == 0 && result.stdout == "splice ok\n", "\(result.stderr)")
     }
 
+    @Test func tmpfsCallsAsLinux() throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: false)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let r = try F.dockless(["/tmp/dockless-tests/tmpcalls"], options: ["-v", "\(dir.path):/t:tmpfs=1048576"], timeout: 30)
+        let want = """
+            xattr ok File exists No data available ok 5 hello 5 -1 Result not representable -1 No data available 17 2 ok No data available
+
+            """
+        #expect(r.status == 0 && r.stdout == want, "\(r.stdout) \(r.stderr)")
+    }
+
     @Test func shellPipesForkExec() throws {
         let r = try F.dockless(["/bin/sh", "-c", "a=$((6*7)); n=$(for i in 1 2 3; do echo $i; done | wc -l); cd /etc; echo $a $n $(pwd)"])
         #expect(F.words(r.stdout) == "42 3 /etc")

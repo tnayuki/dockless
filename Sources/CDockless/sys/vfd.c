@@ -644,7 +644,7 @@ static int vf_call(ctx_t *c, uint8_t mask) {
       vfd_lstat((int)x[0], &t.l);
       if (nr == 10 || nr == 13) {
         if (ino && v->e && !gone && !strcmp(t.canon, "/") && !sys_xattr_root_own(ino)) ino = 0;  // (the root: as by its path)
-        struct xsrc src = {ino ? NULL : v->e, ino, 0};
+        struct xsrc src = {ino ? NULL : v->e, ino, 0, NULL, -1};
         r = sys_xattr_answer(nr == 10, &src, &t.l, x[1], x[nr == 10 ? 2 : 1], x[nr == 10 ? 3 : 2]);
         break;
       }

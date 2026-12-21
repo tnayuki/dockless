@@ -139,6 +139,11 @@ extracted onto the root (`docker cp` to `/`) whose `./` entry has attributes doe
 regular file or directory, through a descriptor too. An `O_PATH` descriptor gets `EBADF`. The 64 KB limit
 of a listing counts only the names the caller sees.
 
+A bind mount's file has none and takes none (`EOPNOTSUPP`), as Docker Desktop's shares are mounted
+`no_xattr`. A tmpfs mount's file keeps `user.`, `trusted.` and `security.` ones, as Linux's tmpfs does, as
+attributes of the host file, each name prefixed `dev.tnayuki.dockless.x.`. A Mac name is at most 127 bytes,
+so a name too long for the prefix cannot be set there (`ENOSPC`).
+
 `setxattr`, `lsetxattr`, `fsetxattr`, `removexattr`, `lremovexattr` and `fremovexattr` change them in the
 store, with Linux's checks in Linux's order (`fs/xattr.c`, `security/commoncap.c`):
 

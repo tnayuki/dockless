@@ -54,6 +54,8 @@ static const struct temporary_mount *lookup(const char *path, int fd) {
   return NULL;
 }
 
+int tmpfs_holds(const char *path, int fd) { return lookup(path, fd) != NULL; }
+
 // Do not follow symlinks or change the process cwd. Recount on growth so
 // deletes, renames and O_TRUNC immediately release space.
 static uint64_t available(const struct temporary_mount *m) {
