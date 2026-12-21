@@ -1444,11 +1444,12 @@ import Testing
 
     // process and descriptor calls' errors in Linux's order: setgroups' list not readable, positioned calls on a
     // pipe, SCHED_DEADLINE's parameters, setpgid on a child that has run exec; close_range's unshare, poll on a
-    // regular file, a core signal's death
+    // regular file, a core signal's death; adjtimex, chroot, RNDGETENTCNT, sendfile to a full datagram socket
     @Test(arguments: ["proccalls", "proccalls-x86", "proccalls-i386"]) func processCallErrorsAsLinux(program: String) throws {
         let r = try F.dockless(["/tmp/dockless-tests/\(program)"], timeout: 30)
         let want = """
-            groups EFAULT pipe ESPIPE ESPIPE deadline EINVAL EPERM setpgid EACCES
+            adjtimex 0 EINVAL EPERM chroot ok ENOSYS ENOENT rnd 256 full EAGAIN sendfile EAGAIN
+            groups EFAULT pipe ESPIPE ESPIPE deadline EINVAL EPERM setpgid EACCES EPERM
             unshare 0 ok poll 1 0x5 core 2 3
 
             """

@@ -165,7 +165,7 @@ static void put_file(const char *path, const char *text) {
 }
 
 // /proc/sys as Linux lays it out: directories, and the files in them brought up to date on each lookup
-static const char *sys_dirs[] = {"sys", "sys/fs", "sys/fs/inotify", "sys/fs/mqueue", "sys/kernel", "sys/net", "sys/net/core", "sys/vm", NULL};
+static const char *sys_dirs[] = {"sys", "sys/fs", "sys/fs/inotify", "sys/fs/mqueue", "sys/kernel", "sys/kernel/random", "sys/net", "sys/net/core", "sys/vm", NULL};
 static int sys_tree(const char *name, char *out) {
   char p[512], hn[256];
   for (int k = 0; sys_dirs[k]; k++) { snprintf(p, sizeof p, "%s/%s", proc_dir, sys_dirs[k]); mkdir(p, 0700); }
@@ -178,14 +178,14 @@ static int sys_tree(const char *name, char *out) {
   snprintf(tmax, sizeof tmax, "%llu\n", mem / 131072);  // Linux's: memory over 8 kernel stacks (16 KiB) a thread
   // (pid_max: where the engine's pids wrap, vm/process.c; core_pattern: Linux's default, no core is written; domainname: uname's;
   // pipe-max-size: what a Mac pipe holds, F_SETPIPE_SZ's limit, sys/dispatch.c; msg* and sem: SysV IPC's limits, mqueue: POSIX message queues', vm/ipc.c;
-  // shm*: vm/shm.c's table and size limit; inotify: vm/inotify.c's queue; tainted: never; the rest Linux's defaults)
+  // shm*: vm/shm.c's table and size limit; inotify: vm/inotify.c's queue; tainted: never; random: Linux 5.18's fixed pool, always full; the rest Linux's defaults)
   const char *files[][2] = {{"sys/fs/pipe-max-size", "65536\n"}, {"sys/fs/pipe-user-pages-soft", "16384\n"}, {"sys/fs/pipe-user-pages-hard", "0\n"},
                             {"sys/fs/protected_hardlinks", "1\n"}, {"sys/fs/protected_symlinks", "1\n"}, {"sys/fs/protected_fifos", "1\n"}, {"sys/fs/protected_regular", "2\n"},
                             {"sys/fs/inotify/max_queued_events", "16384\n"}, {"sys/fs/inotify/max_user_instances", "128\n"}, {"sys/fs/inotify/max_user_watches", "8192\n"},
                             {"sys/kernel/tainted", "0\n"}, {"sys/kernel/shmmni", "4096\n"}, {"sys/kernel/shmmax", "8589934592\n"}, {"sys/kernel/shmall", "8589934592\n"}, {"sys/fs/mqueue/msg_default", "10\n"}, {"sys/fs/mqueue/msg_max", "10\n"},
                             {"sys/fs/mqueue/msgsize_default", "8192\n"}, {"sys/fs/mqueue/msgsize_max", "8192\n"}, {"sys/fs/mqueue/queues_max", "256\n"}, {"sys/kernel/hostname", hn}, {"sys/kernel/ostype", "Linux\n"}, {"sys/kernel/osrelease", DKL_RELEASE "\n"},
                             {"sys/kernel/version", DKL_VERSION "\n"}, {"sys/kernel/pid_max", "4194304\n"},
-                            {"sys/kernel/core_pattern", "core\n"}, {"sys/kernel/domainname", "(none)\n"},
+                            {"sys/kernel/core_pattern", "core\n"}, {"sys/kernel/random/entropy_avail", "256\n"}, {"sys/kernel/random/poolsize", "256\n"}, {"sys/kernel/domainname", "(none)\n"},
                             {"sys/kernel/msgmax", "8192\n"}, {"sys/kernel/msgmnb", "16384\n"}, {"sys/kernel/msgmni", "32000\n"},
                             {"sys/kernel/sem", "32000\t1024000000\t500\t32000\n"}, {"sys/kernel/threads-max", tmax}, {"sys/net/core/somaxconn", "4096\n"},
                             {"sys/vm/overcommit_memory", "1\n"}};

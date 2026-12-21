@@ -2,13 +2,20 @@
 // (EFAULT), pwritev2 and pread on a pipe (ESPIPE before the end's mode), sched_setattr of SCHED_DEADLINE with
 // a runtime past its deadline (EINVAL before EPERM), setpgid on a child that has run exec (EACCES);
 // close_range's CLOSE_RANGE_UNSHARE in a CLONE_FILES child (the parent's descriptor stays), poll on a regular
-// file (POLLIN and POLLOUT, no POLLPRI), a core signal's death (CLD_KILLED: no core is written)
+// file (POLLIN and POLLOUT, no POLLPRI), a core signal's death (CLD_KILLED: no core is written); adjtimex's
+// read and its EINVAL and EPERM, chroot's checks (the container's root taken, another ENOSYS, EPERM without
+// CAP_SYS_CHROOT), RNDGETENTCNT, sendfile to a full nonblocking datagram socket (EAGAIN)
 #define _GNU_SOURCE
 #include <errno.h>
 #include <fcntl.h>
 #include <poll.h>
 #include <sched.h>
 #include <grp.h>
+#include <linux/random.h>
+#include <sys/ioctl.h>
+#include <sys/sendfile.h>
+#include <sys/socket.h>
+#include <sys/timex.h>
 #include <signal.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -17,10 +24,12 @@
 #include <sys/wait.h>
 #include <unistd.h>
 
+static char unk[16];
 static const char *e(long r) {
   if (r >= 0) return "ok";
   return errno == EFAULT ? "EFAULT" : errno == ESPIPE ? "ESPIPE" : errno == EINVAL ? "EINVAL" : errno == EPERM ? "EPERM"
-       : errno == EACCES ? "EACCES" : errno == EBADF ? "EBADF" : "?";
+       : errno == EACCES ? "EACCES" : errno == EBADF ? "EBADF"
+       : errno == ENOSYS ? "ENOSYS" : errno == ENOENT ? "ENOENT" : errno == EAGAIN ? "EAGAIN" : (snprintf(unk, sizeof unk, "e%d", errno), unk);
 }
 #define P(x) do { long r_ = (long)(x); printf(" %s", e(r_)); } while (0)
 
@@ -38,6 +47,23 @@ struct sattr {
 };
 
 int main(void) {
+  struct timex tx = {0};
+  printf("adjtimex %d", adjtimex(&tx));
+  tx.modes = 0x8000;  // ADJ_ADJTIME alone
+  P(adjtimex(&tx));
+  tx.modes = ADJ_OFFSET;
+  P(adjtimex(&tx));
+  printf(" chroot");
+  P(chroot("/")); P(chroot("/tmp")); P(chroot("/nonexistent"));
+  int rnd = open("/dev/urandom", O_RDONLY), cnt = 0;
+  ioctl(rnd, RNDGETENTCNT, &cnt);
+  printf(" rnd %d", cnt);
+  int sp[2], in = open("/bin/sh", O_RDONLY);
+  socketpair(AF_UNIX, SOCK_DGRAM | SOCK_NONBLOCK, 0, sp);
+  while (write(sp[1], "a", 1) == 1) {}
+  printf(" full %s sendfile", e(-1));
+  P(sendfile(sp[1], in, NULL, 1));
+  printf("\n");
   printf("groups");
   P(syscall(SYS_setgroups, 65536, (void *)8));
   int pp[2];
@@ -66,6 +92,7 @@ int main(void) {
   usleep(300000);
   printf(" setpgid");
   P(setpgid(c, c));
+  P(chroot("/"));
   printf("\n");
   close(go[1]);
   waitpid(c, NULL, 0);
