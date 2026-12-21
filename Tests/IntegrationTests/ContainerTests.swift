@@ -1496,6 +1496,7 @@ import Testing
             mq 4 32 1 6 posix 3 ok
             recvmmsg 2 3 5 EBADF
             iovec EINVAL EINVAL
+            sock EINVAL EAFNOSUPPORT EPIPE EINVAL EMSGSIZE
             old 7fffffff ok
 
             """

@@ -266,6 +266,7 @@ static int64_t call_msg(ctx_t *c, uint64_t addr, int flags, int send) {
   struct lmsghdr lm;
   if (copy_from_guest(addr, &lm, sizeof lm)) return -14;
   if ((int32_t)lm.namelen < 0) return -22;  // (copy_msghdr_from_user's, before any wait)
+  if (lm.iovlen > 1024) return -90;  // EMSGSIZE, past UIO_MAXIOV (its next check)
   if (send && c->x[8] == 211) {
     int fo;
     int64_t r = fastopen(c, (int)c->x[0], flags, lm.name, lm.namelen, &fo);
@@ -1548,6 +1549,11 @@ void sys_dispatch(ctx_t *c) {
         struct sockaddr_storage me; socklen_t ml = sizeof me;
         if (nr == 200 && ln >= 2 && *(const uint16_t *)la && !getsockname((int)A0, (void *)&me, &ml) &&
             (me.ss_family == AF_INET || me.ss_family == AF_INET6) && ss.ss_family != me.ss_family) { r = -97; break; }
+        // connect's the same, but for AF_UNSPEC (a disconnect) and an inet6 socket's inet address (mapped)
+        ml = sizeof me;
+        if (nr == 203 && ln >= 2 && *(const uint16_t *)la && !getsockname((int)A0, (void *)&me, &ml) &&
+            (me.ss_family == AF_INET || me.ss_family == AF_INET6) && ss.ss_family != me.ss_family &&
+            !(me.ss_family == AF_INET6 && ss.ss_family == AF_INET)) { r = -97; break; }
       }
       if (nr == 200 && net_dir[0] && (ss.ss_family == AF_INET || ss.ss_family == AF_INET6)) { r = net_bind((int)A0, &ss, dl); break; }
       int wild = 0;  // (no virtual network: a wildcard moved to loopback, for /proc/net/tcp)

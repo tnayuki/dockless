@@ -182,8 +182,8 @@ extension Engine {
             // a control record longer than what was handed over
             cm.storeBytes(of: UInt64(200), as: UInt64.self)
             #expect(sys(211, reg(x), addr(m), 0) == -22)
-            m.storeBytes(of: UInt64(2000), toByteOffset: 24, as: UInt64.self)  // iovlen past IOV_MAX
-            #expect(sys(211, reg(x), addr(m), 0) == -22)
+            m.storeBytes(of: UInt64(2000), toByteOffset: 24, as: UInt64.self)  // iovlen past UIO_MAXIOV: EMSGSIZE
+            #expect(sys(211, reg(x), addr(m), 0) == -90)
         }
 
         @Test func sendmmsgSendsEach() {
