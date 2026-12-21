@@ -16,6 +16,7 @@ it did not run as lost; a Linux one shrinks the baseline (what did not run there
 either). Both are listed in the report, and OUT_DIR/complete says "true" only when every dockless shard is
 there: the report to publish.
 """
+import fnmatch
 import json
 import os
 import re
@@ -123,6 +124,32 @@ def passing(suite, arch, root, out):
     print(f"{sum(len(v) for v in by_test.values())} cases of {len(by_test)} tests passed on Linux")
 
 
+def asked_for(only, runs):
+    """The report's section on a run of some tests (ONLY, names or patterns): each of them on both sides, not
+    just what was lost. Also the patterns that no test of any suite run matched."""
+    lines, seen = ["## The tests asked for", "", "| suite | arch | test | Linux | dockless |", "|---|---|---|---|---|"], set()
+    for (suite, arch), sides in sorted(runs.items()):
+        lcases, ltests = load(sides["linux"], suite)
+        dcases, dtests = load(sides["dockless"], suite)
+        seen |= set(ltests) | set(dtests)
+        on_dockless = defaultdict(list)
+        for (t, _), st in compare(sorted(k for k, s in lcases.items() if s == "pass"), dcases, dtests):
+            on_dockless[t].append(st)
+        for t in sorted(set(ltests) | set(dtests)):
+            linux = [s for (test, _), s in lcases.items() if test == t]
+            if suite == "ltp":
+                left = "".join(linux) or "not run"
+                right = "".join(on_dockless[t]) or "-"
+            else:
+                left = f"{linux.count('pass')} of {len(linux)} cases"
+                right = f"{on_dockless[t].count('pass')} of {len(on_dockless[t])}" if on_dockless[t] else "-"
+            lines.append(f"| {suite} | {arch} | {t} | {left} | {right} |")
+    unmatched = [p for p in only.split() if not fnmatch.filter(seen, p)]
+    if unmatched:
+        lines += ["", f"**No test ran for:** {' '.join(f'`{p}`' for p in unmatched)}"]
+    return lines + [""], unmatched
+
+
 def main():
     if sys.argv[1] == "--passing":
         return passing(*sys.argv[2:6])
@@ -208,11 +235,18 @@ def main():
             if len(lost) > 150:
                 details.append(f"| … {len(lost) - 150} more in report.json | | |")
         details.append("")
+    # (ONLY: the tests the run was limited to, as run-in-container.sh took them)
+    only, unmatched = os.environ.get("ONLY", ""), []
+    if only.strip():
+        section, unmatched = asked_for(only, runs)
+        md += [""] + section
     md += [""] + details
     open(os.path.join(out, "report.md"), "w").write("\n".join(md) + "\n")
     json.dump(summary, open(os.path.join(out, "report.json"), "w"), indent=1)
     open(os.path.join(out, "complete"), "w").write("true\n" if complete else "false\n")
     print("\n".join(md[: md.index("|---|---|---:|---:|---:|") + 1 + len(runs)]))
+    if unmatched:
+        sys.exit(f"report: no test ran for {' '.join(unmatched)}")
 
 
 if __name__ == "__main__":
