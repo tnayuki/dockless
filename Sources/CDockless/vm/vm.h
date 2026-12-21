@@ -404,6 +404,7 @@ extern uint8_t hsig[HREF_MAX];
 int64_t dn_notify(proc_t *p, int fd, int h, uint32_t mask);  // F_NOTIFY (vm/inotify.c)
 void dn_close(int h);
 void dn_flush(void);
+int file_shared_writable(int h);  // (vm/mm.c)
 extern uint8_t hfull[HREF_MAX];
 struct vsfds_entry { int used, rfd, wfd, fl; proc_t *p; uint64_t mask; };  // fl: as vino_t's
 extern struct vsfds_entry vsfds[MAXSFD];

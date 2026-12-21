@@ -123,6 +123,16 @@ copy-on-write would. Layer pages mapped in place (`lay_chunk`) take no overlay. 
 cannot be written in place, since a write copies it up first, so its object only ever holds
 the file's own bytes.
 
+A memfd's seals (`F_ADD_SEALS`) are kept by the engine, keyed by the file's device and inode like its
+objects, so every descriptor of it has them, a reopen through `/proc/self/fd` too. While no seal
+that refuses anything exists, no call looks. Otherwise the engine checks before the host call:
+`F_SEAL_WRITE` refuses writes, punched holes and shared writable mappings (`EPERM`), and makes a
+shared read-only mapping unable to become writable (`EACCES` from `mprotect`). `F_SEAL_SHRINK` and
+`F_SEAL_GROW` refuse truncations, allocations and writes that would change the size. An open with
+`O_TRUNC` is made without it and truncates after, unless the seals refuse (`EPERM`, file unchanged).
+`F_SEAL_WRITE` itself is refused (`EBUSY`) while any process has a shared mapping that may write the
+file.
+
 ## Blocking I/O
 
 1. [io_plan](../Sources/CDockless/vm/syscall.c) runs after fd translation. The message paths

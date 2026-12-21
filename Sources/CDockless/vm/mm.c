@@ -1126,3 +1126,22 @@ int64_t vm_madvise(mm_t *m, uint64_t addr, uint64_t len, int advice) {
   }
   return hole;
 }
+
+// a shared mapping that may write host fd h's file, in any process (Linux's mapping_writably_mapped: F_SEAL_WRITE's
+// EBUSY): one not made unable to (vma_t's nowrite), whatever its protection now
+int file_shared_writable(int h) {
+  struct stat st;
+  if (sys_fd_fstat(h, &st)) return 0;
+  int hit = 0;
+  pthread_mutex_lock(&proc_lock);
+  for (int i = 0; i < MAXPROC && !hit; i++) {
+    mm_t *m = procs[i] && !procs[i]->zombie ? procs[i]->mm : NULL;
+    if (!m) continue;
+    pthread_mutex_lock(&m->lock);
+    for (vma_t *v = m->vmas; v && !hit; v = v->next)
+      hit = v->obj && (v->flags & 3) == MAP_SHARED && !v->nowrite && v->obj->ino == (uint64_t)st.st_ino && v->obj->dev == (uint64_t)st.st_dev;
+    pthread_mutex_unlock(&m->lock);
+  }
+  pthread_mutex_unlock(&proc_lock);
+  return hit;
+}

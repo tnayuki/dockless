@@ -132,5 +132,8 @@ int main(void) {
   close(open("/t/n/c1", O_CREAT | O_WRONLY, 0644));
   close(open("/t/n/c2", O_CREAT | O_WRONLY, 0644));
   printf(" sigio %d\n", dn_io);
+  // F_CREATED_QUERY (1028): the open that made the descriptor made its file, or not
+  int c1 = open("/t/q", O_CREAT | O_RDONLY, 0600), c2 = open("/t/q", O_RDONLY), c3 = open("/t/q", O_CREAT | O_RDONLY, 0600);
+  printf("created %d %d %d\n", fcntl(c1, 1028, 0), fcntl(c2, 1028, 0), fcntl(c3, 1028, 0));
   return 0;
 }

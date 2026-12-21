@@ -38,6 +38,22 @@ import Testing
             inotify 1:MF:f# 1:MT:g= 2:MS 1:MF:g# 1:MT:k= 2:MS 3:T 3:DS 3:I 1:C/:s 2:T 2:DS 2:I 1:D:k 1:D/:s
             oneshot 1 1:C:h 1:I
             dnotify 0 0 0 0 1 chmodps renamep out file Not a directory sigio 1
+            created 1 0 0
+
+            """
+        #expect(r.status == 0 && r.stdout == want, "\(r.stdout) \(r.stderr)")
+    }
+
+    // memfd seals (Guest/memseals.c), as Linux's
+    @Test func memfdSealsAsLinux() throws {
+        let r = try F.dockless(["/tmp/dockless-tests/memseals"])
+        let want = """
+            get 0 1 Invalid argument
+            plain Operation not permitted
+            busy Resource busy ok
+            write Operation not permitted Operation not permitted Permission denied 1 Operation not permitted ok
+            resize ok 14 Operation not permitted Operation not permitted ok Operation not permitted 4096
+            grow 4096 Operation not permitted Operation not permitted Operation not permitted Operation not permitted
 
             """
         #expect(r.status == 0 && r.stdout == want, "\(r.stdout) \(r.stderr)")

@@ -1429,6 +1429,7 @@ void sys_dispatch(ctx_t *c) {
       r = memfd_made(fd, path);
       if (r < 0) { close(fd); unlink(path); break; }
       memfd_named(fd, c->args->path[0]);
+      memfd_seal_init(fd, (A1 & (2 | 8) ? 0 : MS_SEAL) | (A1 & 8 ? MS_EXEC : 0));  // MFD_ALLOW_SEALING; MFD_NOEXEC_SEAL's
       if (A1 & 1) fcntl(fd, F_SETFD, FD_CLOEXEC);  // MFD_CLOEXEC
       r = fd; break;
     }

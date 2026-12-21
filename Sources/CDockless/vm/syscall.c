@@ -224,6 +224,27 @@ static int rename_guest(proc_t *p, int raw, int h, const char *path, char *out) 
   snprintf(out, 4096, "%s/%s", strcmp(c, "/") ? c : "", slash + 1);
   return 0;
 }
+// what a memfd's seals refuse of a call (sys/path.c memfd_seal_check): its writes, truncations and allocations
+static int seal_refuses(int nr, const uint64_t *a, const uint64_t *saved, uint64_t size) {
+  int h = (int)a[0];
+  switch (nr) {
+    case 64: case 66: case 287: {  // (pwritev2's offset -1: the position, as write's)
+      if (nr == 287 && (int64_t)saved[3] != -1) return memfd_seal_check(h, 1, (int64_t)(saved[3] + size));
+      int fl = sys_fd_getfl(h);
+      struct stat st;
+      off_t at = (fl & O_APPEND) && !sys_fd_fstat(h, &st) ? st.st_size : lseek(h, 0, SEEK_CUR);
+      return memfd_seal_check(h, 1, at < 0 ? -1 : (int64_t)(at + (off_t)size));
+    }
+    case 68: case 70: return memfd_seal_check(h, 1, (int64_t)(saved[3] + size));
+    case 46: return memfd_seal_check(h, 0, (int64_t)saved[1]);
+    case 47:  // fallocate: PUNCH_HOLE and ZERO_RANGE change bytes; without KEEP_SIZE one may grow it
+      if ((saved[1] & 0x12) && memfd_seal_check(h, 3, -1)) return -1;
+      return saved[1] & 1 ? 0 : memfd_seal_check(h, 2, (int64_t)(saved[2] + saved[3]));
+    case 71: return memfd_seal_check(h, 1, -1);
+    case 76: case 285: return memfd_seal_check((int)a[2], 1, -1);
+  }
+  return 0;
+}
 // a tmpfs change's file (inotify, sys/tmpfs.c's tmpfs_event): the host path a call names (raw: its dirfd as
 // given, h that descriptor's host fd), its last link followed or not; -1 when it has none
 static int tev_path(proc_t *p, int raw, int h, const char *path, int follow, char *out) {
@@ -1600,6 +1621,23 @@ int vm_syscall(vtask_t *t) {
         pthread_mutex_unlock(&proc_lock);
         if (h < 0 || other) { r = -9; break; }
       }
+      if (a[1] == 1033 || a[1] == 1034) {  // F_ADD_SEALS, F_GET_SEALS: a memfd's (sys/path.c)
+        pthread_mutex_lock(&proc_lock);
+        int h = fd_host(p, (int)a[0]);
+        if (h >= 0) href_get(h);
+        pthread_mutex_unlock(&proc_lock);
+        if (h < 0) { r = -9; break; }
+        r = a[1] == 1034 ? memfd_seals(h) : memfd_seal_add(h, (unsigned)a[2], ((unsigned)a[2] & MS_WRITE) && file_shared_writable(h));
+        pthread_mutex_lock(&proc_lock); href_put(h); pthread_mutex_unlock(&proc_lock);
+        break;
+      }
+      if (a[1] == 1028) {  // F_CREATED_QUERY: whether the open that made this descriptor made its file (a tmpfs mount's known)
+        pthread_mutex_lock(&proc_lock);
+        int h = fd_host(p, (int)a[0]);
+        pthread_mutex_unlock(&proc_lock);
+        r = h < 0 ? -9 : h < HREF_MAX && (htmp[h] & 4) ? 1 : 0;
+        break;
+      }
       if (a[1] == 10 || a[1] == 11 || a[1] == 1026) {  // F_SETSIG, F_GETSIG (the signal a descriptor's notices send), F_NOTIFY
         pthread_mutex_lock(&proc_lock);
         int h = fd_host(p, (int)a[0]);
@@ -1776,6 +1814,7 @@ int vm_syscall(vtask_t *t) {
       }
       // sendfile or splice to /dev/full: ENOSPC before anything moves (its source's data or position left alone)
       if (!pe && full && (nr == 71 || nr == 76)) pe = -28;
+      if (!pe && __atomic_load_n(&memfd_restricting, __ATOMIC_RELAXED) && seal_refuses(nr, a, saved, io.size)) pe = -EPERM;
       if (pe) {
         r = pe;
         guest_io_done(&io, 0);
@@ -1787,10 +1826,13 @@ int vm_syscall(vtask_t *t) {
       int tev = 0, tev_had = 0;
       char tev_a[4096], tev_b[4096];
       struct stat tev_sa, tev_sb;
-      if (tmpfs_watched()) {
+      // (an open that may make its file, in any tmpfs mount: whether it did, for F_CREATED_QUERY too)
+      if (nr == 56 && (saved[2] & 0100) && tmpfs_host(0)) {
+        tev = !tev_path(p, (int)saved[0], (int)a[0], args.path[1], 0, tev_a);
+        tev_had = tev && !lstat(tev_a, &tev_sa);
+      } else if (tmpfs_watched()) {
         int fl = !(saved[3] & 0x100);
         switch (nr) {
-          case 56: tev = (saved[2] & 0100) && !tev_path(p, (int)saved[0], (int)a[0], args.path[1], 0, tev_a); tev_had = tev && !lstat(tev_a, &tev_sa); break;
           case 33: case 34: case 35: tev = !tev_path(p, (int)saved[0], (int)a[0], args.path[1], 0, tev_a); break;
           case 36: tev = !tev_path(p, (int)saved[1], (int)a[1], args.path[2], 0, tev_a); break;
           case 37: tev = !tev_path(p, (int)saved[2], (int)a[2], args.path[3], 0, tev_a); tev_had = !tev_path(p, (int)saved[0], (int)a[0], args.path[1], (saved[4] & 0x400) != 0, tev_b); break;
@@ -1858,6 +1900,10 @@ int vm_syscall(vtask_t *t) {
       uint64_t w0 = has_pts ? mono_ns() : 0, w1 = 0;
       // (ppoll and epoll_pwait: a look first, as Linux's goes over the fds before it sees the signal; what is
       // ready, or POLLNVAL, is the result, EINTR only if nothing is)
+      // an open with O_TRUNC while some memfd is sealed: opened without it, truncated after unless the seals refuse
+      // (EPERM, the file left as it was, as Linux's do_truncate refuses before anything changes)
+      int seal_trunc = nr == 56 && (a[2] & 01000) && (a[2] & 3) && __atomic_load_n(&memfd_restricting, __ATOMIC_RELAXED);
+      if (seal_trunc) a[2] &= ~(uint64_t)01000;
       c->io = &io; c->args = &args;
       if (interrupted && (nr == 73 || nr == 22 || nr == 441)) {
         sys_poll_now = 1;
@@ -1867,6 +1913,12 @@ int vm_syscall(vtask_t *t) {
       } else if (interrupted) c->x[0] = (uint64_t)-4;  // EINTR, as the host call would have returned
       else sys_dispatch_fds(c, nr >= 0 && nr < 460 ? fdargs[nr] : 0);
       c->io = NULL; c->args = NULL;
+      if (seal_trunc && (int64_t)c->x[0] >= 0) {
+        int nh = (int)c->x[0];
+        struct stat tst;
+        if (memfd_seal_check(nh, 0, 0)) { sys_fd_close(nh); c->x[0] = (uint64_t)-EPERM; }
+        else if (!sys_fd_fstat(nh, &tst) && S_ISREG(tst.st_mode) && tst.st_size) ftruncate(nh, 0);
+      }
       if (has_pts) w1 = mono_ns();  // (before unpark, which may wait for a vCPU: not the call's time)
       if (nr == 73) sys_poll_timed = 0;
       if (parked) { __atomic_store_n(&t->asleep, 0, __ATOMIC_RELAXED); unpark(t); }
@@ -1912,8 +1964,8 @@ int vm_syscall(vtask_t *t) {
         ov_ev_put(IN_MODIFY, 0, NULL, 0, hwino[dst], 0, 0, 0);
       // a tmpfs file's (inotify): its open (made by it: IN_CREATE first), reads, writes, and the changes named above
       if (nr == 56 && r >= 0 && r < HREF_MAX) {
-        htmp[r] = tmpfs_host(0) && tmpfs_index(NULL, (int)r) >= 0 ? 1 | ((saved[2] & 3) ? 2 : 0) : 0;
-        if (tev && !tev_had) tmpfs_event(IN_CREATE, NULL, (int)r, NULL, 0, 0);
+        htmp[r] = tmpfs_host(0) && tmpfs_index(NULL, (int)r) >= 0 ? 1 | ((saved[2] & 3) ? 2 : 0) | (tev && !tev_had ? 4 : 0) : 0;
+        if (tev && !tev_had && tmpfs_watched()) tmpfs_event(IN_CREATE, NULL, (int)r, NULL, 0, 0);
         if (htmp[r] && tmpfs_watched()) tmpfs_event(IN_OPEN, NULL, (int)r, NULL, 0, 0);
         if (htmp[r] && tev_had && (saved[2] & 01000)) tev_fd((int)r, IN_MODIFY);
       }
