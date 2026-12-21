@@ -34,6 +34,7 @@ extern char dkl_x86_cpuinfo[4096];         // the x86-64 CPU's /proc/cpuinfo lin
 extern __thread const char *dkl_cwd;  // the current process's working directory (host path)
 extern __thread uint64_t sys_fsize;  // the current process's RLIMIT_FSIZE (soft; ~0 none)
 extern __thread int sys_xfsz;        // a call went past it: SIGXFSZ for the thread
+extern __thread int sys_nofollow;    // fchmodat2's AT_SYMLINK_NOFOLLOW, for its fchmodat
 extern __thread const char *dkl_gcwd;  // the same, its guest path
 // Linux arm64's struct stat, shared with the x86 ABI converters.
 struct lstat {

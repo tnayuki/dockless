@@ -1461,6 +1461,20 @@ import Testing
         #expect(r.status == 0 && r.stdout == want, "\(r.stdout) \(r.stderr)")
     }
 
+    // later calls as Linux answers them: vhangup and settimeofday without capabilities, readahead, cachestat,
+    // fchmodat2's flags
+    @Test(arguments: ["newcalls", "newcalls-x86", "newcalls-i386"]) func laterCallsAsLinux(program: String) throws {
+        let r = try F.dockless(["/tmp/dockless-tests/\(program)"], timeout: 30)
+        let want = """
+            vhangup EPERM settimeofday EPERM
+            readahead ok EINVAL EBADF
+            cachestat ok 4 0 1 EINVAL
+            fchmodat2 ok 600 EOPNOTSUPP EINVAL EBADF ok 640
+
+            """
+        #expect(r.status == 0 && r.stdout == want, "\(r.stdout) \(r.stderr)")
+    }
+
     // sync, sendfile, wait and futex arguments: fsync on a pipe, sync_file_range on a device, sendfile's
     // descriptors, waitpid(INT_MIN), a shared futex not mapped, negative requeue counts
     @Test func syncAndFutexArgsAsLinux() throws {

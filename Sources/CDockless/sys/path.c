@@ -872,6 +872,7 @@ int sys_create_slash(int dirfd, const char *guest) {
 
 __thread uint64_t sys_fsize = ~0ull;  // in a VM: the process's RLIMIT_FSIZE (soft), for writes and truncation
 __thread int sys_xfsz;  // set when a call went past it: the VM sends SIGXFSZ
+__thread int sys_nofollow;
 __thread const char *dkl_cwd;  // in a VM: the host path of the current process's working directory
 __thread const char *dkl_gcwd;  // and its guest path (a directory mounted twice: the place the process is in)
 

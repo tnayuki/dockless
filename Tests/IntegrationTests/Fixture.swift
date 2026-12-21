@@ -57,6 +57,7 @@ enum Fixture {
                 "pifutex", "vdso", "reclock", "sharedpriv", "getfattr", "setfattr", "stackperm", "cloneflags", "mmsg", "pipesz", "sysvipc", "mqueue", "argchecks", "sysvshm",
                 "vmsplice", "leases", "sigcalls", "epollctl", "eventfdcalls", "timercalls",
                 "filecalls", "synccalls", "proccalls", "memcalls", "sockpath", "pathflags", "fsizelimit", "txtbusy",
+                "newcalls",
             ] {
                 jobs.append((p, pie, p))
             }
@@ -72,6 +73,7 @@ enum Fixture {
                 x("x86_64-linux-musl", "memcalls-x86", "memcalls"), x("x86_64-linux-musl", "proccalls-x86", "proccalls"),
                 x("x86-linux-musl", "proccalls-i386", "proccalls"), x("x86-linux-musl", "memcalls-i386", "memcalls"),
                 x("x86_64-linux-musl", "sockpath-x86", "sockpath"), x("x86-linux-musl", "sockpath-i386", "sockpath"),
+                x("x86_64-linux-musl", "newcalls-x86", "newcalls"), x("x86-linux-musl", "newcalls-i386", "newcalls"),
             ]
             try buildGuests(jobs.map { ($0.name, $0.args + ["-o", "\(out)/\($0.name)", "\(guest)/\($0.source).c"]) }, into: out)
             // stackperm three ways: PT_GNU_STACK without X (as built), with X, none (its program header edited:

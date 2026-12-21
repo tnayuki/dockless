@@ -974,6 +974,44 @@ int vm_syscall(vtask_t *t) {
       r = a[1] ? user_write(m, a[1], &ts, sizeof ts) : 0;
       break;
     }
+    case 58: r = dkl_cap(&t->caps, 26) ? 0 : -EPERM; break;  // vhangup: CAP_SYS_TTY_CONFIG's (no terminal of its to hang up)
+    case 170: {  // settimeofday: Linux's checks (the time read, its microseconds in range, CAP_SYS_TIME); the Mac's
+      // clock is not the container's to set (EPERM, as a container without CAP_SYS_TIME has)
+      int64_t tv[2];
+      if (a[0] && user_read(m, a[0], tv, sizeof tv)) { r = -EFAULT; break; }
+      if (a[1] && user_ok(m, a[1], 8)) { r = -EFAULT; break; }
+      r = a[0] && (tv[1] < 0 || tv[1] >= 1000000) ? -EINVAL : -EPERM;
+      break;
+    }
+    case 213: case 451: {  // readahead (a regular file's: nothing to do), cachestat (a regular file's pages all
+      // cached, none dirty: the Mac's cache is not looked into)
+      pthread_mutex_lock(&proc_lock);
+      int h = fd_host(p, (int)a[0]);
+      if (h >= 0 && h < HREF_MAX && hopath[h]) h = -1;  // (O_PATH: EBADF)
+      if (h >= 0) href_get(h);
+      pthread_mutex_unlock(&proc_lock);
+      if (h < 0) { r = -EBADF; break; }
+      struct stat st;
+      int reg = !fstat(h, &st) && S_ISREG(st.st_mode);
+      pthread_mutex_lock(&proc_lock); href_put(h); pthread_mutex_unlock(&proc_lock);
+      if (nr == 213) { r = reg ? 0 : -EINVAL; break; }
+      uint64_t range[2], out[5] = {0};
+      if (a[3]) { r = -EINVAL; break; }
+      if (user_read(m, a[1], range, sizeof range)) { r = -EFAULT; break; }
+      if (reg && (uint64_t)st.st_size > range[0]) {
+        uint64_t end = (uint64_t)st.st_size;
+        if (range[1] && range[1] < end - range[0]) end = range[0] + range[1];
+        out[0] = (end + 4095) / 4096 - range[0] / 4096;
+      }
+      r = user_write(m, a[2], out, sizeof out) ? -EFAULT : 0;
+      break;
+    }
+    case 53: sys_nofollow = 0; goto through;  // fchmodat
+    case 452:  // fchmodat2: fchmodat with flags (AT_SYMLINK_NOFOLLOW: EOPNOTSUPP for a symlink, as Linux's)
+      if (a[3] & ~0x1100ull) { r = -EINVAL; break; }
+      sys_nofollow = (a[3] & 0x100) != 0;
+      nr = 53; a[8] = 53;
+      goto through;
     case 169: {  // gettimeofday
       uint64_t ns;
       vdso_now(0, &ns);  // (CLOCK_REALTIME's line, as the vDSO's gettimeofday)

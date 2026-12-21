@@ -786,13 +786,21 @@ void sys_dispatch(ctx_t *c) {
       break;
     }
     case 52: r = fd_read_only((int)A0) ? -30 : R(set_mode(NULL, (int)A0, (mode_t)A1)); break;
-    case 53: if (sys_ns_on()) {
+    case 53: {  // fchmodat (fchmodat2's, sys_nofollow its AT_SYMLINK_NOFOLLOW: a symlink's mode EOPNOTSUPP)
+      int nf = sys_nofollow;
+      sys_nofollow = 0;
+      if (sys_ns_on()) {
         uint64_t ino;
         struct stat st;
-        if ((r = ov_ns_entry((int)A0, c->args->path[1], 1, &ino, &st)) < 0) break;
+        if ((r = ov_ns_entry((int)A0, c->args->path[1], !nf, &ino, &st)) < 0) break;
+        if (!r && nf && S_ISLNK(st.st_mode)) { r = -95; break; }
         if (!r && !S_ISREG(st.st_mode)) { r = ns_chmod(ov_ns(), ino, (uint32_t)A2); ov_bump(); break; }
       }
-      if (!(r = at_path_w((int)A0, c->args->path[1], p1, 1))) r = R(set_mode(p1, -1, (mode_t)A2)); break;
+      if ((r = at_path_w((int)A0, c->args->path[1], p1, !nf))) break;
+      struct stat ls;
+      r = nf && !lstat(p1, &ls) && S_ISLNK(ls.st_mode) ? -95 : R(set_mode(p1, -1, (mode_t)A2));
+      break;
+    }
     case 54: { // fchownat: recorded, not applied
       const char *gp = c->args->path[1];
       if (!gp[0] && (A4 & 0x1000)) { r = fd_read_only((int)A0) ? -30 : R(set_owner(NULL, (int)A0, (int32_t)A2, (int32_t)A3)); break; }
