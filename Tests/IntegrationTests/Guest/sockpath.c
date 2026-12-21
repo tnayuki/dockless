@@ -2,7 +2,9 @@
 // (EOPNOTSUPP), SIOCATMARK and SIOCSIFFLAGS with no buffer (EFAULT), SIOCATMARK on UDP (ENOTTY), a connect to
 // 0.0.0.0 reaching a wildcard listener, sendto on a file (ENOTSOCK), an internet
 // socket bound to a unix address (EAFNOSUPPORT), connecting without write permission on the socket's file
-// (EACCES); an O_PATH descriptor good for fstat, fcntl and as a directory, EBADF for the rest
+// (EACCES); an O_PATH descriptor good for fstat, fcntl and as a directory, EBADF for the rest; an internet
+// address too short for connect (EINVAL), recvmsg's negative name length (EINVAL), sendto on a TCP socket not
+// connected (EPIPE)
 #define _GNU_SOURCE
 #include <errno.h>
 #include <fcntl.h>
@@ -23,7 +25,8 @@
 static const char *e(long r) {
   if (r >= 0) return "ok";
   return errno == EOPNOTSUPP ? "EOPNOTSUPP" : errno == EFAULT ? "EFAULT" : errno == ENOTSOCK ? "ENOTSOCK"
-       : errno == EAFNOSUPPORT ? "EAFNOSUPPORT" : errno == EACCES ? "EACCES" : errno == EBADF ? "EBADF" : errno == ENOTTY ? "ENOTTY" : "?";
+       : errno == EAFNOSUPPORT ? "EAFNOSUPPORT" : errno == EACCES ? "EACCES" : errno == EBADF ? "EBADF" : errno == ENOTTY ? "ENOTTY"
+       : errno == EINVAL ? "EINVAL" : errno == EPIPE ? "EPIPE" : "?";
 }
 #define P(x) do { long r_ = (long)(x); printf(" %s", e(r_)); } while (0)
 
@@ -93,5 +96,16 @@ int main(void) {
   P(fcntl(o, F_SETLK, &(struct flock){.l_type = F_RDLCK}));
   void *m = mmap(NULL, 4096, PROT_READ, MAP_PRIVATE, o, 0);
   printf(" %s\n", m == MAP_FAILED ? e(-1) : "ok");
+  signal(SIGPIPE, SIG_IGN);
+  int tc = socket(AF_INET, SOCK_STREAM, 0);
+  struct sockaddr_in lo = {.sin_family = AF_INET, .sin_addr.s_addr = htonl(INADDR_LOOPBACK), .sin_port = htons(9)};
+  printf("tcp");
+  P(syscall(SYS_connect, tc, &lo, 3));
+  char rb[4];
+  struct iovec iv = {rb, sizeof rb};
+  struct msghdr mh = {.msg_name = &lo, .msg_namelen = (socklen_t)-1, .msg_iov = &iv, .msg_iovlen = 1};
+  P(recvmsg(tc, &mh, MSG_DONTWAIT));
+  P(sendto(tc, "x", 1, 0, (struct sockaddr *)&lo, sizeof lo));
+  printf("\n");
   return 0;
 }

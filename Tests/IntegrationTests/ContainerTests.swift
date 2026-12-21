@@ -1410,16 +1410,17 @@ import Testing
         try FileManager.default.createDirectory(atPath: net, withIntermediateDirectories: true)
         try "127.0.0.1 localhost\n10.89.0.9 a\n".write(toFile: "\(net)/hosts", atomically: true, encoding: .utf8)
         let r = F.run(F.binary, ["run", "--net", net, "--ip", "10.89.0.9", F.root, "/tmp/dockless-tests/sockpath"])
-        #expect(r.stdout.hasPrefix("sock EOPNOTSUPP EFAULT EFAULT ENOTTY ok ok ENOTSOCK"), "\(r.stdout) \(r.stderr)")
+        #expect(r.stdout.hasPrefix("sock EOPNOTSUPP EFAULT EFAULT ENOTTY ok ok ENOTSOCK") && r.stdout.hasSuffix("tcp EINVAL EINVAL EPIPE\n"), "\(r.stdout) \(r.stderr)")
     }
 
     // socket calls' errors (a level an IPv4 socket has not, no ioctl buffer, sendto on a file, a unix address for an
-    // internet socket, a socket file not writable) and what an O_PATH descriptor is good for
+    // internet socket, a socket file not writable), what an O_PATH descriptor is good for, and TCP's EINVAL and EPIPE
     @Test(arguments: ["sockpath", "sockpath-x86", "sockpath-i386"]) func socketAndOpathErrorsAsLinux(program: String) throws {
         let r = try F.dockless(["/tmp/dockless-tests/\(program)"], timeout: 30)
         let want = """
             sock EOPNOTSUPP EFAULT EFAULT ENOTTY ok ok ENOTSOCK EAFNOSUPPORT EACCES
             opath ok ok ok ok ok EBADF EBADF EBADF EBADF EBADF EBADF EBADF
+            tcp EINVAL EINVAL EPIPE
 
             """
         #expect(r.status == 0 && r.stdout == want, "\(r.stdout) \(r.stderr)")
