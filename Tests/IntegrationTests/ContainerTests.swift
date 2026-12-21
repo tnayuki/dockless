@@ -1502,6 +1502,7 @@ import Testing
             shut1 -1 EAGAIN EPIPE
             shut2 0 - EPIPE
             affinity 0 1 1 1 0
+            dgram EAGAIN EAGAIN splice 7 spliced
             old 7fffffff ok
 
             """
