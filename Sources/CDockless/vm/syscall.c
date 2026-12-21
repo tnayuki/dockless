@@ -1642,11 +1642,11 @@ int vm_syscall(vtask_t *t) {
       if (got < 0) { r = -sys_lerr(e); break; }
       memset(bits, 0, sizeof bits);
       r = 0;
-      for (int i = 0; i < n; i++) {
+      for (int i = 0; i < n; i++) {  // (each set only the fds it asked about: an error is told whatever was asked)
         int g = gfd[i];
-        if (sets[0] && (pf[i].revents & (POLLIN | POLLHUP | POLLERR))) { sets[0][g / 64] |= 1ull << (g % 64); r++; }
-        if (sets[1] && (pf[i].revents & (POLLOUT | POLLERR))) { sets[1][g / 64] |= 1ull << (g % 64); r++; }
-        if (sets[2] && (pf[i].revents & POLLPRI)) { sets[2][g / 64] |= 1ull << (g % 64); r++; }
+        if ((pf[i].events & POLLIN) && (pf[i].revents & (POLLIN | POLLHUP | POLLERR))) { sets[0][g / 64] |= 1ull << (g % 64); r++; }
+        if ((pf[i].events & POLLOUT) && (pf[i].revents & (POLLOUT | POLLERR))) { sets[1][g / 64] |= 1ull << (g % 64); r++; }
+        if ((pf[i].events & POLLPRI) && (pf[i].revents & POLLPRI)) { sets[2][g / 64] |= 1ull << (g % 64); r++; }
       }
       for (int k = 0; k < 3; k++)
         if (sets[k] && user_write(m, a[k + 1], sets[k], bytes)) { r = -EFAULT; break; }

@@ -613,6 +613,31 @@ import Testing
                 + "none ready   poll=0 0 0\nnot open     poll=3 20 20 1\nnegative     poll=1 0 0 1\n", "\(r.stderr)")
     }
 
+    // a pipe whose other end is gone, by poll, select and epoll: an empty one's hangup alone, as on Linux (the
+    // Mac's says readable too, which kept every .NET process polling for two seconds at its exit)
+    @Test func hungUpPipe() throws {
+        let r = try F.dockless(["/tmp/dockless-tests/pipehup"])
+        #expect(
+            r.stdout == """
+                bytes left poll=1 11
+                bytes left epoll=1 11
+                empty      poll=1 10
+                empty      epoll=1 10
+                empty out  epoll=1 10
+                empty both epoll=1 10
+                twice      poll=2 10 10
+                select=1 1 read=0
+                no reader  poll=1 c
+                no reader  epoll=1 c
+                asked in   poll=1 8
+                asked both poll=1 c
+                asked in   epoll=1 8
+                asked both epoll=1 c
+                select=1 1 0
+
+                """, "\(r.stderr)")
+    }
+
     // /proc/net/tcp in another engine on the container's network address: testcontainers' wait.ForListeningPort
     // greps it for the port, and the listener goes away with its engine
     @Test func procNetTcpFromAnotherEngine() throws {
