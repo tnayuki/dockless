@@ -1121,7 +1121,8 @@ void sys_dispatch(ctx_t *c) {
             for (int k = 0; k < n; k++) { if (pv[k].iov_len > (uint64_t)room) pv[k].iov_len = (size_t)room; room -= (int64_t)pv[k].iov_len; }
           }
         }
-        if (c->io->size && c->io->size <= 4096 && !at) {  // a pipe's: whole, as Linux's PIPE_BUF (the Mac's 512)
+        // a pipe's: whole, as Linux's PIPE_BUF (the Mac's 512: one of up to that is whole already, without the look)
+        if (c->io->size > 512 && c->io->size <= 4096 && !at) {
           int64_t w = pipe_write_whole(fd, pv, n, c->io->size);
           if (w != -1000) { r = w; break; }
         }
