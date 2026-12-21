@@ -1,5 +1,5 @@
 // a running program's file opened for writing: ETXTBSY (and O_RDONLY still opens), as Linux has it; once
-// nothing runs it, it opens for writing again
+// nothing runs it, it opens for writing again; a file open for writing is not exec'd (ETXTBSY)
 #define _GNU_SOURCE
 #include <errno.h>
 #include <fcntl.h>
@@ -32,6 +32,14 @@ int main(int argc, char **argv) {
   printf(" kept %d", st.st_size > 0);
   kill(c, SIGKILL);
   waitpid(c, NULL, 0);
-  printf(" after %s\n", e(open("/tmp/txtbusy-run", O_WRONLY)));
+  printf(" after %s", e(open("/tmp/txtbusy-run", O_WRONLY)));
+  fflush(stdout);
+  if (!fork()) {  // (the descriptor just opened for writing, this child's too: exec refuses the file)
+    execl("/tmp/txtbusy-run", "txtbusy-run", "run", (char *)NULL);
+    printf(" exec %s\n", e(-1));
+    fflush(stdout);
+    _exit(0);
+  }
+  wait(NULL);
   return 0;
 }
