@@ -1,5 +1,7 @@
 // The hooks vm/ gives this layer, its setup, and sys_dispatch: every call vm/ passes on.
 #include "sys.h"
+#include <copyfile.h>
+#include <sys/clonefile.h>
 #include <mach/thread_switch.h>
 #include <mach/mach_time.h>
 #include <sys/event.h>
@@ -68,6 +70,75 @@ int sys_guest_getfl(int h) {
   if (r >= 0) return r;
   r = sys_fd_getfl(h);
   return r < 0 ? -9 : oflags_d2l(r & ~sys_fd_marks(h)) | largefile(h);
+}
+
+// O_TMPFILE: an unnamed file in a directory, for a tmpfs mount's (another file system's EOPNOTSUPP, as Linux's
+// without it). Made at a name there and unlinked at once, so the directory stays empty (rmdir takes it); linkat
+// from its descriptor (/proc/self/fd/N followed, AT_EMPTY_PATH) gives it a name: a clone of it there, put in its
+// place behind the same descriptor, its position kept. One opened O_EXCL never takes a name (ENOENT)
+static struct tmpfile { dev_t dev; ino_t ino; int h, excl; } tmpfiles[64];
+static int ntmpfiles;
+static pthread_mutex_t tmpfile_lock = PTHREAD_MUTEX_INITIALIZER;
+static int64_t tmpfile_open(int dirfd, const char *gp, int64_t flags, int64_t mode, char *p1) {
+  if (!(flags & 3)) return -22;  // (to write: O_WRONLY or O_RDWR)
+  int r = at_path(dirfd, gp, p1, !(flags & 0100000));
+  if (r) return r;
+  struct stat ds;
+  if (stat(p1, &ds)) return R(-1);
+  if (!S_ISDIR(ds.st_mode)) return -20;
+  if (tmpfs_index(p1, -1) < 0) return -95;
+  char t[PATH_MAX];
+  if (snprintf(t, sizeof t, "%s/.dockless-tmpfile.XXXXXX", p1) >= (int)sizeof t) return -36;
+  int fd = mkstemp(t);
+  if (fd < 0) return R(-1);
+  unlink(t);
+  fchmod(fd, (mode_t)(mode & 07777 & ~__atomic_load_n(&ov_umask, __ATOMIC_RELAXED)));
+  guest_made_mode(NULL, fd, (mode_t)mode);
+  owned_by_creator(NULL, fd);
+  struct stat st;
+  if (fstat(fd, &st)) { close(fd); return -5; }
+  pthread_mutex_lock(&tmpfile_lock);
+  int k;
+  for (k = 0; k < ntmpfiles; k++) {  // (a stale entry: its descriptor closed, or given to another file)
+    struct stat hs;
+    if (fstat(tmpfiles[k].h, &hs) || hs.st_dev != tmpfiles[k].dev || hs.st_ino != tmpfiles[k].ino || hs.st_nlink) break;
+  }
+  if (k == ntmpfiles && ntmpfiles < 64) ntmpfiles++;
+  if (k < ntmpfiles) tmpfiles[k] = (struct tmpfile){st.st_dev, st.st_ino, fd, (flags & 0200) != 0};
+  pthread_mutex_unlock(&tmpfile_lock);
+  return fd;
+}
+// linkat of host fd src to new host path p2: 1 not an O_TMPFILE file (linked as any is), else 0 or -errno
+static int tmpfile_link(int src, const char *p2) {
+  struct stat st;
+  if (!ntmpfiles || fstat(src, &st) || st.st_nlink || !S_ISREG(st.st_mode)) return 1;
+  pthread_mutex_lock(&tmpfile_lock);
+  int k;
+  for (k = 0; k < ntmpfiles && !(tmpfiles[k].dev == st.st_dev && tmpfiles[k].ino == st.st_ino); k++) {}
+  struct tmpfile tf = k < ntmpfiles ? tmpfiles[k] : (struct tmpfile){0};
+  pthread_mutex_unlock(&tmpfile_lock);
+  if (k == ntmpfiles) return 1;
+  if (tf.excl) return -2;
+  struct stat hs;
+  if (fstat(tf.h, &hs) || hs.st_dev != st.st_dev || hs.st_ino != st.st_ino) return -2;
+  if (fclonefileat(src, AT_FDCWD, p2, 0)) {
+    if (errno != EXDEV && errno != ENOTSUP) return (int)R(-1);
+    int d = open(p2, O_WRONLY | O_CREAT | O_EXCL, 0600);
+    if (d < 0) return (int)R(-1);
+    if (fcopyfile(src, d, NULL, COPYFILE_ALL)) { int e = errno; close(d); unlink(p2); errno = e; return (int)R(-1); }
+    close(d);
+  }
+  int fl = fcntl(tf.h, F_GETFL), nf = open(p2, (fl & (O_ACCMODE | O_APPEND | O_NONBLOCK)) | O_NOFOLLOW);
+  if (nf < 0) return 0;  // (named; the descriptor left on the unnamed one)
+  lseek(nf, lseek(tf.h, 0, SEEK_CUR), SEEK_SET);
+  int cloexec = fcntl(tf.h, F_GETFD) & FD_CLOEXEC;
+  dup2(nf, tf.h);
+  if (cloexec) fcntl(tf.h, F_SETFD, FD_CLOEXEC);
+  close(nf);
+  pthread_mutex_lock(&tmpfile_lock);
+  for (k = 0; k < ntmpfiles; k++) if (tmpfiles[k].dev == st.st_dev && tmpfiles[k].ino == st.st_ino) { tmpfiles[k] = tmpfiles[--ntmpfiles]; break; }
+  pthread_mutex_unlock(&tmpfile_lock);
+  return 0;
 }
 
 int (*dkl_proc_hook)(const char *guest, char *out, int follow, const char *dir) = 0;  // vm/procfs.c: a VM's processes
@@ -802,6 +873,15 @@ void sys_dispatch(ctx_t *c) {
           break;
         }
       }
+      if (ntmpfiles && (((A4 & 0x1000) && !c->args->path[1][0]) || ((A4 & 0x400) && !strncmp(c->args->path[1], "/proc/", 6)))) {
+        // an O_TMPFILE file's descriptor, by AT_EMPTY_PATH or its /proc link followed (/dev/fd/N: vm/procfs.c)
+        int src = (int)A0;
+        if (c->args->path[1][0]) src = !at_path((int)A0, c->args->path[1], p1, 1) && !strncmp(p1, "/dev/fd/", 8) ? atoi(p1 + 8) : -1;
+        if (src >= 0 && !(r = at_path_w((int)A2, c->args->path[3], p2, OV_CREATE))) {
+          if (!access(p2, F_OK) || errno != ENOENT) { r = -17; break; }
+          if ((r = tmpfile_link(src, p2)) != 1) break;
+        }
+      }
       if (!(r = at_path((int)A0, c->args->path[1], p1, 0)) && !(r = at_path_w((int)A2, c->args->path[3], p2, OV_CREATE))) r = R(linkat(AT_FDCWD, p1, AT_FDCWD, p2, NFA));
       if (r == -1 && (!strncmp(c->args->path[1], "/proc/", 6) || !strncmp(c->args->path[1], "/sys/", 5))) r = -18;  // (another filesystem's: EXDEV)
       break;
@@ -917,6 +997,7 @@ void sys_dispatch(ctx_t *c) {
     case 55: r = fd_read_only((int)A0) ? -30 : R(set_owner(NULL, (int)A0, (int32_t)A1, (int32_t)A2)); break;
     case 56: { // openat
       DBG("open %s\n", c->args->path[1]);
+      if ((A2 & 020000000) && !(A2 & 010000000)) { r = tmpfile_open((int)A0, c->args->path[1], (int64_t)A2, (int64_t)A3, p1); break; }  // O_TMPFILE
       { const char *gp = c->args->path[1]; size_t gl = strlen(gp); if ((A2 & 0100) && gl && gp[gl - 1] == '/') { r = sys_create_slash((int)A0, gp); break; } }
       char place[4096] = "";  // (in a mount: the guest path it is opened by, for a directory mounted twice)
       // an image's file reopened by its descriptor (/dev/fd/N, ov_resolve's held): what is opened is

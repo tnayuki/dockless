@@ -41,6 +41,7 @@ import Testing
             excl 2 1:I
             fdinfo 84000002 3 2400002
             dnotify 0 0 0 0 1 chmodps renamep out file Not a directory sigio 1
+            tmpfile ok ok 644 hello! No such file or directory Not a directory Invalid argument
             created 1 0 0
 
             """
