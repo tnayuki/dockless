@@ -204,9 +204,19 @@ static int socket_name(uint64_t addr, uint64_t lenp, struct sockaddr_storage *ss
 
 // The pointers and lengths in the header are one snapshot. On receive only Linux's result
 // fields are written back, even when a payload overlaps the header or its iovec array.
+// a TCP socket not connected that is sent on: EPIPE (tcp_sendmsg's; the Mac's says ENOTCONN)
+static int64_t tcp_unconnected(int fd, int64_t r) {
+  struct sockaddr_storage me; socklen_t ml = sizeof me;
+  int type = 0; socklen_t tl = sizeof type;
+  if (r == -107 && !getsockname(fd, (void *)&me, &ml) && (me.ss_family == AF_INET || me.ss_family == AF_INET6) &&
+      !getsockopt(fd, SOL_SOCKET, SO_TYPE, &type, &tl) && type == SOCK_STREAM) return -32;
+  return r;
+}
+
 static int64_t call_msg(ctx_t *c, uint64_t addr, int flags, int send) {
   struct lmsghdr lm;
   if (copy_from_guest(addr, &lm, sizeof lm)) return -14;
+  if ((int32_t)lm.namelen < 0) return -22;  // (copy_msghdr_from_user's, before any wait)
   if (send && c->x[8] == 211) {
     int fo;
     int64_t r = fastopen(c, (int)c->x[0], flags, lm.name, lm.namelen, &fo);
@@ -215,6 +225,7 @@ static int64_t call_msg(ctx_t *c, uint64_t addr, int flags, int send) {
   }
   if (!send && guest_writable(addr, sizeof lm)) return -14;
   int64_t r = do_msg((int)c->x[0], &lm, flags, send);
+  if (send) r = tcp_unconnected((int)c->x[0], r);
   if (r >= 0 && !send && (copy_to_guest(addr + 8, &lm.namelen, 4) || copy_to_guest(addr + 40, &lm.controllen, 8) ||
                           copy_to_guest(addr + 48, &lm.flags, 4))) return -14;
   return r;
@@ -1455,6 +1466,7 @@ void sys_dispatch(ctx_t *c) {
       // Use the same bytes as the credential lookup, including the exact abstract name.
       const uint8_t *la = c->args->addr;
       socklen_t ln = A2 < sizeof c->args->addr ? (socklen_t)A2 : (socklen_t)sizeof c->args->addr;
+      if (ln >= 2 && ((*(const uint16_t *)la == AF_INET && ln < 16) || (*(const uint16_t *)la == 10 && ln < 24))) { r = -22; break; }  // (inet's and inet6's length checks)
       struct sockaddr_storage ss; socklen_t dl; if ((r = sockaddr_l2d(la, ln, &ss, &dl))) break;
       {  // an address of another family than an internet socket's: EAFNOSUPPORT (inet_bind's, inet6_bind's)
         struct sockaddr_storage me; socklen_t ml = sizeof me;
@@ -1513,9 +1525,10 @@ void sys_dispatch(ctx_t *c) {
       { struct stat st; if (!fstat((int)A0, &st) && !S_ISSOCK(st.st_mode)) { r = -88; break; } }  // (ENOTSOCK)
       int fo; if ((r = fastopen(c, (int)A0, (int)A3, A4, A5, &fo))) break;
       uint64_t to = fo ? 0 : A4;  // (connected now: sent without the address)
+      if (to && tcp_unconnected((int)A0, -107) == -32) to = 0;  // (TCP's sendmsg never looks at an address)
       struct sockaddr_storage ss; socklen_t dl = 0; if (to) { if ((r = guest_sockaddr_in(to, (socklen_t)A5, &ss, &dl))) break; any_to_loopback(&ss); if (net_dest((int)A0, &ss)) { r = A2; break; } }
       struct msghdr mh = {.msg_name = to ? (void *)&ss : NULL, .msg_namelen = to ? dl : 0, .msg_iov = io_vec(c->io), .msg_iovlen = io_count(c->io)};
-      r = R(sendmsg((int)A0, &mh, msgf_l2d((int)A3)));
+      r = tcp_unconnected((int)A0, R(sendmsg((int)A0, &mh, msgf_l2d((int)A3))));
       if (r == -2 && to && ss.ss_family == AF_UNIX && sockaddr_abs_is((struct sockaddr_un *)&ss)) r = -111;  // an abstract name nothing has: ECONNREFUSED
       break; }
     case 207: { if (A3 & 0x2000) { r = -11; break; }  // MSG_ERRQUEUE: nothing is ever queued there (no IP_RECVERR's errors, no SO_ZEROCOPY's completions)
