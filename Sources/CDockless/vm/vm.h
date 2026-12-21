@@ -86,6 +86,7 @@ typedef struct vma {
   int special;      // VMA_*: a page the engine fills, not memory the program asked for
   int locked;       // mlock's, mlockall's (VM_LOCKED): only counted (VmLck, RLIMIT_MEMLOCK), nothing here is swapped out
   int nowrite;      // a shared mapping of a file not open for writing (Linux's VM_MAYWRITE unset): mprotect's PROT_WRITE EACCES
+  int wipe;         // MADV_WIPEONFORK's (VM_WIPEONFORK): a fork's child gets it zero-filled, its grandchildren too
   struct sobj *obj; // MAP_SHARED file or SysV segment: its pages are the object's, shared by every mapping
   uint64_t obj_off; // object offset of start
   int skew;         // the object's area at an address its 16 KB chunks do not line up with (another 4 KB phase in a
@@ -100,7 +101,7 @@ typedef struct vma {
 static inline int vma_continues(const vma_t *v) {
   const vma_t *n = v->next;
   return n && n->start == v->end && !v->file && !n->file && !v->obj && !n->obj &&
-         n->prot == v->prot && n->flags == v->flags && n->locked == v->locked;
+         n->prot == v->prot && n->flags == v->flags && n->locked == v->locked && n->wipe == v->wipe;
 }
 
 // A shared object: memory every MAP_SHARED mapping of one file (or one SysV segment) uses, in chunks

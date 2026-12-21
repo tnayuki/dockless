@@ -1,6 +1,7 @@
 // memory calls' arguments as Linux checks them: madvise's advice and areas (locked, file, shared, holes),
 // mmap's type and the file's access, mprotect's PROT_WRITE of a file not open for writing, msync's flags,
-// locked areas and holes; prctl's unused arguments; sched_setaffinity of another user's process
+// locked areas and holes; prctl's unused arguments; MADV_WIPEONFORK's zeroed child; sched_setaffinity of another
+// user's process
 #define _GNU_SOURCE
 #include <errno.h>
 #include <fcntl.h>
@@ -10,6 +11,7 @@
 #include <sys/mman.h>
 #include <sys/prctl.h>
 #include <sys/syscall.h>
+#include <string.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -53,8 +55,23 @@ int main(void) {
   P(msync(sh + 1, pg, MS_SYNC)); P(msync(an, 3 * pg, MS_SYNC)); P(msync(v, pg, MS_SYNC));
   printf("\nprctl");
   P(prctl(PR_GET_NO_NEW_PRIVS, 1, 0, 0, 0)); P(prctl(PR_GET_SPECULATION_CTRL, 0, 99, 0, 0));
-  printf("\n");
+  printf("\nwipe");
   fflush(stdout);
+  char *w = mmap(NULL, 3 * pg, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+  memset(w, 1, 3 * pg);
+  madvise(w + pg, pg, MADV_WIPEONFORK);  // (the middle page: zero in a child, and in its child)
+  if (!fork()) {
+    printf(" %d %d %d", w[0], w[pg], w[2 * pg]);
+    w[pg] = 2;
+    fflush(stdout);
+    if (!fork()) { printf(" %d", w[pg]); fflush(stdout); _exit(0); }
+    wait(NULL);
+    _exit(0);
+  }
+  wait(NULL);
+  madvise(w + pg, pg, MADV_KEEPONFORK);
+  if (!fork()) { printf(" keep %d\n", w[pg]); fflush(stdout); _exit(0); }
+  wait(NULL);
   pid_t c = fork();
   if (!c) { pause(); _exit(0); }
   pid_t d = fork();

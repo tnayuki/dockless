@@ -806,7 +806,10 @@ mm_t *mm_fork(mm_t *p) {
     tail = &n->next;
     c->vidx[c->nvidx++] = n;
   }
+  int anywipe = 0;  // (MADV_WIPEONFORK somewhere: each page's area looked at, else not)
+  for (vma_t *v = p->vmas; v && !anywipe; v = v->next) anywipe = v->wipe;
   for (vma_t *v = p->vmas; v; v = v->next) {
+    if (v->wipe) continue;  // (zero-filled in the child: no pages of the parent's)
     for (uint64_t va16 = CH_TRUNC(v->start); va16 < v->end; va16 += CH) {
       uint64_t *e;
       uint64_t pa16 = chunk_of(p, va16, &e);
@@ -824,6 +827,12 @@ mm_t *mm_fork(mm_t *p) {
         *pte_walk(c, c->root, va, 1) = entry;
       }
       if (!pa16 || chunk_of(c, va16, NULL)) continue;  // nothing there, or done for a neighbouring area
+      int kept = !anywipe;  // (a chunk whose pages are all wiped ones: nothing of it in the child, no reference)
+      for (int k = 0; k < 4 && !kept; k++) {
+        vma_t *pv = has_frame(e[k]) && !(e[k] & PTE_SINGLE) ? vma_find(p, va16 + k * PG) : NULL;
+        kept = pv && !pv->wipe;
+      }
+      if (!kept) continue;
       int sharedmap = 0;  // (MAP_SHARED chunks stay shared even during a host read)
       for (int k = 0; k < 4; k++) if (has_frame(e[k]) && !(e[k] & PTE_SINGLE)) {
         vma_t *pv = vma_find(p, va16 + k * PG);
@@ -836,6 +845,7 @@ mm_t *mm_fork(mm_t *p) {
         for (int k = 0; k < 4; k++) {
           if (!has_frame(e[k]) || (e[k] & PTE_SINGLE)) continue;
           vma_t *pv = vma_find(p, va16 + k * PG);
+          if (anywipe && pv && pv->wipe) continue;  // (a neighbour's wiped page: none in the child)
           ce[k] = (cp + k * PG) | ((e[k] & PTE_VALID) ? program_pte(c, pv->prot, 0) : PTE_SWF);
         }
         continue;
@@ -845,6 +855,10 @@ mm_t *mm_fork(mm_t *p) {
       for (int k = 0; k < 4; k++) {
         if (!has_frame(e[k]) || (e[k] & PTE_SINGLE)) continue;  // (independent pages: above)
         if (!sharedmap) e[k] |= PTE_COW | ((e[k] & PTE_VALID) ? PTE_AP_RO : 0);
+        if (anywipe) {  // (a neighbour's wiped page: none in the child)
+          vma_t *pv = v->start <= va16 + k * PG && va16 + k * PG < v->end ? v : vma_find(p, va16 + k * PG);
+          if (pv && pv->wipe) continue;
+        }
         ce[k] = e[k] & ~PTE_FEX;  // the child has its own translation cache
       }
     }
@@ -1048,6 +1062,10 @@ int64_t vm_madvise(mm_t *m, uint64_t addr, uint64_t len, int advice) {
     int64_t err = madv_area(w, advice);
     if (err) return err;
     at = w->end;
+  }
+  if ((advice == 18 || advice == 19) && !hole) {  // WIPEONFORK, KEEPONFORK: the areas' mark, split at the range's edges
+    for (size_t i = vma_isolate(m, addr, last); i < m->nvidx && m->vidx[i]->start < last; i++) m->vidx[i]->wipe = advice == 18;
+    vma_merge(m, addr, last);
   }
   if (advice != 4) return hole;
   fex_invalidate(m->fex, addr, PG_ROUND(addr + len));
