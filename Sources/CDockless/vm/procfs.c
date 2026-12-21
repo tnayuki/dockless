@@ -232,7 +232,7 @@ static void maps_lines(FILE *f, proc_t *p, int smaps) {
     else if (v->start >= m->brk_base && v->start < PG_ROUND(m->brk_cur) + PG) strcpy(path, "[heap]");
     else if (v->special == VMA_VVAR) strcpy(path, "[vvar]");
     else if (v->special && v->special != VMA_TRAMP64) strcpy(path, "[vdso]");
-    fprintf(f, "%010llx-%010llx %c%c%c%c %08llx 00:00 0 %s%s\n", v->start, v->end, v->prot & PROT_READ ? 'r' : '-', v->prot & PROT_WRITE ? 'w' : '-',
+    fprintf(f, "%08llx-%08llx %c%c%c%c %08llx 00:00 0 %s%s\n", v->start, v->end, v->prot & PROT_READ ? 'r' : '-', v->prot & PROT_WRITE ? 'w' : '-',
             v->prot & PROT_EXEC ? 'x' : '-', v->flags & MAP_SHARED ? 's' : 'p', v->file ? v->off : 0, path[0] ? "                          " : "", path);
     if (!smaps) continue;
     uint64_t rss = 0, shared = 0;

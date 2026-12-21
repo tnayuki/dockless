@@ -38,13 +38,15 @@ static const uint16_t numbers[424] = {
   [378] = 327, [379] = 328, [383] = 332, [386] = 334, [395] = 29,  [396] = 31,  [397] = 30,  [398] = 67,
   [403] = 228, [404] = 227, [406] = 229, [407] = 230, [408] = 224,
   [409] = 223, [410] = 287, [411] = 286, [412] = 280, [413] = 270, [414] = 271, [257] = 216, [286] = 248, [287] = 249, [288] = 250, [347] = 310, [348] = 311, [245] = 206, [246] = 207, [247] = 208, [248] = 209, [249] = 210, [421] = 128, [422] = 202, [423] = 148,
+  [393] = 64,  [394] = 66,  [399] = 68,  [400] = 69,  [401] = 70,  [402] = 71,  [420] = 220, [277] = 240, [279] = 242,
+  [280] = 243, [281] = 244, [282] = 245, [337] = 299, [417] = 299, [418] = 242, [419] = 243,
 };
 
 // A converted pointer is an offset into this call's scratch space, never
 // a host address or a guest mapping. A 32-bit pointer cannot name it.
 // Keep the original guest range separate, including when an output aliases
 // an input. Nothing here survives as a guest pointer across a syscall.
-enum format { WORDS, TIME32, LIMIT, ACTION, STAT, STAT64, INFO, SYSINFO, STATFS, STATFS64, SET, MSG, LOCK, LOCK64, SHM };
+enum format { WORDS, TIME32, LIMIT, OLDLIMIT, ACTION, STAT, STAT64, INFO, SYSINFO, STATFS, STATFS64, SET, MSG, LOCK, LOCK64, SHM, SEM, MSQ, SIGEV };
 enum { IN = 1, OUT = 2, INOUT = 3, INTERRUPTED = 4 };
 struct result32 {
   uint64_t va, *buf;
@@ -56,6 +58,7 @@ static __thread struct {
   size_t used, count;
   struct result32 results[8];
   uint64_t batch, *messages;
+  uint64_t msgbuf, *msg;  // msgrcv's buffer: the guest's, and the 64-bit one the call fills
   uint64_t data[4096];
 } temp;
 
@@ -88,7 +91,7 @@ static int vector32(mm_t *m, uint64_t *addr, uint64_t count) {
   for (size_t i = count; i--;) {
     uint64_t entry = v[i];
     v[2 * i] = (uint32_t)entry;
-    v[2 * i + 1] = entry >> 32;
+    v[2 * i + 1] = (uint64_t)(int64_t)(int32_t)(entry >> 32);  // (a length past INT32_MAX: negative, EINVAL as Linux's ssize_t)
   }
   return 0;
 }
@@ -106,6 +109,9 @@ static int convert(mm_t *m, uint64_t *arg, enum format fmt, size_t count, int fl
     case SET: native = bytes; break;
     case LOCK: case LOCK64: bytes = fmt == LOCK ? 16 : 24; native = 32; break;
     case SHM: bytes = 84; native = 112; break;
+    case SEM: bytes = 64; native = 104; break;   // semid64_ds (x86-64's, a word unused after each time)
+    case MSQ: bytes = 88; native = 120; break;   // msqid64_ds
+    case SIGEV: bytes = native = 64; break;      // sigevent
     default: break;
   }
   uint64_t *buf = reserve(arg, native);
@@ -120,6 +126,23 @@ static int convert(mm_t *m, uint64_t *arg, enum format fmt, size_t count, int fl
       memcpy(buf + 2, raw + 3, 112);
     } else if (fmt == SET) {
       memcpy(buf, raw, bytes);
+    } else if (fmt == SEM || fmt == MSQ) {  // ipc64_perm's first 28 bytes alike; then each long a word
+      uint8_t *d = (uint8_t *)buf;
+      memcpy(d, raw, 28);
+      if (fmt == SEM) {
+        buf[6] = pair(raw[9], raw[10]); buf[8] = pair(raw[11], raw[12]); buf[10] = raw[13];
+      } else {
+        buf[6] = pair(raw[9], raw[10]); buf[7] = pair(raw[11], raw[12]); buf[8] = pair(raw[13], raw[14]);
+        buf[9] = raw[15]; buf[10] = raw[16]; buf[11] = raw[17];
+        memcpy(d + 96, raw + 18, 8);  // lspid, lrpid
+      }
+    } else if (fmt == SHM) {  // IPC_SET: ipc64_perm's first 28 bytes alike, all it reads
+      memset(buf, 0, native);
+      memcpy(buf, raw, 28);
+    } else if (fmt == SIGEV) {  // sigval, signo, notify, then the union (a tid; a function and its attributes)
+      buf[0] = raw[0];
+      memcpy((uint8_t *)buf + 8, raw + 1, 8);
+      buf[2] = raw[3]; buf[3] = raw[4];
     } else if (fmt == LOCK || fmt == LOCK64) {
       buf[0] = raw[0];  // type and whence
       buf[1] = fmt == LOCK ? (uint64_t)(int32_t)raw[1] : pair(raw[1], raw[2]);
@@ -160,6 +183,7 @@ static int messages(mm_t *m, uint64_t *a, int receive, int batch) {
   // Each mmsghdr and its vectors share this call's allocation. sendmmsg
   // can return a short batch, with msg_len set only for completed messages.
   if (count > 256) count = 256;
+  if (receive && batch && count > 6) count = 6;  // (a result each, and the timeout's: recvmmsg may return fewer)
   uint64_t *v = reserve(a + 1, count * 64);
   if (!v) return -ENOMEM;
   if (batch) {
@@ -181,8 +205,8 @@ static int messages(mm_t *m, uint64_t *a, int receive, int batch) {
       break;
     }
     if (receive) {
-      if (user_ok(m, addr, sizeof raw)) return -EFAULT;
-      temp.results[temp.count++] = (struct result32){addr, h, MSG, 0, OUT};
+      if (user_ok(m, addr + 32 * i, sizeof raw)) return -EFAULT;
+      temp.results[temp.count++] = (struct result32){addr + 32 * i, h, MSG, 0, OUT};
     }
   }
   return 0;
@@ -200,8 +224,9 @@ static int stat32(mm_t *m, uint64_t va, const struct lstat *s, int large) {
     memcpy(b + 14, &s->blocks, 8);
     memcpy(b + 22, &s->ino, 8);
   } else {
-    if (s->size > INT32_MAX || s->ino > UINT32_MAX || s->nlink > UINT16_MAX) return -75;
-    b[0] = (uint32_t)s->dev; b[1] = (uint32_t)s->ino;
+    if (s->size > INT32_MAX || s->nlink > UINT16_MAX) return -75;
+    // (an inode past 32 bits folded into them: the engine's numbers are wide where Linux's ext4 ones are small)
+    b[0] = (uint32_t)s->dev; b[1] = (uint32_t)(s->ino ^ (s->ino >> 32));
     b[2] = (s->mode & 65535) | (s->nlink << 16);
     b[3] = (s->uid > 65535 ? 65534 : s->uid) | ((s->gid > 65535 ? 65534 : s->gid) << 16);
     b[4] = (uint32_t)s->rdev; b[5] = (uint32_t)s->size;
@@ -226,6 +251,19 @@ static int copyout32(mm_t *m, const struct result32 *o) {
       memcpy(b + 10, v + 7, 32);
       b[18] = (uint32_t)v[11];
       bytes = 84;
+      break;
+    case SEM: case MSQ:
+      memcpy(b, v, 28);
+      if (o->fmt == SEM) {
+        b[9] = (uint32_t)v[6]; b[10] = (uint32_t)(v[6] >> 32); b[11] = (uint32_t)v[8]; b[12] = (uint32_t)(v[8] >> 32);
+        b[13] = (uint32_t)v[10];
+        bytes = 64;
+      } else {
+        for (int i = 0; i < 3; i++) { b[9 + 2 * i] = (uint32_t)v[6 + i]; b[10 + 2 * i] = (uint32_t)(v[6 + i] >> 32); }
+        b[15] = (uint32_t)v[9]; b[16] = (uint32_t)v[10]; b[17] = (uint32_t)v[11];
+        memcpy(b + 18, (const uint8_t *)v + 96, 8);
+        bytes = 88;
+      }
       break;
     case MSG:
       if (user_write(m, o->va + 4, v + 1, 4) || user_write(m, o->va + 20, v + 5, 4)) return -EFAULT;
@@ -279,7 +317,7 @@ static int copyout32(mm_t *m, const struct result32 *o) {
     }
     default:
       for (size_t i = 0; i < o->count; ++i)
-        b[i] = o->fmt == LIMIT && v[i] > UINT32_MAX ? UINT32_MAX : (uint32_t)v[i];
+        b[i] = o->fmt == LIMIT && v[i] > UINT32_MAX ? UINT32_MAX : o->fmt == OLDLIMIT && v[i] > INT32_MAX ? INT32_MAX : (uint32_t)v[i];
       break;
   }
   return user_write(m, o->va, b, bytes);
@@ -297,6 +335,10 @@ int64_t i386_post(mm_t *m, uint64_t n, const uint64_t *orig, int64_t r) {
     for (int64_t i = 0; i < r; ++i)
       if (user_write(m, temp.batch + 32 * i + 28, temp.messages + 8 * i + 7, 4)) return -EFAULT;
   }
+  if (temp.msgbuf) {  // msgrcv: the type, a word here, and the bytes received
+    int32_t type = (int32_t)temp.msg[0];
+    if (user_write(m, temp.msgbuf, &type, 4) || user_write(m, temp.msgbuf + 4, temp.msg + 1, (size_t)r)) return -EFAULT;
+  }
   if (n == 140) return user_write(m, orig[3], &r, 8);  // _llseek
   if (n == 117 && (orig[0] & 65535) == 21) return user_write(m, orig[3], &r, 4);  // ipc(SHMAT)
   if (n == 19 && r > INT32_MAX) return -75;
@@ -309,6 +351,7 @@ int64_t i386_post(mm_t *m, uint64_t n, const uint64_t *orig, int64_t r) {
 int i386_call(vtask_t *t, uint64_t n, uint64_t *a) {
   mm_t *m = t->mm;
   temp.batch = temp.count = temp.used = 0;
+  temp.msgbuf = 0;
   if (n == 424 && a[2]) ARG(2, INFO, 0, IN);  // pidfd_send_signal's siginfo
   if (n >= 424 && n < 470) return (int)n;  // shared numbering
   if (n == 3) return 0;  // read
@@ -328,12 +371,30 @@ int i386_call(vtask_t *t, uint64_t n, uint64_t *a) {
       case 24:
         if (a[2] == 2 || a[2] == 13) return -EINVAL;  // pre-IPC_64 layouts
         a[0] = a[1]; a[1] = a[2]; a[2] = a[4]; n = 396; break;
+      case 1: a[0] = a[1]; a[1] = a[4]; a[3] = 0; n = 420; break;  // SEMOP: semtimedop, no timeout
+      case 2: a[0] = a[1]; a[1] = a[2]; a[2] = a[3]; n = 393; break;
+      case 3: {  // SEMCTL: the union by its address
+        uint32_t arg = 0;
+        if (a[4] && user_read(m, a[4], &arg, 4)) return -EFAULT;
+        a[0] = a[1]; a[1] = a[2]; a[2] = a[3]; a[3] = arg; n = 394; break;
+      }
+      case 4: a[0] = a[1]; a[1] = a[4]; a[3] = a[5]; TS(3, IN); n = 420; break;  // SEMTIMEDOP (a 32-bit timeout)
+      case 11: a[0] = a[1]; a[1] = a[4]; n = 400; break;
+      case 12: {  // MSGRCV: version 0 passes the buffer and type in a struct ipc_kludge
+        uint32_t k[2] = {(uint32_t)a[4], (uint32_t)a[5]};
+        if (!(a[0] >> 16) && user_read(m, a[4], k, 8)) return -EFAULT;
+        a[0] = a[1]; a[4] = a[3]; a[1] = k[0]; a[3] = k[1]; n = 401; break;
+      }
+      case 13: a[0] = a[1]; a[1] = a[2]; n = 399; break;
+      case 14: a[0] = a[1]; a[1] = a[2]; a[2] = a[4]; n = 402; break;
       default: return -38;
     }
   }
-  if (n == 370 || n == 372 || n == 345) {
-    CHECK(messages(m, a, n == 372, n == 345));
-    return n == 370 ? 46 : n == 372 ? 47 : 307;
+  if (n == 370 || n == 372 || n == 345 || n == 337 || n == 417) {  // (417: recvmmsg_time64, the timeout 64-bit already)
+    int rmm = n == 337 || n == 417;
+    CHECK(messages(m, a, n == 372 || rmm, n == 345 || rmm));
+    if (n == 337) TS(4, IN);
+    return n == 370 ? 46 : n == 372 ? 47 : n == 345 ? 307 : 299;
   }
   if (n == 82) {  // old_select
     uint32_t v[5];
@@ -362,7 +423,8 @@ int i386_call(vtask_t *t, uint64_t n, uint64_t *a) {
       break;
     }
     case 75: ARG(1, LIMIT, 2, IN); break;
-    case 76: case 191: ARG(1, LIMIT, 2, OUT); break;
+    case 76: ARG(1, OLDLIMIT, 2, OUT); break;  // (the old getrlimit: past INT32_MAX, INT32_MAX)
+    case 191: ARG(1, LIMIT, 2, OUT); break;
     case 77: ARG(1, WORDS, 18, OUT); break;
     case 78: TS(0, OUT); break;
     case 79: TS(0, IN); break;
@@ -423,6 +485,47 @@ int i386_call(vtask_t *t, uint64_t n, uint64_t *a) {
     case 324: a[2] = pair(a[2], a[3]); a[3] = pair(a[4], a[5]); break;
     case 335: ARG(3, INFO, 0, IN); break;
     case 396: if ((a[1] & 255) == 2 || (a[1] & 255) == 13) ARG(2, SHM, 0, OUT); break;
+    case 394: {  // semctl: IPC_STAT, SEM_STAT, SEM_STAT_ANY out; IPC_SET in (without IPC_64: the old layouts, none here)
+      int cmd = (int)a[2] & 255;
+      if ((cmd == 1 || cmd == 2 || cmd == 18 || cmd == 20) && !(a[2] & 0x100)) return -EINVAL;
+      if (cmd == 2 || cmd == 18 || cmd == 20) ARG(3, SEM, 0, OUT);
+      if (cmd == 1) ARG(3, SEM, 0, IN);
+      break;
+    }
+    case 402: {  // msgctl: IPC_STAT, MSG_STAT, MSG_STAT_ANY out; IPC_SET in
+      int cmd = (int)a[1] & 255;
+      if ((cmd == 1 || cmd == 2 || cmd == 11 || cmd == 13) && !(a[1] & 0x100)) return -EINVAL;
+      if (cmd == 2 || cmd == 11 || cmd == 13) ARG(2, MSQ, 0, OUT);
+      if (cmd == 1) ARG(2, MSQ, 0, IN);
+      break;
+    }
+    case 400: {  // msgsnd: a long type, a word here (the bytes too while the size can be right)
+      a[2] = (uint64_t)(int64_t)(int32_t)a[2];
+      int32_t type;
+      uint64_t va = a[1];
+      if (user_read(m, va, &type, 4)) return -EFAULT;
+      size_t len = a[2] <= 8192 ? a[2] : 0;
+      uint64_t *buf = reserve(&a[1], 8 + len);
+      if (!buf) return -ENOMEM;
+      buf[0] = (uint64_t)(int64_t)type;
+      if (len && user_read(m, va + 4, buf + 1, len)) return -EFAULT;
+      break;
+    }
+    case 401: {  // msgrcv: filled here, copied out with the type made a word (i386_post)
+      a[2] = (uint64_t)(int64_t)(int32_t)a[2];
+      a[3] = (uint64_t)(int64_t)(int32_t)a[3];
+      if ((int64_t)a[2] < 0) break;
+      if (a[2] > 8192) a[2] = 8192;  // (no message is larger)
+      if (user_ok(m, a[1], 4 + a[2])) return -EFAULT;
+      temp.msgbuf = a[1];
+      temp.msg = reserve(&a[1], 8 + a[2]);
+      if (!temp.msg) { temp.msgbuf = 0; return -ENOMEM; }
+      break;
+    }
+    case 277: ARG(3, WORDS, 8, IN); break;  // mq_open's mq_attr
+    case 279: case 280: TS(4, IN); break;
+    case 281: ARG(1, SIGEV, 0, IN); break;
+    case 282: ARG(1, WORDS, 8, IN); ARG(2, WORDS, 8, OUT); break;
   }
   return numbers[n];
 }
