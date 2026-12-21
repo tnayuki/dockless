@@ -745,6 +745,7 @@ int vm_syscall(vtask_t *t) {
     case 129: r = do_kill(t, (int)a[0], (int)a[1]); break;
     case 449: r = do_futex_waitv(t, a[0], (unsigned)a[1], (unsigned)a[2], a[3], (int)a[4]); break;  // (vm/futex.c)
     case 270: case 271: r = do_process_vm(t, nr == 271, (int)a[0], a[1], a[2], a[3], a[4], a[5]); break;  // process_vm_readv, _writev
+    case 234: r = vm_remap_file_pages(m, a[0], a[1], a[2], a[3]); break;  // remap_file_pages (vm/mm.c)
     case 434: r = do_pidfd_open(t, (int)a[0], (unsigned)a[1]); break;  // pidfd_open (vm/pidfd.c)
     case 424: r = do_pidfd_send_signal(t, (int)a[0], (int)a[1], a[2], (unsigned)a[3]); break;  // pidfd_send_signal
     case 130: r = do_tkill(t, 0, (int)a[0], (int)a[1]); break;

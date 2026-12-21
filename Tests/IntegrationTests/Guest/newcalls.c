@@ -8,7 +8,7 @@
 // futex_waitv's checks, its timeout, the index of the futex woken (a thread's private one, another process's
 // shared one); FUTEX_CMP_REQUEUE moving waiters (woken by a wake of the second futex); process_vm_readv and
 // process_vm_writev on a child, their EINVAL, EFAULT, ESRCH and EPERM; openat2's checks and RESOLVE_BENEATH,
-// RESOLVE_IN_ROOT
+// RESOLVE_IN_ROOT; remap_file_pages: a file's pages in another order, its EINVALs, a removed segment's EIDRM
 #define _GNU_SOURCE
 #include <errno.h>
 #include <fcntl.h>
@@ -20,6 +20,7 @@
 #include <poll.h>
 #include <pthread.h>
 #include <sys/mman.h>
+#include <sys/shm.h>
 #include <sys/uio.h>
 #include <signal.h>
 #include <sys/eventfd.h>
@@ -46,6 +47,9 @@
 #endif
 static volatile int got_value;
 static void on_usr1(int sig, siginfo_t *si, void *uc) { (void)sig; (void)uc; got_value = si->si_value.sival_int; }
+#ifndef SYS_remap_file_pages
+#define SYS_remap_file_pages 234
+#endif
 #ifndef SYS_openat2
 #define SYS_openat2 437
 #endif
@@ -89,7 +93,7 @@ static const char *E(long r) {
   if (r >= 0) return "ok";
   char *s = b[k++ & 7];
   snprintf(s, 16, "%s", errno == EPERM ? "EPERM" : errno == EBADF ? "EBADF" : errno == EINVAL ? "EINVAL" :
-           errno == ENOENT ? "ENOENT" : errno == EFAULT ? "EFAULT" : errno == EAGAIN ? "EAGAIN" : errno == ESRCH ? "ESRCH" : errno == ETIMEDOUT ? "ETIMEDOUT" : errno == E2BIG ? "E2BIG" : errno == EXDEV ? "EXDEV" : errno == EOPNOTSUPP ? "EOPNOTSUPP" : errno == ENOSYS ? "ENOSYS" : "other");
+           errno == ENOENT ? "ENOENT" : errno == EFAULT ? "EFAULT" : errno == EAGAIN ? "EAGAIN" : errno == ESRCH ? "ESRCH" : errno == ETIMEDOUT ? "ETIMEDOUT" : errno == E2BIG ? "E2BIG" : errno == EXDEV ? "EXDEV" : errno == EIDRM ? "EIDRM" : errno == EOPNOTSUPP ? "EOPNOTSUPP" : errno == ENOSYS ? "ENOSYS" : "other");
   if (!strcmp(s, "other")) snprintf(s, 16, "e%d", errno);
   return s;
 }
@@ -387,5 +391,29 @@ int main(void) {
   P("openat2");
   for (int i = 0; i < 12; i++) P(" %s", o[i]);
   P("\n");
+
+  int rf = open("/tmp/newcalls.map", O_RDWR | O_CREAT | O_TRUNC, 0600);
+  for (int i = 0; i < 8; i++) { memset(page, 'A' + i, sizeof page); write(rf, page, sizeof page); }
+  char *map = mmap(NULL, 8 * 4096, PROT_READ | PROT_WRITE, MAP_SHARED, rf, 0);
+  long m1 = syscall(SYS_remap_file_pages, map, 4096, 0, 5, 0);  // page 0 now the file's page 5
+  long m2 = syscall(SYS_remap_file_pages, map + 4096, 8192, 0, 0, 0);  // pages 1-2 the file's 0-1
+  char seen[9] = {0};
+  for (int i = 0; i < 8; i++) seen[i] = map[i * 4096];
+  map[0] = 'z';  // (written through to the file's page 5)
+  char back = 0;
+  pread(rf, &back, 1, 5 * 4096);
+  char *priv = mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+  char rr[5][16];
+  snprintf(rr[0], 16, "%s", E(syscall(SYS_remap_file_pages, priv, 4096, 0, 0, 0)));
+  snprintf(rr[1], 16, "%s", E(syscall(SYS_remap_file_pages, (char *)0x10000, 4096, 0, 0, 0)));
+  snprintf(rr[2], 16, "%s", E(syscall(SYS_remap_file_pages, map + 7 * 4096, 8192, 0, 0, 0)));
+  snprintf(rr[3], 16, "%s", E(syscall(SYS_remap_file_pages, map, 4096, -1, 0, 0)));
+  int sid = shmget(IPC_PRIVATE, 4096, IPC_CREAT | 0600);
+  char *seg = shmat(sid, NULL, 0);
+  long g1 = syscall(SYS_remap_file_pages, seg, 4096, 0, 0, 0);
+  shmctl(sid, IPC_RMID, NULL);
+  snprintf(rr[4], 16, "%s", E(syscall(SYS_remap_file_pages, seg, 4096, 0, 0, 0)));
+  shmdt(seg);
+  P("remap %s %s %s %c %s %s %s %s %s %s\n", E(m1), E(m2), seen, back, rr[0], rr[1], rr[2], rr[3], E(g1), rr[4]);
   return 0;
 }
