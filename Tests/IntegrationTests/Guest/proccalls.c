@@ -4,7 +4,8 @@
 // close_range's CLOSE_RANGE_UNSHARE in a CLONE_FILES child (the parent's descriptor stays), poll on a regular
 // file (POLLIN and POLLOUT, no POLLPRI), a core signal's death (CLD_KILLED: no core is written); adjtimex's
 // read and its EINVAL and EPERM, chroot's checks (the container's root taken, another ENOSYS, EPERM without
-// CAP_SYS_CHROOT), RNDGETENTCNT, sendfile to a full nonblocking datagram socket (EAGAIN)
+// CAP_SYS_CHROOT), RNDGETENTCNT, sendfile to a full nonblocking datagram socket (EAGAIN); a child's default timer
+// slack (its creator's current)
 #define _GNU_SOURCE
 #include <errno.h>
 #include <fcntl.h>
@@ -17,6 +18,7 @@
 #include <sys/socket.h>
 #include <sys/timex.h>
 #include <signal.h>
+#include <sys/prctl.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <sys/syscall.h>
@@ -110,5 +112,15 @@ int main(void) {
   siginfo_t si = {0};
   waitid(P_PID, q, &si, WEXITED);
   printf(" core %d %d\n", si.si_code, si.si_status);
+  prctl(PR_SET_TIMERSLACK, 70000);
+  fflush(stdout);
+  if (!fork()) {  // (a child's default timer slack: its creator's current one)
+    long cur = prctl(PR_GET_TIMERSLACK);
+    prctl(PR_SET_TIMERSLACK, 0);
+    printf("slack %ld %ld\n", cur, (long)prctl(PR_GET_TIMERSLACK));
+    fflush(stdout);
+    _exit(0);
+  }
+  wait(NULL);
   return 0;
 }

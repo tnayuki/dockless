@@ -261,7 +261,7 @@ extern __thread struct dkl_pflags *dkl_pflags_cur;  // a VM thread's process's (
 // (securebits: Linux's SECBIT_*, the thread's; nobnd: those the bounding set has not; amb: the ambient set). And
 // what prctl keeps of a thread, as a new one takes its creator's: its timer slack (ns, 0: the default), its
 // memory-error kill policy (PR_MCE_KILL: 0 the default, else 1 + early), PR_SET_IO_FLUSHER's
-struct dkl_caps { uint64_t noprm, noeff, inh; uint32_t securebits; uint64_t nobnd, amb, timerslack; uint32_t mce, io_flusher; };
+struct dkl_caps { uint64_t noprm, noeff, inh; uint32_t securebits; uint64_t nobnd, amb, timerslack, slack_default; uint32_t mce, io_flusher; };  // (timer slacks: 0 for Linux's 50 us)
 extern __thread struct dkl_caps *dkl_caps_cur;  // a VM thread's while its task runs (sys/identity.c's own else)
 #define CAP_ALL 0x1ffffffffffull  // Linux's 41 (to CAP_CHECKPOINT_RESTORE)
 #define CAP_FSETID 4
