@@ -1437,6 +1437,7 @@ import Testing
             mmap EACCES EACCES EINVAL EOPNOTSUPP EINVAL ok mprotect EACCES ok
             msync EBUSY EINVAL EINVAL EINVAL ENOMEM ok
             prctl EINVAL EINVAL
+            wipe 1 0 1 0 keep 1
             affinity EPERM ok ok clone EPERM
 
             """
