@@ -10,6 +10,71 @@ static int one_pipe(int a, int b) {
   return x.pipeinfo.pipe_handle == y.pipeinfo.pipe_peerhandle || x.pipeinfo.pipe_handle == y.pipeinfo.pipe_handle;
 }
 
+// Pipe sizes F_SETPIPE_SZ made smaller than a Mac pipe's 64 KiB, each by the pipe's two kernel handles (either
+// end's, whichever is still open). A write meets the size: no more than it has room for, nothing (EAGAIN, or a
+// wait) while a write of up to PIPE_BUF would not fit whole; poll's POLLOUT, as Linux's pipe_writable, while a
+// buffer of a page is free (a page partly read still holds its buffer). A new pipe takes off an old one's
+// size its handle had
+static pthread_mutex_t pcap_lock = PTHREAD_MUTEX_INITIALIZER;
+static struct { uint64_t h1, h2; uint32_t cap; } pcaps[64];
+int npcaps;
+static int pipe_handles(int fd, uint64_t *h, uint64_t *peer) {
+  struct pipe_fdinfo x;
+  if (proc_pidfdinfo(getpid(), fd, PROC_PIDFDPIPEINFO, &x, sizeof x) != sizeof x) return -1;
+  *h = x.pipeinfo.pipe_handle; *peer = x.pipeinfo.pipe_peerhandle;
+  return 0;
+}
+static int pcap_find(uint64_t h) {
+  for (int k = 0; k < npcaps; k++) if (h && (pcaps[k].h1 == h || pcaps[k].h2 == h)) return k;
+  return -1;
+}
+uint32_t pipe_cap(int fd) {
+  uint64_t h, peer;
+  if (!__atomic_load_n(&npcaps, __ATOMIC_RELAXED) || pipe_handles(fd, &h, &peer)) return 65536;
+  pthread_mutex_lock(&pcap_lock);
+  int k = pcap_find(h);
+  uint32_t cap = k >= 0 ? pcaps[k].cap : 65536;
+  pthread_mutex_unlock(&pcap_lock);
+  return cap;
+}
+void pipe_cap_set(int fd, uint32_t cap) {
+  uint64_t h, peer;
+  if (pipe_handles(fd, &h, &peer)) return;
+  pthread_mutex_lock(&pcap_lock);
+  int k = pcap_find(h);
+  if (k < 0 && cap < 65536 && npcaps < (int)(sizeof pcaps / sizeof *pcaps)) k = npcaps++;
+  if (k >= 0 && cap >= 65536) pcaps[k] = pcaps[--npcaps];
+  else if (k >= 0) { pcaps[k].h1 = h; pcaps[k].h2 = peer; pcaps[k].cap = cap; }
+  pthread_mutex_unlock(&pcap_lock);
+}
+void pipe_cap_forget(int fd) {  // (a new pipe: no size an old one's handles had)
+  uint64_t h, peer;
+  if (!__atomic_load_n(&npcaps, __ATOMIC_RELAXED) || pipe_handles(fd, &h, &peer)) return;
+  pthread_mutex_lock(&pcap_lock);
+  for (int k = npcaps; k-- > 0;)
+    if (pcaps[k].h1 == h || pcaps[k].h2 == h || pcaps[k].h1 == peer || pcaps[k].h2 == peer) pcaps[k] = pcaps[--npcaps];
+  pthread_mutex_unlock(&pcap_lock);
+}
+// what a write of len may put in a pipe of size cap: 1 or more bytes, -EAGAIN, or -EINTR from a wait
+int64_t pipe_room(int fd, uint32_t cap, int nonblock, size_t len) {
+  for (;;) {
+    struct stat st;
+    if (fstat(fd, &st)) return len;  // (the write's own error)
+    size_t room = (uint64_t)st.st_size < cap ? cap - (size_t)st.st_size : 0;
+    if (room && (len > 4096 || room >= len)) return room < len ? room : len;
+    if (nonblock) return -11;
+    struct pollfd p = {fd, POLLOUT, 0};
+    if (poll(&p, 1, 5) < 0 && errno == EINTR) return -4;
+    if (p.revents & (POLLHUP | POLLERR)) return len;  // (no reader: the write's EPIPE)
+  }
+}
+int pipe_writable(int fd) {
+  uint32_t cap = pipe_cap(fd);
+  struct stat st;
+  if (cap >= 65536 || fstat(fd, &st)) return 1;
+  return ((uint64_t)st.st_size + 4095) / 4096 < cap / 4096;
+}
+
 // Some devices use a pipe for readiness. Its bytes belong to the device.
 int device_pipe(int fd) {
   return efd_index(fd) >= 0 || snd_pcm_fd(fd) || gpu_dma_size(fd) >= 0 || gpu_sync_fd(fd);

@@ -1,4 +1,5 @@
-// F_GETPIPE_SZ and F_SETPIPE_SZ: a pipe holds 64 KiB, what it says it holds; sizes up to it are taken, larger
+// F_GETPIPE_SZ and F_SETPIPE_SZ: a pipe holds 64 KiB, what it says it holds; sizes up to it are taken and held
+// to, larger
 // ones refused as above pipe-max-size; FIONREAD at either end; files, eventfds and signalfds are no pipes
 #define _GNU_SOURCE
 #include <errno.h>

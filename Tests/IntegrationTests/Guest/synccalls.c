@@ -2,7 +2,7 @@
 // sync_file_range on a character device (ESPIPE), sendfile's descriptors (EBADF, EINVAL), waitpid(INT_MIN)
 // (ESRCH), a shared futex on memory not mapped (EFAULT), a negative requeue count (EINVAL), pwrite on an
 // O_APPEND file (appends, the offset stays), poll on a pipe with no writers and nothing left (POLLHUP alone),
-// SEEK_DATA and SEEK_HOLE
+// SEEK_DATA and SEEK_HOLE, a pipe made a page by F_SETPIPE_SZ (writes, poll and epoll meet it)
 #define _GNU_SOURCE
 #include <errno.h>
 #include <fcntl.h>
@@ -10,6 +10,7 @@
 #include <poll.h>
 #include <linux/futex.h>
 #include <stdio.h>
+#include <sys/epoll.h>
 #include <sys/mman.h>
 #include <sys/sendfile.h>
 #include <sys/socket.h>
@@ -20,7 +21,7 @@
 static const char *e(long r) {
   if (r >= 0) return "ok";
   return errno == EINVAL ? "EINVAL" : errno == ESPIPE ? "ESPIPE" : errno == EBADF ? "EBADF" : errno == ESRCH ? "ESRCH"
-       : errno == EFAULT ? "EFAULT" : "?";
+       : errno == EFAULT ? "EFAULT" : errno == EAGAIN ? "EAGAIN" : "?";
 }
 
 int main(void) {
@@ -70,5 +71,32 @@ int main(void) {
   pwrite(sp, "x", 1, 1 << 19);
   long data = lseek(sp, 0, SEEK_DATA);
   printf("seek %ld %ld\n", data, (long)lseek(sp, 0, SEEK_HOLE));
+  int ps[2];
+  pipe2(ps, O_NONBLOCK);
+  long set = fcntl(ps[0], F_SETPIPE_SZ, 0);
+  printf("pipesz %ld %d", set, fcntl(ps[1], F_GETPIPE_SZ));
+  char pb[4096] = {0};
+  long w1 = write(ps[1], pb, sizeof pb);
+  printf(" %ld %s", w1, e(write(ps[1], pb, 1)));
+  struct pollfd po = {ps[1], POLLOUT, 0};
+  int ep = epoll_create1(0);
+  struct epoll_event ev = {EPOLLOUT | EPOLLET, {.fd = ps[1]}}, got;
+  epoll_ctl(ep, EPOLL_CTL_ADD, ps[1], &ev);
+  int n1 = poll(&po, 1, 0), e1 = epoll_wait(ep, &got, 1, 0);
+  read(ps[0], pb, 2048);
+  int n2 = poll(&po, 1, 0), e2 = epoll_wait(ep, &got, 1, 0);
+  read(ps[0], pb, 2048);
+  int n3 = poll(&po, 1, 0), e3 = epoll_wait(ep, &got, 1, 0);
+  printf(" poll %d %d %d epoll %d %d %d", n1, n2, n3, e1, e2, e3);
+  write(ps[1], pb, sizeof pb);
+  fcntl(ps[1], F_SETFL, 0);
+  fflush(stdout);
+  pid_t wc = fork();
+  if (!wc) { write(ps[1], "y", 1); _exit(0); }  // (blocked until the pipe has a byte's room)
+  usleep(200000);
+  int still = waitpid(wc, NULL, WNOHANG) == 0;
+  read(ps[0], pb, sizeof pb);
+  waitpid(wc, NULL, 0);
+  printf(" blocked %d\n", still);
   return 0;
 }

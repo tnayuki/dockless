@@ -1309,14 +1309,14 @@ import Testing
     }
 
     // F_GETPIPE_SZ and F_SETPIPE_SZ (Guest/pipesz.c): a pipe says it holds 64 KiB and does, a size up to it
-    // taken, a larger one EPERM (pipe-max-size 65536), FIONREAD what is in it at either end, a file, an
+    // taken and held to, a larger one EPERM (pipe-max-size 65536), FIONREAD what is in it at either end, a file, an
     // eventfd and a signalfd EBADF
     @Test func pipeSizes() throws {
         let r = try F.dockless(["/tmp/dockless-tests/pipesz"], timeout: 30)
         #expect(
             r.status == 0
                 && r.stdout
-                    == "get 65536 set 65536 big -1 EPERM\nholds 65536 EAGAIN\nfionread 65536 65536\nmax 65536\nfile EBADF\neventfd EBADF\nsignalfd EBADF\n",
+                    == "get 65536 set 4096 big -1 EPERM\nholds 4096 EAGAIN\nfionread 4096 4096\nmax 65536\nfile EBADF\neventfd EBADF\nsignalfd EBADF\n",
             "\(r.stdout) \(r.stderr)")
     }
 
@@ -1471,6 +1471,7 @@ import Testing
             futex EFAULT EINVAL EINVAL
             pwrite 1 6 poll 1 0x11 1 0x10
             seek 524288 0
+            pipesz 4096 4096 4096 EAGAIN poll 0 0 1 epoll 0 0 1 blocked 1
 
             """
         #expect(r.status == 0 && r.stdout == want, "\(r.stdout) \(r.stderr)")

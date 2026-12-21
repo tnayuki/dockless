@@ -437,6 +437,8 @@ int64_t do_epoll_wait(int ep, struct lepoll_event *out, int max, int ms) {
     if (k[i].flags & EV_ERROR) { ev = EPOLLERR; }
     else if (k[i].filter == EVFILT_READ) { ev = EPOLLIN; if (k[i].flags & EV_EOF) ev |= EPOLLHUP | EPOLLRDHUP; }
     else if (k[i].filter == EVFILT_WRITE) { ev = EPOLLOUT; if (k[i].flags & EV_EOF) ev |= EPOLLHUP | EPOLLERR; }
+    // (a pipe F_SETPIPE_SZ made smaller with no buffer free: not writable yet; a read freeing one is another event)
+    if (k[i].filter == EVFILT_WRITE && npcaps && !(k[i].flags & EV_EOF) && !pipe_writable((int)k[i].ident)) continue;
     int j;
     for (j = 0; j < m; j++) if (out[j].data == (uint64_t)k[i].udata && out[j].pad == (uint32_t)k[i].ident) break;
     if (j == m) { out[m].events = 0; out[m].data = (uint64_t)k[i].udata; out[m].pad = (uint32_t)k[i].ident; m++; }
