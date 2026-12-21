@@ -431,7 +431,8 @@ int vtimer_new(proc_t *p, int notify, int signo, int tid, uint64_t value) {  // 
   vtimer_t *v = &vtimers[i];
   memset(v, 0, sizeof *v);
   v->used = 1; v->p = p; v->notify = notify; v->signo = signo; v->tid = tid; v->value = value;
-  v->src = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0));
+  // (strict: no leeway past the one asked, 0 as Linux's timers keep to their time)
+  v->src = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, DISPATCH_TIMER_STRICT, dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0));
   dispatch_set_context(v->src, v);
   dispatch_source_set_event_handler_f(v->src, vtimer_fire);
   dispatch_resume(v->src);
@@ -473,7 +474,7 @@ void vtimer_set(int i, uint64_t value_ns, uint64_t interval_ns, uint64_t *old_iv
   v->overrun_acc = 0; v->overrun_last = 0; v->inflight = 0;
   uint64_t every = interval_ns && interval_ns < 100000 ? 100000 : interval_ns;  // (a shorter period's expirations counted as overruns)
   if (!value_ns) dispatch_source_set_timer(v->src, DISPATCH_TIME_FOREVER, DISPATCH_TIME_FOREVER, 0);
-  else dispatch_source_set_timer(v->src, dispatch_time(DISPATCH_TIME_NOW, (int64_t)value_ns), every ? every : DISPATCH_TIME_FOREVER, 1000000);
+  else dispatch_source_set_timer(v->src, dispatch_time(DISPATCH_TIME_NOW, (int64_t)value_ns), every ? every : DISPATCH_TIME_FOREVER, 0);
 }
 
 int64_t do_setitimer(proc_t *p, int which, const int64_t *nv, int64_t *ov) {

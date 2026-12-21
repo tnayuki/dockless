@@ -565,10 +565,11 @@ int64_t futex_wake(mm_t *m, uint64_t va, int n, int shared, uint32_t bits);
 int64_t do_futex(vtask_t *t, uint64_t *a);
 int64_t do_futex_waitv(vtask_t *t, uint64_t va, unsigned nr, unsigned flags, uint64_t tsva, int clock);
 void futex_exit(vtask_t *t);  // a thread ending or execing: its robust list, the PI futexes it owns
+int cond_wait_until(pthread_cond_t *c, pthread_mutex_t *mu, const struct timespec *dl);
 // a wait of the calling task's on c (until dl, a realtime deadline, if dl): /proc shows it S while it waits
 static inline int sleep_wait(pthread_cond_t *c, pthread_mutex_t *mu, const struct timespec *dl) {
   if (self) __atomic_store_n(&self->asleep, 1, __ATOMIC_RELAXED);
-  int r = dl ? pthread_cond_timedwait(c, mu, dl) : pthread_cond_wait(c, mu);
+  int r = dl ? cond_wait_until(c, mu, dl) : pthread_cond_wait(c, mu);
   if (self) __atomic_store_n(&self->asleep, 0, __ATOMIC_RELAXED);
   return r;
 }

@@ -1,6 +1,57 @@
 // The hooks vm/ gives this layer, its setup, and sys_dispatch: every call vm/ passes on.
 #include "sys.h"
 #include <mach/thread_switch.h>
+#include <mach/mach_time.h>
+#include <sys/event.h>
+
+// The Mac's timers may fire late by a share of the wait (an eighth of it, up to some 1 ms, and more under
+// load), which Linux's timer slack (50 us) doesn't allow: a nanosleep or a poll's timeout ran that much
+// over. A kqueue timer marked critical fires on time; each thread keeps a kqueue for one (closed as it
+// ends), slept on alone or polled along with the fds waited for.
+static pthread_key_t timer_key;
+static void timer_kq_close(void *p) { close((int)(intptr_t)p - 1); }
+static void timer_key_make(void) { pthread_key_create(&timer_key, timer_kq_close); }
+// the thread's kqueue with its timer set to fire in ns; -1 when there is none
+int exact_timer_arm(uint64_t ns) {
+  static pthread_once_t once = PTHREAD_ONCE_INIT;
+  pthread_once(&once, timer_key_make);
+  int kq = (int)(intptr_t)pthread_getspecific(timer_key) - 1;
+  if (kq < 0 && (kq = kqueue()) >= 0) {
+    fcntl(kq, F_SETFD, FD_CLOEXEC);
+    pthread_setspecific(timer_key, (void *)(intptr_t)(kq + 1));
+  }
+  if (kq < 0) return -1;
+  struct kevent ev;
+  EV_SET(&ev, 1, EVFILT_TIMER, EV_ADD | EV_ONESHOT, NOTE_NSECONDS | NOTE_CRITICAL, (int64_t)ns, NULL);
+  return kevent(kq, &ev, 1, NULL, 0, NULL) < 0 ? -1 : kq;
+}
+// the timer gone, fired or not
+void exact_timer_disarm(int kq) {
+  struct kevent ev;
+  EV_SET(&ev, 1, EVFILT_TIMER, EV_DELETE, 0, 0, NULL);
+  kevent(kq, &ev, 1, NULL, 0, NULL);
+}
+// nanosleep on such a timer; a signal still ends it (EINTR), with the time left in rem
+static int64_t precise_sleep(const struct timespec *ts, struct timespec *rem) {
+  uint64_t ns = (uint64_t)ts->tv_sec * 1000000000ull + (uint64_t)ts->tv_nsec;
+  if (!ns) return 0;
+  uint64_t start = mach_absolute_time();
+  int kq = exact_timer_arm(ns);
+  if (kq < 0) return R(nanosleep(ts, rem));
+  struct kevent out;
+  int n = kevent(kq, NULL, 0, &out, 1, NULL);
+  int e = errno;
+  exact_timer_disarm(kq);
+  if (n >= 0) return 0;
+  if (e != EINTR) return R(nanosleep(ts, rem));
+  mach_timebase_info_data_t tb;
+  mach_timebase_info(&tb);
+  uint64_t gone = (mach_absolute_time() - start) * tb.numer / tb.denom;
+  uint64_t left = gone < ns ? ns - gone : 0;
+  rem->tv_sec = (time_t)(left / 1000000000ull);
+  rem->tv_nsec = (long)(left % 1000000000ull);
+  return -4;
+}
 
 // O_LARGEFILE (arm64's 0400000), which a 64-bit Linux's open gives every file it opens, in F_GETFL: a file, a
 // directory, a device by its path (/dev/null a container's stdin) have it; a pipe, a socket and the terminal a
@@ -40,6 +91,24 @@ static int sys_poll_until(struct pollfd *pf, unsigned int n, const int64_t *ts) 
     if (ls < 0) ls = ln = 0;
     int whole = ls < 86400;
     int ms = whole ? (int)(ls * 1000 + (ln + 999999) / 1000000) : 86400000;
+    int kq = whole && ms > 0 ? exact_timer_arm((uint64_t)ls * 1000000000ull + (uint64_t)ln) : -1;
+    if (kq >= 0) {
+      // the fds and the timer's kqueue: the timeout is the timer firing (the poll's own, a little later, only
+      // a backstop)
+      struct pollfd few[16], *q = n < 16 ? few : malloc((n + 1) * sizeof *q);
+      if (q) {
+        memcpy(q, pf, n * sizeof *q);
+        q[n] = (struct pollfd){kq, POLLIN, 0};
+        int r = poll(q, n + 1, ms + ms / 4 + 2), e = errno;
+        exact_timer_disarm(kq);
+        for (unsigned k = 0; r >= 0 && k < n; k++) pf[k].revents = q[k].revents;
+        if (r > 0 && q[n].revents) r--;
+        if (q != few) free(q);
+        errno = e;
+        return r;
+      }
+      exact_timer_disarm(kq);
+    }
     int r = poll(pf, n, ms);
     if (r != 0 || whole) return r;
   }
@@ -1393,7 +1462,7 @@ void sys_dispatch(ctx_t *c) {
         if (ts.tv_sec < 0) { r = 0; break; }
         out = 0;  // TIMER_ABSTIME gives no remainder
       }
-      r = R(nanosleep(&ts, &rem));
+      r = precise_sleep(&ts, &rem);
       if (r == -4 && out && copy_to_guest(out, &rem, sizeof rem)) r = -14;
       break;
     }

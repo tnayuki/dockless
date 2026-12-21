@@ -287,6 +287,8 @@ int64_t sp_recvmsg(int h, struct msghdr *m, int dflags);
 int sp_call(ctx_t *c, int64_t *r);
 int64_t do_epoll_ctl(int ep, int op, int fd, struct lepoll_event *ev);
 int64_t do_epoll_wait(int ep, struct lepoll_event *out, int max, int ms);
+int exact_timer_arm(uint64_t ns);
+void exact_timer_disarm(int kq);
 // the image as a lower layer (index.c), the layers (overlay.c), its open files (vfd.c)
 // xattrs_off: nentries struct idx_xattr, the entries' extended attributes in the string area, in their own
 // section (an entry stays as a lookup reads it); 0 when no entry has any
