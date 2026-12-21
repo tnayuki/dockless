@@ -3,7 +3,7 @@
 // Limits: getrlimit, setrlimit and prlimit64 keep each process's own (soft and hard), a fork's its parent's,
 // kept across exec; a container starts with Docker's (as Docker Engine's on a systemd host gives them:
 // RLIMIT_NOFILE 1024 and 524288, RLIMIT_MEMLOCK 8 MB, RLIMIT_STACK 8 MB, RLIMIT_MSGQUEUE 819200, RLIMIT_NICE and
-// RLIMIT_RTPRIO 0, RLIMIT_SIGPENDING the host's memory's, the others unlimited), HostConfig.Ulimits (--ulimit)
+// RLIMIT_RTPRIO 0, RLIMIT_CORE 0 (no core file is ever written), RLIMIT_SIGPENDING the host's memory's, the others unlimited), HostConfig.Ulimits (--ulimit)
 // over them. A new soft one above its hard one is EINVAL, RLIMIT_NOFILE's hard above fs.nr_open (1048576)
 // EPERM, a hard one raised without CAP_SYS_RESOURCE EPERM; another process's only for one whose uids and
 // gids are all the caller's real ones, or with CAP_SYS_RESOURCE. RLIMIT_NOFILE is what descriptors meet (vm/process.c:
@@ -51,6 +51,7 @@ int rlim_option(const char *spec) {
 static void first_limits(uint64_t l[16][2]) {
   for (int k = 0; k < 16; k++) l[k][0] = l[k][1] = INF;
   l[3][0] = 8 << 20;                        // stack: 8 MB, its hard one unlimited
+  l[4][0] = l[4][1] = 0;                    // core: none is written here (a core signal's death is never CLD_DUMPED)
   l[7][0] = 1024; l[7][1] = 524288;         // nofile
   l[8][0] = l[8][1] = 8 << 20;              // memlock
   l[12][0] = l[12][1] = 819200;             // msgqueue

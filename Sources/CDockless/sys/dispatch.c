@@ -120,14 +120,18 @@ int sys_poll_each(struct pollfd *pf, unsigned int n, int now, const int64_t *to)
   return r;
 }
 static int poll_raw(struct pollfd *pf, unsigned int n, int now, const int64_t *to);
-// a pipe whose writers are gone and that has nothing left says POLLHUP alone on Linux (the Mac's adds POLLIN)
+// a pipe whose writers are gone and that has nothing left says POLLHUP alone on Linux (the Mac's adds POLLIN);
+// a regular file is readable and writable, no more (DEFAULT_POLLMASK: the Mac's adds POLLPRI)
 static int poll_each(struct pollfd *pf, unsigned int n, int now, const int64_t *to) {
   int r = poll_raw(pf, n, now, to);
   for (unsigned k = 0; r > 0 && k < n; k++) {
-    if ((pf[k].revents & (POLLIN | POLLHUP)) != (POLLIN | POLLHUP)) continue;
+    int hup = (pf[k].revents & (POLLIN | POLLHUP)) == (POLLIN | POLLHUP), pri = (pf[k].revents & POLLPRI) != 0;
+    if (!hup && !pri) continue;
     struct stat st;
     int left = 0;
-    if (!fstat(pf[k].fd, &st) && S_ISFIFO(st.st_mode) && !ioctl(pf[k].fd, FIONREAD, &left) && !left) pf[k].revents &= ~POLLIN;
+    if (fstat(pf[k].fd, &st)) continue;
+    if (hup && S_ISFIFO(st.st_mode) && !ioctl(pf[k].fd, FIONREAD, &left) && !left) pf[k].revents &= ~POLLIN;
+    if (pri && S_ISREG(st.st_mode)) pf[k].revents &= ~POLLPRI;
   }
   return r;
 }

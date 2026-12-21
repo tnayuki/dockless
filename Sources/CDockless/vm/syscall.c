@@ -1105,9 +1105,10 @@ int vm_syscall(vtask_t *t) {
       r = h < 0 ? -9 : 0;
       break;
     }
-    case 436: {  // close_range (CLOSE_RANGE_UNSHARE: the table is the process's own here already)
+    case 436: {  // close_range (CLOSE_RANGE_UNSHARE: a table shared with another process, CLONE_FILES's, copied first)
       if ((uint32_t)a[0] > (uint32_t)a[1] || (a[2] & ~6ull)) { r = -EINVAL; break; }
       pthread_mutex_lock(&proc_lock);
+      if ((a[2] & 2) && p->files->users > 1) { files_t *f = files_dup(p->files); p->files->users--; p->files = f; }
       for (uint64_t g = a[0]; g <= a[1] && g < (uint64_t)p->files->n; g++) {
         int h = p->files->host[g];
         if (h < 0) continue;
