@@ -31,6 +31,7 @@
 #include <sys/uio.h>
 #include <signal.h>
 #include <sys/eventfd.h>
+#include <sys/sendfile.h>
 #include <sys/socket.h>
 #include <netinet/in.h>
 #include <arpa/inet.h>
@@ -672,6 +673,24 @@ int main(void) {
     int ast = 0;
     waitpid(ac, &ast, 0);
     P("affinity %ld %u %d %d %d\n", sa, gc, CPU_COUNT(&back), !!CPU_ISSET(1, &back), WEXITSTATUS(ast));
+  }
+  {  // a full nonblocking datagram socket: EAGAIN, sendfile's too; splice from a stream socket into a pipe
+    int dp[2];
+    socketpair(AF_UNIX, SOCK_DGRAM | SOCK_NONBLOCK, 0, dp);
+    long dw = 0;
+    int de = 0;
+    for (int k = 0; k < 100000; k++) if ((dw = write(dp[1], "a", 1)) < 0) { de = errno; break; }
+    int sf = open("/tmp/mincore-file", O_RDONLY);
+    char dge[16];
+    snprintf(dge, 16, "%s", E(sendfile(dp[1], sf, NULL, 1)));
+    int sv3[2], pp3[2];
+    socketpair(AF_UNIX, SOCK_STREAM, 0, sv3);
+    pipe(pp3);
+    write(sv3[0], "spliced", 7);
+    long sp3 = splice(sv3[1], NULL, pp3[1], NULL, 7, 0);
+    char sb3[8] = {0};
+    read(pp3[0], sb3, 7);
+    P("dgram %s %s splice %ld %s\n", de == EAGAIN ? "EAGAIN" : "?", dge, sp3, sb3);
   }
 #ifdef __i386__
   struct { unsigned long cur, max; } orl;
