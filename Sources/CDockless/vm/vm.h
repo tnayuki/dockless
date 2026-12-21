@@ -199,6 +199,7 @@ typedef struct vtask {
   struct dkl_caps caps;  // its capabilities (sys/identity.c), its own as Linux's (a new one its creator's)
   struct dkl_ids ids;    // its uids and gids, its own as Linux's: sys/'s while it runs (dkl_ids_cur); the first
                          // thread's are its process's too (proc_t's ids, kept the same: ids_sync)
+  uint64_t affinity;  // sched_setaffinity's CPUs (0: every one); getcpu answers one of them (vm/sched.c)
   int sched_policy, sched_prio, ioprio;  // its scheduling policy (with SCHED_RESET_ON_FORK) and priority, its I/O priority (vm/sched.c)
   int nice, uclamp_min, uclamp_max;      // its nice, and its utilization clamps (sched_setattr's), its own as Linux's
   pthread_t host;

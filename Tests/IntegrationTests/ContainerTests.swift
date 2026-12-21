@@ -1501,6 +1501,7 @@ import Testing
             shut0 0 - ok
             shut1 -1 EAGAIN EPIPE
             shut2 0 - EPIPE
+            affinity 0 1 1 1 0
             old 7fffffff ok
 
             """
