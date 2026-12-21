@@ -248,6 +248,7 @@ void so_accepted(int listener, int fd);
 void so_listening(int fd);
 void sun_done(void);
 int memfd_made(int fd, const char *path);
+int memfd_mode_sealed(const struct stat *st, mode_t was, mode_t m);
 void memfd_sending(int fd, int sent);
 void memfd_received(int fd, const struct stat *st, int peek);
 void memfd_closing(int fd);

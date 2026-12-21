@@ -129,6 +129,9 @@ int64_t do_splice(int in, int64_t *oi, int out, int64_t *oo, size_t len, unsigne
   if (oi) memcpy(&from, oi, sizeof from);
   if (oo) memcpy(&to, oo, sizeof to);
   if (from < 0 || to < 0) return -22;
+  // (an end past the largest offset: EINVAL before anything moves, rw_verify_area's)
+  int64_t end = S_ISREG(so.st_mode) ? (oo ? to : lseek(out, 0, SEEK_CUR)) : S_ISREG(si.st_mode) ? from : -1;
+  if (end >= 0 && len > (uint64_t)(INT64_MAX - end)) return -22;
   int nb = (flags & 2) != 0, nbout = pout && (nb || (fo & O_NONBLOCK));
   int waitout = pin && (pout || (S_ISCHR(so.st_mode) && isatty(out)));
   // A pipe has no seek position to restore. Wait for input first (EOF must
@@ -180,6 +183,9 @@ int64_t do_splice(int in, int64_t *oi, int out, int64_t *oo, size_t len, unsigne
     ssize_t room = tmpfs_splice_room(out, oo ? to : -1, len);
     if (room < 0) return R(-1);
     len = (size_t)room;
+    // (a sealed memfd: once there is input, before any of it is taken, as Linux's)
+    int64_t at = oo ? to : lseek(out, 0, SEEK_CUR);
+    if (memfd_seal_check(out, 1, at < 0 ? -1 : at + (int64_t)len)) return -1;
   }
   ssize_t got = oi ? sys_fd_pread(in, buf, len, from) : read(in, buf, len);
   if (got <= 0) return got < 0 ? R(-1) : 0;

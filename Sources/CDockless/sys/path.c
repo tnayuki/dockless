@@ -562,8 +562,10 @@ static void memfd_unlink(struct memfd_file *f) {
   struct stat st;
   if (!lstat(f->path, &st) && st.st_dev == f->dev && st.st_ino == f->ino) unlink(f->path);
 }
+static void mseal_forget(const struct memfd_file *f);
 static void memfd_drop(struct memfd_file *f) {
   if (--f->refs) return;
+  mseal_forget(f);
   LIST_REMOVE(f, link);
   memfd_unlink(f);
   free(f);
@@ -648,6 +650,113 @@ void memfd_sweep_if(int (*open_elsewhere)(const char *path)) {
   closedir(d);
 }
 
+// memfd seals (F_ADD_SEALS, F_GET_SEALS), by the file's identity, so every descriptor of it has them (dup'ed,
+// reopened through /proc/self/fd). Kept by this engine, where all the container's processes are
+struct memfd_seal { dev_t dev; ino_t ino; unsigned seals; int adding; };  // (adding: F_SEAL_WRITE being added, a mapping looked for)
+static struct memfd_seal *mseals;
+static int nmseals, capmseals, nmexec;  // (nmexec: those with F_SEAL_EXEC)
+int memfd_restricting;  // seals that refuse something (write, shrink, grow): while none, nothing is checked
+#define SEALS_RESTRICT (MS_WRITE | MS_SHRINK | MS_GROW | MS_FUTURE_WRITE)
+static struct memfd_seal *mseal_of(const struct stat *st) {  // memfd_lock held
+  for (int i = 0; i < nmseals; i++) if (mseals[i].dev == st->st_dev && mseals[i].ino == st->st_ino) return &mseals[i];
+  return NULL;
+}
+void memfd_seal_init(int fd, unsigned seals) {
+  struct stat st;
+  if (fstat(fd, &st)) return;
+  pthread_mutex_lock(&memfd_lock);
+  struct memfd_seal *s = mseal_of(&st);
+  if (!s && nmseals == capmseals) {
+    int c = capmseals ? capmseals * 2 : 64;
+    struct memfd_seal *n = realloc(mseals, (size_t)c * sizeof *n);
+    if (n) { mseals = n; capmseals = c; }
+  }
+  if (!s && nmseals < capmseals) s = &mseals[nmseals++];
+  if (s) {
+    *s = (struct memfd_seal){st.st_dev, st.st_ino, seals, 0};
+    if (seals & MS_EXEC) __atomic_store_n(&nmexec, nmexec + 1, __ATOMIC_RELAXED);
+  }
+  pthread_mutex_unlock(&memfd_lock);
+}
+static void mseal_forget(const struct memfd_file *f) {  // memfd_lock held; its last reference gone
+  for (int i = 0; i < nmseals; i++)
+    if (mseals[i].dev == f->dev && mseals[i].ino == f->ino) {
+      if (mseals[i].seals & SEALS_RESTRICT) __atomic_fetch_sub(&memfd_restricting, 1, __ATOMIC_SEQ_CST);
+      if (mseals[i].seals & MS_EXEC) nmexec--;
+      mseals[i] = mseals[--nmseals];
+      break;
+    }
+}
+// host fd h's seals; -EINVAL for a file no memfd (one made before seals were kept: sealing not allowed)
+int memfd_seals(int h) {
+  struct stat st;
+  char name[256];
+  if (fstat(h, &st)) return -9;
+  pthread_mutex_lock(&memfd_lock);
+  struct memfd_seal *s = mseal_of(&st);
+  int r = s ? (int)s->seals : -22;
+  pthread_mutex_unlock(&memfd_lock);
+  if (r == -22 && S_ISREG(st.st_mode) && fgetxattr(h, MEMFD_XATTR, name, sizeof name, 0, 0) >= 0) r = MS_SEAL;
+  return r;
+}
+// seals added (busy: whether a shared writable mapping of it exists, which F_SEAL_WRITE cannot take). Looked for
+// with no lock held, no new one let be made meanwhile (memfd_seal_check's kind 4, asked with the address space held)
+int memfd_seal_add(int h, unsigned add, int (*busy)(int h)) {
+  struct stat st;
+  if (add & ~(MS_SEAL | MS_SHRINK | MS_GROW | MS_WRITE | MS_FUTURE_WRITE | MS_EXEC)) return -22;
+  if (fstat(h, &st)) return -9;
+  int known = memfd_seals(h);
+  if (known < 0) return known;
+  if (!(fcntl(h, F_GETFL) & (O_WRONLY | O_RDWR))) return -1;  // (Linux's: only through a descriptor open for writing)
+  mode_t mode = guest_mode(&st, NULL, h);
+  pthread_mutex_lock(&memfd_lock);
+  struct memfd_seal *s = mseal_of(&st);
+  int r = 0, held = 0;
+  if ((add & MS_EXEC) && (mode & 0111)) add |= MS_SHRINK | MS_GROW | MS_WRITE | MS_FUTURE_WRITE;  // (W^X from then on, as Linux's)
+  if (s && !(s->seals & (MS_SEAL | MS_WRITE)) && (add & MS_WRITE)) {
+    s->adding++;
+    held = 1;  // (till the seal is in: a mapping made meanwhile always comes to look)
+    __atomic_fetch_add(&memfd_restricting, 1, __ATOMIC_SEQ_CST);
+    pthread_mutex_unlock(&memfd_lock);
+    if (busy && busy(h)) r = -16;
+    pthread_mutex_lock(&memfd_lock);
+    if ((s = mseal_of(&st))) s->adding--;
+  }
+  if (!s || (s->seals & MS_SEAL)) r = -1;  // (sealing not allowed: memfd_seals)
+  else if (!r) {
+    if (!(s->seals & SEALS_RESTRICT) && (add & SEALS_RESTRICT)) __atomic_fetch_add(&memfd_restricting, 1, __ATOMIC_SEQ_CST);
+    if (!(s->seals & MS_EXEC) && (add & MS_EXEC)) __atomic_store_n(&nmexec, nmexec + 1, __ATOMIC_RELAXED);
+    s->seals |= add;
+  }
+  if (held) __atomic_fetch_sub(&memfd_restricting, 1, __ATOMIC_SEQ_CST);
+  pthread_mutex_unlock(&memfd_lock);
+  return r;
+}
+// what host fd h's seals refuse of a change (-EPERM, or 0): kind 0 its size set to to; 1 bytes written, to its end
+// at to (-1: not known); 2 its size made at least to; 3 bytes changed, the size not; 4 a shared writable mapping made
+int memfd_seal_check(int h, int kind, int64_t to) {
+  if (!__atomic_load_n(&memfd_restricting, __ATOMIC_RELAXED)) return 0;
+  struct stat st;
+  if (fstat(h, &st)) return 0;
+  pthread_mutex_lock(&memfd_lock);
+  struct memfd_seal *s = mseal_of(&st);
+  unsigned seals = s ? s->seals : 0;
+  if (s && s->adding && kind == 4) seals |= MS_WRITE;
+  pthread_mutex_unlock(&memfd_lock);
+  if ((kind == 1 || kind == 3 || kind == 4) && (seals & (MS_WRITE | MS_FUTURE_WRITE))) return -1;
+  if (kind == 0 && (seals & MS_SHRINK) && to < st.st_size) return -1;
+  if (kind < 3 && (seals & MS_GROW) && to > st.st_size) return -1;
+  return 0;
+}
+// whether a sealed memfd (F_SEAL_EXEC) refuses mode m: its execute bits stay as they are
+int memfd_mode_sealed(const struct stat *st, mode_t was, mode_t m) {
+  if (!__atomic_load_n(&nmexec, __ATOMIC_RELAXED) || !((was ^ m) & 0111)) return 0;
+  pthread_mutex_lock(&memfd_lock);
+  struct memfd_seal *s = mseal_of(st);
+  int r = s && (s->seals & MS_EXEC);
+  pthread_mutex_unlock(&memfd_lock);
+  return r;
+}
 void memfd_named(int fd, const char *name) {
   size_t l = strnlen(name, 249);  // (Linux's longest; the VM checked it ends within: vm/syscall.c)
   fsetxattr(fd, MEMFD_XATTR, name, l, 0, 0);

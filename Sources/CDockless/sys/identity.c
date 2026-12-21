@@ -617,6 +617,7 @@ uint32_t guest_mode(const struct stat *st, const char *path, int fd) { return gu
 int set_mode(const char *path, int fd, mode_t m) {
   struct stat st;
   if (path ? lstat(path, &st) : fstat(fd, &st)) return -1;
+  if (memfd_mode_sealed(&st, guest_mode(&st, path, fd), m)) { errno = EPERM; return -1; }
   uint64_t ino;
   if (ns_ino_of(path, fd, &ino)) {  // (a name store's file: its inode's mode; the host file stays its owner's)
     int r = ns_chmod(ov_ns(), ino, m & 07777);

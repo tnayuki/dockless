@@ -1066,7 +1066,8 @@ void sys_dispatch(ctx_t *c) {
         // (/proc/self/fd/N of a host fd is the host's /dev/fd/N, a duplicate of it, writable only if it is:
         // the file itself by its own path then, as Linux opens the file anew, its mount by that path too)
         const char *tp = got && !strncmp(p1, "/dev/fd/", 8) ? fp : p1;
-        int e = fstat((int)r, &st) ? errno : S_ISDIR(st.st_mode) ? EISDIR : !S_ISREG(st.st_mode) || of_proc ? -1 : read_only(tp) ? EROFS : 0;
+        int e = fstat((int)r, &st) ? errno : S_ISDIR(st.st_mode) ? EISDIR : !S_ISREG(st.st_mode) || of_proc ? -1 : read_only(tp) ? EROFS
+                : memfd_seal_check((int)r, 0, 0) ? EPERM : 0;  // (a memfd is only opened again through its descriptor)
         if (!e) {  // (a regular file: by a descriptor that may write, checked to be the same file)
           int w = (A2 & 3) ? (int)r : open(tp, O_WRONLY | O_NOFOLLOW_ANY | O_CLOEXEC | O_NONBLOCK);
           e = w < 0 ? errno : (w != (int)r && (fstat(w, &ws) || ws.st_dev != st.st_dev || ws.st_ino != st.st_ino)) ? ENOENT : ftruncate(w, 0) ? errno : 0;
@@ -1429,6 +1430,8 @@ void sys_dispatch(ctx_t *c) {
       r = memfd_made(fd, path);
       if (r < 0) { close(fd); unlink(path); break; }
       memfd_named(fd, c->args->path[0]);
+      fchmod(fd, A1 & 8 ? 0666 : 0777);  // (executable but for MFD_NOEXEC_SEAL's, as Linux's)
+      memfd_seal_init(fd, (A1 & (2 | 8) ? 0 : MS_SEAL) | (A1 & 8 ? MS_EXEC : 0));  // MFD_ALLOW_SEALING; MFD_NOEXEC_SEAL's
       if (A1 & 1) fcntl(fd, F_SETFD, FD_CLOEXEC);  // MFD_CLOEXEC
       r = fd; break;
     }

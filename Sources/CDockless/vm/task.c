@@ -157,6 +157,11 @@ int64_t vm_mmap(mm_t *m, uint64_t addr, uint64_t len, int prot, int lflags, int 
     int acc = sys_fd_getfl(fd) & O_ACCMODE;
     if (acc == O_WRONLY || (type != 2 && (prot & PROT_WRITE) && acc != O_RDWR)) return -EACCES;
     nowrite = type != 2 && acc != O_RDWR;
+    // a memfd sealed against writes: no shared writable mapping (EPERM), and none made writable later (EACCES)
+    if (type != 2 && __atomic_load_n(&memfd_restricting, __ATOMIC_RELAXED) && memfd_seal_check(fd, 4, -1)) {
+      if (prot & PROT_WRITE) return -EPERM;
+      nowrite = 1;
+    }
   }
   lflags = (lflags & ~0xf) | (type == 3 ? MAP_SHARED : type == 8 ? MAP_PRIVATE : type);
   int noreplace = lflags & 0x100000;  // MAP_FIXED_NOREPLACE
