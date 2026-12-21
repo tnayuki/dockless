@@ -280,6 +280,7 @@ size_t linux_dirent(char *dst, size_t space, uint64_t ino, uint64_t next, int ty
   if (size > space) return size;
   memset(dst, 0, size);
   uint16_t reclen = (uint16_t)size;
+  if (sys_x86 == X86_32) ino = (uint32_t)(ino ^ (ino >> 32));  // an i386 program's: 32 bits, as stat gives it (vm/i386.c)
   memcpy(dst, &ino, word);
   memcpy(dst + word, &next, word);
   memcpy(dst + 2 * word, &reclen, 2);

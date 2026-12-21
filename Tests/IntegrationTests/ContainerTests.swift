@@ -1510,6 +1510,9 @@ import Testing
             coherent abcdefX 1
             caught 1
             filled 65536 65536
+            id16 0 0 0 0 5a5a 0 0 1 0
+            ino32 0 0 0 1 1
+            oldipc 0 600 16384 16384 0 8000 Bad address 0 3
             old 7fffffff ok
 
             """
