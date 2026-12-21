@@ -197,7 +197,7 @@ static int messages(mm_t *m, uint64_t *a, int receive, int batch) {
     int err = user_read(m, addr + 32 * i, raw, sizeof raw);
     if (!err) {
       for (int j = 0; j < 7; ++j) h[j] = raw[j];
-      err = vector32(m, h + 2, h[3]);
+      err = h[3] > 1024 ? -90 : vector32(m, h + 2, h[3]);  // (past UIO_MAXIOV: a message's EMSGSIZE)
     }
     if (err) {
       if (!i) return err;

@@ -104,7 +104,7 @@ static const char *E(long r) {
   if (r >= 0) return "ok";
   char *s = b[k++ & 7];
   snprintf(s, 16, "%s", errno == EPERM ? "EPERM" : errno == EBADF ? "EBADF" : errno == EINVAL ? "EINVAL" :
-           errno == ENOENT ? "ENOENT" : errno == EFAULT ? "EFAULT" : errno == EAGAIN ? "EAGAIN" : errno == ESRCH ? "ESRCH" : errno == ETIMEDOUT ? "ETIMEDOUT" : errno == E2BIG ? "E2BIG" : errno == EXDEV ? "EXDEV" : errno == EIDRM ? "EIDRM" : errno == ENOSPC ? "ENOSPC" : errno == ENOMSG ? "ENOMSG" : errno == EOPNOTSUPP ? "EOPNOTSUPP" : errno == ENOSYS ? "ENOSYS" : "other");
+           errno == ENOENT ? "ENOENT" : errno == EFAULT ? "EFAULT" : errno == EAGAIN ? "EAGAIN" : errno == ESRCH ? "ESRCH" : errno == ETIMEDOUT ? "ETIMEDOUT" : errno == E2BIG ? "E2BIG" : errno == EXDEV ? "EXDEV" : errno == EIDRM ? "EIDRM" : errno == ENOSPC ? "ENOSPC" : errno == ENOMSG ? "ENOMSG" : errno == EPIPE ? "EPIPE" : errno == EAFNOSUPPORT ? "EAFNOSUPPORT" : errno == EMSGSIZE ? "EMSGSIZE" : errno == EOPNOTSUPP ? "EOPNOTSUPP" : errno == ENOSYS ? "ENOSYS" : "other");
   if (!strcmp(s, "other")) snprintf(s, 16, "e%d", errno);
   return s;
 }
@@ -609,6 +609,31 @@ int main(void) {
   struct iovec badv = {zb, (size_t)-1};
   P("iovec %s", E(readv(fr, &badv, 1)));
   P(" %s\n", E(writev(fw, &badv, 1)));
+  }
+  {  // sockets' errors as Linux orders them
+    signal(SIGPIPE, SIG_IGN);
+    struct sockaddr_in la = {.sin_family = AF_INET, .sin_addr.s_addr = htonl(INADDR_LOOPBACK)}, fam = la;
+    socklen_t ll = sizeof la;
+    int lsn = socket(AF_INET, SOCK_STREAM, 0);
+    bind(lsn, (void *)&la, sizeof la);
+    getsockname(lsn, (void *)&la, &ll);
+    listen(lsn, 1);
+    fam.sin_family = 47;
+    int t1 = socket(AF_INET, SOCK_STREAM, 0);
+    char ce[5][16];
+    snprintf(ce[0], 16, "%s", E(connect(t1, (void *)&la, 3)));
+    snprintf(ce[1], 16, "%s", E(connect(t1, (void *)&fam, sizeof fam)));
+    snprintf(ce[2], 16, "%s", E(sendto(t1, "x", 1, 0, (void *)&la, sizeof la)));
+    char rbuf[8];
+    struct iovec riv = {rbuf, sizeof rbuf};
+    struct msghdr rm = {.msg_name = &fam, .msg_namelen = (socklen_t)-1, .msg_iov = &riv, .msg_iovlen = 1};
+    snprintf(ce[3], 16, "%s", E(recvmsg(t1, &rm, MSG_DONTWAIT)));
+    rm.msg_namelen = sizeof fam;
+    rm.msg_iovlen = (__typeof__(rm.msg_iovlen))-1;
+    snprintf(ce[4], 16, "%s", E(recvmsg(t1, &rm, MSG_DONTWAIT)));
+    P("sock %s %s %s %s %s\n", ce[0], ce[1], ce[2], ce[3], ce[4]);
+    close(t1);
+    close(lsn);
   }
 #ifdef __i386__
   struct { unsigned long cur, max; } orl;
