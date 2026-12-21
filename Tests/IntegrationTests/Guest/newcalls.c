@@ -957,5 +957,35 @@ int main(void) {
     waitpid(c, &ws, 0);
     P("pipewait %ld %c %d\n", put, state, WIFSIGNALED(ws) ? WTERMSIG(ws) : -1);
   }
+  {  // O_ASYNC on a pipe: its owner (F_SETOWN, F_SETOWN_EX: process, group, thread) sent F_SETSIG's signal with the
+     // descriptor as another process writes; SIGIO without F_SETSIG; F_GETFL's O_ASYNC; ESRCH for one not there
+    int ap[2];
+    pipe(ap);
+    sigset_t ss;
+    sigemptyset(&ss);
+    sigaddset(&ss, SIGUSR1);
+    sigaddset(&ss, SIGIO);
+    sigprocmask(SIG_BLOCK, &ss, NULL);
+    int fl = fcntl(ap[0], F_SETFL, O_ASYNC), getfl = (fcntl(ap[0], F_GETFL) & O_ASYNC) != 0;
+    struct f_owner_ex ox = {F_OWNER_PID, 0};
+    int gx = fcntl(ap[0], F_GETOWN_EX, &ox);
+    P("fasync %d %d %d %d %d", fl, getfl, gx, fcntl(ap[0], F_GETOWN), fcntl(ap[0], F_SETOWN, 999999) < 0 ? errno : 0);
+    for (int k = 0; k < 4; k++) {
+      struct f_owner_ex o = {k == 1 ? F_OWNER_PGRP : k == 2 ? F_OWNER_TID : F_OWNER_PID, k == 1 ? getpgrp() : getpid()};
+      fcntl(ap[0], F_SETOWN_EX, &o);
+      fcntl(ap[0], F_SETSIG, k == 3 ? 0 : SIGUSR1);
+      if (!fork()) { write(ap[1], "c", 1); _exit(0); }
+      siginfo_t si;
+      struct timespec to = {5, 0};
+      int got = sigtimedwait(&ss, &si, &to);
+      char c;
+      read(ap[0], &c, 1);
+      wait(NULL);
+      P(" %s:%d", got == SIGUSR1 ? "usr1" : got == SIGIO ? "io" : "none", got == SIGUSR1 ? si.si_fd == ap[0] && si.si_code == POLL_IN : si.si_code == SI_KERNEL);
+    }
+    int gp = fcntl(ap[0], F_SETOWN, -getpgrp()) == 0 ? -fcntl(ap[0], F_GETOWN) == getpgrp() : -1;
+    P(" pgrp %d\n", gp);
+    sigprocmask(SIG_UNBLOCK, &ss, NULL);
+  }
   return 0;
 }
