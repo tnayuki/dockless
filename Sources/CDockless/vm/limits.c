@@ -199,6 +199,17 @@ uint64_t lock_with_limit(vtask_t *t, mm_t *m, int have, uint64_t limit) {
 }
 int lock_room(mm_t *m, uint64_t limit, uint64_t len) { return limit == INF || (len <= VA_SIZE && mm_locked(m) + len <= (limit & ~(PG - 1))); }
 
+// (m->lock held) the pages of locked areas in [start, end) faulted in, as Linux's mm_populate makes a locked range
+// present (written to where writable: a private page its own); an inaccessible area's left as they are
+static void populate(mm_t *m, uint64_t start, uint64_t end) {
+  for (vma_t *v = vma_from(m, start); v && v->start < end; v = v->next) {
+    if (!v->locked || v->special || !(v->prot & (PROT_READ | PROT_WRITE))) continue;
+    uint64_t s = span_start(m, v), e = v->end < end ? v->end : end;  // (a stack's reservation below its span left)
+    if (s < start) s = start;
+    for (uint64_t va = s; va < e; va += PG) fault_in_locked(m, va, (v->prot & PROT_WRITE) != 0);
+  }
+}
+
 int64_t do_mlock(vtask_t *t, int nr, const uint64_t *a) {
   mm_t *m = t->mm;
   pthread_mutex_lock(&proc_lock);
@@ -223,6 +234,7 @@ int64_t do_mlock(vtask_t *t, int nr, const uint64_t *a) {
     else {
       m->lock_future = (fl & L_MCL_FUTURE) != 0;
       if (fl & L_MCL_CURRENT) vm_mlock_all(m, 1);
+      if ((fl & L_MCL_CURRENT) && !(fl & L_MCL_ONFAULT)) populate(m, 0, VA_SIZE);
     }
     pthread_mutex_unlock(&m->lock);
     return r;
@@ -242,6 +254,7 @@ int64_t do_mlock(vtask_t *t, int nr, const uint64_t *a) {
     if (locked > (limit & ~(PG - 1))) r = -ENOMEM;
   }
   if (!r) r = vm_mlock(m, start, start + len, nr != 229);
+  if (!r && (nr == 228 || (nr == 284 && !(a[2] & L_MLOCK_ONFAULT)))) populate(m, start, start + len);  // (MLOCK_ONFAULT: as touched)
   pthread_mutex_unlock(&m->lock);
   return r;
 }

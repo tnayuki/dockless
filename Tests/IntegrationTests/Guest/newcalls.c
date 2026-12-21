@@ -435,5 +435,37 @@ int main(void) {
   waitpid(c, &xst, 0);
   P("xcpu %d %d\n", WIFSIGNALED(xst) ? WTERMSIG(xst) : -1, sh[10] >= 1);
   P("remap %s %s %s %c %s %s %s %s %s %s\n", E(m1), E(m2), seen, back, rr[0], rr[1], rr[2], rr[3], E(g1), rr[4]);
+  // mlock makes the range present, MLOCK_ONFAULT leaves it to touches; a file's untouched page is resident
+  char *lk = mmap(NULL, 6 * 4096, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+  unsigned char vec[6];
+  char res[4][8];
+  mincore(lk, 6 * 4096, vec);
+  snprintf(res[0], 8, "%d%d%d%d%d%d", vec[0] & 1, vec[1] & 1, vec[2] & 1, vec[3] & 1, vec[4] & 1, vec[5] & 1);
+  mlock(lk, 2 * 4096);
+  char smline[256], smrss[2][24] = {"", ""};
+  FILE *sm = fopen("/proc/self/smaps", "r");
+  for (int in = 0; sm && fgets(smline, sizeof smline, sm);) {
+    unsigned long lo = 0, hi = 0;
+    char pm[5];
+    if (sscanf(smline, "%lx-%lx %4s", &lo, &hi, pm) == 3) in = lo == (unsigned long)lk;
+    else if (in && !strncmp(smline, "Rss:", 4)) sscanf(smline + 4, "%23s", smrss[0]);
+    else if (in && !strncmp(smline, "Locked:", 7)) sscanf(smline + 7, "%23s", smrss[1]);
+  }
+  if (sm) fclose(sm);
+  syscall(SYS_mlock2, lk + 2 * 4096, 2 * 4096, 1);
+  mincore(lk, 6 * 4096, vec);
+  snprintf(res[1], 8, "%d%d%d%d%d%d", vec[0] & 1, vec[1] & 1, vec[2] & 1, vec[3] & 1, vec[4] & 1, vec[5] & 1);
+  lk[3 * 4096] = 1;
+  munlock(lk, 6 * 4096);
+  mincore(lk, 6 * 4096, vec);
+  snprintf(res[2], 8, "%d%d%d", vec[0] & 1, vec[1] & 1, vec[3] & 1);  // (a touch brings its whole 16K chunk)
+  int lf = open("/tmp/mincore-file", O_RDWR | O_CREAT | O_TRUNC, 0600);
+  char fpg[4096] = {1};
+  write(lf, fpg, sizeof fpg);
+  write(lf, fpg, sizeof fpg);
+  char *fm = mmap(NULL, 3 * 4096, PROT_READ, MAP_PRIVATE, lf, 0);
+  mincore(fm, 2 * 4096, vec);
+  snprintf(res[3], 8, "%d%d", vec[0] & 1, vec[1] & 1);
+  P("mlock %s %s %s %s rss %s locked %s\n", res[0], res[1], res[2], res[3], smrss[0], smrss[1]);
   return 0;
 }
