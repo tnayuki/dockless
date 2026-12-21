@@ -464,18 +464,32 @@ int64_t do_epoll_wait(int ep, struct lepoll_event *out, int max, int ms) {
   }
   if (n < 0 && errno == EBADF && fcntl(ep, F_GETFD) >= 0) return -22;  // an fd, but no epoll instance
   if (n < 0) return R(-1);
-  int m = 0;
-  for (int i = 0; i < n; i++) {
-    uint32_t ev = 0;
-    if (k[i].flags & EV_ERROR) { ev = EPOLLERR; }
-    else if (k[i].filter == EVFILT_READ) { ev = EPOLLIN; if (k[i].flags & EV_EOF) ev |= EPOLLHUP | EPOLLRDHUP; }
-    else if (k[i].filter == EVFILT_WRITE) { ev = EPOLLOUT; if (k[i].flags & EV_EOF) ev |= EPOLLHUP | EPOLLERR; }
-    // (a pipe F_SETPIPE_SZ made smaller with no buffer free: not writable yet; a read freeing one is another event)
-    if (k[i].filter == EVFILT_WRITE && npcaps && !(k[i].flags & EV_EOF) && !pipe_writable((int)k[i].ident)) continue;
-    int j;
-    for (j = 0; j < m; j++) if (out[j].data == (uint64_t)k[i].udata && out[j].pad == (uint32_t)k[i].ident) break;
-    if (j == m) { out[m].events = 0; out[m].data = (uint64_t)k[i].udata; out[m].pad = (uint32_t)k[i].ident; m++; }
-    out[j].events |= ev;
+  int m = 0, asked = max;
+  for (;;) {
+    int dropped = 0, again = 0;  // (dropped: events left out that come back, level-triggered ones)
+    for (int i = 0; i < n; i++) {
+      uint32_t ev = 0;
+      if (k[i].flags & EV_ERROR) { ev = EPOLLERR; }
+      else if (k[i].filter == EVFILT_READ) { ev = EPOLLIN; if (k[i].flags & EV_EOF) ev |= EPOLLHUP | EPOLLRDHUP; }
+      else if (k[i].filter == EVFILT_WRITE) { ev = EPOLLOUT; if (k[i].flags & EV_EOF) ev |= EPOLLHUP | EPOLLERR; }
+      // (a pipe F_SETPIPE_SZ made smaller with no buffer free: not writable yet; a read freeing one is another event)
+      if (k[i].filter == EVFILT_WRITE && npcaps && !(k[i].flags & EV_EOF) && !pipe_writable((int)k[i].ident)) {
+        again = 1;
+        dropped += !(k[i].flags & EV_CLEAR);
+        continue;
+      }
+      int j;
+      for (j = 0; j < m; j++) if (out[j].data == (uint64_t)k[i].udata && out[j].pad == (uint32_t)k[i].ident) break;
+      if (j == m && m == max) continue;  // (no room: one asked for again in place of one left out that is no more)
+      if (j == m) { out[m].events = 0; out[m].data = (uint64_t)k[i].udata; out[m].pad = (uint32_t)k[i].ident; m++; }
+      out[j].events |= ev;
+    }
+    // one left out took the place of another ready one: those taken now, without a wait, as Linux's ready list
+    // would have given them (the ones left out again too, room made for them)
+    if (!again || m >= max || n < asked) break;
+    asked = max - m + dropped < 256 ? max - m + dropped : 256;
+    n = kevent(ep, NULL, 0, k, asked, &(struct timespec){0, 0});
+    if (n <= dropped) break;
   }
   for (int j = 0; j < m; j++) {
     if (sys_x86) {
