@@ -1487,6 +1487,7 @@ import Testing
             keyring EPERM EPERM EPERM
             xcpu 9 1
             remap ok ok FABDEFGH z EINVAL EINVAL EINVAL EINVAL ok EIDRM
+            mlock 000000 110000 111 11 rss 8 locked 8
 
             """
         #expect(r.status == 0 && r.stdout == want, "\(r.stdout) \(r.stderr)")

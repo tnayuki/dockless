@@ -1041,7 +1041,9 @@ int64_t vm_mincore(mm_t *m, uint64_t start, uint64_t len, uint64_t vec) {
       if (v && start >= v->end) v = v->next;
       if (!v || start < v->start) break;
       uint64_t *e = pte_walk(m, m->root, start, 0);
-      buf[n++] = e && has_frame(*e);
+      // (a private file mapping's page not touched here: the file's, in the Mac's cache as Linux's page cache would
+      // have it, resident)
+      buf[n++] = (e && has_frame(*e)) || (v->file && start - v->start < v->filesz);
     }
     pthread_mutex_unlock(&m->lock);
     if (!n) return -ENOMEM;
