@@ -35,7 +35,7 @@ static const uint16_t numbers[424] = {
   [342] = 304, [343] = 305, [344] = 306, [346] = 308, [350] = 313, [351] = 314, [352] = 315, [353] = 316, [354] = 317, [355] = 318,
   [356] = 319, [358] = 322, [359] = 41,  [360] = 53,  [361] = 49,  [362] = 42,  [363] = 50,  [364] = 288, [365] = 55,
   [366] = 54,  [367] = 51,  [368] = 52,  [369] = 44,  [371] = 45,  [373] = 48,  [375] = 324, [376] = 325, [377] = 326,
-  [378] = 327, [379] = 328, [383] = 332, [386] = 334, [395] = 29,  [396] = 31,  [397] = 30,  [398] = 67,
+  [378] = 327, [379] = 328, [383] = 332, [384] = 158, [386] = 334, [395] = 29,  [396] = 31,  [397] = 30,  [398] = 67,
   [403] = 228, [404] = 227, [406] = 229, [407] = 230, [408] = 224,
   [409] = 223, [410] = 287, [411] = 286, [412] = 280, [413] = 270, [414] = 271, [257] = 216, [286] = 248, [287] = 249, [288] = 250, [347] = 310, [348] = 311, [245] = 206, [246] = 207, [247] = 208, [248] = 209, [249] = 210, [421] = 128, [422] = 202, [423] = 148,
   [393] = 64,  [394] = 66,  [399] = 68,  [400] = 69,  [401] = 70,  [402] = 71,  [420] = 220, [277] = 240, [279] = 242,
@@ -60,6 +60,7 @@ static __thread struct {
   struct result32 results[8];
   uint64_t batch, *messages;
   uint64_t msgbuf, *msg;  // msgrcv's buffer: the guest's, and the 64-bit one the call fills
+  uint64_t *mask;         // sgetmask's and ssetmask's old mask, their answer
   uint64_t data[4096];
 } temp;
 
@@ -400,6 +401,7 @@ int64_t i386_post(mm_t *m, uint64_t n, const uint64_t *orig, int64_t r) {
     ino = ino32(ino);
     if (user_write(m, orig[4] + 32, &ino, 8)) return -EFAULT;
   }
+  if (temp.mask) return (int32_t)*temp.mask;  // sgetmask, ssetmask
   if (n == 140) return user_write(m, orig[3], &r, 8);  // _llseek
   if (n == 117 && (orig[0] & 65535) == 21) return user_write(m, orig[3], &r, 4);  // ipc(SHMAT)
   if (n == 19 && r > INT32_MAX) return -75;
@@ -413,10 +415,42 @@ int i386_call(vtask_t *t, uint64_t n, uint64_t *a) {
   mm_t *m = t->mm;
   temp.batch = temp.count = temp.used = 0;
   temp.msgbuf = 0;
+  temp.mask = NULL;
   if (n == 424 && a[2]) ARG(2, INFO, 0, IN);  // pidfd_send_signal's siginfo
   if (n >= 424 && n < 470) return (int)n;  // shared numbering
   if (n == 3) return 0;  // read
   if (n == 119) return 15;  // legacy sigreturn, distinguished from rt_sigreturn by FEX
+  // the old signal mask calls: a word of the mask, through rt_sigprocmask, rt_sigpending and rt_sigsuspend
+  if (n == 126) {  // sigprocmask(how, set, oldset)
+    if (a[1]) ARG(1, WORDS, 1, IN);
+    if (a[2]) ARG(2, WORDS, 1, OUT);
+    a[3] = 8;
+    return 14;
+  }
+  if (n == 73) {  // sigpending(set)
+    ARG(0, WORDS, 1, OUT);
+    a[1] = 8;
+    return 127;
+  }
+  if (n == 72) {  // sigsuspend(unused, unused, mask)
+    uint64_t mask = (uint32_t)a[2], *b = reserve(&a[0], 8);
+    if (!b) return -ENOMEM;
+    b[0] = mask;
+    a[1] = 8;
+    return 130;
+  }
+  if (n == 68 || n == 69) {  // sgetmask(), ssetmask(mask): the old mask their answer (i386_post)
+    uint64_t mask = (uint32_t)a[0], *b = reserve(&a[1], 16);
+    if (!b) return -ENOMEM;
+    b[0] = mask;
+    temp.mask = b + 1;
+    a[2] = a[1] + 8;
+    if (n == 68) a[1] = 0;
+    a[0] = n == 68 ? 0 : 2;  // SIG_BLOCK (nothing), SIG_SETMASK
+    a[3] = 8;
+    return 14;
+  }
+  if (n == 384 && a[0] >= 0x1001 && a[0] <= 0x1004) return -EINVAL;  // arch_prctl: no FS or GS bases here
   if (n == 102) {
     int call = socketcall(m, a);
     if (call < 0) return call;

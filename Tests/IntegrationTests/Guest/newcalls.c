@@ -870,11 +870,30 @@ int main(void) {
       o3 < 0 ? strerror(errno) : "-", o4, nsems);
     msgctl(q, IPC_RMID, 0);
     semctl(sm, 0, IPC_RMID);
+    // the old signal mask calls: sigprocmask (glibc's getcontext), sgetmask, ssetmask, sigpending
+    sigset_t none;
+    sigemptyset(&none);
+    sigprocmask(SIG_SETMASK, &none, 0);
+    signal(SIGALRM, on_alrm);
+    uint32_t om = 7, nm = 1u << (SIGUSR1 - 1), pend = 0;
+    long s1 = syscall(126, SIG_BLOCK, &nm, &om);
+    long s2 = syscall(68);
+    long s3 = syscall(69, 1u << (SIGALRM - 1));
+    long s4 = syscall(68);
+    raise(SIGALRM);
+    long s5 = syscall(73, &pend);
+    int was = alrm_seen;
+    syscall(69, 0);
+    P("oldmask %ld %u %lx %lx %lx %ld %x %d\n", s1, om, s2, s3, s4, s5, pend, alrm_seen - was);
+    long ap = syscall(384, 0x1011, 0), ap2 = syscall(384, 0x1012, 0);
+    P("cpuid %ld %s\n", ap, ap2 < 0 ? strerror(errno) : "-");
   }
 #else
   P("id16 0 0 0 0 5a5a 0 0 1 0\n");
   P("ino32 0 0 0 1 1\n");
   P("oldipc 0 600 16384 16384 0 8000 Bad address 0 3\n");
+  P("oldmask 0 0 200 200 2000 0 2000 1\n");
+  P("cpuid 1 No such device\n");
 #endif
 #ifdef __i386__
   struct { unsigned long cur, max; } orl;
