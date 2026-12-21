@@ -32,6 +32,7 @@ import Testing
         let r = try F.dockless(["/tmp/dockless-tests/tmpcalls"], options: ["-v", "\(dir.path):/t:tmpfs=1048576"], timeout: 30)
         let want = """
             xattr ok File exists No data available ok 5 hello 5 -1 Result not representable -1 No data available 17 2 ok No data available
+            cwd 1 /t/e ok
 
             """
         #expect(r.status == 0 && r.stdout == want, "\(r.stdout) \(r.stderr)")

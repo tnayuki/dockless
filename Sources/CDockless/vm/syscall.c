@@ -208,6 +208,54 @@ static uint64_t written_at(int h, int here, uint64_t pos, int64_t r) {
   }
   return here ? (uint64_t)(lseek(h, 0, SEEK_CUR) - r) : pos;
 }
+// a rename's guest path: from the working directory or the directory descriptor's host fd h (raw: the call's
+// own dirfd), its directory's links followed, its last name kept; -1 when it has none (a name store's directory)
+static int rename_guest(proc_t *p, int raw, int h, const char *path, char *out) {
+  char g[4096], dir[4096], c[4096];
+  if (path[0] == '/' || raw == -100) exe_path(p->cwd, p->gcwd, path, g, sizeof g);
+  else if (!sys_fd_guest(h, dir, sizeof dir) && dir[0] == '/') {
+    snprintf(dir + strlen(dir), sizeof dir - strlen(dir), "/%s", path);
+    exe_path(p->cwd, p->gcwd, dir, g, sizeof g);
+  } else return -1;
+  char *slash = strrchr(g, '/');
+  if (!slash || !slash[1]) return -1;
+  *slash = 0;
+  if (sys_guest_canon(g[0] ? g : "/", c, sizeof c)) return -1;
+  snprintf(out, 4096, "%s/%s", strcmp(c, "/") ? c : "", slash + 1);
+  return 0;
+}
+// a directory renamed from guest path from to to (exchange: each to the other's): the working directories at
+// it or below follow it, as Linux's follow the directory itself
+static void cwd_follow(const char *from, const char *to, int exchange) {
+  struct { proc_t *p; char g[4096]; } *moved = NULL;
+  int n = 0;
+  size_t fl = strlen(from), tl = strlen(to);
+  pthread_mutex_lock(&proc_lock);
+  for (int i = 0; i < MAXPROC; i++) {
+    proc_t *q = procs[i];
+    if (!q || q->reaped || q->gcwd[0] != '/') continue;
+    const char *dst = NULL, *rest = NULL;
+    if (!strncmp(q->gcwd, from, fl) && (!q->gcwd[fl] || q->gcwd[fl] == '/')) { dst = to; rest = q->gcwd + fl; }
+    else if (exchange && !strncmp(q->gcwd, to, tl) && (!q->gcwd[tl] || q->gcwd[tl] == '/')) { dst = from; rest = q->gcwd + tl; }
+    if (!dst) continue;
+    void *more = realloc(moved, (size_t)(n + 1) * sizeof *moved);
+    if (!more) break;
+    moved = more;
+    moved[n].p = q;
+    snprintf(moved[n].g, sizeof moved[n].g, "%s%s", dst, rest);
+    n++;
+  }
+  pthread_mutex_unlock(&proc_lock);
+  for (int k = 0; k < n; k++) {  // (the host path looked up outside the lock; the process checked again after)
+    char h[4096], g[4096];
+    if (sys_chdir_path(moved[k].g, h, g)) continue;
+    pthread_mutex_lock(&proc_lock);
+    for (int i = 0; i < MAXPROC; i++)
+      if (procs[i] == moved[k].p) { strlcpy(moved[k].p->cwd, h, sizeof moved[k].p->cwd); strlcpy(moved[k].p->gcwd, g, sizeof moved[k].p->gcwd); }
+    pthread_mutex_unlock(&proc_lock);
+  }
+  free(moved);
+}
 // whether a live process runs the program at guest path g (last: only its last name compared)
 static int exe_named(const char *g, int last) {
   const char *b = strrchr(g, '/');
@@ -1710,6 +1758,10 @@ int vm_syscall(vtask_t *t) {
         if (nr == 73) { sys_pollfds = NULL; pthread_mutex_lock(&proc_lock); for (int k = 0; k < npfd; k++) href_put(hpf[k].fd); pthread_mutex_unlock(&proc_lock); if (hpf != hpf_s) free(hpf); }
         break;
       }
+      // a rename: its two guest paths, for the working directories that follow it
+      char rn_from[4096], rn_to[4096];
+      int rn = (nr == 38 || nr == 276) && args.path[1] && args.path[3] && !rename_guest(p, (int)saved[0], (int)a[0], args.path[1], rn_from) &&
+               !rename_guest(p, (int)saved[2], (int)a[2], args.path[3], rn_to);
       int parked = may_wait(nr, a, &args);
       if (nr == 56) proc_dump_looked(1);  // (cleared: what this open's lookups go through, noted afresh)
       // SO_PEERCRED: the connecting end's process, before an accept can look (its address read only if it is there)
@@ -1781,6 +1833,7 @@ int vm_syscall(vtask_t *t) {
       if ((nr == 202 || nr == 242) && r >= 0) peercred_accepted(hfd0, (int)r);
       if (nr == 201) peercred_listened(hfd0, r == 0);  // its peer its own once listening; not a listener after all if it failed
       if (moving && (int64_t)c->x[0] > 0 && dst_off >= 0) sobj_sync(dst, (uint64_t)dst_off, (uint64_t)c->x[0], 1);
+      if (rn && r == 0) cwd_follow(rn_from, rn_to, nr == 276 && (saved[4] & 2));
       if (coherent && (r > 0 || ((nr == 46 || nr == 45 || nr == 47) && r == 0) || (nr == 56 && r >= 0))) {  // shared file mappings: keep reads and writes in step
         switch (nr) {
           case 64: case 68: case 66: case 70: case 287: {  // write, pwrite64, writev, pwritev (2)
