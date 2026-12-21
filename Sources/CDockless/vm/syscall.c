@@ -547,8 +547,8 @@ int vm_syscall(vtask_t *t) {
     fex_result(t->fex, -EINVAL);
     return 0;
   }
-  if (is_x86 && x86_nr == 158) {
-    fex_result(t->fex, fex_arch_prctl(t->fex, a[0], a[1]));
+  if (is_x86 && x86_nr == 158) {  // (ARCH_GET_CPUID: CPUID allowed; ARCH_SET_CPUID: no CPUID faulting to turn on)
+    fex_result(t->fex, a[0] == 0x1011 ? 1 : a[0] == 0x1012 ? -ENODEV : fex_arch_prctl(t->fex, a[0], a[1]));
     return 0;
   }
   if (is_x86 && x86_nr == 15) {

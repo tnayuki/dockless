@@ -1513,6 +1513,8 @@ import Testing
             id16 0 0 0 0 5a5a 0 0 1 0
             ino32 0 0 0 1 1
             oldipc 0 600 16384 16384 0 8000 Bad address 0 3
+            oldmask 0 0 200 200 2000 0 2000 1
+            cpuid 1 No such device
             old 7fffffff ok
 
             """
