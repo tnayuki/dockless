@@ -1420,7 +1420,7 @@ import Testing
         let want = """
             sock EOPNOTSUPP EFAULT EFAULT ENOTTY ok ok ENOTSOCK EAFNOSUPPORT EACCES
             opath ok ok ok ok ok EBADF EBADF EBADF EBADF EBADF EBADF EBADF
-            nosignal EPIPE
+            nosignal EPIPE splice 20000 20000 same
             tcp EINVAL EINVAL EPIPE
 
             """

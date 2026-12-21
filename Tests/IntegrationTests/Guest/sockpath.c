@@ -4,7 +4,7 @@
 // socket bound to a unix address (EAFNOSUPPORT), connecting without write permission on the socket's file
 // (EACCES); an O_PATH descriptor good for fstat, fcntl and as a directory, EBADF for the rest; an internet
 // address too short for connect (EINVAL), recvmsg's negative name length (EINVAL), sendto on a TCP socket not
-// connected (EPIPE); MSG_NOSIGNAL's EPIPE with no SIGPIPE
+// connected (EPIPE); MSG_NOSIGNAL's EPIPE with no SIGPIPE; splice from a pipe to a socket and back
 #define _GNU_SOURCE
 #include <errno.h>
 #include <fcntl.h>
@@ -12,6 +12,7 @@
 #include <netinet/in.h>
 #include <signal.h>
 #include <stdio.h>
+#include <string.h>
 #include <sys/ioctl.h>
 #include <sys/mman.h>
 #include <sys/socket.h>
@@ -101,7 +102,20 @@ int main(void) {
   shutdown(sv[0], SHUT_WR);
   printf("nosignal");
   P(send(sv[0], "x", 1, MSG_NOSIGNAL));  // (SIGPIPE's default still in place: EPIPE alone)
-  printf("\n");
+  int p1[2], p2[2], s2[2];
+  pipe(p1); pipe(p2);
+  socketpair(AF_UNIX, SOCK_STREAM, 0, s2);
+  char src[20000], back[20000];
+  for (int i = 0; i < (int)sizeof src; i++) src[i] = (char)i;
+  long moved = 0, got = 0, k;
+  for (int off = 0; off < (int)sizeof src; off += 4000) {  // (a pipe's worth at a time, each way)
+    write(p1[1], src + off, 4000);
+    for (int left = 4000; left > 0 && (k = splice(p1[0], NULL, s2[0], NULL, left, 0)) > 0; left -= k) moved += k;
+    for (int left = 4000; left > 0 && (k = splice(s2[1], NULL, p2[1], NULL, left, 0)) > 0; left -= k) {
+      read(p2[0], back + got, k); got += k;
+    }
+  }
+  printf(" splice %ld %ld %s\n", moved, got, memcmp(src, back, sizeof src) ? "differ" : "same");
   signal(SIGPIPE, SIG_IGN);
   int tc = socket(AF_INET, SOCK_STREAM, 0);
   struct sockaddr_in lo = {.sin_family = AF_INET, .sin_addr.s_addr = htonl(INADDR_LOOPBACK), .sin_port = htons(9)};

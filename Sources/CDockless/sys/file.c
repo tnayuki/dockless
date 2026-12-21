@@ -28,8 +28,7 @@ int64_t do_splice(int in, int64_t *oi, int out, int64_t *oo, size_t len, unsigne
   if ((!pin && !pout) || (pin && device_pipe(in)) || (pout && device_pipe(out))) return -22;
   if ((pin && oi) || (pout && oo)) return -29;  // ESPIPE
   if (pin && pout && ((si.st_dev == so.st_dev && si.st_ino == so.st_ino) || one_pipe(in, out))) return -22;
-  // A socket could take just part of what we took from the pipe. Let the caller copy instead.
-  if (S_ISSOCK(so.st_mode) || (!pout && (fo & O_APPEND))) return -22;
+  if (!pout && !S_ISSOCK(so.st_mode) && (fo & O_APPEND)) return -22;
   if ((oi && !S_ISREG(si.st_mode)) || (oo && !S_ISREG(so.st_mode))) return -22;
   int64_t from = 0, to = 0;
   if (oi) memcpy(&from, oi, sizeof from);
@@ -55,6 +54,20 @@ int64_t do_splice(int in, int64_t *oi, int out, int64_t *oo, size_t len, unsigne
     if (rc <= 0) return rc ? R(-1) : -11;  // EAGAIN before consuming any input
     if (p.revents & (POLLERR | POLLHUP)) return -32;
     if (len > PIPE_BUF) len = PIPE_BUF;  // the space POLLOUT promises
+  }
+  if (S_ISSOCK(so.st_mode)) {  // (a socket: no more taken from the pipe than its send buffer has room for, waited
+    // for unless nonblocking, so what was taken is all sent)
+    struct pollfd p = {out, POLLOUT, 0};
+    int rc = poll(&p, 1, nb || (fo & O_NONBLOCK) ? 0 : -1);
+    if (rc <= 0) return rc ? R(-1) : -11;
+    if (p.revents & (POLLERR | POLLHUP)) return -32;
+    int sb = 0, queued = 0;
+    socklen_t l = sizeof sb;
+    getsockopt(out, SOL_SOCKET, SO_SNDBUF, &sb, &l);
+    l = sizeof queued;
+    getsockopt(out, SOL_SOCKET, SO_NWRITE, &queued, &l);
+    size_t room = sb > queued ? (size_t)(sb - queued) : 1;
+    if (len > room) len = room;
   }
   char buf[1 << 16];
   if (len > sizeof buf) len = sizeof buf;
