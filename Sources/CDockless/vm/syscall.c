@@ -1065,6 +1065,16 @@ int vm_syscall(vtask_t *t) {
       if (n > a[1]) { r = -34; break; }
       r = user_write(m, a[0], g, n) ? -EFAULT : (int64_t)n; break;
     }
+    case 51: {  // chroot: Linux's checks (the path, a directory searchable on the way, then CAP_SYS_CHROOT); the
+      // container's own root is taken as it is; another root for a process is not had here (ENOSYS)
+      char path[4096], h[4096], g[4096];
+      int e = user_str(m, a[0], path, sizeof path);
+      if (!e) e = perm_chdir(path, -1);
+      if (!e) e = sys_chdir_path(path, h, g);
+      if (!e && !dkl_cap(&t->caps, 18)) e = -EPERM;
+      if (!e && strcmp(g, "/")) e = -38;  // (Linux ENOSYS)
+      r = e; break;
+    }
     case 49: case 50: {  // chdir, fchdir
       char h[4096], g[4096];
       if (nr == 49) {
@@ -1548,7 +1558,14 @@ int vm_syscall(vtask_t *t) {
         pthread_mutex_unlock(&proc_lock);
       }
       if (nr == 74 && r >= 0 && (int)saved[0] >= 0) r = (int)saved[0];  // signalfd4 on an existing fd
-      if (r == -32 && (nr == 64 || nr == 66 || nr == 68 || nr == 70 || nr == 206 || nr == 211 || nr == 269 || nr == 287 || nr == 71 || nr == 76)) {
+      if (r == -105 && (nr == 64 || nr == 66 || nr == 206 || nr == 211 || nr == 71)) {  // a full unix datagram socket's ENOBUFS (the
+        // Mac's): EAGAIN, as Linux's says when it would block
+        pthread_mutex_lock(&proc_lock); int h = fd_host(p, (int)saved[0]); pthread_mutex_unlock(&proc_lock);
+        int fl = h >= 0 ? fcntl(h, F_GETFL) : -1;
+        if (fl >= 0 && (fl & O_NONBLOCK)) r = -11;
+      }
+      if (r == -32 && ((nr == 206 && (saved[3] & 0x4000)) || (nr == 211 && (saved[2] & 0x4000)))) {}  // MSG_NOSIGNAL: no SIGPIPE
+      else if (r == -32 && (nr == 64 || nr == 66 || nr == 68 || nr == 70 || nr == 206 || nr == 211 || nr == 269 || nr == 287 || nr == 71 || nr == 76)) {
         struct sinfo si = {0, p->pid, (int32_t)p->ids.r_uid, 0, 0};  // SI_USER, its own
         pthread_mutex_lock(&proc_lock); signal_task_from(t, 13, &si); pthread_mutex_unlock(&proc_lock);
       }

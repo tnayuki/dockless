@@ -297,6 +297,15 @@ int64_t sys_fioasync(int h, int on) {
 }
 int64_t do_ioctl(int fd, unsigned long req, uint64_t arg) {
   switch (req) {
+    case 0x80045200: {  // RNDGETENTCNT on /dev/random or /dev/urandom: the pool's 256 bits, as entropy_avail says
+      struct stat st;
+      uint32_t ma, mi;
+      if (fstat(fd, &st) || !S_ISCHR(st.st_mode)) return -25;
+      rdev_d2l(st.st_rdev, &ma, &mi);
+      if (ma != 1 || (mi != 8 && mi != 9)) return -25;
+      int32_t n = 256;
+      return copy_to_guest(arg, &n, 4);
+    }
     case 0x8910: case 0x8913: case 0x8915: case 0x8919: case 0x891b: case 0x8921: case 0x8927: case 0x8933: case 0x8942:
       return if_ioctl(fd, req, arg);
     case 0x541B: {  // FIONREAD; a pipe's at either end, as Linux's (a Mac pipe's write end says 0, its size what is in it)

@@ -216,6 +216,41 @@ static int64_t tcp_unconnected(int fd, int64_t r) {
   return r;
 }
 
+// adjtimex, clock_adjtime on CLOCK_REALTIME: the clock's state, read (the Mac keeps it synchronized: TIME_OK, no
+// STA_UNSYNC); setting anything needs CAP_SYS_TIME, and even with it the Mac's clock is not the container's to
+// set (EPERM). ADJ_ADJTIME without ADJ_OFFSET_SINGLESHOT's bit: EINVAL first, as timekeeping_validate_timex has
+// it. struct timex in longs: an i386 program's are 4 bytes
+static int64_t adjtimex_read(uint64_t addr) {
+  size_t w = sys_x86 == X86_32 ? 4 : 8;
+  // modes I, offset freq maxerror esterror L, status I, constant precision tolerance L, time (2 L), tick ppsfreq
+  // jitter L, shift I, stabil jitcnt calcnt errcnt stbcnt L, tai I
+  static const char kinds[] = "ILLLLILLLLLLLLILLLLLI";
+  size_t off[sizeof kinds - 1], at = 0;
+  for (size_t k = 0; k < sizeof kinds - 1; k++) {
+    size_t sz = kinds[k] == 'I' ? 4 : w;
+    at = (at + sz - 1) & ~(sz - 1);
+    off[k] = at;
+    at += sz;
+  }
+  size_t total = w == 8 ? 208 : 128;
+  uint8_t b[208] = {0};
+  if (copy_from_guest(addr, b, total)) return -14;
+  uint32_t modes;
+  memcpy(&modes, b, 4);
+  if ((modes & 0x8000) && !(modes & 1)) return -22;
+  if ((modes & 0x8000) ? !(modes & 0x2000) : modes != 0) return -1;  // (with CAP_SYS_TIME or without)
+  struct timeval now;
+  gettimeofday(&now, NULL);
+  int64_t v[sizeof kinds - 1] = {[0] = (int64_t)modes, [3] = 500000, [4] = 500000, [7] = 1, [8] = 32768000,  // (512 ppm, as 16.16)
+                                 [9] = now.tv_sec, [10] = now.tv_usec, [11] = 10000, [6] = 2};
+  memset(b, 0, total);
+  for (size_t k = 0; k < sizeof kinds - 1; k++) {
+    if (kinds[k] == 'I' || w == 4) { int32_t x = (int32_t)v[k]; memcpy(b + off[k], &x, 4); }
+    else memcpy(b + off[k], &v[k], 8);
+  }
+  return copy_to_guest(addr, b, total) ? -14 : 0;  // TIME_OK
+}
+
 static int64_t call_msg(ctx_t *c, uint64_t addr, int flags, int send) {
   struct lmsghdr lm;
   if (copy_from_guest(addr, &lm, sizeof lm)) return -14;
@@ -602,7 +637,7 @@ void sys_dispatch(ctx_t *c) {
       }
       break;
     }
-    case 29: r = do_ioctl((int)A0, A1, A2); break;
+    case 29: r = do_ioctl((int)A0, (uint32_t)A1, A2); break;  // (an unsigned int, as Linux's: a libc's int request may come sign-extended)
     case 33: {  // mknodat: FIFOs and regular files; devices are not the container's to make
       unsigned mode = (unsigned)A2, type = mode & 0170000;
       // (a type there is none of, or a directory or link: EINVAL, as Linux's; a device or socket EPERM)
@@ -1420,6 +1455,8 @@ void sys_dispatch(ctx_t *c) {
     case 175: r = euid; break;
     case 176: r = rgid; break;
     case 177: r = egid; break;
+    case 171: r = adjtimex_read(A0); break;  // adjtimex
+    case 266: r = (int)A0 == 0 ? adjtimex_read(A1) : (uint64_t)A0 < 12 ? -95 : -22; break;  // clock_adjtime: only CLOCK_REALTIME adjusts
     case 179: {  // sysinfo: as /proc/uptime and /proc/meminfo have it (the Mac's uptime and memory)
       uint64_t mem = 0;
       size_t ml = sizeof mem;
