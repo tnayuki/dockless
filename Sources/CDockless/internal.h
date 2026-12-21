@@ -36,6 +36,7 @@ extern __thread uint64_t sys_fsize;  // the current process's RLIMIT_FSIZE (soft
 extern __thread int sys_xfsz;        // a call went past it: SIGXFSZ for the thread
 extern __thread int sys_nofollow;    // fchmodat2's AT_SYMLINK_NOFOLLOW, for its fchmodat
 void efd_signal(int h);              // an eventfd's counter up by one (sys/event.c)
+int efd_is(int h);                   // whether h is an eventfd's (not a timerfd's)
 extern __thread const char *dkl_gcwd;  // the same, its guest path
 // Linux arm64's struct stat, shared with the x86 ABI converters.
 struct lstat {
@@ -317,6 +318,7 @@ int sys_lerr(int e);  // a Darwin errno as Linux numbers it
 void sys_host_to_guest(const char *host, char *out, size_t n);
 int64_t sys_guest_readlink(const char *guest, char *out, size_t n);  // readlinkat(AT_FDCWD)'s answer (sys/path.c)
 int sys_guest_canon(const char *path, char *out, size_t n);
+extern __thread const char *sys_path_override;  // openat's path, in place of the guest's (openat2's resolved one)
 int proc_path(const char *guest, char *out, int follow);
 extern __thread char dkl_open_host[4096];  // the host path this call's open opens, resolved already by vm/ (sys/dispatch.c)  // a /proc path's file, written fresh (sys/procfs.c)  // as Linux's d_path has it: links followed, no . or ..
 uint32_t net_my_ip(void);  // the container's address (host byte order), 0 without one (sys/net.c)

@@ -313,9 +313,10 @@ int64_t do_msgctl(int id, int cmd, uint64_t buf) {
     *(int64_t *)(d + 48) = q->stime; *(int64_t *)(d + 56) = q->rtime; *(int64_t *)(d + 64) = q->ctime;
     *(uint64_t *)(d + 72) = q->bytes; *(uint64_t *)(d + 80) = q->num; *(uint64_t *)(d + 88) = q->qbytes;
     *(int32_t *)(d + 96) = q->lspid; *(int32_t *)(d + 100) = q->lrpid;
+    int qid = id_of(slot, q->perm.seq);  // (under the lock: an IPC_RMID may free q once it is let go)
     pthread_mutex_unlock(&ipc_lock);
     if (copy_to_guest(buf, d, sizeof d)) return -EFAULT;
-    return cmd == 2 ? 0 : id_of(slot, q->perm.seq);
+    return cmd == 2 ? 0 : qid;
   } else if (cmd == 1) {  // IPC_SET: owner, group, mode and queue size
     _Alignas(8) uint8_t d[120];
     pthread_mutex_unlock(&ipc_lock);

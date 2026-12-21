@@ -122,6 +122,92 @@ static void proc_fresh_at(int dirfd, const char *name, int follow) {
 // the calls an O_PATH descriptor is good for (Linux's fdget_raw): closing and duplicating it, fstat, fstatfs,
 // fchdir, fcntl's F_DUPFD, F_GETFD, F_SETFD, F_GETFL and F_DUPFD_CLOEXEC, and as the directory of an *at call;
 // every other one's EBADF
+// openat2's resolve restrictions (RESOLVE_NO_XDEV 1, NO_MAGICLINKS 2, NO_SYMLINKS 4, BENEATH 8, IN_ROOT 16), kept
+// as the path is walked a name at a time in the guest's view from dir (its guest path): ".." and links followed
+// here, the path they lead to in out (absolute) for the open. A mount crossed: into or out of /proc, /sys, /dev
+static int mnt_class(const char *g) {
+  static const char *const m[] = {"/proc", "/sys", "/dev/shm", "/dev/pts", "/dev"};
+  for (int k = 0; k < 5; k++) {
+    size_t l = strlen(m[k]);
+    if (!strncmp(g, m[k], l) && (!g[l] || g[l] == '/')) return k + 1;
+  }
+  return 0;
+}
+static int magic_link(const char *g) {  // /proc/<pid>/{exe,cwd,root}, /proc/<pid>/fd/<n> and its kin: no link's text
+  if (strncmp(g, "/proc/", 6)) return 0;
+  const char *s = strchr(g + 6, '/');
+  if (!s) return 0;
+  s++;
+  return !strcmp(s, "exe") || !strcmp(s, "cwd") || !strcmp(s, "root") || !strncmp(s, "fd/", 3) || !strncmp(s, "map_files/", 10) ||
+         (!strncmp(s, "task/", 5) && strchr(s + 5, '/') && (strstr(s, "/fd/") || strstr(s, "/exe") || strstr(s, "/cwd") || strstr(s, "/root")));
+}
+static int resolve_walk(const char *dir, const char *path, uint64_t res, int nofollow_last, char *out, size_t n) {
+  char rest[8192], cur[4096], R[4096];
+  strlcpy(R, dir, sizeof R);
+  int beneath = (res & 8) != 0, inroot = (res & 16) != 0, links = 0, cls = mnt_class(dir);
+  if (path[0] == '/' && beneath) return -18;  // (EXDEV)
+  strlcpy(cur, path[0] == '/' && !inroot ? "/" : dir, sizeof cur);
+  if ((res & 1) && mnt_class(cur) != cls) return -18;
+  if (strlcpy(rest, path, sizeof rest) >= sizeof rest) return -36;
+  char *p = rest;
+  for (;;) {
+    while (*p == '/') p++;
+    if (!*p) break;
+    char *e = strchr(p, '/');
+    size_t k = e ? (size_t)(e - p) : strlen(p);
+    char name[256];
+    if (k >= sizeof name) return -36;
+    memcpy(name, p, k); name[k] = 0;
+    p += k;
+    while (*p == '/') p++;
+    int last = !*p;
+    if (!strcmp(name, ".")) continue;
+    if (!strcmp(name, "..")) {
+      if ((beneath || inroot) && !strcmp(cur, R)) { if (beneath) return -18; continue; }
+      char *s = strrchr(cur, '/');
+      if (s && s != cur) *s = 0; else strlcpy(cur, "/", sizeof cur);
+    } else {
+      char next[4096];
+      if (snprintf(next, sizeof next, "%s%s%s", cur, strcmp(cur, "/") ? "/" : "", name) >= (int)sizeof next) return -36;
+      if (magic_link(next) && !(last && nofollow_last)) {
+        if (res & 2) return -40;   // (ELOOP)
+        if (beneath || inroot) return -18;
+      } else if (strncmp(next, "/proc/", 6)) {
+        char lt[4096];
+        int64_t l = sys_guest_readlink(next, lt, sizeof lt - 1);
+        if (l >= 0 && !(last && nofollow_last)) {
+          if (res & 4) return -40;
+          if (++links > 40) return -40;
+          lt[l] = 0;
+          if (lt[0] == '/') {
+            if (beneath) return -18;
+            strlcpy(cur, inroot ? R : "/", sizeof cur);
+          }
+          char more[8192];
+          if (snprintf(more, sizeof more, "%s/%s", lt, p) >= (int)sizeof more) return -36;
+          strlcpy(rest, more, sizeof rest);
+          p = rest;
+          if ((res & 1) && mnt_class(cur) != cls) return -18;
+          continue;
+        }
+      }
+      strlcpy(cur, next, sizeof cur);
+    }
+    if ((res & 1) && mnt_class(cur) != cls) return -18;
+  }
+  strlcpy(out, cur, n);
+  return 0;
+}
+
+// where a write of r bytes went: from the descriptor's offset (here), else at pos; an O_APPEND file's at its end,
+// a positioned one's too (sys/tmpfs.c appends it, as Linux's)
+static uint64_t written_at(int h, int here, uint64_t pos, int64_t r) {
+  if (!here && (fcntl(h, F_GETFL) & O_APPEND)) {
+    struct stat st;
+    if (!fstat(h, &st)) return (uint64_t)(st.st_size - r);
+  }
+  return here ? (uint64_t)(lseek(h, 0, SEEK_CUR) - r) : pos;
+}
 // whether a live process runs the program at guest path g (last: only its last name compared)
 static int exe_named(const char *g, int last) {
   const char *b = strrchr(g, '/');
@@ -397,7 +483,7 @@ int64_t vm_fdcall(vtask_t *t, int nr, int fd, uint64_t a1, uint64_t a2, uint64_t
     r = (int64_t)c.x[0];
     if (sys_xfsz) { pthread_mutex_lock(&proc_lock); signal_task_locked(t, 25); pthread_mutex_unlock(&proc_lock); }  // SIGXFSZ
     if (coherent && r > 0) {  // shared file mappings kept in step, as vm_syscall's writes
-      uint64_t off = nr == 68 ? a3 : (uint64_t)(lseek(h, 0, SEEK_CUR) - r);
+      uint64_t off = written_at(h, nr != 68, a3, (int64_t)r);
       if (io.flat.iov_base) sobj_written(h, off, (uint64_t)r, io.flat.iov_base);
       else sobj_sync(h, off, (uint64_t)r, 1);
     }
@@ -409,6 +495,7 @@ int64_t vm_fdcall(vtask_t *t, int nr, int fd, uint64_t a1, uint64_t a2, uint64_t
 
 int vm_syscall(vtask_t *t) {
   ctx_t *c = &t->ctx;
+  sys_path_override = NULL;  // (openat2's, for its own open only: none left by one that stopped short of it)
   if (t->fex) {
     c->x[8] = DKL_X86 + fex_call(t->fex, c->x, &c->sp);
     c->pc = c->x[6];
@@ -1084,19 +1171,40 @@ int vm_syscall(vtask_t *t) {
       if ((fl & (0100 | 020000000)) ? (mode & ~07777ull) != 0 : mode != 0) { r = -EINVAL; break; }
       if ((res & ~0x3full) || (res & 0x18) == 0x18) { r = -EINVAL; break; }
       if ((fl & 010000000) && (fl & ~(010000000ull | 040000 | 0100000 | 02000000))) { r = -EINVAL; break; }  // O_PATH's few
-      if (res & 0x18) {
-        char g[4096];
+      if (res & 0x1f) {  // the path walked here, as resolve has it, and opened by where it led
+        static __thread char resolved[4096];
+        char g[4096], dir[4096];
         int e = user_str(m, a[1], g, sizeof g);
         if (e) { r = e; break; }
-        if (res & 8) {  // RESOLVE_BENEATH
-          int up = g[0] == '/';
-          for (char *s = g; *s && !up; s = strchr(s, '/') ? strchr(s, '/') + 1 : s + strlen(s))
-            if (s[0] == '.' && s[1] == '.' && (!s[2] || s[2] == '/')) up = 1;
-          if (up) { r = -18; break; }  // (Linux's EXDEV)
-        } else {  // RESOLVE_IN_ROOT: the directory its root
+        if (!g[0]) { r = -ENOENT; break; }
+        if ((int)a[0] == -100) {
+          if (p->gcwd && p->gcwd[0] == '/') strlcpy(dir, p->gcwd, sizeof dir);
+          else sys_host_to_guest(p->cwd, dir, sizeof dir);
+        } else {
+          pthread_mutex_lock(&proc_lock);
+          int h = fd_host(p, (int)a[0]);
+          if (h >= 0) href_get(h);
+          pthread_mutex_unlock(&proc_lock);
+          struct stat st;
+          int bad = h < 0 ? -EBADF : sys_fd_fstat(h, &st) ? -EBADF : !S_ISDIR(st.st_mode) ? -ENOTDIR : 0;  // (sys/'s: an image's file too)
+          if (!bad && sys_fd_guest(h, dir, sizeof dir)) dir[0] = 0;  // (no guest path for it: a name store's directory)
+          if (h >= 0) { pthread_mutex_lock(&proc_lock); href_put(h); pthread_mutex_unlock(&proc_lock); }
+          if (bad && !(g[0] == '/' && !(res & 0x18))) { r = bad; break; }
+          if (bad) strlcpy(dir, "/", sizeof dir);
+        }
+        if (dir[0]) {
+          if ((r = resolve_walk(dir, g, res, (fl & 0100000) != 0, resolved, sizeof resolved))) break;
+          sys_path_override = resolved;
+          a[0] = (uint64_t)-100;
+        } else if (res & 0x18) {  // a directory walked from without its path: the name alone looked at, opened from it
+          if (g[0] == '/' && (res & 8)) { r = -18; break; }
+          int up = 0;
+          for (char *q = g; *q && !up; q = strchr(q, '/') ? strchr(q, '/') + 1 : q + strlen(q))
+            up = q[0] == '.' && q[1] == '.' && (!q[2] || q[2] == '/');
+          if (up && (res & 8)) { r = -18; break; }
           uint64_t k = 0;
           while (g[k] == '/') k++;
-          if (g[k]) a[1] += k;  // (the root alone: left as it is)
+          if (g[k]) a[1] += k;  // (IN_ROOT: an absolute name from the directory)
         }
       }
       if (res & 4) fl |= 0100000;  // RESOLVE_NO_SYMLINKS
@@ -1576,16 +1684,23 @@ int vm_syscall(vtask_t *t) {
       sys_args_t args;
       int pe = io_plan(m, nr, a, &io);
       if (!pe) pe = sys_prepare_args(&args, nr, a);
+      sys_path_override = NULL;
       if (!pe) pe = strict_args(m, nr, a);
-      // (a running program's file to open for writing, by its name from here: ETXTBSY before anything of it, O_TRUNC's
-      // truncation too, changes; one by a directory descriptor is looked at once opened, below)
-      if (!pe && nr == 56 && (saved[2] & 3) && !(saved[2] & 010000000) && args.path[1] && (args.path[1][0] == '/' || (int)saved[0] == -100) &&
-          exe_named(args.path[1], 1)) {
-        char g[4096];
-        strlcpy(g, args.path[1], sizeof g);
-        exe_canon(p->cwd, p->gcwd, g, sizeof g);
-        if (exe_named(g, 0)) pe = -26;
+      // (a running program's file to open for writing: ETXTBSY before anything of it changes. One by its name from
+      // here, or any to truncate, by the file the name leads to (its links followed, from its directory descriptor
+      // too): O_TRUNC's truncation would come before the look once opened, below)
+      if (!pe && nr == 56 && (saved[2] & 3) && !(saved[2] & 010000000) && args.path[1] &&
+          (((args.path[1][0] == '/' || (int)saved[0] == -100) && exe_named(args.path[1], 1)) || (saved[2] & 01000))) {
+        char g[4096], dir[4096], c[4096];
+        if (args.path[1][0] == '/' || (int)saved[0] == -100) {
+          exe_path(p->cwd, p->gcwd, args.path[1], g, sizeof g);
+        } else if (!sys_fd_guest((int)a[0], dir, sizeof dir)) snprintf(g, sizeof g, "%s/%s", dir, args.path[1]);
+        else g[0] = 0;
+        if (g[0] && !sys_guest_canon(g, c, sizeof c)) strlcpy(g, c, sizeof g);
+        if (g[0] && exe_named(g, 0)) pe = -26;
       }
+      // sendfile or splice to /dev/full: ENOSPC before anything moves (its source's data or position left alone)
+      if (!pe && full && (nr == 71 || nr == 76)) pe = -28;
       if (pe) {
         r = pe;
         guest_io_done(&io, 0);
@@ -1664,16 +1779,17 @@ int vm_syscall(vtask_t *t) {
       if ((nr == 202 || nr == 242) && r >= 0) peercred_accepted(hfd0, (int)r);
       if (nr == 201) peercred_listened(hfd0, r == 0);  // its peer its own once listening; not a listener after all if it failed
       if (moving && (int64_t)c->x[0] > 0 && dst_off >= 0) sobj_sync(dst, (uint64_t)dst_off, (uint64_t)c->x[0], 1);
-      if (coherent && (r > 0 || ((nr == 46 || nr == 45) && r == 0) || (nr == 56 && r >= 0))) {  // shared file mappings: keep reads and writes in step
+      if (coherent && (r > 0 || ((nr == 46 || nr == 45 || nr == 47) && r == 0) || (nr == 56 && r >= 0))) {  // shared file mappings: keep reads and writes in step
         switch (nr) {
           case 64: case 68: case 66: case 70: case 287: {  // write, pwrite64, writev, pwritev (2)
             int here = nr == 64 || nr == 66 || (nr == 287 && (int64_t)saved[3] == -1);
-            uint64_t off = here ? (uint64_t)(lseek(hfd0, 0, SEEK_CUR) - r) : saved[3];
+            uint64_t off = written_at(hfd0, here, saved[3], r);
             if (io.flat.iov_base) sobj_written(hfd0, off, (uint64_t)r, io.flat.iov_base);
             else sobj_sync(hfd0, off, (uint64_t)r, 1);  // (no snapshot: reload from the file)
             break;
           }
           case 46: sobj_truncate(hfd0, saved[1]); break;  // ftruncate
+          case 47: if (saved[1] & 0x12) sobj_sync(hfd0, saved[2], saved[3], 1); break;  // fallocate's PUNCH_HOLE, ZERO_RANGE: the zeros reloaded
           case 45: {  // truncate by path: the file it named
             char h[4096];
             struct stat st;
@@ -1713,10 +1829,10 @@ int vm_syscall(vtask_t *t) {
         pthread_mutex_unlock(&proc_lock);
       }
       // a running program's file opened for writing: ETXTBSY, as Linux's deny_write_access (any process's program,
-      // by the name /proc/<pid>/exe gives; its last name first, the opened file's guest path only then)
-      if (r >= 0 && nr == 56 && (saved[2] & 3) && !(saved[2] & 010000000) && args.path[1] && exe_named(args.path[1], 1)) {
+      // by the name /proc/<pid>/exe gives, the opened file's guest path: a link of another name to it too)
+      if (r >= 0 && nr == 56 && (saved[2] & 3) && !(saved[2] & 010000000) && args.path[1]) {
         struct stat st;
-        char g[1024];
+        char g[4096];
         if (!fstat((int)r, &st) && S_ISREG(st.st_mode) && !sys_fd_guest((int)r, g, sizeof g) && exe_named(g, 0)) { sys_fd_close((int)r); r = -26; }
       }
       if (r >= 0 && nr < 460 && newfd[nr]) {

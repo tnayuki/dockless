@@ -411,6 +411,22 @@ uint64_t vtimer_clock_now(vtimer_t *v) {
   return ts.tv_sec * 1000000000ull + ts.tv_nsec;
 }
 
+// (proc_lock held) whether timer i's signal waits to be taken, its process's or a thread's: a standard one by its
+// bit (one instance only), a real-time one by an entry of this timer's own (each timer queues one of its own)
+static int sig_queued(uint64_t pending, const struct sinfo *at, const struct rtq *q, int sig, int i) {
+  if (!(pending & SIGBIT(sig))) return 0;
+  if (sig < 32 || (at->code == -2 && at->pid == i)) return 1;
+  for (int k = 0; k < q->n; k++) if (q->v[k].code == -2 && q->v[k].pid == i) return 1;
+  return 0;
+}
+static int timer_queued(vtimer_t *v, int i) {
+  int sig = v->signo, qi = sig >= 32 ? sig - 32 : 0;
+  if (sig <= 0 || sig > 64) return 0;
+  if (sig_queued(v->p->pending, &v->p->si[sig], &v->p->rtq[qi], sig, i)) return 1;
+  for (vtask_t *t = v->p->tasks; t; t = t->next) if (sig_queued(t->pending, &t->si[sig], &t->rtq[qi], sig, i)) return 1;
+  return 0;
+}
+
 static void vtimer_fire(void *arg) {
   uintptr_t ctx = (uintptr_t)arg;
   vtimer_t *v = &vtimers[ctx & 0xffffffff];
@@ -438,13 +454,13 @@ static void vtimer_fire(void *arg) {
     } else v->expires_ns = 0;
     vtask_t *target = NULL;
     if (v->notify == 4) for (vtask_t *t = v->p->tasks; t; t = t->next) if (t->tid == v->tid) target = t;  // SIGEV_THREAD_ID
-    uint64_t pending = v->p->pending | (target ? target->pending : 0);
+    int i = (int)(v - vtimers);
     if (v->notify == 1) {}  // SIGEV_NONE
-    else if (v->inflight || (pending & SIGBIT(v->signo))) v->overrun_acc++;  // its signal not taken yet: one more overrun, no second signal (Linux's)
+    else if (timer_queued(v, i)) v->overrun_acc++;  // its signal not taken yet: one more overrun, no second signal (Linux's)
     else {
-      v->inflight = 1;  // (its overrun counted as it is taken: sig_take_locked)
-      struct sinfo si = {-2, (int32_t)(v - vtimers), 0, 0, v->value};  // SI_TIMER: si_tid, si_overrun, si_value
+      struct sinfo si = {-2, i, 0, 0, v->value};  // SI_TIMER: si_tid, si_overrun, si_value
       if (target) signal_task_from(target, v->signo, &si); else signal_proc_from(v->p, v->signo, &si);
+      v->inflight = timer_queued(v, i);  // (its overrun counted as it is taken: sig_take_locked; one dropped, ignored, isn't)
     }
   }
   pthread_mutex_unlock(&proc_lock);

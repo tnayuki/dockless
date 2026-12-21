@@ -270,6 +270,7 @@ int guest_sockaddr_out(uint64_t addr, uint32_t *len, struct sockaddr_storage *ss
 int nl_index(int fd);
 void nl_request(int i, guest_io_t *io);
 int64_t do_msg(int fd, struct lmsghdr *lm, int flags, int send);
+void cork_closed(int fd);
 int64_t cork_sendmsg(int fd, struct msghdr *m, int lflags);  // sendmsg with Linux's MSG_MORE
 // AF_UNIX SOCK_SEQPACKET on stream sockets (seqpacket.c)
 extern int sp_count;

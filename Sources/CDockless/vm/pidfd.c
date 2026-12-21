@@ -93,7 +93,7 @@ int64_t do_pidfd_send_signal(vtask_t *t, int fd, int sig, uint64_t infova, unsig
   if (pid < 0) return pid;
   if (!pid) return -ESRCH;
   if (sig < 0 || sig > 64) return -EINVAL;
-  if (!infova) return flags & 4 ? do_kill(t, -(int)pid, sig) : do_kill(t, (int)pid, sig);
+  if (!infova) return flags & 4 ? do_kill_pgrp_of(t, (int)pid, sig) : do_kill(t, (int)pid, sig);
   uint8_t info[128];
   if (user_read(t->mm, infova, info, sizeof info)) return -EFAULT;
   int32_t signo;

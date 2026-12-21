@@ -160,6 +160,16 @@ int64_t do_splice(int in, int64_t *oi, int out, int64_t *oo, size_t len, unsigne
     getsockopt(out, SOL_SOCKET, SO_NWRITE, &queued, &l);
     size_t room = sb > queued ? (size_t)(sb - queued) : 1;
     if (len > room) len = room;
+    // a send that would fail checked before the pipe gives anything up (a Mac pipe can't have it back): a socket
+    // with no peer to send to (EDESTADDRREQ; a stream one EPIPE, as its send), or with an error waiting
+    struct sockaddr_storage peer;
+    socklen_t pl = sizeof peer;
+    int type = 0, soerr = 0;
+    l = sizeof type;
+    getsockopt(out, SOL_SOCKET, SO_TYPE, &type, &l);
+    if (getpeername(out, (void *)&peer, &pl)) return type == SOCK_DGRAM ? -89 : -32;
+    l = sizeof soerr;
+    if (!getsockopt(out, SOL_SOCKET, SO_ERROR, &soerr, &l) && soerr) return -lerr(soerr);
   }
   char buf[1 << 16];
   if (len > sizeof buf) len = sizeof buf;
@@ -350,6 +360,7 @@ void fd_closed(int fd) {
   }
   sys_fd_place_clear(fd);
   so_forget(fd);
+  cork_closed(fd);
   epoll_fd_closed(fd);
 }
 

@@ -38,7 +38,7 @@ int main(void) {
   timer_t tid;
   struct sigevent sev = {.sigev_notify = SIGEV_SIGNAL | 0x40, .sigev_signo = SIGALRM};
   printf("clock gettime %s getres %s cpu %s", e(S(SYS_clock_gettime, 10, &ts)), e(S(SYS_clock_getres, -1, &ts)),
-         e(S(SYS_clock_gettime, (~99999 << 3) | 2, &ts)));
+         e(S(SYS_clock_gettime, (int)((~99999u << 3) | 2), &ts)));
   struct timespec half = {0, 1000};
   printf(" nullreq %s %s", e(S(SYS_clock_nanosleep, -1, 0, NULL, NULL)), e(S(SYS_clock_nanosleep, 9, 0, NULL, NULL)));
   printf(" sleep %s timer %s notify %s", e(S(SYS_clock_nanosleep, CLOCK_THREAD_CPUTIME_ID, 0, &half, NULL)),

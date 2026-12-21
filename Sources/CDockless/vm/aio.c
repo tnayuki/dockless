@@ -16,6 +16,7 @@ static struct aio_ctx {
   mm_t *m;
   uint64_t id;
   unsigned max, n, head;  // its events: room for max, n waiting from head
+  unsigned reserved;      // room taken by requests being done (their completions to come)
   struct aio_ev *ev;
 } ctxs[AIO_CTXS];
 static unsigned aio_nr;  // events set up, all contexts' (/proc/sys/fs/aio-nr)
@@ -71,7 +72,9 @@ static int64_t io_setup(vtask_t *t, uint32_t nr, uint64_t ctxp) {
   if (read_word(m, ctxp, &cur)) return -EFAULT;
   if (cur || !nr) return -EINVAL;
   if (nr > 0x10000000u / sizeof(struct aio_ev)) return -EINVAL;
-  int64_t va = vm_mmap(m, 0, PG, PROT_READ, 0x22, -1, 0);  // MAP_PRIVATE | MAP_ANONYMOUS
+  uint64_t lim = lock_with_limit(t, m, 0, 0);  // (m's lock held, as mmap's; MCL_FUTURE's limit as for it)
+  int64_t va = m->lock_future && !lock_room(m, lim, PG) ? -11 : vm_mmap(m, 0, PG, PROT_READ, 0x22, -1, 0);  // MAP_PRIVATE | MAP_ANONYMOUS
+  pthread_mutex_unlock(&m->lock);
   if (va < 0) return va;
   pthread_mutex_lock(&aio_mu);
   struct aio_ctx *c = NULL;
@@ -132,7 +135,8 @@ static int64_t rw_vec(vtask_t *t, int fd, int write, uint64_t va, uint64_t n, in
 }
 
 // one iocb's request done: its result, or (*bad set) io_submit's own error for it
-static int64_t submit_one(vtask_t *t, const uint8_t *cb, int *bad) {
+// (*efd: IOCB_FLAG_RESFD's eventfd, held, for the caller to tell once the completion is there)
+static int64_t submit_one(vtask_t *t, const uint8_t *cb, int *bad, int *efd) {
   uint64_t buf, nbytes, reserved2;
   int64_t off;
   uint32_t rw_flags, fildes, flags, resfd;
@@ -156,6 +160,15 @@ static int64_t submit_one(vtask_t *t, const uint8_t *cb, int *bad) {
   if ((rd && (fl & 3) == 1) || (wr && (fl & 3) == 0)) return -EBADF;
   if ((rd || wr) && (rw_flags & ~0xffu)) return -95;  // RWF_* past those Linux knows
   if ((rd || wr) && (int64_t)nbytes < 0) return -EINVAL;
+  if (flags & 1) {  // IOCB_FLAG_RESFD: an eventfd (EBADF: no descriptor; EINVAL: another kind), before any I/O
+    pthread_mutex_lock(&proc_lock);
+    int h = fd_host(t->proc, (int)resfd);
+    if (h >= 0) href_get(h);
+    pthread_mutex_unlock(&proc_lock);
+    if (h < 0) return -EBADF;
+    if (!efd_is(h)) { pthread_mutex_lock(&proc_lock); href_put(h); pthread_mutex_unlock(&proc_lock); return -EINVAL; }
+    *efd = h;
+  }
   *bad = 0;
   int64_t r;
   if (op == 2 || op == 3) r = vm_fdcall(t, op == 2 ? 82 : 83, fd, 0, 0, 0);  // fsync, fdatasync
@@ -178,13 +191,6 @@ static int64_t submit_one(vtask_t *t, const uint8_t *cb, int *bad) {
     else if (op == 0 || op == 1) r = vm_fdcall(t, stream ? (wr ? 64 : 63) : (wr ? 68 : 67), fd, buf, nbytes, stream ? 0 : (uint64_t)off);
     else r = rw_vec(t, fd, wr, buf, nbytes, stream ? -1 : off);
   }
-  if (flags & 1) {  // IOCB_FLAG_RESFD: the eventfd told, as Linux's eventfd_signal
-    pthread_mutex_lock(&proc_lock);
-    int h = fd_host(t->proc, (int)resfd);
-    if (h >= 0) href_get(h);
-    pthread_mutex_unlock(&proc_lock);
-    if (h >= 0) { efd_signal(h); pthread_mutex_lock(&proc_lock); href_put(h); pthread_mutex_unlock(&proc_lock); }
-  }
   return r;
 }
 
@@ -203,21 +209,27 @@ static int64_t io_submit(vtask_t *t, uint64_t id, int64_t nr, uint64_t iocbpp) {
     uint8_t cb[64];
     int64_t e = 0;
     if (read_word(m, iocbpp + (uint64_t)i * (m->x86 == X86_32 ? 4 : 8), &obj) || !obj || user_read(m, obj, cb, sizeof cb)) e = -EFAULT;
-    int bad = 1;
+    int bad = 1, efd = -1;
     pthread_mutex_lock(&aio_mu);
     c = ctx_of(m, id);
-    if (!e && (!c || c->n >= c->max)) e = c ? -11 : -EINVAL;  // (no room for its completion)
+    if (!e && (!c || c->n + c->reserved >= c->max)) e = c ? -11 : -EINVAL;  // (no room for its completion)
+    if (!e) c->reserved++;  // (its room kept while it is done: another submitter's can't take it)
     pthread_mutex_unlock(&aio_mu);
-    int64_t r = e ? e : submit_one(t, cb, &bad);
-    if (e || bad) { if (!i) return e ? e : r; break; }
+    int64_t r = e ? e : submit_one(t, cb, &bad, &efd);
     struct aio_ev ev;
     memcpy(&ev.data, cb, 8);
     ev.obj = obj; ev.res = r; ev.res2 = 0;
     pthread_mutex_lock(&aio_mu);
-    c = ctx_of(m, id);
-    if (c && c->n < c->max) { c->ev[(c->head + c->n) % c->max] = ev; c->n++; }
+    c = ctx_of(m, id);  // (the same one: an io_destroy meanwhile freed it, its id gone)
+    if (c && !e) c->reserved--;
+    if (c && !e && !bad) { c->ev[(c->head + c->n) % c->max] = ev; c->n++; }
     pthread_cond_broadcast(&aio_cv);
     pthread_mutex_unlock(&aio_mu);
+    if (efd >= 0) {  // the eventfd told once the completion can be had, as Linux's aio_complete
+      efd_signal(efd);
+      pthread_mutex_lock(&proc_lock); href_put(efd); pthread_mutex_unlock(&proc_lock);
+    }
+    if (e || bad) { if (!i) return e ? e : r; break; }
   }
   return i;
 }

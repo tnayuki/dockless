@@ -181,6 +181,12 @@ static uint64_t clock_ns(int clock) {
   return (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec;
 }
 // an eventfd's counter up by one, as Linux's eventfd_signal (AIO's IOCB_FLAG_RESFD): h one of its host fds
+int efd_is(int h) {
+  pthread_mutex_lock(&efd_lock);
+  int i = efd_index(h), r = i >= 0 && !efds[i].timer;
+  pthread_mutex_unlock(&efd_lock);
+  return r;
+}
 void efd_signal(int h) {
   pthread_mutex_lock(&efd_lock);
   int i = efd_index(h);

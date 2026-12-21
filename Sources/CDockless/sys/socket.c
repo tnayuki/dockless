@@ -471,6 +471,13 @@ static struct cork *cork_find(int fd, ino_t ino, int make) {  // (cork_lock held
   return free_k;
 }
 static void cork_drop(struct cork *k) { free(k->buf); memset(k, 0, sizeof *k); k->fd = -1; }
+// the fd closed: what its socket held goes with it (a Mac socket's st_ino is 0: the number reused would match)
+void cork_closed(int fd) {
+  if (!__atomic_load_n(&ncork, __ATOMIC_RELAXED)) return;
+  os_unfair_lock_lock(&cork_lock);
+  for (int k = 0; k < ncork; k++) if (corks[k].fd == fd) cork_drop(&corks[k]);
+  os_unfair_lock_unlock(&cork_lock);
+}
 
 int64_t cork_sendmsg(int fd, struct msghdr *m, int lflags) {
   int more = (lflags & 0x8000) != 0;
@@ -495,6 +502,11 @@ int64_t cork_sendmsg(int fd, struct msghdr *m, int lflags) {
     return R(sendmsg(fd, m, msgf_l2d(lflags)));
   }
   if (more && k) {
+    if (!k->n && !m->msg_name) {  // the datagram's first part: somewhere to go, a destination or a connected peer (EDESTADDRREQ)
+      struct sockaddr_storage peer;
+      socklen_t pl = sizeof peer;
+      if (getpeername(fd, (void *)&peer, &pl)) { cork_drop(k); os_unfair_lock_unlock(&cork_lock); return -89; }
+    }
     if (k->n + total > 65507) { cork_drop(k); os_unfair_lock_unlock(&cork_lock); return -90; }  // EMSGSIZE, the datagram too large
     uint8_t *nb = realloc(k->buf, k->n + total + 1);
     if (!nb) { os_unfair_lock_unlock(&cork_lock); return -12; }

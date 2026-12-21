@@ -516,6 +516,7 @@ int vsfd_of(int h);
 int vino_of(int h);
 void proc_set_args(proc_t *p, const char *exe, char **av, char **ev);
 void exe_canon(const char *cwd, const char *gcwd, char *ran, size_t n);  // /proc/<pid>/exe's path, as d_path (no proc_lock held)
+void exe_path(const char *cwd, const char *gcwd, const char *exe, char *out, size_t n);  // a path made absolute from the working directory, . and doubled slashes gone
 // writes to coredump_filter and oom_score_adj (vm/procfs.c; proc_lock held): a host fd opened on one noted, closed, written
 extern int proc_dump_fds, proc_dump_fd[HREF_MAX];
 int proc_noted_open(int h);  // its process's pid, 0 when h is not one
@@ -688,6 +689,7 @@ int64_t do_execve_path(vtask_t *t, const char *path, uint64_t gargv, uint64_t ge
 int64_t do_wait4(vtask_t *t, int pid, uint64_t gstatus, int options);
 int64_t do_waitid(vtask_t *t, int idtype, int id, uint64_t infop, int options);
 int64_t do_kill(vtask_t *t, int pid, int sig);
+int64_t do_kill_pgrp_of(vtask_t *t, int pid, int sig);
 int64_t do_tkill(vtask_t *by, int tgid, int tid, int sig);
 int64_t do_sigqueue(vtask_t *by, int tgid, int tid, int sig, const uint8_t info[128]);
 // One guest byte through the PTE, with m->lock held, valid only to this page's end. NULL on fault.

@@ -59,6 +59,8 @@
 static volatile int got_value;
 static uint32_t *xcpu_seen;
 static void on_xcpu(int sig) { (void)sig; __atomic_add_fetch(xcpu_seen, 1, __ATOMIC_SEQ_CST); }
+static volatile int alrm_seen;
+static void on_alrm(int sig) { (void)sig; alrm_seen++; }
 static void on_usr1(int sig, siginfo_t *si, void *uc) { (void)sig; (void)uc; got_value = si->si_value.sival_int; }
 #ifndef SYS_remap_file_pages
 #define SYS_remap_file_pages 234
@@ -627,7 +629,7 @@ int main(void) {
     struct msghdr rm = {.msg_name = &fam, .msg_namelen = (socklen_t)-1, .msg_iov = &riv, .msg_iovlen = 1};
     snprintf(ce[3], 16, "%s", E(recvmsg(t1, &rm, MSG_DONTWAIT)));
     rm.msg_namelen = sizeof fam;
-    rm.msg_iovlen = (size_t)-1;
+    rm.msg_iovlen = (__typeof__(rm.msg_iovlen))-1;
     snprintf(ce[4], 16, "%s", E(recvmsg(t1, &rm, MSG_DONTWAIT)));
     P("sock %s %s %s %s %s\n", ce[0], ce[1], ce[2], ce[3], ce[4]);
     signal(SIGPIPE, SIG_DFL);
@@ -718,6 +720,97 @@ int main(void) {
     }
     sigprocmask(SIG_SETMASK, &was2, NULL);
     P("timers %d %d %d %d\n", tsig == SIGUSR2, at >= due && at < due + 20000000, cpu_ok[0], cpu_ok[1]);
+  }
+  {
+    // openat2's resolve kept along the walk: a ".." that comes back, a link part way (NO_SYMLINKS), an absolute
+    // link within the root (IN_ROOT), "/" as the root itself, a mount crossed (NO_XDEV), a magic link
+    mkdir("/tmp/r2", 0755);
+    mkdir("/tmp/r2/mydir", 0755);
+    close(open("/tmp/r2/mydir/test", O_CREAT | O_WRONLY, 0644));
+    symlink("/mydir", "/tmp/r2/abs");
+    symlink("mydir", "/tmp/r2/lnk");
+    int r2 = open("/tmp/r2", O_RDONLY | O_DIRECTORY);
+    struct { uint64_t flags, mode, resolve; } oh = {O_RDONLY, 0, 0x08};
+    long o1 = syscall(SYS_openat2, r2, "mydir/../mydir/test", &oh, 24);
+    oh.resolve = 0x04;
+    long o2 = syscall(SYS_openat2, r2, "lnk/test", &oh, 24);
+    int e2 = errno;
+    oh.resolve = 0x10;
+    long o3 = syscall(SYS_openat2, r2, "abs/test", &oh, 24);
+    long o4 = syscall(SYS_openat2, r2, "/", &oh, 24);
+    struct stat s4 = {0}, sr2 = {0};
+    if (o4 >= 0) fstat((int)o4, &s4);
+    fstat(r2, &sr2);
+    oh.resolve = 0x01;
+    long o5 = syscall(SYS_openat2, AT_FDCWD, "/proc/version", &oh, 24);
+    int e5 = errno;
+    oh.resolve = 0x02;
+    long o6 = syscall(SYS_openat2, AT_FDCWD, "/proc/self/exe", &oh, 24);
+    int e6 = errno;
+    P("resolve %d %s %d %d %s %s\n", o1 >= 0, o2 < 0 && e2 == ELOOP ? "ELOOP" : "?", o3 >= 0, o4 >= 0 && s4.st_ino == sr2.st_ino,
+      o5 < 0 && e5 == EXDEV ? "EXDEV" : "?", o6 < 0 && e6 == ELOOP ? "ELOOP" : "?");
+    // a pipe's bytes kept by a transfer that fails: vmsplice into a bad vector, splice to an unconnected UDP
+    // socket, splice to /dev/full
+    int vp[2];
+    pipe(vp);
+    write(vp[1], "abcde", 5);
+    struct iovec bad = {NULL, 5};
+    long v1 = vmsplice(vp[0], &bad, 1, 0);
+    int ve = errno;
+    int us = socket(AF_INET, SOCK_DGRAM, 0);
+    long v2 = splice(vp[0], NULL, us, NULL, 5, 0);
+    int ue = errno;
+    int fullfd = open("/dev/full", O_WRONLY);
+    long v3 = splice(vp[0], NULL, fullfd, NULL, 5, 0);
+    int fe = errno;
+    char vb[8];
+    long left = read(vp[0], vb, sizeof vb);
+    close(vp[0]); close(vp[1]); close(fullfd);
+    P("kept %s %s %s %ld\n", v1 < 0 && ve == EFAULT ? "EFAULT" : "?", v2 < 0 && ue == EDESTADDRREQ ? "EDESTADDRREQ" : "?",
+      v3 < 0 && fe == ENOSPC ? "ENOSPC" : "?", left);
+    // MSG_MORE: a first part with nowhere to go refused; what a closed socket held gone with it
+    long m1 = send(us, "x", 1, MSG_MORE);
+    int me = errno;
+    close(us);
+    struct sockaddr_in to = {AF_INET, htons(9), {htonl(INADDR_LOOPBACK)}};
+    static char big[40000];
+    int c1 = socket(AF_INET, SOCK_DGRAM, 0);
+    sendto(c1, big, 40000, MSG_MORE, (struct sockaddr *)&to, sizeof to);
+    close(c1);
+    int c2 = socket(AF_INET, SOCK_DGRAM, 0);
+    long m2 = sendto(c2, big, 30000, MSG_MORE, (struct sockaddr *)&to, sizeof to);
+    close(c2);
+    P("more %s %ld\n", m1 < 0 && me == EDESTADDRREQ ? "EDESTADDRREQ" : "?", m2);
+    // a shared mapping in step with a positioned append (at the end, not the offset) and a zeroed range
+    int af = open("/tmp/r2/append", O_CREAT | O_RDWR | O_TRUNC, 0644);
+    write(af, "abcdef", 6);
+    char *am = mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_SHARED, af, 0);
+    volatile char touch = am[0];
+    (void)touch;
+    int aa = open("/tmp/r2/append", O_RDWR | O_APPEND);
+    pwrite(aa, "X", 1, 0);
+    char seen[8] = {0};
+    memcpy(seen, am, 7);
+    fallocate(af, 0x10, 0, 2);  // FALLOC_FL_ZERO_RANGE
+    int z = am[0] == 0 && am[1] == 0 && am[2] == 'c';
+    munmap(am, 4096);
+    close(aa); close(af);
+    P("coherent %s %d\n", seen, z);
+    // a periodic timer's signal ignored at first, then caught: its expirations signal again once it is
+    signal(SIGALRM, SIG_IGN);
+    timer_t pt;
+    struct sigevent pe = {0};
+    pe.sigev_notify = SIGEV_SIGNAL;
+    pe.sigev_signo = SIGALRM;
+    timer_create(CLOCK_MONOTONIC, &pe, &pt);
+    struct itimerspec pit = {{0, 5000000}, {0, 5000000}};
+    timer_settime(pt, 0, &pit, NULL);
+    usleep(20000);
+    signal(SIGALRM, on_alrm);
+    for (int k = 0; k < 50 && !alrm_seen; k++) usleep(2000);
+    timer_delete(pt);
+    signal(SIGALRM, SIG_DFL);
+    P("caught %d\n", alrm_seen > 0);
   }
 #ifdef __i386__
   struct { unsigned long cur, max; } orl;

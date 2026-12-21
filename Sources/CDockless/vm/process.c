@@ -24,7 +24,7 @@ int vino_of(int h) { for (int i = 0; i < MAXINO; i++) if (vinos[i].used && vinos
 
 // the program's path as /proc shows it: absolute, a relative one from the working directory (. and
 // doubled slashes gone; .. kept, a symlink before it followed when the path is); too long, as given
-static void exe_path(const char *cwd, const char *gcwd, const char *exe, char *out, size_t n) {
+void exe_path(const char *cwd, const char *gcwd, const char *exe, char *out, size_t n) {
   char g[4096] = "";
   if (exe[0] != '/' && gcwd && gcwd[0] == '/') strlcpy(g, gcwd, sizeof g);  // (the place: a directory mounted twice)
   else if (exe[0] != '/') sys_host_to_guest(cwd, g, sizeof g);
@@ -623,24 +623,34 @@ static int init_shielded(proc_t *q, vtask_t *to, int sig) {
 int init_shields_tty_locked(proc_t *q, int sig) { return init_shielded(q, NULL, sig); }
 // kill among this engine's processes (proc_lock held): 0, -EPERM for targets none of which by may
 // signal, -ESRCH for none. -1: every process but pid 1 and by's, 0 for any there (Linux's, EPERM or not)
-static int kill_locked(proc_t *by, const struct dkl_caps *bc, int pid, int sig) {
+// kill's pid; or, with pgrp, process group pid itself (1 too: no broadcast)
+static int kill_locked(proc_t *by, const struct dkl_caps *bc, int pid, int sig, int pgrp) {
   int found = 0, sent = 0;
   for (int i = 0; i < MAXPROC; i++) {
     proc_t *p = procs[i];  // (a zombie too, until reaped: there, taking a signal and nothing coming of it)
     if (!p) continue;
-    if (pid > 0 ? p->pid != pid : pid == 0 ? p->pgid != by->pgid : pid == -1 ? p->pid == 1 || p == by : p->pgid != -pid) continue;
+    if (pgrp ? p->pgid != pid : pid > 0 ? p->pid != pid : pid == 0 ? p->pgid != by->pgid : pid == -1 ? p->pid == 1 || p == by : p->pgid != -pid) continue;
     found = 1;
     if (!may_signal(by, bc, p, sig)) continue;
     sent = 1;
     struct sinfo si = {0, by->pid, (int32_t)by->ids.r_uid, 0, 0};  // SI_USER, from by
     if (sig && !p->zombie && !init_shielded(p, NULL, sig)) signal_proc_from(p, sig, &si);
   }
-  return !found ? -3 : sent || pid == -1 ? 0 : -1;
+  return !found ? -3 : sent || (pid == -1 && !pgrp) ? 0 : -1;
 }
 int64_t do_kill(vtask_t *t, int pid, int sig) {
   if (sig < 0 || sig > 64) return -EINVAL;
   pthread_mutex_lock(&proc_lock);
-  int r = kill_locked(t->proc, &t->caps, pid, sig);
+  int r = kill_locked(t->proc, &t->caps, pid, sig, 0);
+  pthread_mutex_unlock(&proc_lock);
+  return r;
+}
+// the signal to process pid's process group (pidfd_send_signal's PIDFD_SIGNAL_PROCESS_GROUP)
+int64_t do_kill_pgrp_of(vtask_t *t, int pid, int sig) {
+  if (sig < 0 || sig > 64) return -EINVAL;
+  pthread_mutex_lock(&proc_lock);
+  proc_t *p = proc_by_pid(pid);
+  int r = p ? kill_locked(t->proc, &t->caps, p->pgid, sig, 1) : -3;
   pthread_mutex_unlock(&proc_lock);
   return r;
 }

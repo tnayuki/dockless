@@ -136,6 +136,9 @@ static int convert(mm_t *m, uint64_t *arg, enum format fmt, size_t count, int fl
         buf[9] = raw[15]; buf[10] = raw[16]; buf[11] = raw[17];
         memcpy(d + 96, raw + 18, 8);  // lspid, lrpid
       }
+    } else if (fmt == SHM) {  // IPC_SET: ipc64_perm's first 28 bytes alike, all it reads
+      memset(buf, 0, native);
+      memcpy(buf, raw, 28);
     } else if (fmt == SIGEV) {  // sigval, signo, notify, then the union (a tid; a function and its attributes)
       buf[0] = raw[0];
       memcpy((uint8_t *)buf + 8, raw + 1, 8);
@@ -481,7 +484,14 @@ int i386_call(vtask_t *t, uint64_t n, uint64_t *a) {
     case 314: a[1] = pair(a[1], a[2]); a[2] = pair(a[3], a[4]); a[3] = a[5]; break;
     case 324: a[2] = pair(a[2], a[3]); a[3] = pair(a[4], a[5]); break;
     case 335: ARG(3, INFO, 0, IN); break;
-    case 396: if ((a[1] & 255) == 2 || (a[1] & 255) == 13 || (a[1] & 255) == 15) ARG(2, SHM, 0, OUT); break;  // (IPC_STAT, SHM_STAT, SHM_STAT_ANY)
+    case 396: {  // shmctl
+      int cmd = (int)a[1] & 255;
+      if (cmd == 2 || cmd == 13 || cmd == 15) ARG(2, SHM, 0, OUT);  // IPC_STAT, SHM_STAT, SHM_STAT_ANY
+      if (cmd == 1) ARG(2, SHM, 0, IN);                             // IPC_SET
+      if (cmd == 3) ARG(2, WORDS, 9, OUT);                          // IPC_INFO: shminfo64, nine longs
+      if (cmd == 14) ARG(2, WORDS, 6, OUT);                         // SHM_INFO: an int, then five longs
+      break;
+    }
     case 394: {  // semctl: IPC_STAT, SEM_STAT, SEM_STAT_ANY out; IPC_SET in (without IPC_64: the old layouts, none here)
       int cmd = (int)a[2] & 255;
       if ((cmd == 1 || cmd == 2 || cmd == 18 || cmd == 20) && !(a[2] & 0x100)) return -EINVAL;

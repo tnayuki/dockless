@@ -73,6 +73,7 @@ __thread int sys_x86;
 __thread int sys_x86_nr = -1;
 char dkl_x86_cpuinfo[4096] = {0};
 __thread int sys_poll_timed;
+__thread const char *sys_path_override;
 __thread int64_t sys_poll_ts[2];
 
 // poll until ts (seconds, nanoseconds; none: NULL) is up, the timeout's end on the monotonic clock and
@@ -193,8 +194,12 @@ static int poll_raw(struct pollfd *pf, unsigned int n, int now, const int64_t *t
 // a regular file is readable and writable, no more (DEFAULT_POLLMASK: the Mac's adds POLLPRI)
 static int poll_each(struct pollfd *pf, unsigned int n, int now, const int64_t *to) {
   int r;
-  for (;;) {  // (a pipe made smaller with no buffer free: not writable, waited for again)
-    r = poll_raw(pf, n, now, to);
+  // (a pipe made smaller with no buffer free: not writable, waited for again, within what is left of the timeout)
+  struct timespec t0;
+  if (to) clock_gettime(CLOCK_MONOTONIC, &t0);
+  int64_t left[2] = {to ? to[0] : 0, to ? to[1] : 0};
+  for (;;) {
+    r = poll_raw(pf, n, now, to ? left : NULL);
     int dropped = 0;
     for (unsigned k = 0; npcaps && r > 0 && k < n; k++)
       if ((pf[k].revents & POLLOUT) && !pipe_writable(pf[k].fd)) {
@@ -203,6 +208,14 @@ static int poll_each(struct pollfd *pf, unsigned int n, int now, const int64_t *
       }
     if (r != 0 || !dropped || now) break;
     if (poll(NULL, 0, 5) < 0) return -1;  // (EINTR)
+    if (to) {
+      struct timespec t1;
+      clock_gettime(CLOCK_MONOTONIC, &t1);
+      int64_t gone = (t1.tv_sec - t0.tv_sec) * 1000000000ll + (t1.tv_nsec - t0.tv_nsec);
+      int64_t total = to[0] > INT64_MAX / 1000000000ll - 1 ? INT64_MAX : to[0] * 1000000000ll + to[1];
+      if (gone >= total) { r = 0; break; }
+      left[0] = (total - gone) / 1000000000ll; left[1] = (total - gone) % 1000000000ll;
+    }
   }
   for (unsigned k = 0; r > 0 && k < n; k++) {
     int hup = (pf[k].revents & (POLLIN | POLLHUP)) == (POLLIN | POLLHUP), pri = (pf[k].revents & POLLPRI) != 0;
@@ -213,6 +226,7 @@ static int poll_each(struct pollfd *pf, unsigned int n, int now, const int64_t *
     if (hup && S_ISFIFO(st.st_mode) && !ioctl(pf[k].fd, FIONREAD, &left) && !left) pf[k].revents &= ~POLLIN;
     if (pri && S_ISREG(st.st_mode)) pf[k].revents &= ~POLLPRI;
   }
+  if (r > 0) { r = 0; for (unsigned k = 0; k < n; k++) r += pf[k].revents != 0; }  // (one left with none: not counted)
   return r;
 }
 static int poll_raw(struct pollfd *pf, unsigned int n, int now, const int64_t *to) {
@@ -586,7 +600,8 @@ int sys_prepare_args(sys_args_t *args, int nr, const uint64_t *x) {
     default: return 0;
   }
   args->path[first] = args->names[0];
-  int r = guest_str(x[first], args->names[0], sizeof args->names[0]);
+  int r = sys_path_override && nr == 56 ? (strlcpy(args->names[0], sys_path_override, sizeof args->names[0]), 0)
+                                        : guest_str(x[first], args->names[0], sizeof args->names[0]);
   if (!r && nr == 291) r = path_flags(nr, x);  // (statx: its name read first)
   if (r || second < 0) return r;
   args->path[second] = args->names[1];
@@ -1222,7 +1237,15 @@ void sys_dispatch(ctx_t *c) {
         r = R(write((int)A0, buf, got));
       } else {
         if (nb) { struct pollfd p = {(int)A0, POLLIN, 0}; if (poll(&p, 1, 0) == 0) { r = -11; break; } }
-        size_t len = total < sizeof buf ? total : sizeof buf;
+        // as much as the vectors can take, they looked at first: what is read from the pipe is gone from it
+        size_t ok = 0;
+        for (size_t k = 0; k < n && ok < sizeof buf; k++) {
+          if (!iov[2 * k + 1]) continue;
+          if (guest_writable(iov[2 * k], iov[2 * k + 1])) break;
+          ok += iov[2 * k + 1];
+        }
+        if (!ok) { r = -14; break; }
+        size_t len = ok < sizeof buf ? ok : sizeof buf;
         ssize_t got = read((int)A0, buf, len);
         if (got < 0) { r = R(-1); break; }
         size_t put = 0;
