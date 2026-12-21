@@ -812,6 +812,18 @@ int main(void) {
     signal(SIGALRM, SIG_DFL);
     P("caught %d\n", alrm_seen > 0);
   }
+  {
+    // a pipe filled to F_GETPIPE_SZ by page-sized writes, no reader yet: each one whole, none waiting
+    int fp[2];
+    pipe(fp);
+    int fsz = fcntl(fp[1], F_GETPIPE_SZ);
+    static char page[4096];
+    int filled = 0;
+    fcntl(fp[1], F_SETFL, O_NONBLOCK);
+    while (filled < fsz && write(fp[1], page, sizeof page) == (ssize_t)sizeof page) filled += sizeof page;
+    close(fp[0]); close(fp[1]);
+    P("filled %d %d\n", fsz, filled);
+  }
 #ifdef __i386__
   struct { unsigned long cur, max; } orl;
   struct rlimit inf = {RLIM_INFINITY, RLIM_INFINITY};

@@ -81,8 +81,9 @@ int64_t pipe_write_whole(int fd, const struct iovec *pv, int n, size_t len) {
   for (;;) {
     pthread_mutex_lock(&pw_lock);
     if (fstat(fd, &st)) { pthread_mutex_unlock(&pw_lock); return -1000; }
-    size_t size = st.st_blksize > 0 && (uint32_t)st.st_blksize < cap ? (size_t)st.st_blksize : cap;
-    if ((uint64_t)st.st_size + len <= size) {
+    // (a Mac pipe's buffer, st_blksize, starts at 16 KiB and grows to 64 KiB for a write that doesn't fit: one
+    // within the pipe's size is written, the buffer then made big enough to take it whole)
+    if ((uint64_t)st.st_size + len <= cap) {
       int64_t r = R(writev(fd, pv, n));
       pthread_mutex_unlock(&pw_lock);
       return r;
