@@ -578,6 +578,8 @@ int64_t do_aio(vtask_t *t, int nr, const uint64_t *a);
 void aio_mm_gone(mm_t *m);
 // pidfds (vm/pidfd.c; proc_lock held for the _locked ones and pidfd_of, pidfd_fl)
 int64_t do_pidfd_open(vtask_t *t, int pid, unsigned flags);
+// process_vm_readv (write 0), process_vm_writev (vm/processvm.c)
+int64_t do_process_vm(vtask_t *t, int write, int pid, uint64_t lva, uint64_t ln, uint64_t rva, uint64_t rn, uint64_t flags);
 int64_t do_pidfd_send_signal(vtask_t *t, int fd, int sig, uint64_t infova, unsigned flags);
 int64_t pidfd_wait_pid(vtask_t *t, int fd, int *nonblock);
 int pidfd_of(int h);

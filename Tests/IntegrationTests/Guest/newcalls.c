@@ -6,7 +6,8 @@
 // checks and close-on-exec, POLLIN once the process has exited, waitid(P_PIDFD) and its O_NONBLOCK EAGAIN,
 // pidfd_send_signal by a pidfd and by an open /proc/<pid> (the siginfo delivered) and its EINVAL and EBADF;
 // futex_waitv's checks, its timeout, the index of the futex woken (a thread's private one, another process's
-// shared one); FUTEX_CMP_REQUEUE moving waiters (woken by a wake of the second futex)
+// shared one); FUTEX_CMP_REQUEUE moving waiters (woken by a wake of the second futex); process_vm_readv and
+// process_vm_writev on a child, their EINVAL, EFAULT, ESRCH and EPERM
 #define _GNU_SOURCE
 #include <errno.h>
 #include <fcntl.h>
@@ -18,6 +19,7 @@
 #include <poll.h>
 #include <pthread.h>
 #include <sys/mman.h>
+#include <sys/uio.h>
 #include <signal.h>
 #include <sys/eventfd.h>
 #include <sys/stat.h>
@@ -322,5 +324,42 @@ int main(void) {
   long q2 = syscall(SYS_futex, &sh[3], FUTEX_WAKE, 10, NULL, NULL, 0);
   for (int i = 0; i < 3; i++) waitpid(kids[i], NULL, 0);
   P("requeue %ld %d %ld %u\n", q, after_requeue, q2, sh[4]);
+
+  // a child's buffer read and written by its parent (the child waits on sh[5] till told)
+  static char theirs[32] = "the child's own bytes";
+  sh[5] = 0;
+  c = fork();
+  if (!c) {
+    while (!__atomic_load_n(&sh[5], __ATOMIC_SEQ_CST)) usleep(1000);
+    memcpy(&sh[8], theirs, 32);  // (what the parent wrote, back through the shared page)
+    __atomic_store_n(&sh[6], 1, __ATOMIC_SEQ_CST);
+    _exit(0);
+  }
+  char mine[32] = {0}, put[8] = "PARENT!";
+  struct iovec lv = {mine, 21}, rv = {theirs, 21};
+  long vr = syscall(SYS_process_vm_readv, c, &lv, 1, &rv, 1, 0);
+  struct iovec lw = {put, 7}, rw = {theirs, 7};
+  long pw = syscall(SYS_process_vm_writev, c, &lw, 1, &rw, 1, 0);
+  long pe1 = syscall(SYS_process_vm_readv, c, &lv, 1, &rv, 1, 1);
+  const char *epe1 = E(pe1);
+  struct iovec badv = {(void *)-1, 21};
+  long pe2 = syscall(SYS_process_vm_readv, c, &badv, 1, &rv, 1, 0);
+  const char *epe2 = E(pe2);
+  long pe3 = syscall(SYS_process_vm_readv, 99999, &lv, 1, &rv, 1, 0);
+  const char *epe3 = E(pe3);
+  struct iovec huge = {mine, (size_t)-1};
+  long pe4 = syscall(SYS_process_vm_readv, c, &huge, 1, &rv, 1, 0);
+  const char *epe4 = E(pe4);
+  __atomic_store_n(&sh[5], 1, __ATOMIC_SEQ_CST);
+  while (!__atomic_load_n(&sh[6], __ATOMIC_SEQ_CST)) usleep(1000);
+  waitpid(c, NULL, 0);
+  pid_t parent = getpid();
+  if (!fork()) {
+    setuid(65534);
+    long pe5 = syscall(SYS_process_vm_readv, parent, &lv, 1, &rv, 1, 0);
+    P("process_vm %ld %s %ld %.21s %s %s %s %s %s\n", vr, mine, pw, (char *)&sh[8], epe1, epe2, epe3, epe4, E(pe5));
+    _exit(0);
+  }
+  wait(NULL);
   return 0;
 }
