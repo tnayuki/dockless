@@ -21,6 +21,7 @@
 #include <linux/futex.h>
 #include <poll.h>
 #include <pthread.h>
+#include <sched.h>
 #include <sys/mman.h>
 #include <sys/resource.h>
 #include <sys/shm.h>
@@ -655,6 +656,22 @@ int main(void) {
     }
     close(t1);
     close(lsn);
+  }
+  {  // getcpu within the affinity sched_setaffinity gave; getaffinity gives it back
+    cpu_set_t cs;
+    CPU_ZERO(&cs);
+    CPU_SET(1, &cs);
+    long sa = sched_setaffinity(0, sizeof cs, &cs);
+    unsigned gc = 99;
+    syscall(SYS_getcpu, &gc, NULL, NULL);
+    cpu_set_t back;
+    CPU_ZERO(&back);
+    sched_getaffinity(0, sizeof back, &back);
+    pid_t ac = fork();
+    if (!ac) { unsigned c2 = 99; syscall(SYS_getcpu, &c2, NULL, NULL); _exit(c2 == 1 ? 0 : 1); }
+    int ast = 0;
+    waitpid(ac, &ast, 0);
+    P("affinity %ld %u %d %d %d\n", sa, gc, CPU_COUNT(&back), !!CPU_ISSET(1, &back), WEXITSTATUS(ast));
   }
 #ifdef __i386__
   struct { unsigned long cur, max; } orl;

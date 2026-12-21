@@ -51,6 +51,7 @@ static int may_lower(vtask_t *t) { return dkl_cap(&t->caps, CAP_SYS_NICE); }
 // a new thread or process's first one (to), made by from: its priorities, as Linux's fork
 void sched_fork(vtask_t *from, vtask_t *to) {
   to->ioprio = from->ioprio;
+  to->affinity = from->affinity;
   to->sched_policy = from->sched_policy & ~POLICY_RESET_ON_FORK;
   to->sched_prio = from->sched_prio;
   to->nice = from->nice;
@@ -242,13 +243,21 @@ int64_t do_sched(vtask_t *t, int nr, const uint64_t *a) {
       pthread_mutex_lock(&proc_lock);
       struct target g;
       int there = pid >= 0 && find(t, pid, &g);  // (a negative one is none, as Linux's)
+      uint64_t have = there ? g.o->affinity & all : 0;
       pthread_mutex_unlock(&proc_lock);
       if (!there) return -ESRCH;
-      if (nr == 123) return user_write(t->mm, a[2], &all, ret) ? -EFAULT : (int64_t)ret;
+      if (nr == 123) {
+        return user_write(t->mm, a[2], have ? &have : &all, ret) ? -EFAULT : (int64_t)ret;
+      }
       uint64_t m = 0;
       if (user_read(t->mm, a[2], &m, a[1] < 8 ? (size_t)a[1] : 8)) return -EFAULT;
       if (!may_change(t, &g, 0)) return -EPERM;  // (another's: its owner's, or CAP_SYS_NICE)
-      return (m & all) ? 0 : -EINVAL;
+      if (!(m & all)) return -EINVAL;
+      // kept, for getaffinity and getcpu: the Mac places its threads itself, on any CPU
+      pthread_mutex_lock(&proc_lock);
+      if (find(t, pid, &g)) g.o->affinity = (m & all) == all ? 0 : m & all;
+      pthread_mutex_unlock(&proc_lock);
+      return 0;
     }
   }
   return -38;  // (none other comes here)

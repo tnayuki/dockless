@@ -950,9 +950,15 @@ int vm_syscall(vtask_t *t) {
     case 30: case 31: r = do_ioprio(t, nr, a); break;  // ioprio_set, ioprio_get (vm/sched.c)
     case 163: case 164: case 261: r = do_rlimit(t, nr, a); break;  // getrlimit, setrlimit, prlimit64 (vm/limits.c)
     case 228: case 229: case 230: case 231: case 284: r = do_mlock(t, nr, a); break;  // mlock, munlock, mlockall, munlockall, mlock2
-    case 168: {  // getcpu: one node; the CPU from the thread, so per-CPU caches spread out
+    case 168: {  // getcpu: one node; the CPU from the thread, so per-CPU caches spread out (one its affinity allows)
       int ncpu = 1; size_t l = sizeof ncpu; sysctlbyname("hw.ncpu", &ncpu, &l, NULL, 0);
       uint32_t cpu = (uint32_t)(t->tid % (ncpu > 0 ? ncpu : 1));
+      uint64_t aff = t->affinity;
+      if (aff) {
+        int k = t->tid % __builtin_popcountll(aff);
+        while (k--) aff &= aff - 1;
+        cpu = (uint32_t)__builtin_ctzll(aff);
+      }
       r = a[0] ? user_write(m, a[0], &cpu, 4) : 0;
       if (!r && a[1]) r = user_write(m, a[1], &(uint32_t){0}, 4);
       break;
