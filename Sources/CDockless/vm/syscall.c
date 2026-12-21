@@ -743,6 +743,8 @@ int vm_syscall(vtask_t *t) {
     case 283: r = do_membarrier(t, (int)a[0], (unsigned)a[1]); break;
     case 98: r = do_futex(t, a); if (vm_log && (vm_log > 2 || (r < 0 && (vm_log > 1 || (r != -11 && r != -110 && r != -4))))) fprintf(stderr, "[dockless] pid %d tid %d futex %llx op %llx val %llx ts %llx -> %lld\n", p->pid, t->tid, a[0], a[1], a[2], a[3], r); break;
     case 129: r = do_kill(t, (int)a[0], (int)a[1]); break;
+    case 434: r = do_pidfd_open(t, (int)a[0], (unsigned)a[1]); break;  // pidfd_open (vm/pidfd.c)
+    case 424: r = do_pidfd_send_signal(t, (int)a[0], (int)a[1], a[2], (unsigned)a[3]); break;  // pidfd_send_signal
     case 130: r = do_tkill(t, 0, (int)a[0], (int)a[1]); break;
     case 131: r = (int)a[0] <= 0 ? -EINVAL : do_tkill(t, (int)a[0], (int)a[1], (int)a[2]); break;
     case 138: case 240: {  // rt_sigqueueinfo, rt_tgsigqueueinfo
@@ -1389,7 +1391,8 @@ int vm_syscall(vtask_t *t) {
       if (a[1] == 3 || a[1] == 4) {
         pthread_mutex_lock(&proc_lock);
         int h = fd_host(p, (int)a[0]), ino = h >= 0 ? vino_of(h) : -1, sfd = h >= 0 && ino < 0 ? vsfd_of(h) : -1;
-        int *fl = ino >= 0 ? &vinos[ino].fl : sfd >= 0 ? &vsfds[sfd].fl : NULL;
+        int *fl = ino >= 0 ? &vinos[ino].fl : sfd >= 0 ? &vsfds[sfd].fl : NULL, *pfl = !fl && h >= 0 ? pidfd_fl(h) : NULL;
+        if (pfl) { fl = pfl; sfd = 0; }  // (a pidfd's: O_RDWR, as a signalfd's)
         if (fl && a[1] == 3) r = __atomic_load_n(fl, __ATOMIC_RELAXED) | (sfd >= 0 ? 02 : 0);
         else if (fl && (a[2] & 0200000)) r = -EINVAL;
         else if (fl && (a[2] & 01000000) && !(__atomic_load_n(fl, __ATOMIC_RELAXED) & 01000000) && t->ids.fs_uid) r = -EPERM;  // O_NOATIME added: the owner (root) or CAP_FOWNER only (the fs uid's, as Linux's)

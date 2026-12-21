@@ -539,6 +539,7 @@ int vm_proc(const char *guest, char *out, int follow, const char *dir) {
       const char *anon = sys_fd_anon(h);
       if (anon) strlcpy(target, anon, sizeof target);  // (an eventfd's, a timerfd's: no pipe, as Linux names them)
       else if (vsfd_of(h) >= 0) strlcpy(target, "anon_inode:[signalfd]", sizeof target);
+      else if (pidfd_of(h) >= 0) strlcpy(target, "anon_inode:[pidfd]", sizeof target);
       else if (vino_of(h) >= 0) strlcpy(target, "anon_inode:inotify", sizeof target);
       else if (sys_fd_guest(h, target, sizeof target) >= 0) {}
       else {
