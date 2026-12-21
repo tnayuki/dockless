@@ -1,6 +1,9 @@
 // inotify on FSEvents: watches by path, events matched against what each watch has seen. In a name store
 // (a container's root, a volume) watches by inode, its events from the store's ring, which every process
 // that changes the store writes (sys/overlay.c; a write's and a last close's from vm/syscall.c and href_put).
+// In a tmpfs mount, which only the container changes, by the host inode, its events from the mount's ring
+// (sys/tmpfs.c's tmpfs_event, from vm/syscall.c's calls: opens, reads, writes, closes and every change), a
+// watch counted there so that nothing is written while none is.
 #include "vm.h"
 
 static void ino_push(vino_t *v, int wd, uint32_t mask, uint32_t cookie, const char *name);
@@ -25,6 +28,9 @@ static void ino_push(vino_t *v, int wd, uint32_t mask, uint32_t cookie, const ch
   if (v->tail) v->tail->next = e; else v->head = e;
   v->tail = e;
   if (!v->queued++) { char b = 1; if (write(v->wfd, &b, 1)) {} }
+  // an IN_ONESHOT watch: spent with its first event (nothing more), gone at the end of the batch (oneshot_sweep)
+  if (mask != IN_IGNORED && mask != IN_Q_OVERFLOW)
+    for (int i = 0; i < v->nw; i++) if (v->w[i].wd == wd && (v->w[i].mask & IN_ONESHOT)) v->w[i].mask = IN_ONESHOT;
 }
 
 // the names a watched directory had when last looked at: FSEvents flags accumulate over an item's
@@ -48,10 +54,17 @@ static void known_scan(vino_t *v, int i) {
 }
 
 // ---- store watches (v->lock held)
+static void ino_unwatch(vino_t *v, int i) {  // (a tmpfs mount's watch: no longer counted there)
+  if (v->w[i].ino && (int)(v->w[i].ino >> 40) >= OV_TMP_T) ov_ev_watch((int)(v->w[i].ino >> 40), -1);
+}
 static void ino_forget(vino_t *v, int i) {  // the watch gone, as when its inode is (IN_IGNORED)
   ino_push(v, v->w[i].wd, IN_IGNORED, 0, NULL);
+  ino_unwatch(v, i);
   known_free(v, i);
   v->w[i] = v->w[--v->nw];
+}
+static void oneshot_sweep(vino_t *v) {  // (the stream and timer left as they are: rebuilt with the next change)
+  for (int i = 0; i < v->nw; i++) if (v->w[i].mask == IN_ONESHOT) ino_forget(v, i--);
 }
 // what happened to inode ino itself (no name): to its watch, and to those on the directory it is named in
 static void ino_self(vino_t *v, uint64_t ino, uint32_t mask) {
@@ -60,7 +73,7 @@ static void ino_self(vino_t *v, uint64_t ino, uint32_t mask) {
   uint64_t dir = 0;
   uint32_t mode = 0;
   char name[256];
-  if (dirs && ov_ns_name(ino, &dir, name, sizeof name, &mode)) dir = 0;
+  if (dirs && ((int)(ino >> 40) >= OV_TMP_T || ov_ns_name(ino, &dir, name, sizeof name, &mode))) dir = 0;
   uint32_t isdir = S_ISDIR(mode) ? IN_ISDIR : 0;
   for (uint32_t bit = 1; bit < IN_ISDIR; bit <<= 1) {
     if (!(mask & bit)) continue;
@@ -72,12 +85,22 @@ static void ino_self(vino_t *v, uint64_t ino, uint32_t mask) {
 }
 static void ino_store_event(vino_t *v, const struct ov_event *e) {
   uint32_t isdir = S_ISDIR(e->mode) ? IN_ISDIR : 0;
-  if (e->mask == IN_ATTRIB || e->mask == IN_MODIFY || e->mask == IN_CLOSE_WRITE) {
+  if (e->mask == IN_ATTRIB || e->mask == IN_MODIFY || e->mask == IN_CLOSE_WRITE || e->mask == IN_OPEN || e->mask == IN_ACCESS ||
+      e->mask == IN_CLOSE_NOWRITE) {
     if (!e->dir) { ino_self(v, e->ino, e->mask); return; }
     for (int i = 0; i < v->nw; i++)  // (the name it had when written: the directory's first, then its own)
       if (v->w[i].ino == e->dir && (v->w[i].mask & e->mask)) ino_push(v, v->w[i].wd, e->mask | isdir, 0, e->name);
     for (int i = 0; i < v->nw; i++)
       if (v->w[i].ino == e->ino && (v->w[i].mask & e->mask)) ino_push(v, v->w[i].wd, e->mask | isdir, 0, NULL);
+    return;
+  }
+  if (e->mask == IN_DELETE_SELF) {  // (a file a rename replaced: its own watches only, its name taken by another)
+    for (int i = 0; i < v->nw; i++)
+      if (v->w[i].ino == e->ino) {
+        if (!isdir && (v->w[i].mask & IN_ATTRIB)) ino_push(v, v->w[i].wd, IN_ATTRIB, 0, NULL);
+        if (v->w[i].mask & IN_DELETE_SELF) ino_push(v, v->w[i].wd, IN_DELETE_SELF, 0, NULL);
+        ino_forget(v, i--);
+      }
     return;
   }
   if (e->mask == IN_DELETE && e->ino) {  // its own watch first: the link count, then gone with its last name
@@ -100,7 +123,7 @@ static void ino_store_event(vino_t *v, const struct ov_event *e) {
 static void ino_tick(void *info) {
   vino_t *v = info;
   pthread_mutex_lock(&v->lock);
-  for (int t = 0; t < 64; t++) {
+  for (int t = 0; t < 128; t++) {
     if (!v->posset[t]) continue;
     struct ov_event e;
     int r;
@@ -109,6 +132,7 @@ static void ino_tick(void *info) {
       ino_store_event(v, &e);
     }
   }
+  oneshot_sweep(v);
   pthread_mutex_unlock(&v->lock);
 }
 
@@ -152,6 +176,7 @@ static void ino_callback(ConstFSEventStreamRef ref, void *info, size_t n, void *
         if ((m & want & bit)) ino_push(v, v->w[i].wd, bit | isdir, 0, name);
     }
   }
+  oneshot_sweep(v);
   pthread_mutex_unlock(&v->lock);
 }
 
@@ -250,8 +275,29 @@ int64_t ino_add(proc_t *p, int fd, const char *guest, uint32_t mask) {
   if (r) return r;
   if ((r = perm_watch(guest, mask))) return r;  // (the guest's read, as Linux's inode_permission asks)
   struct stat st;
-  if (stat(host, &st)) return -2;
+  if ((mask & IN_DONT_FOLLOW) ? lstat(host, &st) : stat(host, &st)) return -2;
   if ((mask & IN_ONLYDIR) && !S_ISDIR(st.st_mode)) return -20;
+  int tm = tmpfs_index(host, -1);
+  if (tm >= 0) {  // a tmpfs mount's: by the host inode, tagged with the mount's ring
+    int t = OV_TMP_T + tm;
+    uint64_t ino = ((uint64_t)t << 40) | ((uint64_t)st.st_ino & ((1ull << 40) - 1));
+    vino_t *v = &vinos[n];
+    pthread_mutex_lock(&v->lock);
+    int wd = -1;
+    for (int i = 0; i < v->nw; i++) if (v->w[i].ino == ino) { wd = v->w[i].wd; v->w[i].mask = (mask & IN_MASK_ADD) ? v->w[i].mask | mask : mask; }
+    if (wd < 0) {
+      if (v->nw == MAXWATCH) { pthread_mutex_unlock(&v->lock); return -28; }
+      wd = v->next_wd++;
+      memset(&v->w[v->nw], 0, sizeof v->w[v->nw]);
+      v->w[v->nw].wd = wd; v->w[v->nw].mask = mask; v->w[v->nw].ino = ino;
+      v->nw++;
+      ov_ev_watch(t, 1);
+      if (!v->posset[t]) { v->pos[t] = ov_ev_head(t); v->posset[t] = 1; }
+      if (!v->timer) ino_restart(v);
+    }
+    pthread_mutex_unlock(&v->lock);
+    return wd;
+  }
   if (!realpath(host, real)) strlcpy(real, host, sizeof real);  // FSEvents reports resolved paths
   vino_t *v = &vinos[n];
   pthread_mutex_lock(&v->lock);
@@ -280,6 +326,7 @@ int64_t ino_rm(proc_t *p, int fd, int wd) {
   int k;
   for (k = 0; k < v->nw && v->w[k].wd != wd; k++) {}
   if (k == v->nw) { pthread_mutex_unlock(&v->lock); return -EINVAL; }
+  ino_unwatch(v, k);
   known_free(v, k);
   v->w[k] = v->w[--v->nw];
   ino_push(v, wd, IN_IGNORED, 0, NULL);
@@ -292,6 +339,7 @@ int64_t ino_rm(proc_t *p, int fd, int wd) {
 int64_t ino_read(vtask_t *t, int n, uint64_t buf, uint64_t size) {
   vino_t *v = &vinos[n];
   for (;;) {
+    if (v->timer) ino_tick(v);  // (what the stores' rings have now, not at the next tick: a change made just before is read)
     pthread_mutex_lock(&v->lock);
     size_t off = 0;
     while (v->head) {

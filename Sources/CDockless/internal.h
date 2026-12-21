@@ -293,6 +293,13 @@ struct stat;
 int sys_ns_on(void);
 int ov_ns_entry(int dirfd, const char *guest, int follow, uint64_t *ino, struct stat *st);
 struct ov_event { uint32_t mask, cookie, mode; int last; uint64_t dir, ino; char name[256]; };
+#define OV_TMP_T 64  // the event rings' trees from here: tmpfs mounts' (their inodes the host's)
+void ov_ev_watch(int t, int delta);  // a watch on tree t's events added (1) or gone (-1)
+int ov_ev_watched(int t);
+const char *tmpfs_host(int i);  // tmpfs mount i's host directory, NULL past the last
+int tmpfs_index(const char *path, int fd);  // the tmpfs mount a host path's or descriptor's file is in, -1 none
+void tmpfs_event(uint32_t mask, const char *path, int fd, const struct stat *obj, uint32_t cookie, int last);
+int tmpfs_watched(void);  // whether any tmpfs mount's events are watched
 uint64_t ov_ev_head(int t);
 void ov_ev_put(uint32_t mask, uint64_t dir, const char *name, size_t nl, uint64_t ino, uint32_t mode, int last, uint32_t cookie);
 uint64_t ov_ns_object(int h);

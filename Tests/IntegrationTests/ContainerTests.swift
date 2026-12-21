@@ -25,6 +25,7 @@ import Testing
         #expect(result.status == 0 && result.stdout == "splice ok\n", "\(result.stderr)")
     }
 
+    // (Guest/tmpcalls.c: inotify's events in the order Linux's fsnotify gives them, a directory's mark before its file's)
     @Test func tmpfsCallsAsLinux() throws {
         let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: false)
@@ -33,6 +34,9 @@ import Testing
         let want = """
             xattr ok File exists No data available ok 5 hello 5 -1 Result not representable -1 No data available 17 2 ok No data available
             cwd 1 /t/e ok
+            inotify 1 2 3 1:C:f 1:O:f 2:O 1:M:f 2:M 1:A:f 2:A 1:CW:f 2:CW 1:O:f 2:O 1:CN:f 2:CN 1:T:f 2:T
+            inotify 1:MF:f# 1:MT:g= 2:MS 1:MF:g# 1:MT:k= 2:MS 3:T 3:DS 3:I 1:C/:s 2:T 2:DS 2:I 1:D:k 1:D/:s
+            oneshot 1 1:C:h 1:I
 
             """
         #expect(r.status == 0 && r.stdout == want, "\(r.stdout) \(r.stderr)")
