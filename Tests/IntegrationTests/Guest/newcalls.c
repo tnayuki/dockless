@@ -4,7 +4,9 @@
 // through io_submit and their events, io_submit's errors, RWF_NOWAIT on an empty pipe (the event's EAGAIN), an
 // eventfd told (IOCB_FLAG_RESFD), io_getevents, io_cancel and io_destroy on a bad context; pidfds: pidfd_open's
 // checks and close-on-exec, POLLIN once the process has exited, waitid(P_PIDFD) and its O_NONBLOCK EAGAIN,
-// pidfd_send_signal by a pidfd and by an open /proc/<pid> (the siginfo delivered) and its EINVAL and EBADF
+// pidfd_send_signal by a pidfd and by an open /proc/<pid> (the siginfo delivered) and its EINVAL and EBADF;
+// futex_waitv's checks, its timeout, the index of the futex woken (a thread's private one, another process's
+// shared one); FUTEX_CMP_REQUEUE moving waiters (woken by a wake of the second futex)
 #define _GNU_SOURCE
 #include <errno.h>
 #include <fcntl.h>
@@ -12,7 +14,10 @@
 #include <stdio.h>
 #include <string.h>
 #include <linux/aio_abi.h>
+#include <linux/futex.h>
 #include <poll.h>
+#include <pthread.h>
+#include <sys/mman.h>
 #include <signal.h>
 #include <sys/eventfd.h>
 #include <sys/stat.h>
@@ -38,6 +43,32 @@
 #endif
 static volatile int got_value;
 static void on_usr1(int sig, siginfo_t *si, void *uc) { (void)sig; (void)uc; got_value = si->si_value.sival_int; }
+#ifndef SYS_futex_waitv
+#define SYS_futex_waitv 449
+#endif
+#ifndef FUTEX_32
+#define FUTEX_32 2
+#endif
+struct waitv { uint64_t val, uaddr; uint32_t flags, reserved; };
+#if defined(SYS_futex_time64) && !defined(SYS_futex)
+#define SYS_futex SYS_futex_time64
+#endif
+static uint32_t fx[3];
+static void *waker(void *arg) {
+  (void)arg;
+  usleep(100000);
+  fx[2] = 1;
+  syscall(SYS_futex, &fx[2], FUTEX_WAKE_PRIVATE, 1, NULL, NULL, 0);
+  return NULL;
+}
+static struct timespec mono_in(long ms) {
+  struct timespec ts;
+  clock_gettime(CLOCK_MONOTONIC, &ts);
+  ts.tv_nsec += ms * 1000000;
+  ts.tv_sec += ts.tv_nsec / 1000000000;
+  ts.tv_nsec %= 1000000000;
+  return ts;
+}
 #ifndef SYS_cachestat
 #define SYS_cachestat 451
 #endif
@@ -51,7 +82,7 @@ static const char *E(long r) {
   if (r >= 0) return "ok";
   char *s = b[k++ & 7];
   snprintf(s, 16, "%s", errno == EPERM ? "EPERM" : errno == EBADF ? "EBADF" : errno == EINVAL ? "EINVAL" :
-           errno == ENOENT ? "ENOENT" : errno == EFAULT ? "EFAULT" : errno == EAGAIN ? "EAGAIN" : errno == ESRCH ? "ESRCH" : errno == EOPNOTSUPP ? "EOPNOTSUPP" : errno == ENOSYS ? "ENOSYS" : "other");
+           errno == ENOENT ? "ENOENT" : errno == EFAULT ? "EFAULT" : errno == EAGAIN ? "EAGAIN" : errno == ESRCH ? "ESRCH" : errno == ETIMEDOUT ? "ETIMEDOUT" : errno == EOPNOTSUPP ? "EOPNOTSUPP" : errno == ENOSYS ? "ENOSYS" : "other");
   if (!strcmp(s, "other")) snprintf(s, 16, "e%d", errno);
   return s;
 }
@@ -233,5 +264,63 @@ int main(void) {
   const char *ek4 = E(k4);
   long k5 = syscall(SYS_pidfd_send_signal, fd, SIGUSR1, NULL, 0);
   P("pidfd signal %s %d %s %d %s %s %s\n", ek1, v1, ek2, v2, ek3, ek4, E(k5));
+
+  struct waitv wv[3];
+  for (int i = 0; i < 3; i++) wv[i] = (struct waitv){0, (uintptr_t)&fx[i], FUTEX_32 | FUTEX_PRIVATE_FLAG, 0};
+  struct timespec to = mono_in(1000);
+  wv[0].flags = FUTEX_PRIVATE_FLAG;
+  long v_1 = syscall(SYS_futex_waitv, wv, 1, 0, &to, CLOCK_MONOTONIC);
+  const char *ev_1 = E(v_1);
+  wv[0].flags = FUTEX_32 | FUTEX_PRIVATE_FLAG; wv[0].uaddr = 1;
+  long v_2 = syscall(SYS_futex_waitv, wv, 1, 0, &to, CLOCK_MONOTONIC);
+  const char *ev_2 = E(v_2);
+  wv[0].uaddr = 0;
+  long v_3 = syscall(SYS_futex_waitv, wv, 1, 0, &to, CLOCK_MONOTONIC);
+  const char *ev_3 = E(v_3);
+  wv[0].uaddr = (uintptr_t)&fx[0];
+  long v_4 = syscall(SYS_futex_waitv, NULL, 1, 0, &to, CLOCK_MONOTONIC);
+  const char *ev_4 = E(v_4);
+  long v_5 = syscall(SYS_futex_waitv, wv, 1, 0, &to, CLOCK_TAI);
+  const char *ev_5 = E(v_5);
+  long v_6 = syscall(SYS_futex_waitv, wv, 129, 0, &to, CLOCK_MONOTONIC);
+  const char *ev_6 = E(v_6);
+  wv[0].val = 1;
+  long v_7 = syscall(SYS_futex_waitv, wv, 1, 0, &to, CLOCK_MONOTONIC);
+  const char *ev_7 = E(v_7);
+  wv[0].val = 0;
+  to = mono_in(100);
+  long v_8 = syscall(SYS_futex_waitv, wv, 3, 0, &to, CLOCK_MONOTONIC);
+  P("futex_waitv %s %s %s %s %s %s %s %s\n", ev_1, ev_2, ev_3, ev_4, ev_5, ev_6, ev_7, E(v_8));
+  pthread_t th;
+  pthread_create(&th, NULL, waker, NULL);
+  to = mono_in(5000);
+  long v_9 = syscall(SYS_futex_waitv, wv, 3, 0, &to, CLOCK_MONOTONIC);
+  pthread_join(th, NULL);
+
+  uint32_t *sh = mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
+  struct waitv sv[2] = {{0, (uintptr_t)&sh[0], FUTEX_32, 0}, {0, (uintptr_t)&sh[1], FUTEX_32, 0}};
+  c = fork();
+  if (!c) { usleep(100000); sh[1] = 1; syscall(SYS_futex, &sh[1], FUTEX_WAKE, 1, NULL, NULL, 0); _exit(0); }
+  long v_10 = syscall(SYS_futex_waitv, sv, 2, 0, NULL, 0);
+  waitpid(c, NULL, 0);
+  P("futex_waitv woken %ld %ld\n", v_9, v_10);
+
+  // three waiters on sh[2]; one woken, two moved to sh[3], then woken there
+  sh[2] = sh[3] = 0; sh[4] = 0;
+  pid_t kids[3];
+  for (int i = 0; i < 3; i++) {
+    if (!(kids[i] = fork())) {
+      long rr = syscall(SYS_futex, &sh[2], FUTEX_WAIT, 0, NULL, NULL, 0);
+      if (!rr) __atomic_add_fetch(&sh[4], 1, __ATOMIC_SEQ_CST);
+      _exit(0);
+    }
+  }
+  usleep(300000);
+  long q = syscall(SYS_futex, &sh[2], FUTEX_CMP_REQUEUE, 1, 2, &sh[3], 0);
+  usleep(100000);
+  int after_requeue = (int)__atomic_load_n(&sh[4], __ATOMIC_SEQ_CST);
+  long q2 = syscall(SYS_futex, &sh[3], FUTEX_WAKE, 10, NULL, NULL, 0);
+  for (int i = 0; i < 3; i++) waitpid(kids[i], NULL, 0);
+  P("requeue %ld %d %ld %u\n", q, after_requeue, q2, sh[4]);
   return 0;
 }

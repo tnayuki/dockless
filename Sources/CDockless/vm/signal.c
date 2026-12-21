@@ -33,7 +33,7 @@ uint64_t deliverable(vtask_t *t) { return sig_unignored(t->proc, pending_now(t))
 void wake_waiters(void) {
   gpu_wake();
   pthread_cond_broadcast(&proc_cond);
-  for (int b = 0; b < FBUCKETS; b++) { pthread_mutex_lock(&fq[b].lock); for (fwaiter_t *w = fq[b].head; w; w = w->next) pthread_cond_signal(&w->cond); pthread_mutex_unlock(&fq[b].lock); }
+  for (int b = 0; b < FBUCKETS; b++) { pthread_mutex_lock(&fq[b].lock); for (fwaiter_t *w = fq[b].head; w; w = w->next) fwaiter_kick(w); pthread_mutex_unlock(&fq[b].lock); }
   futex_pi_kick();
   reclock_wake();
   ipc_wake();

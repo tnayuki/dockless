@@ -49,6 +49,37 @@ static void deadline(const int64_t *ts, int abs_rt, struct timespec *dl) {
   else { clock_gettime(CLOCK_REALTIME, dl); dl->tv_sec += ts[0]; dl->tv_nsec += ts[1]; if (dl->tv_nsec >= 1000000000) { dl->tv_sec++; dl->tv_nsec -= 1000000000; } }
 }
 
+// futex_waitv's group: woken once, by whichever of its futexes is woken first (fgroup_mu, after a bucket lock)
+struct fgroup { int woken; pthread_cond_t cond; };
+static pthread_mutex_t fgroup_mu = PTHREAD_MUTEX_INITIALIZER;
+void fwaiter_kick(fwaiter_t *w) {
+  if (!w->g) { pthread_cond_signal(&w->cond); return; }
+  pthread_mutex_lock(&fgroup_mu);
+  pthread_cond_signal(&w->g->cond);
+  pthread_mutex_unlock(&fgroup_mu);
+}
+// (its bucket's lock held) w woken: 1, or 0 for one of a group woken already (not counted)
+static int fwaiter_wake(fwaiter_t *w) {
+  if (!w->g) { w->woken = 1; pthread_cond_signal(&w->cond); return 1; }
+  pthread_mutex_lock(&fgroup_mu);
+  int fresh = !w->g->woken;
+  if (fresh) { w->g->woken = 1; w->woken = 1; pthread_cond_signal(&w->g->cond); }
+  pthread_mutex_unlock(&fgroup_mu);
+  return fresh;
+}
+// w's bucket locked, whichever it is in by now (a requeue may have moved it): its number
+static unsigned fwaiter_lock(fwaiter_t *w) {
+  for (;;) {
+    unsigned b = __atomic_load_n(&w->b, __ATOMIC_ACQUIRE);
+    pthread_mutex_lock(&fq[b].lock);
+    if (w->b == b) return b;
+    pthread_mutex_unlock(&fq[b].lock);
+  }
+}
+static void fwaiter_unlink(fwaiter_t *w) {  // (its bucket's lock held)
+  for (fwaiter_t **pp = &fq[w->b].head; *pp; pp = &(*pp)->next) if (*pp == w) { *pp = w->next; break; }
+}
+
 static int64_t futex_wait(mm_t *m, uint64_t va, uint32_t val, const int64_t *ts, int abs_rt, int shared, uint32_t bits) {
   if (!bits) return -EINVAL;
   fkey_t key;
@@ -64,22 +95,24 @@ static int64_t futex_wait(mm_t *m, uint64_t va, uint32_t val, const int64_t *ts,
     return -11;
   }
   sobj_get(key.obj);
-  fwaiter_t w = {key.space, key.addr, bits, 0, PTHREAD_COND_INITIALIZER, fq[b].head};
+  fwaiter_t w = {key.space, key.addr, bits, 0, PTHREAD_COND_INITIALIZER, fq[b].head, b, NULL};
   fq[b].head = &w;
   pthread_mutex_unlock(&m->lock);
   int64_t r = 0;
   pthread_mutex_unlock(&fq[b].lock);
   park_keep(self);
-  pthread_mutex_lock(&fq[b].lock);
+  b = fwaiter_lock(&w);
   struct timespec dl;
   if (ts) deadline(ts, abs_rt, &dl);
   while (!w.woken && !(self && (self->dead || deliverable(self)))) {
+    if (w.b != b) { pthread_mutex_unlock(&fq[b].lock); b = fwaiter_lock(&w); continue; }  // requeued: its new bucket's lock
     if (sleep_wait(&w.cond, &fq[b].lock, ts ? &dl : NULL) == ETIMEDOUT) { r = -110; break; }
     if (self && self->has_vcpu && __atomic_load_n(&vcpu_demand, __ATOMIC_ACQUIRE)) {  // another task needs it
-      pthread_mutex_unlock(&fq[b].lock); vcpu_yield(self); pthread_mutex_lock(&fq[b].lock);
+      pthread_mutex_unlock(&fq[b].lock); vcpu_yield(self); b = fwaiter_lock(&w);
     }
   }
-  for (fwaiter_t **pp = &fq[b].head; *pp; pp = &(*pp)->next) if (*pp == &w) { *pp = w.next; break; }
+  if (w.b != b) { pthread_mutex_unlock(&fq[b].lock); b = fwaiter_lock(&w); }
+  fwaiter_unlink(&w);
   pthread_mutex_unlock(&fq[b].lock);
   pthread_cond_destroy(&w.cond);
   sobj_put(key.obj);
@@ -96,7 +129,7 @@ static int64_t wake_key(fkey_t key, int n, uint32_t bits) {
   pthread_mutex_lock(&fq[b].lock);
   if (pi_queued(key)) { pthread_mutex_unlock(&fq[b].lock); return -EINVAL; }  // (a PI futex's, or WAIT_REQUEUE_PI's: Linux's EINVAL)
   for (fwaiter_t *w = fq[b].head; w && woke < n; w = w->next)
-    if (!w->woken && w->key1 == key.space && w->key2 == key.addr && (w->bits & bits)) { w->woken = 1; pthread_cond_signal(&w->cond); woke++; }
+    if (!w->woken && w->key1 == key.space && w->key2 == key.addr && (w->bits & bits)) woke += fwaiter_wake(w);
   pthread_mutex_unlock(&fq[b].lock);
   return woke;
 }
@@ -133,12 +166,28 @@ static int64_t futex_requeue(mm_t *m, uint64_t va, int nwake, int nmove, uint64_
     pthread_mutex_unlock(&m->lock);
     return -EINVAL;
   }
-  int woke = 0, moved = 0;
-  for (fwaiter_t *w = fq[b].head; w; w = w->next) {
-    if (w->woken || w->key1 != key.space || w->key2 != key.addr) continue;
-    if (woke < nwake) { w->woken = 1; pthread_cond_signal(&w->cond); woke++; }
-    else if (moved < nmove) { w->woken = 1; pthread_cond_signal(&w->cond); moved++; }  // woken instead of moved: they retry
+  // the first nwake woken, the next nmove moved to the second futex (its bucket's: both locked, the lower first;
+  // a moved waiter, told, takes its new bucket's lock to sleep under)
+  unsigned b2 = fhash(dest.space, dest.addr);
+  if (b2 != b && nmove) {
+    if (b2 < b) { pthread_mutex_unlock(&fq[b].lock); pthread_mutex_lock(&fq[b2].lock); pthread_mutex_lock(&fq[b].lock); }
+    else pthread_mutex_lock(&fq[b2].lock);
   }
+  int woke = 0, moved = 0;
+  for (fwaiter_t **pp = &fq[b].head, *w; (w = *pp);) {
+    if (w->woken || w->key1 != key.space || w->key2 != key.addr) { pp = &w->next; continue; }
+    if (woke < nwake) { woke += fwaiter_wake(w); pp = &w->next; continue; }
+    if (moved >= nmove) break;
+    moved++;
+    w->key1 = dest.space; w->key2 = dest.addr;
+    if (b2 != b) {
+      *pp = w->next;
+      w->next = fq[b2].head; fq[b2].head = w;
+      __atomic_store_n(&w->b, b2, __ATOMIC_RELEASE);
+      fwaiter_kick(w);
+    } else pp = &w->next;
+  }
+  if (b2 != b && nmove) pthread_mutex_unlock(&fq[b2].lock);
   pthread_mutex_unlock(&fq[b].lock);
   pthread_mutex_unlock(&m->lock);
   return woke + moved;
@@ -542,6 +591,78 @@ int64_t robust_get(vtask_t *t, int tid, uint64_t head_out, uint64_t len_out) {
   int w = t->mm->x86 == X86_32 ? 4 : 8;
   if (user_write(t->mm, head_out, &head, w) || user_write(t->mm, len_out, &len, w)) return -EFAULT;
   return 0;
+}
+
+// futex_waitv: up to 128 futexes (struct futex_waitv: the value, the address, FUTEX2 flags, reserved), woken by
+// any; the index of the one woken (the lowest of those woken), EAGAIN where a value differs when queued,
+// ETIMEDOUT at the absolute deadline on clock (CLOCK_MONOTONIC, CLOCK_REALTIME). Only 32-bit futexes (FUTEX2_SIZE_U32),
+// as Linux takes
+int64_t do_futex_waitv(vtask_t *t, uint64_t va, unsigned nr, unsigned flags, uint64_t tsva, int clock) {
+  mm_t *m = t->mm;
+  if (flags) return -EINVAL;
+  if (!nr || nr > 128 || !va) return -EINVAL;
+  int64_t ts[2];
+  if (tsva) {
+    if (clock != 0 && clock != 1) return -EINVAL;
+    if (user_read(m, tsva, ts, sizeof ts)) return -EFAULT;
+    if (ts[0] < 0 || ts[1] < 0 || ts[1] >= 1000000000) return -EINVAL;
+  }
+  struct { uint64_t val, uaddr; uint32_t flags, reserved; } v[128];
+  if (user_read(m, va, v, nr * sizeof *v)) return -EFAULT;
+  for (unsigned i = 0; i < nr; i++)
+    if ((v[i].flags & ~(3u | 128u)) || (v[i].flags & 3) != 2 || v[i].reserved || (v[i].val >> 32)) return -EINVAL;
+  struct fgroup g = {0, PTHREAD_COND_INITIALIZER};
+  fwaiter_t *w = calloc(nr, sizeof *w);
+  void **objs = calloc(nr, sizeof *objs);
+  if (!w || !objs) { free(w); free(objs); return -ENOMEM; }
+  int64_t r = 0;
+  unsigned queued = 0;
+  for (; queued < nr; queued++) {
+    fkey_t key;
+    uint32_t *word;
+    pthread_mutex_lock(&m->lock);
+    r = key_locked(m, v[queued].uaddr, !(v[queued].flags & 128), &key, &word, 0);
+    if (r) { pthread_mutex_unlock(&m->lock); break; }
+    unsigned b = fhash(key.space, key.addr);
+    pthread_mutex_lock(&fq[b].lock);
+    if (__atomic_load_n(word, __ATOMIC_SEQ_CST) != (uint32_t)v[queued].val) r = -11;
+    else {
+      sobj_get(key.obj);
+      objs[queued] = key.obj;
+      w[queued] = (fwaiter_t){key.space, key.addr, ~0u, 0, PTHREAD_COND_INITIALIZER, fq[b].head, b, &g};
+      fq[b].head = &w[queued];
+    }
+    pthread_mutex_unlock(&fq[b].lock);
+    pthread_mutex_unlock(&m->lock);
+    if (r) break;
+  }
+  int parked = !r;
+  if (parked) {
+    park_keep(self);
+    struct timespec dl;
+    if (tsva) deadline(ts, clock == 0 ? 1 : 2, &dl);
+    pthread_mutex_lock(&fgroup_mu);
+    while (!g.woken && !(self->dead || deliverable(self)))
+      if (sleep_wait(&g.cond, &fgroup_mu, tsva ? &dl : NULL) == ETIMEDOUT) { r = -110; break; }
+    pthread_mutex_unlock(&fgroup_mu);
+  }
+  for (unsigned i = 0; i < queued; i++) {
+    if (!w[i].g) continue;  // (not queued: its value differed)
+    unsigned b = fwaiter_lock(&w[i]);
+    fwaiter_unlink(&w[i]);
+    pthread_mutex_unlock(&fq[b].lock);
+    sobj_put(objs[i]);
+  }
+  int64_t idx = -1;
+  pthread_mutex_lock(&fgroup_mu);
+  for (unsigned i = 0; i < queued && idx < 0; i++) if (w[i].woken) idx = i;
+  pthread_mutex_unlock(&fgroup_mu);
+  if (idx >= 0) r = idx;
+  else if (!r && !self->dead && deliverable(self)) r = -4;
+  if (parked) unpark(self);
+  free(w); free(objs);
+  pthread_cond_destroy(&g.cond);
+  return r;
 }
 
 int64_t do_futex(vtask_t *t, uint64_t *a) {

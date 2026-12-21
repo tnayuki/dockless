@@ -314,7 +314,9 @@ struct proc {
 #define FD_MAX 1048576  // guest fd numbers, as Linux's default nr_open
 
 // ---- futexes: (mm, guest VA) for private memory, frame IPA and offset for shared memory
-typedef struct fwaiter { uint64_t key1, key2; uint32_t bits; int woken; pthread_cond_t cond; struct fwaiter *next; } fwaiter_t;
+// a futex waiter, in bucket b (a requeue moves it); g: futex_waitv's, one of a group that sleeps as one
+typedef struct fwaiter { uint64_t key1, key2; uint32_t bits; int woken; pthread_cond_t cond; struct fwaiter *next; unsigned b; struct fgroup *g; } fwaiter_t;
+void fwaiter_kick(fwaiter_t *w);  // (its bucket's lock held) a look again: a signal, a death
 #define FBUCKETS 256
 #define SIGBIT(n) (1ull << ((n) - 1))
 // a vforked child's exec or exit: its parent's task let go (proc_lock held)
@@ -557,6 +559,7 @@ void files_put(files_t *f);
 void futex_init(void);
 int64_t futex_wake(mm_t *m, uint64_t va, int n, int shared, uint32_t bits);
 int64_t do_futex(vtask_t *t, uint64_t *a);
+int64_t do_futex_waitv(vtask_t *t, uint64_t va, unsigned nr, unsigned flags, uint64_t tsva, int clock);
 void futex_exit(vtask_t *t);  // a thread ending or execing: its robust list, the PI futexes it owns
 // a wait of the calling task's on c (until dl, a realtime deadline, if dl): /proc shows it S while it waits
 static inline int sleep_wait(pthread_cond_t *c, pthread_mutex_t *mu, const struct timespec *dl) {

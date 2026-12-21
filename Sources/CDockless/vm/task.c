@@ -310,7 +310,7 @@ void proc_exit_locked(proc_t *p, int status) {
   p->status = status;
   for (vtask_t *t = p->tasks; t; t = t->next) if (t != self && !t->dead) { t->dead = 1; kick(t); }
   // futex waiters among them wake up on their own (they check dead)
-  for (int b = 0; b < FBUCKETS; b++) { pthread_mutex_lock(&fq[b].lock); for (fwaiter_t *w = fq[b].head; w; w = w->next) pthread_cond_signal(&w->cond); pthread_mutex_unlock(&fq[b].lock); }
+  for (int b = 0; b < FBUCKETS; b++) { pthread_mutex_lock(&fq[b].lock); for (fwaiter_t *w = fq[b].head; w; w = w->next) fwaiter_kick(w); pthread_mutex_unlock(&fq[b].lock); }
   futex_pi_kick();
   reclock_wake();  // (and record lock waiters)
   ipc_exit(p);     // (SEM_UNDO, and IPC waiters)
