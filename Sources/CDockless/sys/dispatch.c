@@ -269,7 +269,9 @@ int sys_poll_each(struct pollfd *pf, unsigned int n, int now, const int64_t *to)
   return r;
 }
 static int poll_raw(struct pollfd *pf, unsigned int n, int now, const int64_t *to);
-// a pipe whose writers are gone and that has nothing left says POLLHUP alone on Linux (the Mac's adds POLLIN);
+// a pipe whose writers are gone and that has nothing left says POLLHUP alone on Linux (the Mac's adds POLLIN:
+// CoreCLR polled on for it for the two seconds its exit waits); one whose readers are gone, POLLERR and
+// writable (the Mac's: POLLHUP);
 // a regular file is readable and writable, no more (DEFAULT_POLLMASK: the Mac's adds POLLPRI)
 static int poll_each(struct pollfd *pf, unsigned int n, int now, const int64_t *to) {
   int r;
@@ -297,12 +299,16 @@ static int poll_each(struct pollfd *pf, unsigned int n, int now, const int64_t *
     }
   }
   for (unsigned k = 0; r > 0 && k < n; k++) {
-    int hup = (pf[k].revents & (POLLIN | POLLHUP)) == (POLLIN | POLLHUP), pri = (pf[k].revents & POLLPRI) != 0;
+    int hup = (pf[k].revents & POLLHUP) != 0, pri = (pf[k].revents & POLLPRI) != 0;
     if (!hup && !pri) continue;
     struct stat st;
     int left = 0;
     if (fstat(pf[k].fd, &st)) continue;
-    if (hup && S_ISFIFO(st.st_mode) && !ioctl(pf[k].fd, FIONREAD, &left) && !left) pf[k].revents &= ~POLLIN;
+    if (hup && S_ISFIFO(st.st_mode)) {
+      if ((fcntl(pf[k].fd, F_GETFL) & O_ACCMODE) == O_WRONLY)
+        pf[k].revents = (short)(POLLERR | (pf[k].events & (POLLOUT | 0x100)));  // (0x100: Linux's POLLWRNORM)
+      else if (!ioctl(pf[k].fd, FIONREAD, &left) && !left) pf[k].revents &= ~(POLLIN | POLLRDNORM);
+    }
     if (pri && S_ISREG(st.st_mode)) pf[k].revents &= ~POLLPRI;
   }
   if (r > 0) { r = 0; for (unsigned k = 0; k < n; k++) r += pf[k].revents != 0; }  // (one left with none: not counted)

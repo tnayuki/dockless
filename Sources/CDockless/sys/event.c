@@ -472,6 +472,12 @@ int64_t do_epoll_wait(int ep, struct lepoll_event *out, int max, int ms) {
       if (k[i].flags & EV_ERROR) { ev = EPOLLERR; }
       else if (k[i].filter == EVFILT_READ) { ev = EPOLLIN; if (k[i].flags & EV_EOF) ev |= EPOLLHUP | EPOLLRDHUP; }
       else if (k[i].filter == EVFILT_WRITE) { ev = EPOLLOUT; if (k[i].flags & EV_EOF) ev |= EPOLLHUP | EPOLLERR; }
+      // a pipe's hangup as Linux's pipe_poll has it: readable only while bytes are left, no EPOLLRDHUP (a
+      // socket's), and the write end's an error, not a hangup (either filter tells of it at either end)
+      struct stat st;
+      if ((k[i].flags & (EV_EOF | EV_ERROR)) == EV_EOF && !fstat((int)k[i].ident, &st) && S_ISFIFO(st.st_mode))
+        ev = (fcntl((int)k[i].ident, F_GETFL) & O_ACCMODE) == O_WRONLY ? EPOLLERR | (k[i].filter == EVFILT_WRITE ? EPOLLOUT : 0)
+             : EPOLLHUP | (k[i].filter == EVFILT_READ && k[i].data > 0 ? EPOLLIN : 0);
       // (a pipe F_SETPIPE_SZ made smaller with no buffer free: not writable yet; a read freeing one is another event)
       if (k[i].filter == EVFILT_WRITE && npcaps && !(k[i].flags & EV_EOF) && !pipe_writable((int)k[i].ident)) {
         again = 1;
