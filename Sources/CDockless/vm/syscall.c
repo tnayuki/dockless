@@ -638,6 +638,7 @@ int vm_syscall(vtask_t *t) {
       proc_t *q = who ? proc_by_pid(who) : p;
       if (!q || q->zombie || (q != p && q->parent != p)) r = -3;
       else if (q->sid == q->pid || q->sid != p->sid) r = -1;  // a session leader, or a child in another session
+      else if (q != p && q->execed) r = -EACCES;  // a child that has run exec
       else {
         if (!pg) pg = q->pid;
         int ok = pg == q->pid;

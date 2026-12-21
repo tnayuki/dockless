@@ -272,6 +272,7 @@ struct proc {
   char cwd[4096];       // host path
   char gcwd[4096];      // guest path (the place: a directory mounted twice has one host path)
   int zombie, reaped;
+  int execed;           // exec has run in it (setpgid on it from its parent: EACCES)
   int status;           // wait status
   int exiting;
   vtask_t *vfork_parent;  // the task held by its vfork until this child execs or exits (vfork_release)

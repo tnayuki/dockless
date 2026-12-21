@@ -97,7 +97,10 @@ static int64_t set_sched(vtask_t *t, int pid, struct sattr *s, int set_policy, i
   int nice = s->nice < -20 ? -20 : s->nice > 19 ? 19 : s->nice;
   if (params == 2 && keep) nice = cur_nice;  // (sched_setattr's own nice only when it sets params)
   int sets_nice = params == 2 && !keep && !realtime(policy);
-  if (!policy_ok(policy)) r = policy == 6 ? -EPERM : -EINVAL;  // (DEADLINE: not here)
+  // (DEADLINE: not here, EPERM, once its parameters pass __checkparam_dl's checks)
+  int dl_bad = params == 2 && (!s->deadline || s->runtime < 1024 || (s->deadline >> 63) || (s->period >> 63) ||
+                               (s->period && s->period < s->deadline) || s->deadline < s->runtime);
+  if (!policy_ok(policy)) r = policy == 6 && !dl_bad ? -EPERM : -EINVAL;
   else if (!prio_ok(policy, prio)) r = -EINVAL;
   else if (!dkl_cap(&t->caps, CAP_SYS_NICE)) {
     if (realtime(policy)) r = -EPERM;                                       // (RLIMIT_RTPRIO 0)
