@@ -1462,7 +1462,7 @@ import Testing
     }
 
     // later calls as Linux answers them: vhangup and settimeofday without capabilities, readahead, cachestat,
-    // fchmodat2's flags
+    // fchmodat2's flags; native AIO
     @Test(arguments: ["newcalls", "newcalls-x86", "newcalls-i386"]) func laterCallsAsLinux(program: String) throws {
         let r = try F.dockless(["/tmp/dockless-tests/\(program)"], timeout: 30)
         let want = """
@@ -1470,6 +1470,11 @@ import Testing
             readahead ok EINVAL EBADF
             cachestat ok 4 0 1 EINVAL
             fchmodat2 ok 600 EOPNOTSUPP EINVAL EBADF ok 640
+            io_setup EFAULT EINVAL EINVAL EAGAIN ok
+            aio 2 2 7 9 8 9 1 hello aio
+            submit EINVAL EINVAL EFAULT EBADF EBADF
+            nowait 1 1 EAGAIN resfd 1
+            aio errors EINVAL EFAULT EINVAL ok EINVAL
 
             """
         #expect(r.status == 0 && r.stdout == want, "\(r.stdout) \(r.stderr)")

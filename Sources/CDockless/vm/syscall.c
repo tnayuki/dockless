@@ -365,6 +365,57 @@ static int64_t do_membarrier(vtask_t *t, int cmd, unsigned flags) {
 }
 
 // a guest system call; 1: this thread is done, 2: the whole process is
+int64_t vm_munmap(mm_t *m, uint64_t addr, uint64_t len) {
+  if (!len || (addr & (PG - 1)) || !mm_range_ok(m, addr, len)) return -EINVAL;
+  uint64_t end = PG_ROUND(addr + len);
+  pthread_mutex_lock(&m->lock);
+  end = vma_pad_end(m, end);  // (a shared mapping's: the chunk's rest mmap added goes with the program's part)
+  writeback(m, addr, end);
+  unmap_range(m, addr, end);
+  vma_cut(m, addr, end);
+  pthread_mutex_unlock(&m->lock);
+  return 0;
+}
+
+int64_t vm_fdcall(vtask_t *t, int nr, int fd, uint64_t a1, uint64_t a2, uint64_t a3) {
+  mm_t *m = t->mm;
+  proc_t *p = t->proc;
+  pthread_mutex_lock(&proc_lock);
+  int h = fd_host(p, fd);
+  if (h >= 0 && h < HREF_MAX && hopath[h]) h = -1;  // (O_PATH: EBADF)
+  if (h >= 0) href_get(h);
+  pthread_mutex_unlock(&proc_lock);
+  if (h < 0) return -EBADF;
+  ctx_t c = {0};
+  c.x[0] = (uint64_t)h; c.x[1] = a1; c.x[2] = a2; c.x[3] = a3; c.x[8] = (uint64_t)nr;
+  dkl_cwd = p->cwd; dkl_gcwd = p->gcwd;
+  sys_fsize = p->rlim[1][0]; sys_xfsz = 0;
+  sys_x86 = 0; sys_x86_nr = -1;
+  guest_io_t io;
+  sys_args_t args;
+  int64_t r = io_plan(m, nr, c.x, &io);
+  if (!r) r = sys_prepare_args(&args, nr, c.x);
+  if (!r) {
+    int parked = may_wait(nr, c.x, &args);
+    int coherent = (nr == 64 || nr == 68) && __atomic_load_n(&nfile_sobjs, __ATOMIC_RELAXED) != 0;
+    if (parked) { park(t); __atomic_store_n(&t->asleep, 1, __ATOMIC_RELAXED); }
+    c.io = &io; c.args = &args;
+    sys_dispatch_fds(&c, fdargs[nr]);
+    c.io = NULL; c.args = NULL;
+    if (parked) { __atomic_store_n(&t->asleep, 0, __ATOMIC_RELAXED); unpark(t); }
+    r = (int64_t)c.x[0];
+    if (sys_xfsz) { pthread_mutex_lock(&proc_lock); signal_task_locked(t, 25); pthread_mutex_unlock(&proc_lock); }  // SIGXFSZ
+    if (coherent && r > 0) {  // shared file mappings kept in step, as vm_syscall's writes
+      uint64_t off = written_at(h, nr != 68, a3, (int64_t)r);
+      if (io.flat.iov_base) sobj_written(h, off, (uint64_t)r, io.flat.iov_base);
+      else sobj_sync(h, off, (uint64_t)r, 1);
+    }
+  }
+  guest_io_done(&io, r);
+  pthread_mutex_lock(&proc_lock); href_put(h); pthread_mutex_unlock(&proc_lock);
+  return r;
+}
+
 int vm_syscall(vtask_t *t) {
   ctx_t *c = &t->ctx;
   if (t->fex) {
@@ -563,17 +614,8 @@ int vm_syscall(vtask_t *t) {
       if (file) { pthread_mutex_lock(&proc_lock); href_put(fd); pthread_mutex_unlock(&proc_lock); }
       break;
     }
-    case 215: {  // munmap
-      if (!a[1] || (a[0] & (PG - 1)) || !mm_range_ok(m, a[0], a[1])) { r = -EINVAL; break; }
-      uint64_t end = PG_ROUND(a[0] + a[1]);
-      pthread_mutex_lock(&m->lock);
-      end = vma_pad_end(m, end);  // (a shared mapping's: the chunk's rest mmap added goes with the program's part)
-      writeback(m, a[0], end);
-      unmap_range(m, a[0], end);
-      vma_cut(m, a[0], end);
-      pthread_mutex_unlock(&m->lock);
-      r = 0; break;
-    }
+    case 215: r = vm_munmap(m, a[0], a[1]); break;
+    case 0: case 1: case 2: case 3: case 4: case 292: r = do_aio(t, nr, a); break;  // native AIO (vm/aio.c)
     case 226:
       if ((t->persona & 0x0400000) && (a[2] & PROT_READ)) a[2] |= PROT_EXEC;  // (READ_IMPLIES_EXEC)
       pthread_mutex_lock(&m->lock); r = vm_mprotect(m, a[0], a[1], (int)a[2]); pthread_mutex_unlock(&m->lock); break;

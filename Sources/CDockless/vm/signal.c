@@ -37,6 +37,7 @@ void wake_waiters(void) {
   futex_pi_kick();
   reclock_wake();
   ipc_wake();
+  aio_wake();
 }
 
 // A SIGEMT interrupts the host call a task waits in (it returns EINTR), but one that lands before the

@@ -180,6 +180,23 @@ static uint64_t clock_ns(int clock) {
   clock_gettime(clock == 0 || clock == 8 ? CLOCK_REALTIME : CLOCK_MONOTONIC, &ts);  // REALTIME(_ALARM); the rest monotonic
   return (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec;
 }
+// an eventfd's counter up by one, as Linux's eventfd_signal (AIO's IOCB_FLAG_RESFD): h one of its host fds
+int efd_is(int h) {
+  pthread_mutex_lock(&efd_lock);
+  int i = efd_index(h), r = i >= 0 && !efds[i].timer;
+  pthread_mutex_unlock(&efd_lock);
+  return r;
+}
+void efd_signal(int h) {
+  pthread_mutex_lock(&efd_lock);
+  int i = efd_index(h);
+  if (i >= 0 && efds[i].wfd >= 0 && !efds[i].timer && efds[i].count < UINT64_MAX - 1) {
+    efds[i].count++;
+    char b = 1;
+    write(efds[i].wfd, &b, 1);
+  }
+  pthread_mutex_unlock(&efd_lock);
+}
 int64_t do_timerfd_create(int clock, int flags) {
   if (clock != 0 && clock != 1 && clock != 7 && clock != 8 && clock != 9) return -22;  // REALTIME, MONOTONIC, BOOTTIME and the alarms
   if (flags & ~(04000 | 02000000)) return -22;
