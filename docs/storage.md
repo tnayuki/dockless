@@ -424,6 +424,11 @@ inodes. Watching an image entry first copies it up.
   (`IN_OPEN`, and `IN_CREATE` for a file the open made), reads (`IN_ACCESS`), writes and truncations
   (`IN_MODIFY`), each descriptor's last close (`IN_CLOSE_WRITE` or `IN_CLOSE_NOWRITE`), names made, removed
   and moved, and attributes changed. A file a rename replaces gets `IN_ATTRIB` and `IN_DELETE_SELF`.
+- **dnotify** (`F_NOTIFY`) takes the same events as they are written, not from the ring, so its signal is
+  pending before the call that made the change returns, as on Linux: `F_SETSIG`'s with `POLL_MSG` and the
+  descriptor, or `SIGIO`. A directory hears its own inode's changes and its entries', `DN_RENAME` only for
+  a rename within it, and once unless `DN_MULTISHOT`. A bind mount's directory takes the call and hears
+  nothing.
 - **A bind mount's** watches stay on FSEvents and the host path, which merges flags, reports no opens,
   reads or closes without a write, and comes about 20 ms late.
 

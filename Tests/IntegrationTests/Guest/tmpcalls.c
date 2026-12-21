@@ -1,6 +1,9 @@
 // Calls on a tmpfs mount (/t), as Linux's tmpfs answers them: extended attributes kept, a working directory
-// renamed followed, inotify's events on it (the engine's own, in Linux's order).
+// renamed followed, inotify's events on it (the engine's own, in Linux's order), dnotify's
+// signals (within the call that made the change).
+#define _GNU_SOURCE
 #include <errno.h>
+#include <signal.h>
 #include <fcntl.h>
 #include <stdio.h>
 #include <string.h>
@@ -27,6 +30,19 @@ static void events(int in) {
     at += (long)sizeof *e + e->len;
   }
   printf("\n");
+}
+
+// dnotify's signals: each one's descriptor (si_fd), SIGIO's counted
+static int dn_fds[16], dn_n, dn_io;
+static void dn_handler(int sig, siginfo_t *si, void *uc) {
+  (void)uc;
+  if (sig == SIGIO) dn_io++;
+  else if (dn_n < 16 && si->si_code == POLL_MSG) dn_fds[dn_n++] = si->si_fd;
+}
+static void dn_print(const char *what, int a, int b) {
+  printf(" %s", what);
+  for (int k = 0; k < dn_n; k++) printf("%c", dn_fds[k] == a ? 'p' : dn_fds[k] == b ? 's' : '?');
+  dn_n = 0;
 }
 
 // a call's answer, its error's name taken at once
@@ -90,5 +106,31 @@ int main(void) {
   close(open("/t/w/i", O_CREAT | O_WRONLY, 0644));
   printf("oneshot %d", ow == dw);
   events(in);
+  // dnotify: F_SETSIG's signal with the descriptor, a directory's own change and its entries'; DN_RENAME only
+  // for a rename within it; without DN_MULTISHOT once, and SIGIO without F_SETSIG
+  struct sigaction sa = {0};
+  sa.sa_sigaction = dn_handler;
+  sa.sa_flags = SA_SIGINFO;
+  sigaction(SIGRTMIN + 1, &sa, NULL);
+  sigaction(SIGIO, &sa, NULL);
+  mkdir("/t/n", 0700);
+  close(open("/t/a", O_CREAT | O_WRONLY, 0644));
+  int pd = open("/t", O_RDONLY), sd = open("/t/n", O_RDONLY);
+  int f1 = fcntl(pd, F_SETSIG, SIGRTMIN + 1), f2 = fcntl(sd, F_SETSIG, SIGRTMIN + 1);
+  int f3 = fcntl(pd, F_NOTIFY, DN_ATTRIB | DN_RENAME | DN_MULTISHOT), f4 = fcntl(sd, F_NOTIFY, DN_ATTRIB | DN_RENAME | DN_MULTISHOT);
+  printf("dnotify %d %d %d %d %d", f1, f2, f3, f4, fcntl(pd, F_GETSIG) == SIGRTMIN + 1);
+  chmod("/t/n", 0755);
+  dn_print("chmod", pd, sd);
+  rename("/t/a", "/t/b");
+  dn_print("rename", pd, sd);
+  rename("/t/b", "/t/n/b");
+  dn_print("out", pd, sd);
+  int xd = open("/t/x", O_RDONLY);
+  printf(" file %s", E(fcntl(xd, F_NOTIFY, DN_CREATE)));
+  int qd = open("/t/n", O_RDONLY);
+  fcntl(qd, F_NOTIFY, DN_CREATE);
+  close(open("/t/n/c1", O_CREAT | O_WRONLY, 0644));
+  close(open("/t/n/c2", O_CREAT | O_WRONLY, 0644));
+  printf(" sigio %d\n", dn_io);
   return 0;
 }

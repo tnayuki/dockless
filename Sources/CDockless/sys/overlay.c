@@ -127,8 +127,10 @@ int ov_ev_watched(int t) {  // (a tmpfs mount's ring not made yet: none, as no w
   struct ovring *r = t >= OV_TMP_T && t < OV_TMP_T + 64 ? __atomic_load_n(&ov_tmprings[t - OV_TMP_T], __ATOMIC_ACQUIRE) : ov_ring(t);
   return r && (int64_t)__atomic_load_n(&r->pad[0], __ATOMIC_ACQUIRE) > 0;
 }
+void (*ov_ev_hook)(uint32_t mask, uint64_t dir, uint64_t ino, uint32_t mode, uint32_t cookie);
 void ov_ev_put(uint32_t mask, uint64_t dir, const char *name, size_t nl, uint64_t ino, uint32_t mode, int last, uint32_t cookie) {
   if (ov_quiet) return;
+  if (ov_ev_hook) ov_ev_hook(mask, dir, ino, mode, cookie);  // (dnotify's, vm/inotify.c: as it happens, not from the ring)
   uint64_t any = dir ? dir : ino, m = (1ull << NS_TSHIFT) - 1;
   struct ovring *r = ov_ring((int)(any >> NS_TSHIFT));
   if (!r || nl > 255) return;

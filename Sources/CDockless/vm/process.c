@@ -8,6 +8,7 @@ int hrefs[HREF_MAX] = {0};
 uint64_t hwino[HREF_MAX] = {0};  // a name store's file opened to write: its inode (tagged, sys/overlay.c)
 uint8_t hfull[HREF_MAX] = {0};   // a host fd the guest opened as /dev/full (the Mac's /dev/zero): writes fail, ENOSPC
 uint8_t hopath[HREF_MAX] = {0};  // a host fd the guest opened with O_PATH (an ordinary read-only open on the Mac)
+uint8_t hsig[HREF_MAX] = {0};    // a host fd's F_SETSIG signal (0: SIGIO)
 uint8_t htmp[HREF_MAX] = {0};    // a tmpfs file opened (1; 2: for writing), its inotify events (vm/syscall.c)
 uint8_t hkind[HREF_MAX] = {0};  // 0: not looked at, 1: never makes a call wait (files, /dev/null...), 2: may
 
@@ -158,6 +159,8 @@ void href_put(int h) {
   if (h < 0 || h >= HREF_MAX || --hrefs[h] > 0) return;
   hrefs[h] = 0;
   if (hwino[h]) { ov_ev_put(IN_CLOSE_WRITE, 0, NULL, 0, hwino[h], 0, 0, 0); hwino[h] = 0; }
+  hsig[h] = 0;
+  dn_close(NULL, h);
   if (htmp[h]) { if (tmpfs_watched()) tmpfs_event(htmp[h] & 2 ? IN_CLOSE_WRITE : IN_CLOSE_NOWRITE, NULL, h, NULL, 0, 0); htmp[h] = 0; }
   hkind[h] = 0;
   hopath[h] = 0;
@@ -215,6 +218,7 @@ int fd_install_at(proc_t *p, int h, int g, int cloexec) {
   href_get(h);
   int old = f->host[g];
   f->host[g] = h; f->cloexec[g] = cloexec;
+  if (old >= 0) dn_close(f, old);
   if (old >= 0) reclock_closed(f, old);  // (dup2's close of what was there: the process's POSIX locks on its file)
   href_put(old);
   return g;
@@ -223,6 +227,7 @@ void fd_drop(proc_t *p, int g) {
   int h = fd_host(p, g);
   if (h < 0) return;
   p->files->host[g] = -1;
+  dn_close(p->files, h);
   reclock_closed(p->files, h);
   href_put(h);
 }
@@ -250,7 +255,7 @@ void files_exec(proc_t *p) {
 void files_put(files_t *f) {
   if (--f->users) return;
   reclock_files_gone(f);
-  for (int k = 0; k < f->n; k++) href_put(f->host[k]);
+  for (int k = 0; k < f->n; k++) { if (f->host[k] >= 0) dn_close(f, f->host[k]); href_put(f->host[k]); }
   free(f->host);
   free(f->cloexec);
   f->host = NULL; f->cloexec = NULL; f->n = 0;
