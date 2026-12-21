@@ -7,7 +7,7 @@
 #                   without it as incomplete; /r/.done, the same, is what run.sh waits for)
 #
 #   run-in-container.sh gvisor|ltp SHARD SHARDS     (/p/passing.txt, if there: only what passed on Linux)
-# ONLY: test names, space-separated, to run those alone (any shard).
+# ONLY: test names or shell patterns of them (inotify*), space-separated, to run those alone (any shard).
 # TIMEOUT: the seconds a test may take (default 900). IDLE: the seconds a gVisor test may go without
 # printing before it counts as hung (default 120). LTP_TIMEOUT_MUL is LTP's own, passed through.
 set -u
@@ -118,11 +118,18 @@ ltp_test() {
   echo "$name $rc $(($(date +%s) - start))s"
 }
 
-# whether the test at $i is this shard's; with ONLY (test names, space-separated): whether it is one of them,
-# whatever the shard
+# whether the test at $i is this shard's; with ONLY (test names or patterns, space-separated): whether it is
+# one of them, whatever the shard
 picked() {
+  local p found=1
   if [ -n "${ONLY:-}" ]; then
-    case " $ONLY " in *" $1 "*) return 0 ;; *) return 1 ;; esac
+    set -f  # (the patterns are of tests, not of files here)
+    for p in $ONLY; do
+      # shellcheck disable=SC2254
+      case "$1" in $p) found=0; break ;; esac
+    done
+    set +f
+    return $found
   fi
   [ $((i % shards)) -eq "$shard" ]
 }
