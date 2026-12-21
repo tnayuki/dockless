@@ -332,6 +332,10 @@ In API binds, a source starting with `/`, `.` or `~` is a host path. The server 
 paths from `/` and expands `~` to its home. A structured bind requires a path. Inspect shows the
 resolved source and counts only named and anonymous volumes as volume users. Tmpfs mounts have
 no external source. In comma-separated options only a whole `ro` marks a mount read-only.
+A tmpfs mount (`--tmpfs`, or `Mounts` of type `tmpfs`) is a host directory of the container's that
+the engine treats as a tmpfs (`tmpfs=SIZE`): statfs says tmpfs, and its `size=` (`k`, `m`, `g`, `t`
+binary suffixes) or `SizeBytes` limits it. The limit is counted again only when the last count plus
+the growth since would pass it. A read-only one stays a plain read-only directory.
 
 Bind mounts (`-v /host/path:...`) expose the user's own Mac files with APFS names.
 The server passes its bind mounts to the engine with the `caller` option. Under that option, a file the Mac

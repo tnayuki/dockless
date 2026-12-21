@@ -1753,6 +1753,24 @@ import Testing
         #expect(Fixture.words(Self.text(try Self.call("GET", "/containers/vn1/logs?stdout=1&stderr=1").body)) == "upper lower")
     }
 
+    // --tmpfs (HostConfig.Tmpfs) and a tmpfs mount (Mounts' TmpfsOptions): the engine's tmpfs, its size= its own
+    @Test func tmpfsMountsAreTmpfs() throws {
+        let server = try Self.startServer()
+        defer {
+            _ = try? Self.call("DELETE", "/containers/tm?force=1")
+            Self.stopServer(server)
+        }
+        try Self.alpine()
+        let body: [String: Any] = [
+            "Image": "alpine:3.22", "Cmd": ["sh", "-c", "stat -f -c '%T %b' /a /b"],
+            "HostConfig": ["Tmpfs": ["/a": "rw,exec,size=1m"], "Mounts": [["Type": "tmpfs", "Target": "/b", "TmpfsOptions": ["SizeBytes": 2_097_152]]]],
+        ]
+        #expect(try Self.call("POST", "/containers/create?name=tm", body).status == 201)
+        #expect(try Self.call("POST", "/containers/tm/start").status == 204)
+        #expect(try Self.json("POST", "/containers/tm/wait")["StatusCode"] as? Int == 0)
+        #expect(Self.text(try Self.call("GET", "/containers/tm/logs?stdout=1&stderr=1").body) == "tmpfs 256\ntmpfs 512\n")
+    }
+
     // inotify in a name store (the root, a volume): by inode, names' changes from the store's events, a write's
     // and a last close's from the engine; as Linux reports them
     @Test func watchesInNameStores() throws {
