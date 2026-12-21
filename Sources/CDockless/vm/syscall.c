@@ -752,6 +752,7 @@ int vm_syscall(vtask_t *t) {
     case 283: r = do_membarrier(t, (int)a[0], (unsigned)a[1]); break;
     case 98: r = do_futex(t, a); if (vm_log && (vm_log > 2 || (r < 0 && (vm_log > 1 || (r != -11 && r != -110 && r != -4))))) fprintf(stderr, "[dockless] pid %d tid %d futex %llx op %llx val %llx ts %llx -> %lld\n", p->pid, t->tid, a[0], a[1], a[2], a[3], r); break;
     case 129: r = do_kill(t, (int)a[0], (int)a[1]); break;
+    case 449: r = do_futex_waitv(t, a[0], (unsigned)a[1], (unsigned)a[2], a[3], (int)a[4]); break;  // (vm/futex.c)
     case 434: r = do_pidfd_open(t, (int)a[0], (unsigned)a[1]); break;  // pidfd_open (vm/pidfd.c)
     case 424: r = do_pidfd_send_signal(t, (int)a[0], (int)a[1], a[2], (unsigned)a[3]); break;  // pidfd_send_signal
     case 130: r = do_tkill(t, 0, (int)a[0], (int)a[1]); break;
