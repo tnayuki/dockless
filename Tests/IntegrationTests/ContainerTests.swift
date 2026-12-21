@@ -1443,11 +1443,13 @@ import Testing
     }
 
     // process and descriptor calls' errors in Linux's order: setgroups' list not readable, positioned calls on a
-    // pipe, SCHED_DEADLINE's parameters, setpgid on a child that has run exec
+    // pipe, SCHED_DEADLINE's parameters, setpgid on a child that has run exec; close_range's unshare, poll on a
+    // regular file, a core signal's death
     @Test(arguments: ["proccalls", "proccalls-x86", "proccalls-i386"]) func processCallErrorsAsLinux(program: String) throws {
         let r = try F.dockless(["/tmp/dockless-tests/\(program)"], timeout: 30)
         let want = """
             groups EFAULT pipe ESPIPE ESPIPE deadline EINVAL EPERM setpgid EACCES
+            unshare 0 ok poll 1 0x5 core 2 3
 
             """
         #expect(r.status == 0 && r.stdout == want, "\(r.stdout) \(r.stderr)")
@@ -1913,7 +1915,7 @@ import Testing
         let r = try F.dockless(["/tmp/dockless-tests/rlimits"], options: ["--caps", "a80425fb"], timeout: 60)
         #expect(
             r.stdout
-                == "cpu inf inf\nfsize inf inf\ndata inf inf\nstack 8388608 inf\ncore inf inf\nrss inf inf\nnproc inf inf\n"
+                == "cpu inf inf\nfsize inf inf\ndata inf inf\nstack 8388608 inf\ncore 0 0\nrss inf inf\nnproc inf inf\n"
                 + "nofile 1024 524288\nmemlock 8388608 8388608\nas inf inf\nlocks inf inf\nsigpending - -\n"
                 + "msgqueue 819200 819200\nnice 0 0\nrtprio 0 0\nrttime inf inf\nbad resource=-22\n"
                 + "Limit                     Soft Limit           Hard Limit           Units     \n"

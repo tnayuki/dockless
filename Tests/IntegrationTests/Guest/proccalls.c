@@ -1,8 +1,13 @@
 // process and descriptor calls' errors in Linux's order: setgroups past what is kept with a list not readable
 // (EFAULT), pwritev2 and pread on a pipe (ESPIPE before the end's mode), sched_setattr of SCHED_DEADLINE with
-// a runtime past its deadline (EINVAL before EPERM), setpgid on a child that has run exec (EACCES)
+// a runtime past its deadline (EINVAL before EPERM), setpgid on a child that has run exec (EACCES);
+// close_range's CLOSE_RANGE_UNSHARE in a CLONE_FILES child (the parent's descriptor stays), poll on a regular
+// file (POLLIN and POLLOUT, no POLLPRI), a core signal's death (CLD_KILLED: no core is written)
 #define _GNU_SOURCE
 #include <errno.h>
+#include <fcntl.h>
+#include <poll.h>
+#include <sched.h>
 #include <grp.h>
 #include <signal.h>
 #include <stdint.h>
@@ -64,5 +69,19 @@ int main(void) {
   printf("\n");
   close(go[1]);
   waitpid(c, NULL, 0);
+  int fd = open("/tmp/proccalls", O_RDWR | O_CREAT, 0600);
+  pid_t k = syscall(SYS_clone, CLONE_FILES | SIGCHLD, 0, 0, 0, 0);
+  if (!k) _exit(syscall(SYS_close_range, fd, fd, 2) == 0 && fcntl(fd, F_GETFD) < 0 ? 0 : 1);  // CLOSE_RANGE_UNSHARE
+  int st = 0;
+  waitpid(k, &st, 0);
+  printf("unshare %d %s", WEXITSTATUS(st), e(fcntl(fd, F_GETFD)));
+  struct pollfd pf = {fd, POLLIN | POLLPRI | POLLOUT, 0};
+  int n = poll(&pf, 1, 0);
+  printf(" poll %d %#x", n, pf.revents);
+  pid_t q = fork();
+  if (!q) { signal(SIGQUIT, SIG_DFL); raise(SIGQUIT); _exit(0); }
+  siginfo_t si = {0};
+  waitid(P_PID, q, &si, WEXITED);
+  printf(" core %d %d\n", si.si_code, si.si_status);
   return 0;
 }
