@@ -675,9 +675,12 @@ int sys_prepare_args(sys_args_t *args, int nr, const uint64_t *x) {
   int r = sys_path_override && nr == 56 ? (strlcpy(args->names[0], sys_path_override, sizeof args->names[0]), 0)
                                         : guest_str(x[first], args->names[0], sizeof args->names[0]);
   if (!r && nr == 291) r = path_flags(nr, x);  // (statx: its name read first)
-  if (r || second < 0) return r;
-  args->path[second] = args->names[1];
-  return guest_str(x[second], args->names[1], sizeof args->names[1]);
+  if (!r && second >= 0) {
+    args->path[second] = args->names[1];
+    r = guest_str(x[second], args->names[1], sizeof args->names[1]);
+  }
+  // (openat2's own walk has kept to the root already)
+  return r || !sys_rooted() || (sys_path_override && nr == 56) ? r : sys_root_args(args, nr, x);
 }
 
 // socket(2)'s arguments, checked in Linux's order before Darwin sees them (the sandbox
@@ -1475,6 +1478,11 @@ void sys_dispatch(ctx_t *c) {
       r = sys_readlink_at((int)A0, c->args->path[1], p2, sizeof p2);
       if (r == -2 && gpu_sys_parent(c->args->path[1])) r = -22;  // implicit directory, unless the image supplied it
       if (r < 0) break;
+      if (sys_rooted() && r < (int64_t)sizeof p2 && !strncmp(c->args->path[1], "/proc/", 6)) {  // (a file's place: as it is from the caller's root)
+        p2[r] = 0;
+        sys_root_view(p2);
+        r = (int64_t)strlen(p2);
+      }
       if ((uint64_t)r > A3) r = (int64_t)A3;
       if (copy_to_guest(A2, p2, (size_t)r)) r = -14;
       break;
@@ -1834,7 +1842,9 @@ void sys_dispatch(ctx_t *c) {
       if (nr == 203 && un && ln > 2) {  // (the caller's write permission on the socket's file, as Linux's unix_find_bsd)
         char gp[110] = {0};
         memcpy(gp, la + 2, ln - 2 < sizeof gp - 1 ? ln - 2 : sizeof gp - 1);
-        if ((r = perm_connect(gp))) break;
+        char rp[4096];
+        if (sys_rooted() && (r = sys_chroot_path(-100, gp, 1, 0, rp))) break;
+        if ((r = perm_connect(sys_rooted() ? rp : gp))) break;
       }
       if (nr == 203 && un && (r = sp_connecting((int)A0, sun))) break;
       int abstract = ln > 2 && *(const uint16_t *)la == 1 && !la[2];  // an abstract name (socket.c)

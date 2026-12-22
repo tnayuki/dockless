@@ -3,7 +3,7 @@
 // a runtime past its deadline (EINVAL before EPERM), setpgid on a child that has run exec (EACCES);
 // close_range's CLOSE_RANGE_UNSHARE in a CLONE_FILES child (the parent's descriptor stays), poll on a regular
 // file (POLLIN and POLLOUT, no POLLPRI), a core signal's death (CLD_KILLED: no core is written); adjtimex's
-// read and its EINVAL and EPERM, chroot's checks (the container's root taken, another ENOSYS, EPERM without
+// read and its EINVAL and EPERM, chroot's checks (the container's root taken, one not there, EPERM without
 // CAP_SYS_CHROOT), RNDGETENTCNT, sendfile to a full nonblocking datagram socket (EAGAIN); a child's default timer
 // slack (its creator's current); capset of an inheritable capability out of the bounding set (EPERM); times'
 // and getrusage's CPU time the process's own and its waited-for children's
@@ -100,7 +100,7 @@ int main(void) {
   tx.modes = ADJ_OFFSET;
   P(adjtimex(&tx));
   printf(" chroot");
-  P(chroot("/")); P(chroot("/tmp")); P(chroot("/nonexistent"));
+  P(chroot("/")); P(chroot("/nonexistent"));
   int rnd = open("/dev/urandom", O_RDONLY), cnt = 0;
   ioctl(rnd, RNDGETENTCNT, &cnt);
   printf(" rnd %d", cnt);

@@ -138,18 +138,18 @@ int64_t dkl_test_vm_syscall(vtask_t *t, int nr, uint64_t a0, uint64_t a1, uint64
   vtask_t *was_self = self;
   mm_t *was_mm = dkl_mm;
   struct dkl_ids *was_ids = dkl_ids_cur;
-  const char *was_cwd = dkl_cwd, *was_gcwd = dkl_gcwd;
+  const char *was_cwd = dkl_cwd, *was_gcwd = dkl_gcwd, *was_groot = dkl_groot;
   int (*was_proc)(const char *, char *, int, const char *) = dkl_proc_hook, (*was_fd)(int) = dkl_fd_hook, (*was_adopt)(const int *, int, int *) = dkl_adopt_hook;
   struct dkl_caps *was_caps = dkl_caps_cur;
   struct dkl_pflags *was_flags = dkl_pflags_cur;
-  self = t; dkl_mm = t->mm; dkl_ids_cur = &t->ids; dkl_pflags_cur = &t->proc->pflags; dkl_caps_cur = &t->caps; dkl_cwd = t->proc->cwd; dkl_gcwd = t->proc->gcwd;
+  self = t; dkl_mm = t->mm; dkl_ids_cur = &t->ids; dkl_pflags_cur = &t->proc->pflags; dkl_caps_cur = &t->caps; dkl_cwd = t->proc->cwd; dkl_gcwd = t->proc->gcwd; dkl_groot = t->proc->root;
   void (*was_rights)(int, const char *, const int *, int, int) = dkl_rights_hook;
   dkl_proc_hook = vm_proc; dkl_fd_hook = vm_fd; dkl_adopt_hook = vm_adopt; dkl_rights_hook = peercred_rights;
   memset(t->ctx.x, 0, sizeof t->ctx.x);
   t->ctx.x[0] = a0; t->ctx.x[1] = a1; t->ctx.x[2] = a2; t->ctx.x[3] = a3; t->ctx.x[4] = a4; t->ctx.x[5] = a5; t->ctx.x[8] = (uint64_t)nr;
   int d = vm_syscall(t);
   if (done) *done = d;
-  self = was_self; dkl_mm = was_mm; dkl_ids_cur = was_ids; dkl_caps_cur = was_caps; dkl_pflags_cur = was_flags; dkl_cwd = was_cwd; dkl_gcwd = was_gcwd;
+  self = was_self; dkl_mm = was_mm; dkl_ids_cur = was_ids; dkl_caps_cur = was_caps; dkl_pflags_cur = was_flags; dkl_cwd = was_cwd; dkl_gcwd = was_gcwd; dkl_groot = was_groot;
   dkl_proc_hook = was_proc; dkl_fd_hook = was_fd; dkl_adopt_hook = was_adopt; dkl_rights_hook = was_rights;
   return (int64_t)t->ctx.x[0];
 }

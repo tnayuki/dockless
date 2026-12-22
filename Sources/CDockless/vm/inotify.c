@@ -270,8 +270,12 @@ int64_t ino_add(proc_t *p, int fd, const char *guest, uint32_t mask) {
   int n = vino_of(fd_host(p, fd));
   pthread_mutex_unlock(&proc_lock);
   if (n < 0) return -EINVAL;
-  char host[4096], real[PATH_MAX];
+  char host[4096], real[PATH_MAX], rooted[4096];
   int r;
+  if (sys_rooted()) {
+    if ((r = sys_chroot_path(-100, guest, !(mask & IN_DONT_FOLLOW), 0, rooted))) return r;
+    guest = rooted;
+  }
   if (sys_ns_on()) {  // in a name store: by its inode (one of the image's copied up)
     struct stat ns;
     uint64_t ino;

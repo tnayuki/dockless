@@ -275,6 +275,7 @@ struct proc {
   files_t *files;
   char cwd[4096];       // host path
   char gcwd[4096];      // guest path (the place: a directory mounted twice has one host path)
+  char root[4096];      // its root (chroot): a guest path, canonical; empty the container's own
   int zombie, reaped;
   int execed;           // exec has run in it (setpgid on it from its parent: EACCES)
   uint64_t cpu[4];      // CPU time (ns): user and system of its ended threads; of its children waited for, theirs and their children's

@@ -372,6 +372,7 @@ int64_t do_clone(vtask_t *t, uint64_t flags, uint64_t newsp, uint64_t ptid, uint
     np->pgid = p->pgid; np->sid = p->sid;
     strlcpy(np->cwd, p->cwd, sizeof np->cwd);
     strlcpy(np->gcwd, p->gcwd, sizeof np->gcwd);
+    strlcpy(np->root, p->root, sizeof np->root);
     if (flags & 0x400) { np->files = p->files; p->files->users++; } else np->files = files_dup(p->files);
     np->mm = m;  // the process's reference: the fork's own, or a new one on a shared address space
     if (flags & 0x100) __atomic_add_fetch(&m->users, 1, __ATOMIC_SEQ_CST);

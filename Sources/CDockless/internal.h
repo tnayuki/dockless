@@ -38,6 +38,10 @@ extern __thread int sys_nofollow;    // fchmodat2's AT_SYMLINK_NOFOLLOW, for its
 void efd_signal(int h);              // an eventfd's counter up by one (sys/event.c)
 int efd_is(int h);                   // whether h is an eventfd's (not a timerfd's)
 extern __thread const char *dkl_gcwd;  // the same, its guest path
+extern __thread const char *dkl_groot;  // its root when it has one of its own (chroot; a guest path), else "" or NULL (sys/chroot.c)
+int sys_rooted(void);                // whether it has
+int sys_chroot_path(int dirfd, const char *path, int follow, int real, char out[4096]);  // its path in the container's tree
+int sys_root_view(char *g);          // the other way, in place: -1 outside its root
 // Linux arm64's struct stat, shared with the x86 ABI converters.
 struct lstat {
   uint64_t dev, ino; uint32_t mode, nlink, uid, gid; uint64_t rdev, pad1; int64_t size; int32_t blksize, pad2;

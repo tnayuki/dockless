@@ -435,6 +435,10 @@ int stat_host(int fd, const char *path, struct stat *st);
 void ov_upper_lstat(const struct ovr *o, struct lstat *l);
 const char *sys_mount_guest(int i);
 extern __thread const char *dkl_cwd, *dkl_gcwd;
+int sys_root_args(sys_args_t *args, int nr, const uint64_t *x);  // sys/chroot.c
+int perm_search(const char *dir, int real);  // a directory of a rooted process's walk, searchable: 0, -EACCES, -ENOTDIR (or a lookup's error)
+uint64_t perm_who(int real);
+int perm_link(const char *link, int real);  // its last link, followed as protected_symlinks lets it
 int vfd_is(int h);
 int vfd_is_dir(int h);
 int vfd_canon(int h, char *out);  // its path now (4096 bytes): 0, -1 if h is none
