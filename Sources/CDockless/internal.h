@@ -93,6 +93,7 @@ int64_t vfd_left(int h, int64_t at);  // an image's file: what is left of it pas
 extern __thread int sys_poll_now;            // vm/: ppoll and epoll_pwait look without waiting (a signal pending)
 extern __thread int sys_poll_timed;          // vm/: ppoll's timeout read already: 1 none, 2 sys_poll_ts (0: not read)
 extern __thread int64_t sys_poll_ts[2];
+extern __thread int64_t sys_cpu_now;
 int sys_poll_each(struct pollfd *pf, unsigned int n, int now, const int64_t *to);
 
 // vm/tty.c: the caller's terminal as the container's (-t), opened before the sandbox; and execs' (-t)

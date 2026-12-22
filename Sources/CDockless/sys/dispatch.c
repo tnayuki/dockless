@@ -160,6 +160,7 @@ static int sys_poll_until(struct pollfd *pf, unsigned int n, const int64_t *ts) 
 }
 int adopt(const int *h, int n, int *g) { if (dkl_adopt_hook) return dkl_adopt_hook(h, n, g); memcpy(g, h, n * sizeof *g); return 0; }
 __thread int dkl_uname26;
+__thread int64_t sys_cpu_now = -1;  // a CPU clock's time, the guest process's own (vm/), for clock_nanosleep until one
 int host_fd(int fd) { return dkl_fd_hook ? dkl_fd_hook(fd) : fd; }
 
 void sys_init(const char *r, const char *self) {
@@ -1639,7 +1640,8 @@ void sys_dispatch(ctx_t *c) {
       uint64_t out = nr == 101 ? A1 : A3;
       if (nr == 115 && (A1 & 1)) {
         struct timespec now;
-        clock_gettime(linux_clock_mac((int)A0), &now);
+        if (((int)A0 == 2 || (int)A0 < 0) && sys_cpu_now >= 0) now = (struct timespec){sys_cpu_now / 1000000000, sys_cpu_now % 1000000000};
+        else clock_gettime(linux_clock_mac((int)A0), &now);
         ts.tv_sec -= now.tv_sec; ts.tv_nsec -= now.tv_nsec;
         if (ts.tv_nsec < 0) { ts.tv_sec--; ts.tv_nsec += 1000000000; }
         if (ts.tv_sec < 0) { r = 0; break; }

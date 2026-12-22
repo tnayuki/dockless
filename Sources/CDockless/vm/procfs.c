@@ -309,9 +309,10 @@ static uint64_t proc_rss_pages(mm_t *m, uint64_t *size, uint64_t *locked) {
 // a thread's state: S while it waits in a call (sleep_wait, or a host call that may wait), R otherwise (LTP and
 // others wait for S to know a child sleeps in a call; one shown S before it got there lost the race)
 static char run_state(const vtask_t *t) { return t && t != self && __atomic_load_n(&t->asleep, __ATOMIC_RELAXED) ? 'S' : 'R'; }
-static void stat_line(FILE *f, int pid, const char *comm, char state, int ppid, int pgid, int sid, int nth, uint64_t start_ns, uint64_t vsize, uint64_t rss) {
-  fprintf(f, "%d (%.15s) %c %d %d %d 0 -1 4194304 0 0 0 0 0 0 0 0 20 0 %d 0 %llu %llu %llu 18446744073709551615 0 0 0 0 0 0 0 0 0 0 0 0 17 0 0 0 0 0 0 0 0 0 0 0 0 0 0\n",
-          pid, comm, state, ppid, pgid, sid, nth, start_ns / 10000000, vsize, rss);
+static void stat_line(FILE *f, int pid, const char *comm, char state, int ppid, int pgid, int sid, int nth, uint64_t start_ns, uint64_t vsize, uint64_t rss, const uint64_t cpu[4]) {
+  // (cpu: its user and system time and its children's, ns, in clock ticks here)
+  fprintf(f, "%d (%.15s) %c %d %d %d 0 -1 4194304 0 0 0 0 %llu %llu %llu %llu 20 0 %d 0 %llu %llu %llu 18446744073709551615 0 0 0 0 0 0 0 0 0 0 0 0 17 0 0 0 0 0 0 0 0 0 0 0 0 0 0\n",
+          pid, comm, state, ppid, pgid, sid, cpu[0] / 10000000, cpu[1] / 10000000, cpu[2] / 10000000, cpu[3] / 10000000, nth, start_ns / 10000000, vsize, rss);
 }
 // (groups: the supplementary ones, as Linux lists them after Gid, each followed by a space; NULL: no line)
 static void status_lines(FILE *f, int pid, int tid, const char *comm, char state, int ppid, const uint32_t *u, const uint32_t *g, const struct dkl_ids *groups, uint64_t lck_kb, uint64_t rss_kb, int nth) {
@@ -565,7 +566,12 @@ int vm_proc(const char *guest, char *out, int follow, const char *dir) {
     char ts = u ? (p->zombie ? 'Z' : p->stopped ? 'T' : run_state(u)) : 'Z';
     const char *tcomm = u && u->comm[0] ? u->comm : comm;
     if (file[1] == 'o') fprintf(tf, "%.15s\n", tcomm);
-    else if (file[3] == 't' && file[4] == 0) stat_line(tf, task_tid, tcomm, ts, ppid, p->pgid, p->sid, nth, p->start_ns, 0, 0);
+    else if (file[3] == 't' && file[4] == 0) {
+      uint64_t cpu[4] = {0};  // (the thread's own; its process's children's)
+      if (u) cpu_thread_add(u->mport, &cpu[0], &cpu[1]);
+      cpu[2] = p->cpu[2]; cpu[3] = p->cpu[3];
+      stat_line(tf, task_tid, tcomm, ts, ppid, p->pgid, p->sid, nth, p->start_ns, 0, 0, cpu);
+    }
     else {
       pthread_mutex_lock(&dkl_ids_mu);
       struct dkl_ids id = u ? u->ids : p->ids;  // (the thread's own)
@@ -690,8 +696,9 @@ int vm_proc(const char *guest, char *out, int follow, const char *dir) {
     else if (!strcmp(name, "comm")) fprintf(f, "%.15s\n", comm);
     else if (!strcmp(name, "maps") || !strcmp(name, "smaps")) maps_lines(f, p, name[0] == 's');
     else if (!strcmp(name, "stat")) {
-      uint64_t vsize, rss = proc_rss_pages(p->mm, &vsize, NULL);
-      stat_line(f, pid, comm, thread ? (p->stopped ? 'T' : run_state(thread)) : pstate, ppid, p->pgid, p->sid, nth, p->start_ns, vsize, rss);
+      uint64_t cpu[4], vsize, rss = proc_rss_pages(p->mm, &vsize, NULL);
+      proc_cpu_locked(p, cpu);
+      stat_line(f, pid, comm, thread ? (p->stopped ? 'T' : run_state(thread)) : pstate, ppid, p->pgid, p->sid, nth, p->start_ns, vsize, rss, cpu);
     } else if (!strcmp(name, "statm")) {
       uint64_t vsize, rss = proc_rss_pages(p->mm, &vsize, NULL);
       fprintf(f, "%llu %llu 0 0 0 0 0\n", vsize / PG, rss);

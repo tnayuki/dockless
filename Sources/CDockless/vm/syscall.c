@@ -430,6 +430,22 @@ static int cpu_clock_check(proc_t *p, int id) {
   pthread_mutex_unlock(&proc_lock);
   return found ? 0 : -EINVAL;
 }
+// CLOCK_PROCESS_CPUTIME_ID, and a CPU clock of a process or a thread by its id (cpu_clock_check's): the guest's own
+// threads' time, not the Mac process's, which every process here runs in. -1: another clock
+static int64_t cpu_clock_ns(vtask_t *t, int id) {
+  if (id >= 0 && id != 2) return -1;
+  int who = id < 0 ? ~(id >> 3) : 0;
+  uint64_t c[4] = {0};
+  pthread_mutex_lock(&proc_lock);
+  if (id < 0 && (id & 4)) {
+    for (vtask_t *k = t->proc->tasks; k; k = k->next) if (who ? k->tid == who : k == t) cpu_thread_add(k->mport, &c[0], &c[1]);
+  } else {
+    proc_t *q = who ? proc_by_pid(who) : t->proc;
+    if (q) proc_cpu_locked(q, c);
+  }
+  pthread_mutex_unlock(&proc_lock);
+  return (int64_t)(c[0] + (id < 0 && (id & 3) == 1 ? 0 : c[1]));  // (CPUCLOCK_VIRT: its user time)
+}
 static int never_restarted(int nr, const uint64_t *a) {
   switch (nr) {
     case 73: case 72: case 22: case 441:  // ppoll, pselect6, epoll_pwait (2)
@@ -1254,6 +1270,8 @@ int vm_syscall(vtask_t *t) {
       int lid = (int)a[0];  // (a clockid_t: the register's upper half is not the caller's, as Linux's int argument)
       if ((r = cpu_clock_check(p, lid))) break;
       if (!vdso_now(lid, &ns)) { int64_t ts[2] = {(int64_t)(ns / 1000000000), (int64_t)(ns % 1000000000)}; r = user_write(m, a[1], ts, sizeof ts); break; }
+      int64_t cpu = cpu_clock_ns(t, lid);
+      if (cpu >= 0) { int64_t ts[2] = {cpu / 1000000000, cpu % 1000000000}; r = user_write(m, a[1], ts, sizeof ts) ? -EFAULT : 0; break; }
       clockid_t id = linux_clock_mac(lid);
       struct timespec ts;
       r = clock_gettime(id, &ts) < 0 ? -sys_lerr(errno) : user_write(m, a[1], &ts, sizeof ts);
@@ -1429,10 +1447,7 @@ int vm_syscall(vtask_t *t) {
         uint64_t value = nv[2] * 1000000000ull + nv[3], iv = nv[0] * 1000000000ull + nv[1], missed = 0;
         if (value && (a[1] & 1)) {  // TIMER_ABSTIME, against the timer's clock as clock_gettime reads it (one long past: its periods since, overruns)
           uint64_t now;
-          if (vdso_now(vtimers[i].clock, &now)) {
-            struct timespec ct; clock_gettime(linux_clock_mac(vtimers[i].clock), &ct);
-            now = ct.tv_sec * 1000000000ull + ct.tv_nsec;
-          }
+          if (vdso_now(vtimers[i].clock, &now)) now = vtimer_clock_now(&vtimers[i]);
           if (value <= now && iv) missed = (now - value) / iv;
           value = value > now ? value - now : 1;
         }
@@ -1938,6 +1953,7 @@ int vm_syscall(vtask_t *t) {
       // SO_PEERCRED: the connecting end's process, before an accept can look (its address read only if it is there)
       if (nr == 203 && a[2] >= 3 && a[2] <= sizeof args.addr) peercred_connecting((int)a[0], p, args.addr, a[2]);
       if (nr == 201) peercred_listening((int)a[0], p);  // the listener's, before a connect on another vCPU can reach it
+      if (nr == 115 && (a[1] & 1)) sys_cpu_now = cpu_clock_ns(t, (int)a[0]);  // (a CPU clock's, for the time left)
       int in_proc = nr == 56 && (int)a[0] >= 0 && proc_under_root((int)a[0]);  // openat relative to an open /proc/<pid>
       if (in_proc) proc_fresh_at((int)a[0], args.path[1], !(a[2] & 0100000));  // (its file written fresh, as a lookup by /proc's path writes it)
       if (parked) { park(t); __atomic_store_n(&t->asleep, nr == 63 || nr == 65 || nr == 75 || nr == 76 ? 2 : 1, __ATOMIC_RELAXED); }  // (a call that may wait: S meanwhile)
