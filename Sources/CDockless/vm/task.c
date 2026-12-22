@@ -359,6 +359,7 @@ void proc_exit_locked(proc_t *p, int status) {
     }
   p->zombie = 1;
   pidfd_exited_locked(p);  // (its pidfds readable)
+  if (p->pid == p->sid) vm_pty_leader_ended(p->sid);
   vm_tty_session_ended(p->sid);  // (an exec's terminal let go with the last of its session)
   vfork_release(p);
   if (!p->ntasks) parent_told(p);  // (else when its last thread has ended: task_done)

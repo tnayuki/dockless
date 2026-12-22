@@ -657,6 +657,12 @@ int deliver(vtask_t *t, int restart);
 int stop_wait(vtask_t *t);
 int vm_tty_ioctl(vtask_t *t, int h, unsigned long req, uint64_t arg, int64_t *r);
 int64_t vm_tty_read_check(vtask_t *t, int g);
+// the guest's ptys (vm/tty.c; proc_lock held but for vm_pty_moved)
+int vm_pty_noted(vtask_t *t, int h, int flags);
+int vm_pty_take(int h);
+void vm_pty_closed(int end);
+void vm_pty_leader_ended(int sid);
+int64_t vm_pty_moved(int h, int wrote, const struct iovec *v, int n, size_t size, int64_t r);
 int pgrp_orphaned(int pgid);
 void do_sigreturn(vtask_t *t);
 uint64_t mono_ns(void);

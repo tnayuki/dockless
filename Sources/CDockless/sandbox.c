@@ -65,6 +65,9 @@ void enter_sandbox(const char *rootdir, const char *self) {
            "(allow file-read* file-write* (subpath %s) (subpath %s) (subpath %s) (subpath %s) (subpath \"/dev/fd\")"
            "  (literal \"/dev/null\") (literal \"/dev/zero\") (literal \"/dev/random\") (literal \"/dev/urandom\") (literal \"/dev/tty\"))"
            "(allow file-ioctl (literal \"/dev/tty\") (subpath \"/dev/fd\"))"
+           // the guest's own ptys (vm/tty.c): of the Mac's /dev/ttys*, those grantpt gave this process alone
+           "(allow pseudo-tty)(allow file-read* file-write* file-ioctl (literal \"/dev/ptmx\"))"
+           "(allow file-read* file-write* file-ioctl (require-all (regex #\"^/dev/ttys[0-9]+$\") (extension \"com.apple.sandbox.pty\")))"
            // IP only: an unfiltered network-outbound also connects to every unix socket on the Mac
            // (dockless serve's docker.sock, ssh-agent)
            "(allow network-outbound (remote ip \"*:*\"))"

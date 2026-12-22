@@ -145,8 +145,7 @@ epoll, are omitted. Builds print warnings after the affected `RUN` step.
 - Use [trusted images](architecture.md#security). The `--privileged` flag grants
   guest capabilities, but applications still lack Linux namespaces, cgroups,
   the `mount` system call, iptables, FUSE, raw sockets, ptrace and io_uring.
-  Only limited CPU information is available in `/sys`. Programs cannot create
-  pseudo-terminals with `/dev/ptmx` inside a container.
+  Only limited CPU information is available in `/sys`.
 - macOS allows 128 VMs shared across hypervisor users. In practice, plan for
   about a hundred simultaneous containers at most.
 - Docker networks control which names and aliases appear in each container's
