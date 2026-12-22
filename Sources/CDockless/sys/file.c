@@ -110,6 +110,17 @@ int device_pipe(int fd) {
   return efd_index(fd) >= 0 || snd_pcm_fd(fd) || gpu_dma_size(fd) >= 0 || gpu_sync_fd(fd);
 }
 
+// One no pipe call takes, though the Mac's is a pipe: a device's, or a signalfd, an inotify instance or a pidfd
+// (vm/'s, whose bytes only tell that there is something to read)
+int not_a_pipe(int fd) { return device_pipe(fd) || is_kqueue(fd) || (dkl_anon_hook && dkl_anon_hook(fd)); }
+
+static int unix_stream(int fd) {
+  struct sockaddr_storage a = {0};
+  int type = 0;
+  socklen_t l = sizeof a, tl = sizeof type;
+  return !getsockname(fd, (void *)&a, &l) && a.ss_family == AF_UNIX && !getsockopt(fd, SOL_SOCKET, SO_TYPE, &type, &tl) && type == SOCK_STREAM;
+}
+
 // GNU grep drains its input this way when stdout is /dev/null. Move a pipe's worth at a time,
 // advancing the supplied offsets (or the open files' positions) only by the bytes written.
 int64_t do_splice(int in, int64_t *oi, int out, int64_t *oo, size_t len, unsigned flags) {
@@ -120,7 +131,7 @@ int64_t do_splice(int in, int64_t *oi, int out, int64_t *oo, size_t len, unsigne
   int fi = sys_fd_getfl(in), fo = sys_fd_getfl(out);
   if (fi < 0 || fo < 0 || (fi & O_ACCMODE) == O_WRONLY || (fo & O_ACCMODE) == O_RDONLY) return -9;
   int pin = S_ISFIFO(si.st_mode), pout = S_ISFIFO(so.st_mode);
-  if ((!pin && !pout) || (pin && (device_pipe(in) || is_kqueue(in))) || (pout && (device_pipe(out) || is_kqueue(out)))) return -22;
+  if ((!pin && !pout) || (pin && not_a_pipe(in)) || (pout && not_a_pipe(out))) return -22;
   if (S_ISDIR(si.st_mode)) return -22;
   if ((pin && oi) || (pout && oo)) return -29;  // ESPIPE
   if (pin && pout && ((si.st_dev == so.st_dev && si.st_ino == so.st_ino) || one_pipe(in, out))) return -22;
@@ -193,6 +204,7 @@ int64_t do_splice(int in, int64_t *oi, int out, int64_t *oo, size_t len, unsigne
   int64_t teed = pin ? tee_read(in, &(struct iovec){buf, len}, 1, nb || (fi & O_NONBLOCK)) : -1000;
   if (teed != -1000 && teed <= 0) return teed;
   ssize_t got = teed != -1000 ? (ssize_t)teed : oi ? sys_fd_pread(in, buf, len, from) : read(in, buf, len);
+  if (got < 0 && errno == ENOTCONN && unix_stream(in)) return -22;  // (Linux's for a unix stream with no peer, as its recv's)
   if (got <= 0) return got < 0 ? R(-1) : 0;
   ssize_t put = 0;
   int err = 0;

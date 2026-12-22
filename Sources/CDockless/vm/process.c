@@ -92,6 +92,14 @@ vino_t vinos[MAXINO] = {0};
 dispatch_queue_t ino_queue = 0;
 int vino_of(int h) { for (int i = 0; i < MAXINO; i++) if (vinos[i].used && vinos[i].rfd == h) return i; return -1; }
 
+// whether host fd h is one of these or a pidfd, for the calls that take only pipes (proc_lock not held)
+int vm_anon_fd(int h) {
+  pthread_mutex_lock(&proc_lock);
+  int r = vsfd_of(h) >= 0 || vino_of(h) >= 0 || pidfd_of(h) >= 0;
+  pthread_mutex_unlock(&proc_lock);
+  return r;
+}
+
 // the program's path as /proc shows it: absolute, a relative one from the working directory (. and
 // doubled slashes gone; .. kept, a symlink before it followed when the path is); too long, as given
 void exe_path(const char *cwd, const char *gcwd, const char *exe, char *out, size_t n) {

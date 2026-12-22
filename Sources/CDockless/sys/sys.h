@@ -99,6 +99,7 @@ extern __thread struct dkl_ids *dkl_ids_cur;
 extern char dkl_exe_guest[4096];
 extern char proc_dir[256];
 extern int (*dkl_proc_hook)(const char *guest, char *out, int follow, const char *dir);
+extern int (*dkl_anon_hook)(int fd);
 extern void (*dkl_rights_hook)(int via, const char *to, const int *h, int n, int sent);
 extern int dc_wanted;
 void dir_rewound(int fd);  // sys/file.c: lseek(fd, 0, SEEK_SET) on a directory, its listing from the start
@@ -216,6 +217,7 @@ void epoll_fd_closed(int fd);
 void epoll_created(int ep);  // (sys/event.c: a new epoll instance's serial)
 int efd_flags(int fd, int set, int nonblock);  // (sys/event.c: an eventfd's or timerfd's F_GETFL, F_SETFL; -1: none)  // (sys/event.c: an fd gone from the epoll instances' interest lists)  // F_SETLEASE (set) and F_GETLEASE
 int device_pipe(int fd);
+int not_a_pipe(int fd);
 int is_kqueue(int fd);  // an epoll instance, which fstat says is a FIFO (sys/event.c)
 int one_pipe(int a, int b);  // two ends of one anonymous pipe
 // tee (sys/tee.c): the bytes it took from a pipe, held for the pipe's readers

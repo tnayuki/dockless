@@ -25,6 +25,14 @@ import Testing
         #expect(result.status == 0 && result.stdout == "splice ok\n", "\(result.stderr)")
     }
 
+    // descriptors the engine keeps as pipes are none to splice, tee and vmsplice (LTP's splice07)
+    @Test func spliceRefusesAnonymousFiles() throws {
+        let r = try F.dockless(["/tmp/dockless-tests/anonsplice"], timeout: 15)
+        let one = " pipe EINVAL file EINVAL socket EINVAL into refused tee EINVAL vmsplice EBADF\n"
+        let want = "signalfd\(one)inotify\(one)pidfd\(one)unconnected EINVAL pipes ok\n"
+        #expect(r.status == 0 && r.stdout == want, "\(r.stdout) \(r.stderr)")
+    }
+
     // (Guest/tmpcalls.c: inotify's events in the order Linux's fsnotify gives them, a directory's mark before its file's)
     @Test func tmpfsCallsAsLinux() throws {
         let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
