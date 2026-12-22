@@ -6,8 +6,8 @@ typedef struct mm mm_t;
 struct ctx;
 typedef struct regs { uint64_t x[31], sp, pc, pstate, tpidr, tpidrro, fpcr, fpsr; uint8_t q[32][16]; } regs_t;
 // backend private, lives with the task; flush_gen: a flush requested (vcpu_flush) and not yet completed;
-// asid_flush: the mm switched to has an ASID whose old entries may still be cached, flushed before it runs
-typedef struct { uint64_t id; void *state; uint64_t flush_gen; int asid_flush; } vcpu_t;
+// step: vcpu_step's; asid_flush: the mm switched to has an ASID whose old entries may still be cached, flushed before it runs
+typedef struct { uint64_t id; void *state; uint64_t flush_gen; int asid_flush, step; } vcpu_t;
 typedef struct {
   enum { VCPU_EXCEPTION, VCPU_KICK, VCPU_RETRY } kind;
   uint64_t esr, far, pc;  // exception only: faulting instruction, or after svc
@@ -24,6 +24,7 @@ void vcpu_destroy(vcpu_t *cpu);
 void vcpu_switch_mm(vcpu_t *cpu, mm_t *m);
 int vcpu_set_tso(vcpu_t *cpu, int tso);  // 0 on success
 vcpu_exit_t vcpu_run(vcpu_t *cpu);  // retry: run again before delivering signals
+void vcpu_step(vcpu_t *cpu, int on);  // vcpu_run gives an exception of class 0x32 after one instruction
 void vcpu_kick(vcpu_t *cpu);
 void vcpu_kick_all(void);  // every vCPU out of guest code once (memory pressure: their flushes, memory.c)
 void vcpu_flush(vcpu_t *cpu, uint64_t lo, uint64_t hi);  // invalidate translations (those of [lo, hi) at least) before resuming EL0; tlb_flush_done once every vCPU has

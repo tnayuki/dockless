@@ -2,6 +2,7 @@
 #include "FEXHost.h"
 #include <FEXCore/Core/Context.h>
 #include <FEXCore/Core/X86Enums.h>
+#include <algorithm>
 
 using namespace FEXCore::X86State;
 
@@ -292,12 +293,12 @@ int fex_signal(fex_thread *t, int sig, U handler, U flags, U restorer, U mask, U
   return 0;
 }
 
+// user_regs_struct's first: r15 r14 r13 r12 rbp rbx r11 r10 r9 r8 rax rcx rdx rsi rdi
+static constexpr int user_order[] = {15, 14, 13, 12, REG_RBP, REG_RBX, 11, 10, 9, 8, REG_RAX, REG_RCX, REG_RDX, REG_RSI, REG_RDI};
 void fex_user_regs(fex_thread *t, U *out) {
   auto &s = t->cpu();
-  // r15 r14 r13 r12 rbp rbx r11 r10 r9 r8 rax rcx rdx rsi rdi
-  constexpr int order[] = {15, 14, 13, 12, REG_RBP, REG_RBX, 11, 10, 9, 8, REG_RAX, REG_RCX, REG_RDX, REG_RSI, REG_RDI};
   U mask = t->compat() ? UINT32_MAX : UINT64_MAX;
-  for (int i = 0; i < 15; i++) out[i] = s.gregs[order[i]] & mask;
+  for (int i = 0; i < 15; i++) out[i] = s.gregs[user_order[i]] & mask;
   out[15] = t->number;
   out[16] = s.rip & mask;
   out[18] = flags_of(t);
@@ -319,6 +320,53 @@ void fex_user_fp(fex_thread *t, uint8_t *out) {
   memset(fx + XState::SW, 0, 48);
   memcpy(fx + XState::SW, &XState::FEATURES, 8);  // (XCR0, where a signal's frame has its magic number)
   memcpy(out, fx, XState::SIZE);
+}
+
+// what a tracer wrote (its selectors checked already). The flags a program may set, as Linux's FLAG_MASK, but TF:
+// there is no single step
+void fex_set_user_regs(fex_thread *t, const U *in) {
+  constexpr U FLAGS = 0x40cd5;  // CF PF AF ZF SF DF OF AC
+  auto &s = t->cpu();
+  U mask = t->compat() ? UINT32_MAX : UINT64_MAX;
+  for (int i = 0; i < 15; i++) s.gregs[user_order[i]] = in[i] & mask;
+  t->number = in[15] & mask;
+  s.rip = in[16] & mask;
+  s.gregs[REG_RSP] = in[19] & mask;
+  set_flags(t, (flags_of(t) & ~FLAGS) | (in[18] & FLAGS));
+  if (t->compat()) {
+    s.cs_idx = in[17]; s.ss_idx = in[20];
+    s.ds_idx = in[23]; s.es_idx = in[24]; s.fs_idx = in[25]; s.gs_idx = in[26];
+    t->restore_segment_bases();
+  } else {
+    s.fs_cached = in[21];
+    s.gs_cached = in[22];
+  }
+}
+int fex_set_user_fp(fex_thread *t, const uint8_t *in, size_t size) {
+  using namespace XState;
+  uint8_t fx[TOTAL]{};
+  memcpy(fx, in, size);
+  uint32_t mxcsr, sw[2] = {0, (uint32_t)TOTAL};
+  memcpy(&mxcsr, fx + 24, 4);
+  if (mxcsr >> 16) return -22;
+  if (size == SIZE) {
+    U hdr[8], bv;
+    memcpy(hdr, fx + HDR, 64);
+    if ((hdr[0] & ~FEATURES) || std::any_of(hdr + 1, hdr + 8, [](U w) { return w; })) return -22;  // (reserved; no compact form)
+    bv = hdr[0];
+    if (!(bv & 1)) {  // (not in it: its initial state)
+      uint16_t fcw = 0x37f;
+      memset(fx, 0, 24);
+      memset(fx + 32, 0, 128);
+      memcpy(fx, &fcw, 2);
+    }
+    if (!(bv & 2)) memset(fx + 160, 0, 256);
+    sw[0] = MAGIC1;
+    memcpy(fx + SIZE, &MAGIC2, 4);
+  }
+  memcpy(fx + SW, sw, sizeof sw);
+  xrstor(t->cpu(), fx);
+  return 0;
 }
 
 int fex_sigreturn(fex_thread *t, U *mask, U *alt, U *size) {

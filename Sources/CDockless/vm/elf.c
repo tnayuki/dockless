@@ -254,6 +254,8 @@ static int setup_depth(mm_t *m, const char *path, char **argv, char **envp, uint
                     17, 100, 23, ids->e_uid != ids->r_uid || ids->e_gid != ids->r_gid || (how & 1), 25, rndp, 26, 0, 31, execfn,
                     33, (uint64_t)vdso, compat ? 32 : 1, compat ? vdso_vsyscall(m) : 0,  // AT_SYSINFO_EHDR; i386's AT_SYSINFO (else AT_IGNORE)
                     0, 0};
+  _Static_assert(sizeof aux <= sizeof m->auxv, "auxv");
+  memcpy(m->auxv, aux, sizeof aux);
   size_t words = 1 + (argc + 1) + (envc + 1) + sizeof aux / 8;
   size_t width = compat ? 4 : 8;
   sp = (sp - words * width) & ~15ull;

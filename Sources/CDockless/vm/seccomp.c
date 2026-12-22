@@ -183,7 +183,8 @@ int seccomp_entry(vtask_t *t, uint32_t arch, int nr, const uint64_t args[6], uin
     case RET_ALLOW: case RET_LOG: return 0;
     case RET_ERRNO: *ret = -(int64_t)(data > 4095 ? 4095 : data); return 1;
     case RET_TRACE:  // its tracer's to see (PTRACE_O_TRACESECCOMP), and then made
-      if (pt_event(t, PT_SECCOMP, data)) return pt_killed(t) ? 2 : 0;
+      if (t->pt.rechecked) return 0;
+      if (pt_event(t, PT_SECCOMP, data)) return pt_killed(t) ? 2 : !t->pt.written ? 0 : t->pt.nr == -1 ? 5 : 4;
       // fallthrough
     case RET_USER_NOTIF: *ret = -38; return 1;  // ENOSYS (no tracer, no listener: Linux's then)
     case RET_TRAP: {  // SIGSYS forced (unblocked, and its default if ignored or blocked); the call not made

@@ -847,6 +847,7 @@ mm_t *mm_fork(mm_t *p) {
   c->membarrier = p->membarrier;  // (membarrier's registrations: a fork's too, as Linux's)
   pthread_mutex_lock(&p->lock);
   c->x86 = p->x86;
+  memcpy(c->auxv, p->auxv, sizeof c->auxv);
   c->blobs = p->blobs;
   vma_t **tail = &c->vmas;
   vidx_reserve(c, p->nvidx);

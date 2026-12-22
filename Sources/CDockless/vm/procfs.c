@@ -6,7 +6,7 @@ static FILE *proc_file(const char *dir, int pid, const char *name, char *out);
 static void maps_lines(FILE *f, proc_t *p, int smaps);
 static proc_t *dump_target(int h);
 
-static const char *proc_entries[] = {"cmdline", "comm", "environ", "maps", "smaps", "stat", "statm", "status", "cgroup", "mountinfo", "mounts", "oom_score_adj", "limits", "coredump_filter", NULL};
+static const char *proc_entries[] = {"auxv", "cmdline", "comm", "environ", "maps", "smaps", "stat", "statm", "status", "cgroup", "mountinfo", "mounts", "oom_score_adj", "limits", "coredump_filter", NULL};
 static const char *proc_root;  // the directory vm_proc writes into, once it has
 
 // coredump_filter's writes, as Linux takes one (kstrtouint_from_user, base 0): up to 66 bytes, an optional
@@ -310,6 +310,13 @@ static uint64_t proc_rss_pages(mm_t *m, uint64_t *size, uint64_t *locked) {
 // others wait for S to know a child sleeps in a call; one shown S before it got there lost the race)
 static char run_state(const vtask_t *t) { return t && t != self && __atomic_load_n(&t->asleep, __ATOMIC_RELAXED) ? 'S' : 'R'; }
 // (stopped for its tracer: t; by its process's stop: T)
+// an exec's auxiliary vector, AT_NULL and all, in its program's words
+static void auxv_words(FILE *f, const mm_t *m) {
+  if (!m) return;
+  size_t n = 0;
+  while (n + 2 < sizeof m->auxv / 8 && m->auxv[n]) n += 2;
+  for (size_t k = 0; k < n + 2; k++) fwrite(&m->auxv[k], m->x86 == X86_32 ? 4 : 8, 1, f);
+}
 static char task_state(const proc_t *p, const vtask_t *t) { return t && t->pt.stopped ? 't' : p->stopped ? 'T' : run_state(t); }
 static void stat_line(FILE *f, int pid, const char *comm, char state, int ppid, int pgid, int sid, int nth, uint64_t start_ns, uint64_t vsize, uint64_t rss, const uint64_t cpu[4]) {
   // (cpu: its user and system time and its children's, ns, in clock ticks here)
@@ -520,6 +527,17 @@ int vm_proc(const char *guest, char *out, int follow, const char *dir) {
   FILE *f = NULL;
   const char *comm = p->name;
   proc_root = dir;
+  // a file of task/<tid>/ that is the process's whichever thread's directory it is in: the process's own
+  static const char *const shared[] = {"auxv", "cmdline", "environ", "maps", "smaps", "statm", "cgroup", "mountinfo", "mounts", "mem", "pagemap"};
+  char *sub = !strncmp(name, "task/", 5) ? strchr(name + 5, '/') : NULL;
+  for (unsigned k = 0; sub && k < sizeof shared / sizeof *shared; k++) {
+    if (strcmp(sub + 1, shared[k])) continue;
+    int tid = atoi(name + 5), there = p->leader_gone && tid == pid;
+    for (vtask_t *u = p->tasks; u && !there; u = u->next) there = u->tid == tid && !u->dead;
+    if (!there) { pthread_mutex_unlock(&proc_lock); return -2; }
+    strlcpy(name, shared[k], sizeof name);
+    break;
+  }
   if (tune_of(name) >= 0 || proc_mem_name(name)) dump_looked = 1;  // an open of one, by whatever name (a link to it too), is noted
   int nth = p->ntasks + p->leader_gone, ppid = p->parent ? p->parent->pid : 0;
   vtask_t *lead = NULL;
@@ -607,7 +625,7 @@ int vm_proc(const char *guest, char *out, int follow, const char *dir) {
   if (!name[0]) {  // the process's directory
     snprintf(out, 4096, "%s/%d", dir, pid);
     mkdir(out, 0700);
-    static const char *files[] = {"cmdline", "comm", "environ", "maps", "smaps", "stat", "statm", "status", "cgroup", "mountinfo", "mounts", "mem", "pagemap"};
+    static const char *files[] = {"auxv", "cmdline", "comm", "environ", "maps", "smaps", "stat", "statm", "status", "cgroup", "mountinfo", "mounts", "mem", "pagemap"};
     for (unsigned k = 0; k < sizeof files / sizeof *files; k++) { char x[4096]; snprintf(x, sizeof x, "%s/%s", out, files[k]); int fd = open(x, O_CREAT | O_WRONLY, 0600); if (fd >= 0) close(fd); }
     char cf[4096];
     snprintf(cf, sizeof cf, "%s/ns", out); mkdir(cf, 0700);
@@ -703,6 +721,7 @@ int vm_proc(const char *guest, char *out, int follow, const char *dir) {
     if (!strcmp(name, "cmdline")) fwrite(p->cmdline ? p->cmdline : "", 1, p->cmdline ? p->cmdlen : 0, f);
     else if (!strcmp(name, "environ")) fwrite(p->environ ? p->environ : "", 1, p->environ ? p->envlen : 0, f);
     else if (!strcmp(name, "comm")) fprintf(f, "%.15s\n", comm);
+    else if (!strcmp(name, "auxv")) auxv_words(f, p->mm);
     else if (!strcmp(name, "maps") || !strcmp(name, "smaps")) maps_lines(f, p, name[0] == 's');
     else if (!strcmp(name, "stat")) {
       uint64_t cpu[4], vsize, rss = proc_rss_pages(p->mm, &vsize, NULL);

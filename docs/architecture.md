@@ -39,7 +39,10 @@ use files directly on the Mac and release its memory when it exits.
   lock per file shows them to [other processes](usage.md#shared-files).
   [`ptrace`](../Sources/CDockless/vm/ptrace.c) stops a tracee on its own host
   thread: it gives its vCPU up, publishes its registers and waits. The tracer
-  only reads and sets that state, under the process lock.
+  only reads and sets that state, under the process lock; what it wrote the
+  tracee takes over itself as it goes on, a system call's number, arguments and
+  result included. An arm64 single step is the CPU's own (`MDSCR_EL1.SS`), and
+  in the translator a block of one instruction.
   A [terminal](../Sources/CDockless/vm/tty.c) uses the Mac's line discipline
   and guest process groups and sessions. So do the pseudo-terminals programs
   open with `/dev/ptmx`: each is one of the Mac's, whose signals, hangups and

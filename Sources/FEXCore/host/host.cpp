@@ -962,7 +962,7 @@ int fex_svc(fex_thread *t, int op, regs_t *r, U *addr, pthread_mutex_t *lock) {
       auto &info = t->frame->SynchronousFaultData;
       *addr = info.FaultAddress;
       resume(t, r);
-      return info.Signal > 0 && info.Signal <= 64 ? info.Signal : 4;
+      return info.Signal > 0 && info.Signal <= 64 ? info.Signal | info.si_code << 8 : 4;
     }
     case 0x505: return fallback(t, r);
     case 0x506: {

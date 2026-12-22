@@ -49,7 +49,8 @@ FEX_API void fex_poll(fex_thread *t);
 FEX_API uint64_t fex_site(fex_context *c, uint64_t from, uint64_t to);
 FEX_API uint64_t fex_target(fex_thread *t, uint64_t pc);
 FEX_API void fex_test_far(fex_context *c);  // every later link through the exit's literal
-// Called with *lock (the mm lock) held, and returns with it held. A miss compiles with it released.
+// Called with *lock (the mm lock) held, and returns with it held. A miss compiles with it released. A signal for the
+// program, its si_code above it (none: 1), or 0
 FEX_API int fex_svc(fex_thread *t, int op, regs_t *r, uint64_t *addr, pthread_mutex_t *lock);
 FEX_API void fex_spill(fex_thread *t, regs_t *r);
 FEX_API uint64_t fex_call(fex_thread *t, uint64_t *args, uint64_t *sp);
@@ -58,6 +59,8 @@ FEX_API uint64_t fex_call(fex_thread *t, uint64_t *args, uint64_t *sp);
 enum { FEX_RAX = 10, FEX_ORIG_RAX = 15, FEX_RIP = 16, FEX_RSP = 19, FEX_USER_REGS = 27, FEX_XSTATE = 832 };
 FEX_API void fex_user_regs(fex_thread *t, uint64_t out[FEX_USER_REGS]);
 FEX_API void fex_user_fp(fex_thread *t, uint8_t out[FEX_XSTATE]);
+FEX_API void fex_set_user_regs(fex_thread *t, const uint64_t in[FEX_USER_REGS]);
+FEX_API int fex_set_user_fp(fex_thread *t, const uint8_t *in, size_t size);  // FEX_XSTATE bytes, or FXSAVE's 512: 0, or -EINVAL
 FEX_API void fex_result(fex_thread *t, uint64_t value);
 FEX_API void fex_restart(fex_thread *t);
 FEX_API int fex_arch_prctl(fex_thread *t, uint64_t op, uint64_t arg);
