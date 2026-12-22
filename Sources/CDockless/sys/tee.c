@@ -98,7 +98,7 @@ int64_t do_tee(int in, int out, size_t len, unsigned flags) {
   if (sys_fd_fstat(in, &si) || sys_fd_fstat(out, &so)) return R(-1);
   int fi = sys_fd_getfl(in), fo = sys_fd_getfl(out);
   if (fi < 0 || fo < 0 || (fi & O_ACCMODE) == O_WRONLY || (fo & O_ACCMODE) == O_RDONLY) return -9;
-  if (!S_ISFIFO(si.st_mode) || !S_ISFIFO(so.st_mode) || device_pipe(in) || device_pipe(out) || is_kqueue(in) || is_kqueue(out)) return -22;
+  if (!S_ISFIFO(si.st_mode) || !S_ISFIFO(so.st_mode) || not_a_pipe(in) || not_a_pipe(out)) return -22;
   if ((si.st_dev == so.st_dev && si.st_ino == so.st_ino) || one_pipe(in, out)) return -22;
   int nb = (flags & 2) || ((fi | fo) & O_NONBLOCK), fresh = 0;
   uint64_t key = key_of(in);

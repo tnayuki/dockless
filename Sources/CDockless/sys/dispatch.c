@@ -109,6 +109,7 @@ int (*dkl_proc_hook)(const char *guest, char *out, int follow, const char *dir) 
 int (*dkl_fd_hook)(int fd) = 0;  // vm/: the host fd behind a guest fd number
 __thread int dkl_open_created;  // set by an open: whether it made its file
 __thread char dkl_open_host[4096];  // vm/: the host path the open in this call opens, resolved already (else none)
+int (*dkl_anon_hook)(int fd) = 0;  // vm/: whether host fd is a signalfd, an inotify instance or a pidfd
 int (*dkl_adopt_hook)(const int *h, int n, int *g) = 0;  // vm/: host fds made inside a call become the process's, all or none
 void (*dkl_rights_hook)(int via, const char *to, const int *h, int n, int sent) = 0;  // vm/: host fds sent in SCM_RIGHTS on via (sent), or received (not)
 __thread struct pollfd *sys_pollfds;  // set by vm/ around a ppoll
@@ -1347,7 +1348,7 @@ void sys_dispatch(ctx_t *c) {
       if (A2 > 1024) { r = -22; break; }            // IOV_MAX
       struct stat st;
       int fl = sys_fd_getfl((int)A0);
-      if (fl < 0 || sys_fd_fstat((int)A0, &st) || !S_ISFIFO(st.st_mode) || device_pipe((int)A0) || is_kqueue((int)A0)) { r = -9; break; }
+      if (fl < 0 || sys_fd_fstat((int)A0, &st) || !S_ISFIFO(st.st_mode) || not_a_pipe((int)A0)) { r = -9; break; }
       size_t n = (size_t)A2, total = 0;
       uint64_t iov[2 * 1024];
       for (size_t k = 0; k < n; k++) {  // (an i386 caller's vectors made 64-bit ones already, vm/i386.c)

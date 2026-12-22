@@ -373,6 +373,8 @@ extern int (*dkl_proc_hook)(const char *guest, char *out, int follow, const char
 
 extern int (*dkl_fd_hook)(int fd);
 extern void (*dkl_tee_hook)(void);
+extern int (*dkl_anon_hook)(int fd);
+int vm_anon_fd(int h);  // (vm/process.c)
 void vm_teed(void);  // (vm/syscall.c)
 extern int (*dkl_adopt_hook)(const int *h, int n, int *g);
 extern void (*dkl_rights_hook)(int via, const char *to, const int *h, int n, int sent);

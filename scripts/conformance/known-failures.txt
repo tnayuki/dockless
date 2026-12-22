@@ -53,4 +53,3 @@ setsockopt02 arm64 amd64 386
 setsockopt10 arm64 amd64 386
 setsockopt11 386
 socketcall01 386
-splice07 arm64 amd64 386

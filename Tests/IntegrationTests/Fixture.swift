@@ -58,7 +58,7 @@ enum Fixture {
                 "pifutex", "vdso", "reclock", "sharedpriv", "getfattr", "setfattr", "stackperm", "cloneflags", "mmsg", "pipesz", "sysvipc", "mqueue", "argchecks", "sysvshm",
                 "vmsplice", "leases", "sigcalls", "epollctl", "eventfdcalls", "timercalls",
                 "filecalls", "synccalls", "proccalls", "memcalls", "sockpath", "pathflags", "fsizelimit", "txtbusy",
-                "newcalls", "tmpcalls", "memseals", "pipehup", "nodecalls", "fdcalls", "teecalls", "smallcalls",
+                "newcalls", "tmpcalls", "memseals", "pipehup", "nodecalls", "fdcalls", "teecalls", "smallcalls", "anonsplice",
             ] {
                 jobs.append((p, pie, p))
             }
