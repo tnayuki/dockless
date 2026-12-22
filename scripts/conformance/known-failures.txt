@@ -20,7 +20,6 @@ pselect01_64 flaky
 select02 flaky
 
 chroot02 arm64 amd64 386
-clock_gettime01 arm64 amd64 386
 connect02 arm64 amd64 386
 dirtyc0w arm64 amd64 386
 epoll_wait06 arm64 amd64 386
@@ -35,14 +34,9 @@ lseek11 arm64 amd64 386
 madvise12 arm64 amd64 386
 memfd_create04 arm64 amd64 386
 mlock201 arm64 amd64 386
-mlockall01 amd64 386
 mmap12 arm64 amd64 386
-mmap23 amd64
-mmap24 amd64
 modify_ldt01 386
 modify_ldt02 386
-munlockall01 amd64 386
-openat03 arm64 amd64 386
 prctl10 amd64 386
 ptrace01 arm64 amd64 386
 ptrace02 arm64 amd64 386
@@ -58,8 +52,5 @@ sendto02 arm64 amd64 386
 setsockopt02 arm64 amd64 386
 setsockopt10 arm64 amd64 386
 setsockopt11 386
-signal06 amd64
 socketcall01 386
-splice05 arm64 amd64 386
 splice07 arm64 amd64 386
-tee01 arm64 amd64 386
