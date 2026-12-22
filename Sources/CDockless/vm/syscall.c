@@ -1786,6 +1786,7 @@ int vm_syscall(vtask_t *t) {
     // Linux's are (read, write, readv, writev, pread64, pwrite64, preadv, pwritev, preadv2, pwritev2)
     case 64: case 66: case 67: case 68: case 69: case 70: case 286: case 287:  // (read and readv come here from theirs)
     dumpio:
+      if (vm_mem_io(t, nr, a, &r)) break;
       if (__atomic_load_n(&proc_dump_fds, __ATOMIC_RELAXED)) {
         pthread_mutex_lock(&proc_lock);
         int h = fd_host(p, (int)a[0]), handled = h >= 0 && h < HREF_MAX && proc_dump_fd[h];
@@ -2146,6 +2147,10 @@ int vm_syscall(vtask_t *t) {
         // (marked once it is the table's: one refused, EMFILE, is closed as it is, and its number another's next)
         if (r >= 0 && hr < HREF_MAX && nr == 56 && (saved[2] & 010000000)) hopath[hr] = 1;  // (a record lock's close: none dropped)
         if (r >= 0 && hr < HREF_MAX && nr == 56 && args.path[1] && !strcmp(args.path[1], "/dev/full")) hfull[hr] = 1;
+        if (r >= 0 && nr == 56 && (dump_open || dkl_open_tty)) {  // (/proc/<pid>/mem, by a descriptor's link too)
+          int e = vm_mem_noted(t, hr, (int)(saved[2] & 3));
+          if (e) { fd_drop(p, (int)r); r = e; }
+        }
         if (r >= 0 && nr == 56 && dkl_open_tty) {
           int e = vm_pty_noted(t, hr, (int)saved[2]);
           if (e) { fd_drop(p, (int)r); r = e; }

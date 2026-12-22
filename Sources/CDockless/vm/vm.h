@@ -657,6 +657,14 @@ int deliver(vtask_t *t, int restart);
 int stop_wait(vtask_t *t);
 int vm_tty_ioctl(vtask_t *t, int h, unsigned long req, uint64_t arg, int64_t *r);
 int64_t vm_tty_read_check(vtask_t *t, int g);
+int vm_ptrace_may(vtask_t *t, proc_t *q);  // vm/processvm.c: whether t has ptrace's access to q (proc_lock held)
+// /proc/<pid>/mem and pagemap (vm/procmem.c)
+int proc_mem_name(const char *name);
+int vm_mem_noted(vtask_t *t, int h, int mode);
+void vm_mem_closed(int h);
+int vm_mem_io(vtask_t *t, int nr, const uint64_t *a, int64_t *r);
+int mm_force(mm_t *m, uint64_t va, void *buf, size_t n, int write);  // vm/mm.c
+void mm_pagemap(mm_t *m, uint64_t va, uint64_t n, uint64_t *out);
 // the guest's ptys (vm/tty.c; proc_lock held but for vm_pty_moved)
 int vm_pty_noted(vtask_t *t, int h, int flags);
 int vm_pty_take(int h);

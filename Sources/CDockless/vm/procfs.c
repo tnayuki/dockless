@@ -517,7 +517,7 @@ int vm_proc(const char *guest, char *out, int follow, const char *dir) {
   FILE *f = NULL;
   const char *comm = p->name;
   proc_root = dir;
-  if (tune_of(name) >= 0) dump_looked = 1;  // an open of one, by whatever name (a link to it too), is noted
+  if (tune_of(name) >= 0 || proc_mem_name(name)) dump_looked = 1;  // an open of one, by whatever name (a link to it too), is noted
   int nth = p->ntasks + p->leader_gone, ppid = p->parent ? p->parent->pid : 0;
   vtask_t *lead = NULL;
   for (vtask_t *k = p->tasks; k; k = k->next) if (k->tid == p->pid) lead = k;
@@ -604,7 +604,7 @@ int vm_proc(const char *guest, char *out, int follow, const char *dir) {
   if (!name[0]) {  // the process's directory
     snprintf(out, 4096, "%s/%d", dir, pid);
     mkdir(out, 0700);
-    static const char *files[] = {"cmdline", "comm", "environ", "maps", "smaps", "stat", "statm", "status", "cgroup", "mountinfo", "mounts"};
+    static const char *files[] = {"cmdline", "comm", "environ", "maps", "smaps", "stat", "statm", "status", "cgroup", "mountinfo", "mounts", "mem", "pagemap"};
     for (unsigned k = 0; k < sizeof files / sizeof *files; k++) { char x[4096]; snprintf(x, sizeof x, "%s/%s", out, files[k]); int fd = open(x, O_CREAT | O_WRONLY, 0600); if (fd >= 0) close(fd); }
     char cf[4096];
     snprintf(cf, sizeof cf, "%s/ns", out); mkdir(cf, 0700);
@@ -690,6 +690,12 @@ int vm_proc(const char *guest, char *out, int follow, const char *dir) {
     } else strlcpy(out, d, 4096);
   } else if (tune_of(name) >= 0) {
     r = dump_filter_file(p, dir, tune_of(name), out);
+  } else if (proc_mem_name(name)) {  // an empty file, the same one each time, for vm_mem_noted to know (vm/procmem.c)
+    snprintf(out, 4096, "%s/%d", dir, pid);
+    mkdir(out, 0700);
+    snprintf(out, 4096, "%s/%d/%s", dir, pid, name);
+    int fd = open(out, O_WRONLY | O_CREAT | O_NOFOLLOW, 0600);
+    if (fd < 0) r = -2; else close(fd);
   } else if ((f = thread && !strcmp(name, "status") ? thread_file(dir, thread->tid, out) : proc_file(dir, pid, name, out))) {
     if (!strcmp(name, "cmdline")) fwrite(p->cmdline ? p->cmdline : "", 1, p->cmdline ? p->cmdlen : 0, f);
     else if (!strcmp(name, "environ")) fwrite(p->environ ? p->environ : "", 1, p->environ ? p->envlen : 0, f);

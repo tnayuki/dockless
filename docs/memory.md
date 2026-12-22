@@ -133,6 +133,13 @@ between files that would change the size, before any byte moves. `F_SEAL_WRITE` 
 (`EBUSY`) while any process has a shared mapping that may write the file; while it is being added, no
 new one is made. `F_SEAL_EXEC` keeps the execute bits as they are.
 
+`/proc/<pid>/mem` ([procmem.c](../Sources/CDockless/vm/procmem.c)) reaches a process's pages past their
+protection, as Linux's `FOLL_FORCE` does. A write to a private area goes to a chunk of the process's own,
+never to the file, and leaves the area as protected as it was. A write to a shared area needs the area
+writable. After a write to code, FEX's and the translator's copies of that page are dropped. The descriptor
+belongs to the address space it was opened on, so it reads nothing after an exec. `/proc/<pid>/pagemap`
+tells which pages are resident; its frame numbers are 0.
+
 ## Blocking I/O
 
 1. [io_plan](../Sources/CDockless/vm/syscall.c) runs after fd translation. The message paths

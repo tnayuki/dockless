@@ -25,6 +25,13 @@ static int64_t read_vec(mm_t *m, uint64_t va, uint64_t n, struct seg *out) {
   return (int64_t)total;
 }
 
+int vm_ptrace_may(vtask_t *t, proc_t *q) {
+  const struct dkl_ids *a = &t->ids, *b = &q->ids;
+  return q == t->proc || dkl_cap(&t->caps, 19) ||
+         (!__atomic_load_n(&q->pflags.undumpable, __ATOMIC_RELAXED) && a->r_uid == b->r_uid && a->r_uid == b->e_uid &&
+          a->r_uid == b->s_uid && a->r_gid == b->r_gid && a->r_gid == b->e_gid && a->r_gid == b->s_gid);
+}
+
 int64_t do_process_vm(vtask_t *t, int write, int pid, uint64_t lva, uint64_t ln, uint64_t rva, uint64_t rn, uint64_t flags) {
   mm_t *m = t->mm;
   if (flags) return -EINVAL;
@@ -39,10 +46,7 @@ int64_t do_process_vm(vtask_t *t, int write, int pid, uint64_t lva, uint64_t ln,
   mm_t *qm = q && !q->zombie ? q->mm : NULL;
   int may = 0;
   if (qm) {
-    const struct dkl_ids *a = &t->ids, *b = &q->ids;
-    may = q == t->proc || dkl_cap(&t->caps, 19) ||
-          (!__atomic_load_n(&q->pflags.undumpable, __ATOMIC_RELAXED) && a->r_uid == b->r_uid && a->r_uid == b->e_uid &&
-           a->r_uid == b->s_uid && a->r_gid == b->r_gid && a->r_gid == b->e_gid && a->r_gid == b->s_gid);
+    may = vm_ptrace_may(t, q);
     if (may) __atomic_add_fetch(&qm->users, 1, __ATOMIC_SEQ_CST);
   }
   pthread_mutex_unlock(&proc_lock);
