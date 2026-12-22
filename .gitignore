@@ -3,3 +3,4 @@
 /.build
 /.test-data
 /.swiftpm
+__pycache__/

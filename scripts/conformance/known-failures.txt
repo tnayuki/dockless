@@ -1,0 +1,65 @@
+# LTP's tests that pass on Linux and are known not to on dockless: a run that finds another fails
+# (.github/workflows/conformance.yml). A line each: the test, then the architectures it fails on, or
+# "flaky" when its result changes from run to run (it is then never counted, whatever it does).
+# A fix takes its tests off the list; the report names those that pass now. Nothing is added to get a
+# regression through.
+
+# flaky: they time a sleep or a clock, or ask for a CPU, on a shared runner
+clock_gettime04 flaky
+clock_nanosleep02 flaky
+epoll_pwait03 flaky
+epoll_wait02 flaky
+futex_wait05 flaky
+futex_wait_bitset01 flaky
+getcpu01 flaky
+nanosleep01 flaky
+poll02 flaky
+prctl09 flaky
+pselect01 flaky
+pselect01_64 flaky
+select02 flaky
+
+chroot02 arm64 amd64 386
+clock_gettime01 arm64 amd64 386
+connect02 arm64 amd64 386
+dirtyc0w arm64 amd64 386
+epoll_wait06 arm64 amd64 386
+epoll_wait16 arm64 amd64 386
+fcntl40 arm64 amd64 386
+fcntl40_64 arm64 amd64 386
+fork05 386
+ioctl01 arm64 amd64 386
+ioctl10 arm64 amd64 386
+ioctl_pidfd01 arm64 amd64 386
+lseek11 arm64 amd64 386
+madvise12 arm64 amd64 386
+memfd_create04 arm64 amd64 386
+mlock201 arm64 amd64 386
+mlockall01 amd64 386
+mmap12 arm64 amd64 386
+mmap23 amd64
+mmap24 amd64
+modify_ldt01 386
+modify_ldt02 386
+munlockall01 amd64 386
+openat03 arm64 amd64 386
+prctl10 amd64 386
+ptrace01 arm64 amd64 386
+ptrace02 arm64 amd64 386
+ptrace03 arm64 amd64 386
+ptrace05 arm64 amd64 386
+ptrace06 arm64 amd64 386
+ptrace07 amd64
+ptrace08 amd64
+ptrace09 amd64 386
+ptrace10 amd64 386
+realpath01 arm64 amd64 386
+sendto02 arm64 amd64 386
+setsockopt02 arm64 amd64 386
+setsockopt10 arm64 amd64 386
+setsockopt11 386
+signal06 amd64
+socketcall01 386
+splice05 arm64 amd64 386
+splice07 arm64 amd64 386
+tee01 arm64 amd64 386
