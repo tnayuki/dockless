@@ -155,7 +155,7 @@ int64_t do_rlimit(vtask_t *t, int nr, const uint64_t *a) {
 // an area's start as Linux would have it: the stack's (made whole here, 8 MB) from its lowest page touched, its
 // first 132 kB at least (Linux's grows down as it is touched, from that much), else its own
 static uint64_t span_start(mm_t *m, vma_t *v) {
-  if (!(v->start <= STACK_TOP - 1 && v->end >= STACK_TOP)) return v->start;
+  if (!(v->start < mm_stack_top(m) && v->end >= mm_stack_top(m))) return v->start;
   uint64_t va = v->start, floor = v->end - (132 << 10) > v->start ? v->end - (132 << 10) : v->start;
   while (va < floor) {
     uint64_t *e = pte_walk(m, m->root, va, 0);
