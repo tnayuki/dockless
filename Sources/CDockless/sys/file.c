@@ -120,7 +120,8 @@ int64_t do_splice(int in, int64_t *oi, int out, int64_t *oo, size_t len, unsigne
   int fi = sys_fd_getfl(in), fo = sys_fd_getfl(out);
   if (fi < 0 || fo < 0 || (fi & O_ACCMODE) == O_WRONLY || (fo & O_ACCMODE) == O_RDONLY) return -9;
   int pin = S_ISFIFO(si.st_mode), pout = S_ISFIFO(so.st_mode);
-  if ((!pin && !pout) || (pin && device_pipe(in)) || (pout && device_pipe(out))) return -22;
+  if ((!pin && !pout) || (pin && (device_pipe(in) || is_kqueue(in))) || (pout && (device_pipe(out) || is_kqueue(out)))) return -22;
+  if (S_ISDIR(si.st_mode)) return -22;
   if ((pin && oi) || (pout && oo)) return -29;  // ESPIPE
   if (pin && pout && ((si.st_dev == so.st_dev && si.st_ino == so.st_ino) || one_pipe(in, out))) return -22;
   if (!pout && !S_ISSOCK(so.st_mode) && (fo & O_APPEND)) return -22;

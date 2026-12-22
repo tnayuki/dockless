@@ -1346,7 +1346,7 @@ void sys_dispatch(ctx_t *c) {
       if (A2 > 1024) { r = -22; break; }            // IOV_MAX
       struct stat st;
       int fl = sys_fd_getfl((int)A0);
-      if (fl < 0 || sys_fd_fstat((int)A0, &st) || !S_ISFIFO(st.st_mode) || device_pipe((int)A0)) { r = -9; break; }
+      if (fl < 0 || sys_fd_fstat((int)A0, &st) || !S_ISFIFO(st.st_mode) || device_pipe((int)A0) || is_kqueue((int)A0)) { r = -9; break; }
       size_t n = (size_t)A2, total = 0;
       uint64_t iov[2 * 1024];
       for (size_t k = 0; k < n; k++) {  // (an i386 caller's vectors made 64-bit ones already, vm/i386.c)

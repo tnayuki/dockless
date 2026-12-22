@@ -216,6 +216,7 @@ void epoll_fd_closed(int fd);
 void epoll_created(int ep);  // (sys/event.c: a new epoll instance's serial)
 int efd_flags(int fd, int set, int nonblock);  // (sys/event.c: an eventfd's or timerfd's F_GETFL, F_SETFL; -1: none)  // (sys/event.c: an fd gone from the epoll instances' interest lists)  // F_SETLEASE (set) and F_GETLEASE
 int device_pipe(int fd);
+int is_kqueue(int fd);  // an epoll instance, which fstat says is a FIFO (sys/event.c)
 int one_pipe(int a, int b);  // two ends of one anonymous pipe
 // tee (sys/tee.c): the bytes it took from a pipe, held for the pipe's readers
 extern int ntees;                 // pipes a tee was used on

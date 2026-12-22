@@ -350,7 +350,7 @@ void epoll_fd_closed(int fd) {
   if (fd >= 0 && fd < KQ_SERIALS) kq_ser[fd] = 0;
   pthread_mutex_unlock(&regs_lock);
 }
-static int is_kqueue(int fd) {
+int is_kqueue(int fd) {
   return proc_pidfdinfo(getpid(), fd, PROC_PIDFDKQUEUEINFO, &(struct kqueue_fdinfo){0}, sizeof(struct kqueue_fdinfo)) > 0;
 }
 // the epoll instances in the longest chain from x down through those it watches (x one), -1 when ep is
