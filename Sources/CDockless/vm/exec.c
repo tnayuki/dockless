@@ -235,7 +235,7 @@ static void *serve(void *arg) {
   x->refs = 2;
   dispatch_resume(xwatch(x));
   pthread_mutex_lock(&proc_lock);
-  while (!p->zombie || p->ntasks) pthread_cond_wait(&proc_cond, &proc_lock);
+  while (!p->zombie || p->ntasks || pt_held_locked(p)) pthread_cond_wait(&proc_cond, &proc_lock);
   int st = p->status;
   x->done = 1;
   proc_reap_locked(p);

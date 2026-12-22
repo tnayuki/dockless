@@ -37,6 +37,9 @@ use files directly on the Mac and release its memory when it exits.
   [Record locks and `flock`](../Sources/CDockless/vm/reclock.c) are the engine's
   own, so a container's processes exclude each other as on Linux, and a host
   lock per file shows them to [other processes](usage.md#shared-files).
+  [`ptrace`](../Sources/CDockless/vm/ptrace.c) stops a tracee on its own host
+  thread: it gives its vCPU up, publishes its registers and waits. The tracer
+  only reads and sets that state, under the process lock.
   A [terminal](../Sources/CDockless/vm/tty.c) uses the Mac's line discipline
   and guest process groups and sessions. So do the pseudo-terminals programs
   open with `/dev/ptmx`: each is one of the Mac's, whose signals, hangups and

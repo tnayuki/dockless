@@ -144,8 +144,12 @@ epoll, are omitted. Builds print warnings after the affected `RUN` step.
 
 - Use [trusted images](architecture.md#security). The `--privileged` flag grants
   guest capabilities, but applications still lack Linux namespaces, cgroups,
-  the `mount` system call, iptables, FUSE, raw sockets, ptrace and io_uring.
+  the `mount` system call, iptables, FUSE, raw sockets and io_uring.
   Only limited CPU information is available in `/sys`.
+- `ptrace` covers what `strace` and LeakSanitizer use: stops, system call tracing,
+  events, and reading registers and memory. It cannot write a tracee's registers
+  or memory, single-step or set hardware breakpoints, so debuggers such as `gdb`
+  cannot set breakpoints yet.
 - macOS allows 128 VMs shared across hypervisor users. In practice, plan for
   about a hundred simultaneous containers at most.
 - Docker networks control which names and aliases appear in each container's

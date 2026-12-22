@@ -167,11 +167,12 @@ static int setup_depth(mm_t *m, const char *path, char **argv, char **envp, uint
   int compat = m->x86 == X86_32;
   if (m->x86) m->mmap_top = compat ? 0xf7000000 : X86_LIMIT - (1ull << 31);
   // a setuid or setgid program runs as its owner (as Linux, not a script: its interpreter is what runs;
-  // setgid only with group execute, and neither once no_new_privs is set); the saved ids follow the
+  // setgid only with group execute, and neither once no_new_privs is set, nor for a tracee whose tracer
+  // lacks CAP_SYS_PTRACE); the saved ids follow the
   // effective ones
   int su = (mode & S_ISUID) != 0, sg = (mode & (S_ISGID | S_IXGRP)) == (S_ISGID | S_IXGRP);
   exec_setid = 0;
-  if (!m->x86 && (su || sg) && !ids->no_new_privs) {
+  if (!m->x86 && (su || sg) && !ids->no_new_privs && !(self && self->pt.unsafe)) {
     if (su) ids->e_uid = fu;
     if (sg) ids->e_gid = fg;
     exec_setid = 1;
