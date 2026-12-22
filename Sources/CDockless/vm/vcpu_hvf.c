@@ -154,9 +154,23 @@ __attribute__((noreturn)) static void die_exit(hv_vcpu_t c, const hv_vcpu_exit_t
   DIE("vm: exit %d syndrome %#llx at %#llx", ex->reason, ex->exception.syndrome, pc);
 }
 
+// Single step, the architecture's: with MDSCR_EL1.SS set, an eret to EL0 with SPSR_EL1.SS set runs one
+// instruction, then comes the software step exception. SPSR_EL1.SS is set here once: an exception or a kick
+// before the instruction has run keeps it set, and one after it leaves the step's own to come.
+static void to_el1(hv_vcpu_t c);
+void hvf_step(vcpu_t *cpu, int on) {
+  uint64_t spsr;
+  to_el1(cpu->id);
+  hv_vcpu_get_sys_reg(cpu->id, HV_SYS_REG_SPSR_EL1, &spsr);
+  hv_vcpu_set_sys_reg(cpu->id, HV_SYS_REG_SPSR_EL1, on ? spsr | (1u << 21) : spsr & ~(1ull << 21));
+  HV(hv_vcpu_set_sys_reg(cpu->id, HV_SYS_REG_MDSCR_EL1, on));
+  cpu->step = on;
+}
+
 vcpu_exit_t hvf_run(vcpu_t *cpu) {
   hv_vcpu_t c = cpu->id;
   if (cpu->asid_flush) { cpu->asid_flush = 0; hvf_flush(cpu, 0, ~0ull); }
+  if (cpu->step) to_el1(c);  // (through an eret: SPSR_EL1.SS)
   HV(hv_vcpu_run(c));
   flush_check(cpu);
   hv_vcpu_exit_t *ex = cpu->state;
@@ -262,6 +276,7 @@ void hvf_get_regs(vcpu_t *cpu, regs_t *r) {
   hv_vcpu_get_sys_reg(c, HV_SYS_REG_SP_EL0, &r->sp);
   hv_vcpu_get_sys_reg(c, HV_SYS_REG_ELR_EL1, &r->pc);
   hv_vcpu_get_sys_reg(c, HV_SYS_REG_SPSR_EL1, &r->pstate);
+  r->pstate &= ~(1ull << 21);  // (a step's: hvf_step sets it)
   hv_vcpu_get_sys_reg(c, HV_SYS_REG_TPIDR_EL0, &r->tpidr);
   hv_vcpu_get_sys_reg(c, HV_SYS_REG_TPIDRRO_EL0, &r->tpidrro);
   hv_vcpu_get_reg(c, HV_REG_FPCR, &r->fpcr);

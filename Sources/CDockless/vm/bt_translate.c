@@ -58,6 +58,7 @@ typedef struct {
   uint64_t pc;
   int idx;
   int overflow;
+  int one;  // a step's block: it leaves with BT_LINK set, for the run loop to see it ran
 } em_t;
 
 // the next instruction a copy of the guest's (a host SIGILL there is the guest's undefined instruction),
@@ -111,8 +112,11 @@ static void save3(em_t *e) {
   E(e, 0xA9000000 | ((BT_X(15) / 8) << 15) | (16 << 10) | (31 << 5) | 15);  // stp x15, x16, [sp, #X15]
   str_sp(e, 17, BT_X(17));
 }
+// the stepped instruction has run: BT_LINK 2 (movz x17, #2), no site, so nothing is chained
+static void step_over(em_t *e) { E(e, 0xD2800040 | 17); str_sp(e, 17, BT_LINK); }
 // to pc through the dispatcher, x15-x17 saved
 static void goto_dispatch(em_t *e, uint64_t pc) {
+  if (e->one) step_over(e);
   mov_imm(e, 16, pc);
   ldr_sp(e, 17, BT_DISPATCH);
   E(e, 0xD61F0220);  // br x17
@@ -950,6 +954,7 @@ static int translate_branch(em_t *e, uint32_t insn, uint64_t pc) {
     else if (rn == 31) E(e, 0xD2800010);
     else if (rn != 16) E(e, mov_x(16, rn));
     if (opc == 1 || opc == 9) mov_imm(e, 30, pc + 4);
+    if (e->one) { step_over(e); ldr_sp(e, 17, BT_DISPATCH); E(e, 0xD61F0220); return END; }
     // the jump cache looked up here, not in the dispatcher: an indirect branch of its own for each site
     // predicts far better than the one all of them share (no POLL check: the block's entry has one)
     E(e, 0xCA400000 | (16u << 16) | ((uint32_t)BT_JC_FOLD << 10) | (16u << 5) | 15u);  // eor x15, x16, x16, lsr #FOLD
@@ -1012,6 +1017,8 @@ static void resolve(em_t *e) {
 }
 
 bt_block_t *bt_translate(mm_t *m, uint64_t pc, uint64_t *esr, uint64_t *far) {
+  uint64_t one = pc & BT_ONE;
+  pc &= ~BT_ONE;
   uint64_t e0 = bt_walk(m, pc);
   if (!e0 || (e0 & PTE_UXN)) {
     *esr = (0x20ull << 26) | (1ull << 25) | (e0 ? 0x0F : 0x07);
@@ -1022,7 +1029,7 @@ bt_block_t *bt_translate(mm_t *m, uint64_t pc, uint64_t *esr, uint64_t *far) {
   static __thread em_t *em;
   if (!em) em = malloc(sizeof *em);
   em_t *e = em;
-  e->n = e->nfix = e->nlabel = e->nslow = e->ncopied = e->overflow = 0;
+  e->n = e->nfix = e->nlabel = e->nslow = e->ncopied = e->overflow = e->one = 0;
   e->run_n = 0, e->run_mask = 0, e->run_R = -1, e->cur_temps = NO_TEMPS;
   // the poll stub, then the entry: chained blocks pass no dispatcher, so each checks POLL itself (a kick, a flush)
   goto_dispatch(e, pc);
@@ -1031,10 +1038,11 @@ bt_block_t *bt_translate(mm_t *m, uint64_t pc, uint64_t *esr, uint64_t *far) {
   E(e, 0xB5000000 | ((uint32_t)(-(entry + 1) & 0x7FFFF) << 5) | 17);  // cbnz x17, the stub
   E(e, 0xA9400000 | ((BT_X(15) / 8) << 15) | (16 << 10) | (31 << 5) | 15);  // ldp x15, x16, [sp, #X15]
   ldr_sp(e, 17, BT_X(17));
+  e->one = one != 0;
   int k = 0;
   for (;; k++) {
     uint64_t at = pc + 4 * (uint64_t)k;
-    if (k == 64 || (at & ~(PG - 1)) != (pc & ~(PG - 1)) || e->nslow >= 60 || e->n > MAXW - 2048) {
+    if (k == (one ? 1 : 64) || (at & ~(PG - 1)) != (pc & ~(PG - 1)) || e->nslow >= 60 || e->n > MAXW - 2048) {
       run_close(e);
       goto_direct(e, at, 1);
       break;
@@ -1048,7 +1056,7 @@ bt_block_t *bt_translate(mm_t *m, uint64_t pc, uint64_t *esr, uint64_t *far) {
   resolve(e);
   if (e->overflow) DIE("bt: block at %#llx too large", pc);
   bt_block_t *b = calloc(1, sizeof *b);
-  b->pc = pc;
+  b->pc = pc | one;
   b->pa = e0 & PTE_ADDR;
   b->ninsns = (uint32_t)k;
   b->ncopied = (uint32_t)e->ncopied;

@@ -637,13 +637,26 @@ int64_t vm_fdcall(vtask_t *t, int nr, int fd, uint64_t a1, uint64_t a2, uint64_t
   return r;
 }
 
+// the call judged, its tracer having changed it at a filter's RET_TRACE (sc, seccomp_entry's): made anew, or not at all
+static int call_traced(vtask_t *t, int sc) {
+  if (sc == 5) { t->last_nr = -1; t->in_call = 0; return 0; }
+  if (t->fex) fex_restart(t->fex);
+  t->pt.rechecked = 1;
+  int r = vm_syscall(t);
+  t->pt.rechecked = 0;
+  return r;
+}
+
 int vm_syscall(vtask_t *t) {
   ctx_t *c = &t->ctx;
   sys_path_override = NULL;  // (openat2's, for its own open only: none left by one that stopped short of it)
   if (t->fex) {
     c->x[8] = DKL_X86 + fex_call(t->fex, c->x, &c->sp);
     c->pc = c->x[6];
-  } else vcpu_get_call(&t->vcpu, c);
+  } else {
+    vcpu_get_call(&t->vcpu, c);
+    if (t->pt.set) c->x[8] = (uint32_t)t->pt.nr;  // (its tracer's)
+  }
   mm_t *m = t->mm;
   proc_t *p = t->proc;
   uint64_t *a = c->x;
@@ -657,6 +670,7 @@ int vm_syscall(vtask_t *t) {
   if (is_x86 && t->sc_mode) {
     int64_t sr;
     int sc = seccomp_entry(t, compat ? AUDIT_ARCH_I386 : AUDIT_ARCH_X86_64, (int)guest_nr, a, c->pc, &sr);
+    if (sc >= 4) return call_traced(t, sc);
     if (sc >= 2) return sc - 1;
     if (sc == 1) { fex_result(t->fex, sr); return 0; }
   }
@@ -713,12 +727,13 @@ int vm_syscall(vtask_t *t) {
   int nr = (int)a[8];
   int64_t r;
   dkl_uname26 = (t->persona & 0x0020000) != 0;  // (uname's release as personality's UNAME26 has it: sys/dispatch.c)
-  t->orig_x0 = a[0];
+  t->orig_x0 = t->pt.set ? t->pt.x0 : a[0];
   t->last_nr = nr; t->in_call = 1;
   DBG("vm sys %d (%llx, %llx, %llx, %llx) tid %d\n", nr, a[0], a[1], a[2], a[3], t->tid);
   int masked = 0, filtered = 0;  // (filtered: a result a seccomp filter gave, an EINTR too: never the call made again)
   if (t->sc_mode && !is_x86) {
     int sc = seccomp_entry(t, AUDIT_ARCH_AARCH64, nr, a, c->pc, &r);
+    if (sc >= 4) return call_traced(t, sc);
     if (sc >= 2) return sc - 1;
     if (sc == 1) { filtered = 1; goto call_done; }
   }

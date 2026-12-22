@@ -9,11 +9,12 @@ void vcpu_vm_init(void) { if (vcpu_translate) bt_vm_init(); else hvf_vm_init(); 
 int vcpu_vm_map_layer(void *base, uint64_t ipa, uint64_t len) { return vcpu_translate ? bt_vm_map_layer(base, ipa, len) : hvf_vm_map_layer(base, ipa, len); }
 int vcpu_vm_unmap(uint64_t ipa, uint64_t len) { return vcpu_translate ? bt_vm_unmap(ipa, len) : hvf_vm_unmap(ipa, len); }
 int vcpu_vm_map(void *host, uint64_t ipa, uint64_t len, int exec) { return vcpu_translate ? bt_vm_map(host, ipa, len, exec) : hvf_vm_map(host, ipa, len, exec); }
-void vcpu_create(vcpu_t *cpu, mm_t *m, int tso) { vcpu_translate ? bt_create(cpu, m, tso) : hvf_create(cpu, m, tso); }
+void vcpu_create(vcpu_t *cpu, mm_t *m, int tso) { cpu->step = 0; vcpu_translate ? bt_create(cpu, m, tso) : hvf_create(cpu, m, tso); }
 void vcpu_destroy(vcpu_t *cpu) { vcpu_translate ? bt_destroy(cpu) : hvf_destroy(cpu); }
 void vcpu_switch_mm(vcpu_t *cpu, mm_t *m) { vcpu_translate ? bt_switch_mm(cpu, m) : hvf_switch_mm(cpu, m); }
 int vcpu_set_tso(vcpu_t *cpu, int tso) { return vcpu_translate ? bt_set_tso(cpu, tso) : hvf_set_tso(cpu, tso); }
 vcpu_exit_t vcpu_run(vcpu_t *cpu) { return vcpu_translate ? bt_run(cpu) : hvf_run(cpu); }
+void vcpu_step(vcpu_t *cpu, int on) { vcpu_translate ? bt_step(cpu, on) : hvf_step(cpu, on); }
 void vcpu_kick(vcpu_t *cpu) { vcpu_translate ? bt_kick(cpu) : hvf_kick(cpu); }
 void vcpu_kick_all(void) { vcpu_translate ? bt_kick_all() : hvf_kick_all(); }
 void vcpu_flush(vcpu_t *cpu, uint64_t lo, uint64_t hi) { vcpu_translate ? bt_flush(cpu, lo, hi) : hvf_flush(cpu, lo, hi); }

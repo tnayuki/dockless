@@ -2416,4 +2416,25 @@ import Testing
             #expect(r.status == 0 && r.stdout == want, "translate=\(mode): \(r.stdout) \(r.stderr)")
         }
     }
+
+    // what a tracer writes: memory, code, registers, a call's number, arguments and result, also at a seccomp filter's
+    // RET_TRACE; a function run in a tracee that waits in a call; arm64's single step (Guest/ptraceset.c)
+    @Test(arguments: ["ptraceset", "ptraceset-amd64", "ptraceset-i386"]) func ptraceWrites(_ guest: String) throws {
+        let arm = guest == "ptraceset"
+        let want = """
+            memory s19 ok ok ok bad EIO break s5 1 x7 own 1 2
+            calls x63
+            filtered s5.7 s5.7 s5.7 s5.7 x15
+            inferior s19 s5 42 ok waits 0 x5
+            vectors ok EFAULT x21
+            errors mode refused user EIO part ok odd EINVAL none EINVAL fault EFAULT x9
+            auxv 1 1 1 mem 1 77 ENOENT
+            step \(arm ? "s5 29 traced 28 call 1 x0 103 s10 s5 handler 1 5 s5 4 x14" : "EIO s10 x14")
+
+            """
+        for mode in arm ? ["0", "1"] : ["0"] {
+            let r = try F.dockless(["/tmp/dockless-tests/\(guest)"], timeout: 60, env: ["DOCKLESS_TRANSLATE": mode])
+            #expect(r.status == 0 && r.stdout == want, "translate=\(mode): \(r.stdout) \(r.stderr)")
+        }
+    }
 }

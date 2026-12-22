@@ -321,8 +321,8 @@ static int frame_failed(vtask_t *t, int sig, uint64_t blocked, int in_suspend) {
 // run a pending signal's handler (or its default action) before the task goes back to EL0;
 // 1 when the task ends, 2 when its process has just stopped (the caller waits, then looks again), 3 when there
 // were signals and none ran a handler (an interrupted call is made again)
-int deliver(vtask_t *t, int restart) {
-  int none = 0;
+int deliver(vtask_t *t) {
+  int none = 0, restart = 0;
 again:
   pthread_mutex_lock(&proc_lock);
   proc_t *p = t->proc;
@@ -401,6 +401,7 @@ again:
   pthread_mutex_unlock(&proc_lock);
   regs_t r;
   vcpu_get_regs(&t->vcpu, &r);
+  restart = t->restartable == 1 ? 1 : t->restartable == 3 ? 2 : 0;  // (restartable 2: one a handler ends, SA_RESTART or not)
   if (restart == 2 || (restart && (flags & 0x10000000))) { r.pc -= 4; r.x[0] = t->orig_x0; }  // SA_RESTART (2: always): the call runs again
   uint64_t base = r.sp;
   if ((flags & 0x08000000) && t->alt_size && !(r.sp > t->alt_sp && r.sp <= t->alt_sp + t->alt_size)) base = t->alt_sp + t->alt_size;
@@ -419,7 +420,7 @@ again:
     if (!fex_signal(t->fex, sig, handler, flags, (flags & 0x04000000) ? restorer : tramp,
                     old, t->alt_sp, t->alt_size, f->siginfo)) return 0;
     if (frame_failed(t, sig, was, suspended)) return 1;
-    restart = t->restartable = 0;  // (done above, if it was to be)
+    t->restartable = 0;  // (done above, if it was to be)
     goto again;
   }
   memcpy(f->regs, r.x, sizeof f->regs);
@@ -431,7 +432,7 @@ again:
   if (wrapped || user_write(t->mm, sp, f, sizeof *f)) {
     vcpu_set_x(&t->vcpu, 0, r.x[0]);  // (a call to run again: set back above)
     vcpu_set_pc(&t->vcpu, r.pc);
-    restart = t->restartable = 0;
+    t->restartable = 0;
     if (frame_failed(t, sig, was, suspended)) return 1;
     goto again;
   }
@@ -442,7 +443,9 @@ again:
   vcpu_set_sp(&t->vcpu, sp);
   vcpu_set_pc(&t->vcpu, handler);
   vcpu_set_pstate(&t->vcpu, r.pstate);
-  return 0;
+  t->restartable = t->pt.in_call = 0;
+  pt_handler(t);
+  return t->pt.tracer ? 3 : 0;
 }
 
 void do_sigreturn(vtask_t *t) {

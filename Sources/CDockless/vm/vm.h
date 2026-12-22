@@ -151,6 +151,7 @@ struct mm {
   int membarrier;        // membarrier's registrations: PRIVATE_EXPEDITED 1, its SYNC_CORE 2 (none after an exec)
   int blobs;             // a device object has been mapped here
   uint64_t vdso;         // the vDSO's ELF header (arm64 and x86-64; 0 for i386)
+  uint64_t auxv[48];     // the exec's auxiliary vector, to its AT_NULL (/proc/<pid>/auxv)
 };
 static inline uint64_t mm_limit(const mm_t *m) {
   return m->x86 == X86_32 ? I386_LIMIT : m->x86 ? X86_LIMIT : VA_SIZE;
@@ -177,6 +178,7 @@ struct pt {
   int unsafe;            // its tracer without CAP_SYS_PTRACE: an exec takes no set-ID bits
   uint32_t opts;         // PTRACE_O_*
   int sys;               // PTRACE_SYSCALL: stopped at a system call's entry and exit
+  int step;              // PTRACE_SINGLESTEP: stopped after an instruction
   int in_call;           // the last thing it left the guest for was a system call
   int trap;              // a stop asked for (PTRACE_INTERRUPT), or its process's stop or continue to tell of
   int group_seen;        // let go on though its process is stopped
@@ -188,6 +190,11 @@ struct pt {
   uint64_t msg;          // PTRACE_GETEVENTMSG's
   uint8_t si[128];
   uint64_t regs[34];     // user_pt_regs, or x86-64's user_regs_struct
+  int dirty;             // the tracer wrote regs or nr: t's own once it is let go on
+  // (t's own thread's) the last stop's were written; arm64's: the call to make is nr's, restarted with x0; the
+  // call is made anew after a seccomp filter's stop, the filters' RET_TRACE let through
+  int written, set, rechecked;
+  uint64_t x0;
 };
 typedef struct vtask {
   int tid;
@@ -677,7 +684,7 @@ void kick_noop(int sig);
 void host_signals(int tty);
 void host_control(void);
 void control_signal(int sig);
-int deliver(vtask_t *t, int restart);
+int deliver(vtask_t *t);
 int stop_wait(vtask_t *t);
 int vm_tty_ioctl(vtask_t *t, int h, unsigned long req, uint64_t arg, int64_t *r);
 int64_t vm_tty_read_check(vtask_t *t, int g);
@@ -701,7 +708,9 @@ void do_sigreturn(vtask_t *t);
 // it was asked for); an exec done; a signal about to be taken (the one to take instead, 0 none); its process's
 // stop or a trap waited out (0: none)
 enum { PT_FORK = 1, PT_VFORK, PT_CLONE, PT_EXEC, PT_VFORK_DONE, PT_EXIT, PT_SECCOMP };
-void pt_syscall(vtask_t *t, int exit);
+int pt_syscall(vtask_t *t, int exit);  // 1: an entry whose call its tracer has not made
+void pt_step(vtask_t *t, int code, uint64_t at);
+void pt_handler(vtask_t *t);
 int pt_event(vtask_t *t, int event, uint64_t msg);
 void pt_exec(vtask_t *t, int old_tid);
 int pt_signal(vtask_t *t, int sig, uint8_t info[128]);
@@ -788,7 +797,7 @@ uint64_t guest_pa_locked(mm_t *m, uint64_t va, int write);
 void *guest_ptr_locked(mm_t *m, uint64_t va, int write);
 int user_rw(mm_t *m, uint64_t va, uint64_t len, int write);
 // seccomp (vm/seccomp.c): a call's judgement at its entry (0: made; 1: not, *ret its result; 2: the thread is
-// done; 3: the whole process), by its architecture's AUDIT_ARCH_* and its number there
+// done; 3: the whole process; 4: made anew, its tracer having changed it; 5: not, the registers its tracer's), by its architecture's AUDIT_ARCH_* and its number there
 #define AUDIT_ARCH_AARCH64 0xC00000B7u
 #define AUDIT_ARCH_X86_64 0xC000003Eu
 #define AUDIT_ARCH_I386 0x40000003u

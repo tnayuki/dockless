@@ -58,7 +58,7 @@ enum Fixture {
                 "pifutex", "vdso", "reclock", "sharedpriv", "getfattr", "setfattr", "stackperm", "cloneflags", "mmsg", "pipesz", "sysvipc", "mqueue", "argchecks", "sysvshm",
                 "vmsplice", "leases", "sigcalls", "epollctl", "eventfdcalls", "timercalls",
                 "filecalls", "synccalls", "proccalls", "memcalls", "sockpath", "pathflags", "fsizelimit", "txtbusy",
-                "newcalls", "tmpcalls", "memseals", "pipehup", "nodecalls", "fdcalls", "teecalls", "smallcalls", "anonsplice", "ptys", "procmem", "chroots", "ptrace",
+                "newcalls", "tmpcalls", "memseals", "pipehup", "nodecalls", "fdcalls", "teecalls", "smallcalls", "anonsplice", "ptys", "procmem", "chroots", "ptrace", "ptraceset",
             ] {
                 jobs.append((p, pie, p))
             }
@@ -73,6 +73,7 @@ enum Fixture {
                 x("x86_64-linux-musl", "ptys-amd64", "ptys"), x("x86-linux-musl", "ptys-i386", "ptys"),
                 x("x86_64-linux-musl", "teecalls-amd64", "teecalls"), x("x86-linux-musl", "teecalls-i386", "teecalls"),
                 x("x86_64-linux-musl", "ptrace-amd64", "ptrace"), x("x86-linux-musl", "ptrace-i386", "ptrace"),
+                x("x86_64-linux-musl", "ptraceset-amd64", "ptraceset"), x("x86-linux-musl", "ptraceset-i386", "ptraceset"),
                 x("x86_64-linux-musl", "sigcalls-amd64", "sigcalls"), x("x86-linux-musl", "sigcalls-i386", "sigcalls"),
                 x("x86_64-linux-musl", "reclock-amd64", "reclock"), x("x86-linux-musl", "reclock-i386", "reclock"),
                 x("x86_64-linux-musl", "mremap-x86", "mremap"), x("x86_64-linux-musl", "sysvipc-x86", "sysvipc"), x("x86-linux-musl", "mremap-i386", "mremap"),

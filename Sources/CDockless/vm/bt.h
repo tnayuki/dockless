@@ -31,7 +31,7 @@
 #define BT_BOUNCE 528   // 64 bytes
 #define BT_HOST 592     // host x19-x30, d8-d15, sp, fpcr, fpsr
 #define BT_Q 784        // guest q0-q31
-#define BT_LINK 1296    // a direct exit not yet chained: its site (bt_chain), 0 none
+#define BT_LINK 1296    // a direct exit not yet chained: its site (bt_chain), 0 none; nonzero past a stepped instruction
 #define BT_WB_OLD 1304  // a bounced store's base register before its writeback (BT_MEM_WB)
 #define BT_JC 2048      // jump cache: 16384 x {guest pc, host code}, by bt_jc_index
 #define BT_JC_BITS 14
@@ -87,8 +87,9 @@ typedef struct bt_cpu {
 // the jump cache slot of pc, as the dispatcher computes it
 static inline uint64_t bt_jc_slot(uint64_t pc) { return BT_JC + 16 * (((pc ^ (pc >> BT_JC_FOLD)) >> 2) & ((1u << BT_JC_BITS) - 1)); }
 
+#define BT_ONE 1ull
 typedef struct bt_block {
-  uint64_t pc;       // guest address of its first instruction
+  uint64_t pc;       // guest address of its first instruction; +1 (BT_ONE), a block of that instruction alone
   uint64_t pa;       // the physical page its code was read from
   void *code;
   uint32_t ninsns;
@@ -119,7 +120,7 @@ typedef struct bt_mm {
 } bt_mm_t;
 
 // bt_translate.c
-// The block at pc translated into the arena: NULL with *esr and *far set for an instruction abort.
+// The block at pc (+BT_ONE: one instruction, for a step) translated into the arena: NULL with *esr and *far set for an instruction abort.
 bt_block_t *bt_translate(mm_t *m, uint64_t pc, uint64_t *esr, uint64_t *far);
 uint64_t bt_ctr_el0(void);
 

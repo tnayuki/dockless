@@ -534,7 +534,7 @@ static void on_fault(int sig, siginfo_t *si, void *uv) {
       memcpy(c->ctx + BT_Q, uc->uc_mcontext->__ns.__v, 512);
       CTX64(c, BT_FPCR) = uc->uc_mcontext->__ns.__fpcr;
       CTX64(c, BT_FPSR) = uc->uc_mcontext->__ns.__fpsr;
-      CTX64(c, BT_PC) = b->pc + 4 * (b->copied[k] & 0xFF);
+      CTX64(c, BT_PC) = (b->pc & ~BT_ONE) + 4 * (b->copied[k] & 0xFF);
       CTX64(c, BT_REASON) = BT_EXIT_UNDEF;
       uc->uc_mcontext->__ss.__pc = (uint64_t)(uintptr_t)bt_exit_restore;
       uc->uc_mcontext->__ss.__sp = (uint64_t)(uintptr_t)c->ctx;
@@ -817,7 +817,13 @@ static void ic_ivau(bt_cpu_t *c, uint64_t va) {
 }
 
 // one pass of the run loop: translated code entered once and its exit taken; 1 with *out for the caller
-static int bt_pass(bt_cpu_t *c, vcpu_exit_t *out) {
+// step: of a block of one instruction, 1 as well once that has run
+static int one_block(bt_cpu_t *c, vcpu_exit_t *out);
+static int stepped(bt_cpu_t *c, vcpu_exit_t *out) {
+  *out = fault((0x32ull << 26) | (1ull << 25) | 0x22, 0, CTX64(c, BT_PC));
+  return 1;
+}
+static int bt_pass(bt_cpu_t *c, int step, vcpu_exit_t *out) {
   // (in this order: a flush, invalidation or kick after the POLL reset sets it again, one before is seen here)
   __atomic_store_n(&c->in_code, 1, __ATOMIC_SEQ_CST);
   __atomic_store_n(&CTX64(c, BT_POLL), 0, __ATOMIC_SEQ_CST);
@@ -827,8 +833,11 @@ static int bt_pass(bt_cpu_t *c, vcpu_exit_t *out) {
     *out = (vcpu_exit_t){.kind = VCPU_KICK};
     return 1;
   }
+  uint64_t from = CTX64(c, BT_PC);
+  if (step && !one_block(c, out)) { __atomic_store_n(&c->in_code, 0, __ATOMIC_SEQ_CST); return 1; }
   CTX64(c, BT_LINK) = 0;
   uint64_t reason = bt_enter(c->ctx);
+  if (step) jc_empty(c, (int)((bt_jc_slot(from) - BT_JC) / 16));
   if (vm_stats) __atomic_add_fetch(&exits[reason & 15], 1, __ATOMIC_RELAXED);
   uint64_t pc = CTX64(c, BT_PC), info = CTX64(c, BT_FINFO);
   // (still in code for the memory exits: they read and write guest memory through the page tables, which a
@@ -837,10 +846,11 @@ static int bt_pass(bt_cpu_t *c, vcpu_exit_t *out) {
     int r = reason == BT_EXIT_MEM ? mem_exit(c, out) : bounce_store(c, out);
     __atomic_store_n(&c->in_code, 0, __ATOMIC_SEQ_CST);
     if (c->tlb_seen != tlb_flush_current()) flush_progress();
-    return r;
+    return !r && step && reason == BT_EXIT_BOUNCE_STORE ? stepped(c, out) : r;
   }
   __atomic_store_n(&c->in_code, 0, __ATOMIC_SEQ_CST);
   if (c->tlb_seen != tlb_flush_current()) flush_progress();
+  if (step && (reason == BT_EXIT_POLL || reason == BT_EXIT_MISS)) return CTX64(c, BT_LINK) ? stepped(c, out) : 0;
   switch (reason) {
   case BT_EXIT_POLL: return 0;  // (a kick is seen above; otherwise a flush, invalidation or arena flush to take in)
   case BT_EXIT_MISS: {
@@ -861,7 +871,7 @@ static int bt_pass(bt_cpu_t *c, vcpu_exit_t *out) {
     CTX64(c, bt_jc_slot(pc) + 8) = (uint64_t)(uintptr_t)x->entry;
     return 0;
   }
-  case BT_EXIT_ICIVAU: ic_ivau(c, CTX64(c, BT_FVA) & ~(PG - 1)); return 0;
+  case BT_EXIT_ICIVAU: ic_ivau(c, CTX64(c, BT_FVA) & ~(PG - 1)); return step ? stepped(c, out) : 0;
   case BT_EXIT_SVC: *out = fault((0x15ull << 26) | (1ull << 25) | (info & 0xFFFF), 0, pc); return 1;
   case BT_EXIT_BRK: *out = fault((0x3Cull << 26) | (1ull << 25) | (info & 0xFFFF), 0, pc); return 1;
   case BT_EXIT_SYSREG: *out = fault(info, 0, pc); return 1;
@@ -869,6 +879,22 @@ static int bt_pass(bt_cpu_t *c, vcpu_exit_t *out) {
   default: DIE("bt: exit %llu at %#llx", reason, pc);
   }
 }
+
+// the block of the instruction at the guest PC alone where the dispatcher finds it: 0 with the guest's fault in *out
+static int one_block(bt_cpu_t *c, vcpu_exit_t *out) {
+  uint64_t pc = CTX64(c, BT_PC), esr = 0, far = 0;
+  if (pc & 3) { *out = fault((0x22ull << 26) | (1ull << 25), pc, pc); return 0; }
+  bt_mm_t *b = bt_mm(c->mm);
+  pthread_mutex_lock(&b->lock);
+  bt_block_t *x = lookup_locked(b, pc | BT_ONE);
+  if (!x && (x = bt_translate(c->mm, pc | BT_ONE, &esr, &far))) insert_locked(b, x);
+  pthread_mutex_unlock(&b->lock);
+  if (!x) { *out = fault(esr, far, pc); return 0; }
+  CTX64(c, bt_jc_slot(pc)) = pc;
+  CTX64(c, bt_jc_slot(pc) + 8) = (uint64_t)(uintptr_t)x->entry;
+  return 1;
+}
+void bt_step(vcpu_t *cpu, int on) { cpu->step = on; }
 
 vcpu_exit_t bt_run(vcpu_t *cpu) {
   bt_cpu_t *c = cpu->state;
@@ -879,7 +905,7 @@ vcpu_exit_t bt_run(vcpu_t *cpu) {
   vcpu_exit_t out;
   for (;;) {
     gate_enter(c);
-    int r = bt_pass(c, &out);
+    int r = bt_pass(c, cpu->step, &out);
     __atomic_store_n(&c->in_step, 0, __ATOMIC_SEQ_CST);
     if (r) return out;
   }

@@ -440,6 +440,8 @@ static void task_run(vtask_t *t) {
       // (a flush still pending from before then may be past its tlbi already: it begins again)
       if (t->vcpu.flush_gen < want) vcpu_flush(&t->vcpu, 0, ~0ull);
     }
+    int step = __atomic_load_n(&t->pt.step, __ATOMIC_RELAXED) && !t->fex;
+    if (step != t->vcpu.step && !retry) vcpu_step(&t->vcpu, step);
     vcpu_exit_t ex = vcpu_run(&t->vcpu);
     retry = ex.kind == VCPU_RETRY;
     __atomic_sub_fetch(&vcpus_in_guest, 1, __ATOMIC_SEQ_CST);
@@ -449,7 +451,7 @@ static void task_run(vtask_t *t) {
     ST_ADD(st_guest, g1 - g0);
     spilled = 0;
     t->restartable = 0;
-    t->pt.in_call = 0;
+    t->pt.in_call = t->pt.set = 0;
     if (ex.kind != VCPU_EXCEPTION) {
       ST_ADD(st_ncancel, 1);
       if (ex.kind == VCPU_RETRY) continue;
@@ -484,18 +486,21 @@ static void task_run(vtask_t *t) {
         }
         spilled = op != 0x505 && op != 0x506 && op != 0x507;
         if (kill_sig) {
-          t->fault_sig = kill_sig; t->fault_code = 1; t->fault_addr = far;
+          int code = kill_sig >> 8;
+          kill_sig &= 0xff;
+          t->fault_sig = kill_sig; t->fault_code = code ? code : 1; t->fault_addr = far;
           if (vm_log) fprintf(stderr, "dockless: x86 signal %d at %#llx (svc %#x)\n", kill_sig, far, op);
           goto fault;
         }
         if (op != 0x502) goto resume;
       }
+      int skip = 0;
       if (__atomic_load_n(&t->pt.sys, __ATOMIC_RELAXED)) {
-        pt_syscall(t, 0);
+        skip = pt_syscall(t, 0);
         if (pt_killed(t)) goto resume;  // (the call not made)
       }
       t->pt.in_call = 1;
-      int done = vm_syscall(t);
+      int done = skip ? 0 : vm_syscall(t);
       if (vm_stats) {
         uint64_t d = now_ns() - g1;
         int nr = t->last_nr >= 0 && t->last_nr < 460 ? t->last_nr : 0;
@@ -505,6 +510,7 @@ static void task_run(vtask_t *t) {
       }
       if (done) return;
       if (__atomic_load_n(&t->pt.sys, __ATOMIC_RELAXED)) pt_syscall(t, 1);
+      if (t->vcpu.step || __atomic_load_n(&t->pt.step, __ATOMIC_RELAXED)) pt_step(t, 0, 0);  // (the instruction stepped)
     } else if (ec == 0x24 && (esr & 0x3F) == 0x21) {  // alignment: an access the CPU will not split, not paging
       uint64_t bad = far;
       int code = 0;
@@ -547,7 +553,9 @@ static void task_run(vtask_t *t) {
       uint64_t v = vcpu_read_id(&t->vcpu, crm, op2);
       if (rt != 31) vcpu_set_x(&t->vcpu, rt, v);
       vcpu_set_pc(&t->vcpu, pc + 4);
-    } else if (ec == 0x3C) { kill_sig = 5; t->fault_sig = 5; t->fault_code = 1; t->fault_addr = pc; }  // brk: SIGTRAP
+      if (t->vcpu.step) pt_step(t, 2, pc + 4);
+    } else if (ec == 0x32) pt_step(t, 2, pc);  // an instruction run, let go on to the next (vcpu_step)
+    else if (ec == 0x3C) { kill_sig = 5; t->fault_sig = 5; t->fault_code = 1; t->fault_addr = pc; }  // brk: SIGTRAP
     else if (ec == 0x22 || ec == 0x26) { kill_sig = 7; t->fault_sig = 7; t->fault_code = 1; t->fault_addr = ec == 0x22 ? pc : vcpu_sp(&t->vcpu); }  // misaligned pc or sp: SIGBUS at it, as Linux
     else {
       uint32_t insn = 0;
@@ -610,7 +618,7 @@ static void task_run(vtask_t *t) {
       if (deliverable(t)) fex_poll(t->fex);
       goto flush;
     }
-    int dv = deliver(t, t->restartable == 1 ? 1 : t->restartable == 3 ? 2 : 0);  // (restartable 2: one a handler ends, SA_RESTART or not)
+    int dv = deliver(t);
     if (dv == 1) return;
     if (dv >= 2) goto resume;  // stopped: wait; or no handler run: the interrupted call runs again
   flush: {
