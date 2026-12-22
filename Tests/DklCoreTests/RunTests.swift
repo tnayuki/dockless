@@ -54,7 +54,14 @@ import Testing
         for _ in 0..<128 {
             #expect(throws: Failure.self) { try Run.spawnSelf(["run"], env: ["ID=bad"], in: dir + "/missing") }
         }
-        #expect(openCount() <= before + 32)
+        // (other tests running open and close theirs meanwhile; one these calls left, 128 or more, stays)
+        var after = openCount()
+        for _ in 0..<1000 {
+            if after < before + 64 { break }
+            usleep(10000)
+            after = openCount()
+        }
+        #expect(after < before + 64)
     }
 
     @Test func usersPathsAndVolumes() throws {
