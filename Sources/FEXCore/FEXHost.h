@@ -22,6 +22,9 @@ struct fex_thread {
   CPU::gdt_segment *gdt = nullptr;  // host alias of this thread's i386 GDT
   U watch_seq = 0;
   bool active = false;
+  // Single step: this task looks up in a set of its own, holding one block of one instruction (host.cpp, step).
+  bool step = false, stepped = false;
+  U step_rip = 0, step_end = 0;
   U *poll() { return reinterpret_cast<U *>(reinterpret_cast<uint8_t *>(frame) + FEXCore::Core::GuestPollOffset); }
   CPU &cpu() { return frame->State; }
 

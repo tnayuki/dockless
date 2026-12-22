@@ -423,6 +423,7 @@ static void task_run(vtask_t *t) {
     if (t->dead) return;
     if (first) { first = 0; spilled = 1; goto resume; }
     if (t->fex) {
+      fex_step(t->fex, __atomic_load_n(&t->pt.step, __ATOMIC_RELAXED), &t->mm->lock);
       fex_enter(t->fex, &t->mm->lock);
       if (t->dead) return; // killed while waiting for the arena
     }
@@ -492,7 +493,10 @@ static void task_run(vtask_t *t) {
           if (vm_log) fprintf(stderr, "dockless: x86 signal %d at %#llx (svc %#x)\n", kill_sig, far, op);
           goto fault;
         }
-        if (op != 0x502) goto resume;
+        if (op != 0x502) {
+          if (fex_stepped(t->fex)) pt_step(t, 2, far);
+          goto resume;
+        }
       }
       int skip = 0;
       if (__atomic_load_n(&t->pt.sys, __ATOMIC_RELAXED)) {

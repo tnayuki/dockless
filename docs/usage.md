@@ -146,11 +146,10 @@ epoll, are omitted. Builds print warnings after the affected `RUN` step.
   guest capabilities, but applications still lack Linux namespaces, cgroups,
   the `mount` system call, iptables, FUSE, raw sockets and io_uring.
   Only limited CPU information is available in `/sys`.
-- `ptrace` covers what `strace`, LeakSanitizer and, in arm64 containers, `gdb` use:
-  stops, system call tracing, events, reading and writing registers and memory, and
-  arm64 single-step. There are no hardware breakpoints or watchpoints (`gdb`
-  watches by stepping), and x86 programs cannot be single-stepped, so `gdb` stops
-  at a breakpoint in one but cannot go on from it.
+- `ptrace` covers what `strace`, LeakSanitizer and `gdb` use: stops, system call
+  tracing, events, reading and writing registers and memory, and single-step.
+  There are no hardware breakpoints or watchpoints: `gdb` watches by stepping, in
+  x86 containers once told `set can-use-hw-watchpoints 0`.
 - macOS allows 128 VMs shared across hypervisor users. In practice, plan for
   about a hundred simultaneous containers at most.
 - Docker networks control which names and aliases appear in each container's

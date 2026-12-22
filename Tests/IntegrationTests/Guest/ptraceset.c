@@ -1,4 +1,4 @@
-// what a tracer writes in its tracee (memory, registers, a system call and its result) and, on arm64, single step
+// what a tracer writes in its tracee (memory, registers, a system call and its result) and single step
 #define _GNU_SOURCE
 #include <elf.h>
 #include <errno.h>
@@ -268,6 +268,14 @@ static void vectors(void) {
   if (!set(pid, XSTATE, b, n) || errno != EINVAL) partly = "reserved";
   b[512 + 9] = 0;
   long r = set(pid, XSTATE, b, n);
+  // the same FXSAVE area by the old requests
+  static uint8_t fx[512];
+#if defined(__x86_64__)
+  enum { GETFX = 14, SETFX = 15 };
+#else
+  enum { GETFX = 18, SETFX = 19 };
+#endif
+  if (pt(GETFX, pid, 0, fx) || memcmp(fx + 160 + 3 * 16, lo, 16) || pt(SETFX, pid, 0, fx)) partly = "fx";
 #endif
   printf("vectors %s %s", er(r), partly);
   pt(PTRACE_CONT, pid, 0, 0);
@@ -328,9 +336,10 @@ static void auxiliary(void) {
 
 static volatile int took;
 static void on(int s) { took = s; }
-#if defined(__aarch64__)
+extern char stepped[], stepped_end[];
 // every instruction one stop: branches, both ways of a pair, a load and store over two pages, a call, a loop
-long stepped(char *);
+#if defined(__aarch64__)
+enum { WANT = 103 };
 __asm__(".text\n.balign 4096\n.globl stepped\nstepped:\n"
         "mov x9, x0\nmov x0, #0\nmov x1, #3\n"
         "1: add x0, x0, #1\nsubs x1, x1, #1\nb.ne 1b\n"  // 3 times 3
@@ -341,19 +350,57 @@ __asm__(".text\n.balign 4096\n.globl stepped\nstepped:\n"
         "4: mov x8, #172\nmov x11, x0\nmov x10, x30\nsvc #0\nmov x0, x11\n"  // getpid
         "mrs x10, id_aa64isar0_el1\nisb\ndmb ish\n"
         ".globl stepped_end\nstepped_end: ret x12\n");
-extern char stepped_end[];
 __attribute__((noinline)) static long go(char *p) {
   register long x0 __asm__("x0") = (long)p;
   __asm__ volatile("adr x12, 9f\nb stepped\n9:" : "+r"(x0) :: "x1", "x8", "x9", "x10", "x11", "x12", "x30", "cc", "memory");
   return x0;
 }
+#else
+// x86's too: a return to itself, x87, cpuid, a string instruction, code changed by the instruction before it
+enum { WANT = 10 };
+#if defined(__x86_64__)
+#define R(n) "%r" n
+#define LEA(l) "lea " l "(%rip), %rax\n"
+#define GETPID "mov $39, %eax\nsyscall\n"
+#else
+#define R(n) "%e" n
+#define LEA(l) "mov $" l ", %eax\n"
+#define GETPID "mov $20, %eax\nint $0x80\n"
+#endif
+__asm__(".text\n.balign 4096\n.globl stepped\nstepped:\n"
+        "mov " R("ax") ", " R("di") "\nxor %esi, %esi\nmov $3, %ecx\n"
+        "1: inc %esi\ndec %ecx\njnz 1b\n"  // 3 times 3
+        "call 2f\njmp 3f\n"
+        "2: ret\n"
+        "3: mov %esi, 4094(" R("di") ")\nmov 4094(" R("di") "), %esi\n"
+        LEA("4f") "jmp *" R("ax") "\nnop\n"
+        "4: " LEA("6f") "push " R("ax") "\n" LEA("5f") "push " R("ax") "\n"
+        "5: ret\n"  // twice
+        "6: fld1\nfsin\nfstp %st(0)\nxor %eax, %eax\ncpuid\n"
+        "mov $1, %ecx\nxor %eax, %eax\npush " R("di") "\nrep stosb\npop " R("di") "\n"
+        GETPID
+        "lea 64(" R("di") "), " R("ax") "\ncall *" R("ax") "\n"  // 3 more there
+        "add %esi, %eax\n"
+        ".globl stepped_end\nstepped_end: ret\n");
+__attribute__((noinline)) static long go(char *p) {
+  static const char code[] = "\xc6\x40\x05\x07\xb8\x01\0\0\0\xc3";  // movb $7, 5(%eax); mov $1, %eax; ret
+  long ax = (long)p;
+  memcpy(p + 64, code, sizeof code);
+#if defined(__x86_64__)
+  __asm__ volatile("sub $128, %%rsp\ncall stepped\nadd $128, %%rsp" : "+a"(ax) :: "rbx", "rcx", "rdx", "rsi", "rdi", "r11", "cc", "memory");
+#else
+  __asm__ volatile("call stepped" : "+a"(ax) :: "ebx", "ecx", "edx", "esi", "edi", "cc", "memory");
+#endif
+  return ax;
+}
+#endif
 static void step(void) {
-  char *two = mmap(NULL, 8192, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+  char *two = mmap(NULL, 8192, PROT_READ | PROT_WRITE | PROT_EXEC, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
   int pid = fork();
   if (!pid) {
     signal(SIGUSR1, on);
     traced();
-    if (go(two) != 103) _exit(1);
+    if (go(two) != WANT) _exit(1);
     raise(SIGUSR1);
     _exit(took == SIGUSR1 ? 14 : 2);
   }
@@ -364,6 +411,7 @@ static void step(void) {
   pt(PTRACE_CONT, pid, 0, 0);
   printf("step %s", waits(pid));
   put(pid, at, &was, sizeof trap);
+  assign(pid, PC, at);
   int steps = 0, traces = 0, others = 0, s = 0;
   siginfo_t si;
   do {
@@ -375,7 +423,7 @@ static void step(void) {
     pt(PTRACE_GETSIGINFO, pid, 0, &si);
     if (si.si_code == 2 && (unsigned long)si.si_addr == r[PC]) traces++; else others++;
   } while (r[PC] != (unsigned long)stepped_end && steps < 1000);
-  printf(" %d traced %d call %d x0 %ld", steps, traces, others, r[0]);
+  printf(" %d traced %d call %d x0 %ld", steps, traces, others, r[RES]);
   // a signal: its handler's first instruction, then on
   pt(PTRACE_CONT, pid, 0, 0);
   printf(" %s", waits(pid));
@@ -387,22 +435,10 @@ static void step(void) {
   pt(STEP, pid, 0, 0);
   printf(" %s", waits(pid));
   regs(pid, r);
-  printf(" %ld", (long)(r[PC] - (unsigned long)&on));
+  printf(" %d", r[PC] - (unsigned long)&on - 1 < 15);  // (one instruction of it)
   pt(PTRACE_CONT, pid, 0, 0);
   printf(" %s\n", waits(pid));
 }
-#else
-static void step(void) {
-  int pid = fork();
-  if (!pid) { signal(SIGUSR1, on); traced(); raise(SIGUSR1); _exit(took == SIGUSR1 ? 14 : 2); }
-  waits(pid);
-  printf("step %s", er(pt(STEP, pid, 0, 0)));
-  pt(PTRACE_CONT, pid, 0, 0);
-  printf(" %s", waits(pid));
-  pt(PTRACE_CONT, pid, 0, (void *)SIGUSR1);
-  printf(" %s\n", waits(pid));
-}
-#endif
 
 int main(void) {
   setvbuf(stdout, NULL, _IOFBF, 65536);

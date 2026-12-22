@@ -2429,10 +2429,10 @@ import Testing
             vectors ok EFAULT x21
             errors mode refused user EIO part ok odd EINVAL none EINVAL fault EFAULT x9
             auxv 1 1 1 mem 1 77 ENOENT
-            step \(arm ? "s5 29 traced 28 call 1 x0 103 s10 s5 handler 1 5 s5 4 x14" : "EIO s10 x14")
+            step s5 \(arm ? "29 traced 28 call 1 x0 103" : "43 traced 42 call 1 x0 10") s10 s5 handler 1 5 s5 1 x14
 
             """
-        for mode in arm ? ["0", "1"] : ["0"] {
+        for mode in ["0", "1"] {
             let r = try F.dockless(["/tmp/dockless-tests/\(guest)"], timeout: 60, env: ["DOCKLESS_TRANSLATE": mode])
             #expect(r.status == 0 && r.stdout == want, "translate=\(mode): \(r.stdout) \(r.stderr)")
         }

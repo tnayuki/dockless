@@ -5,7 +5,7 @@
 //   - before a signal is taken (deliver): the tracer sees it, changes it or drops it, ignored or not;
 //   - at a system call's entry and exit, when let go on by PTRACE_SYSCALL (task_run);
 //   - at an event asked for by an option: a fork, an exec, an exit, a seccomp filter's RET_TRACE;
-//   - after an instruction, let go on by PTRACE_SINGLESTEP (arm64: vcpu_step), a system call or a signal's frame made;
+//   - after an instruction, let go on by PTRACE_SINGLESTEP (arm64: vcpu_step; x86: fex_step), a system call or a signal's frame made;
 //   - while its process is stopped by a signal, and, seized, when PTRACE_INTERRUPT asks (stop_wait).
 // A stop is the tracer's to wait for (pt_wait_locked), and so is the end of a tracee: a thread's is kept until
 // then (struct ended), a process's is told its real parent only after. A tracer that ends lets its tracees go.
@@ -13,7 +13,7 @@
 
 enum {
   TRACEME = 0, PEEKTEXT = 1, PEEKDATA = 2, PEEKUSER = 3, POKETEXT = 4, POKEDATA = 5, POKEUSER = 6, CONT = 7, KILL_ = 8,
-  SINGLESTEP = 9, GETREGS = 12, SETREGS = 13, GETFPREGS = 14, SETFPREGS = 15, ATTACH = 16,
+  SINGLESTEP = 9, GETREGS = 12, SETREGS = 13, GETFPREGS = 14, SETFPREGS = 15, ATTACH = 16, GETFPXREGS = 18, SETFPXREGS = 19,
   DETACH = 17, SYSCALL_ = 24, SETOPTIONS = 0x4200, GETEVENTMSG = 0x4201, GETSIGINFO = 0x4202, SETSIGINFO = 0x4203,
   GETREGSET = 0x4204, SETREGSET = 0x4205, SEIZE = 0x4206, INTERRUPT = 0x4207, LISTEN = 0x4208, GETSIGMASK = 0x420a,
   SETSIGMASK = 0x420b, GET_SYSCALL_INFO = 0x420e,
@@ -179,8 +179,14 @@ int pt_syscall(vtask_t *t, int exit) {
 void pt_handler(vtask_t *t) {
   if (__atomic_load_n(&t->pt.step, __ATOMIC_RELAXED)) report(t, 5, AT_OTHER, 0);
 }
-// an instruction stepped (code TRAP_TRACE, at the next one), or a system call (0): SIGTRAP, whatever t does with it
+// an instruction stepped (code TRAP_TRACE, at the next one), or a system call (0; x86's TRAP_BRKPT, at the next
+// instruction): SIGTRAP, whatever t does with it
 void pt_step(vtask_t *t, int code, uint64_t at) {
+  if (!code && t->fex) {
+    uint64_t r[FEX_USER_REGS];
+    fex_user_regs(t->fex, r);
+    code = 1; at = r[FEX_RIP];
+  }
   pthread_mutex_lock(&proc_lock);
   if (t->pt.tracer && t->pt.step && !t->fault_sig) {
     if (t->proc->act[5].handler == 1 || (t->blocked & SIGBIT(5))) t->proc->act[5].handler = 0;
@@ -665,14 +671,15 @@ int64_t do_ptrace(vtask_t *t, uint64_t req, int pid, uint64_t addr, uint64_t dat
       } else if (addr < dr || addr >= dr + 8 * word || data || (addr - dr) / word == 4 || (addr - dr) / word == 5) r = -EIO;
       break;
     }
-    case SETREGS: case SETFPREGS: {
-      size_t size = req == SETFPREGS ? 512 : compat ? 17 * 4 : FEX_USER_REGS * 8;
-      if (!m->x86 || !o->fex || (compat && req == SETFPREGS)) { r = -EIO; break; }
+    case SETREGS: case SETFPREGS: case SETFPXREGS: {
+      int fx = req != SETREGS;  // (FXSAVE's area: an i386 program's by a request of its own)
+      size_t size = fx ? 512 : compat ? 17 * 4 : FEX_USER_REGS * 8;
+      if (!m->x86 || !o->fex || (fx && req != (compat ? SETFPXREGS : SETFPREGS))) { r = -EIO; break; }
       pthread_mutex_unlock(&proc_lock);
       if (user_read(m, data, buf, size)) return -EFAULT;
       pthread_mutex_lock(&proc_lock);
       if (!(o = tracee_of(t, pid, 0))) { r = -ESRCH; break; }
-      if (req == SETFPREGS) { r = fex_set_user_fp(o->fex, buf, size); break; }
+      if (fx) { r = fex_set_user_fp(o->fex, buf, size); break; }
       uint64_t v[FEX_USER_REGS];
       if (compat) {
         uint32_t w[17];
@@ -691,8 +698,8 @@ int64_t do_ptrace(vtask_t *t, uint64_t req, int pid, uint64_t addr, uint64_t dat
         memcpy(buf, w, n = sizeof w);
       } else memcpy(buf, s->regs, n = FEX_USER_REGS * 8);
       break;
-    case GETFPREGS:
-      if (!m->x86 || compat || !o->fex) { r = -EIO; break; }
+    case GETFPREGS: case GETFPXREGS:
+      if (!m->x86 || !o->fex || req != (compat ? GETFPXREGS : GETFPREGS)) { r = -EIO; break; }
       fex_user_fp(o->fex, buf);
       n = 512;
       break;
@@ -766,7 +773,7 @@ int64_t do_ptrace(vtask_t *t, uint64_t req, int pid, uint64_t addr, uint64_t dat
       else __atomic_store_n(&s->opts, (uint32_t)data, __ATOMIC_RELAXED);
       break;
     case CONT: case SYSCALL_: case DETACH: case SINGLESTEP:
-      if (data > 64 || (req == SINGLESTEP && o->fex)) { r = -EIO; break; }  // (no step of FEX's code)
+      if (data > 64) { r = -EIO; break; }
       __atomic_store_n(&s->step, req == SINGLESTEP, __ATOMIC_RELAXED);
       __atomic_store_n(&s->sys, req == SYSCALL_, __ATOMIC_RELAXED);
       let_go(o, sig);
