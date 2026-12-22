@@ -12,6 +12,8 @@
 #   COMPAT_PULL=1               pull again what the store has (a tag moved since)
 #   COMPAT_RM=1                 remove each image once checked (one on disk at a time)
 #   TIMEOUT=600, TRIES=30       seconds a test may take; retry.sh's tries (amd64: 1800 and 90)
+#   SLEEP=2                     seconds between tries, mysql's and mariadb's own too (amd64: 5)
+#   SHARD=0/5                   every fifth image from the first, perms with the first shard (compat.yml's jobs)
 #   TESTS="postgres-basics"     only those of the images' tests (their rows then of those alone)
 #   make compat-clean           the store gone (scripts/compat.sh --clean)
 #
@@ -19,7 +21,8 @@
 # dockless's (dockless service install's would be checked in its place); a run of another checkout on
 # the store is waited for (WAIT seconds, 7200). Official images come from ECR
 # Public's mirror of Docker Hub's library, which allows far more anonymous pulls than Docker Hub does.
-# test/run.sh is bash 4's and GNU getopt's (brew install bash gnu-getopt).
+# test/run.sh is bash 4's and GNU getopt's (brew install bash gnu-getopt). This script exits with
+# 1 when an image failed or nothing ran.
 #
 # Not run: images official-images has no tests of their own for (none but the three every image has: utc,
 # no-hard-coded-passwords, override-cmd): alpine, busybox, nginx, httpd, caddy, traefik, nats, wordpress,
@@ -34,8 +37,8 @@ OUT=.test-data/compat.md
 # (.test-data/compat-ARCH.tsv) and the table shows both.
 ARCH=arm64
 [ "${1:-}" = --amd64 ] && { ARCH=amd64; shift; }
-if [ $ARCH = amd64 ]; then TIMEOUT=${TIMEOUT:-1800}; TRIES=${TRIES:-90}; SLEEP=5
-else TIMEOUT=${TIMEOUT:-600}; TRIES=${TRIES:-30}; SLEEP=2; fi
+if [ $ARCH = amd64 ]; then TIMEOUT=${TIMEOUT:-1800}; TRIES=${TRIES:-90}; SLEEP=${SLEEP:-5}
+else TIMEOUT=${TIMEOUT:-600}; TRIES=${TRIES:-30}; SLEEP=${SLEEP:-2}; fi
 ROWS=.test-data/compat-$ARCH.tsv
 mkdir -p .test-data
 # the images' store: one for every checkout whose store has this format (the source's markers of it),
@@ -53,6 +56,9 @@ if [ "${1:-}" = --clean ]; then  # (make compat-clean: that store, and only a st
 fi
 OI=.test-data/official-images
 sh scripts/fetch-official-images.sh $OI || exit 1
+# (haproxy-basics connects as soon as docker run returns, its wait commented out: haproxy takes longer to
+# listen on FEX and under the translator, half a second. Its own line for the wait, put back)
+sed -i '' 's|^#\(\. "$dir/../../retry.sh" \)|\1|' $OI/test/tests/haproxy-basics/run.sh
 BASH4=
 for b in /opt/homebrew/bin/bash /usr/local/bin/bash bash; do
   if command -v $b >/dev/null && $b -c '[ "${BASH_VERSINFO[0]}" -ge 4 ]' 2>/dev/null; then BASH4=$b; break; fi
@@ -157,10 +163,19 @@ row() {
   if [ -f $ROWS ]; then awk -F '\t' -v n="$1" '$1 != n' $ROWS >> $TMPD/row; fi
   mv $TMPD/row $ROWS
 }
-pass=0 fail=0
+pass=0 fail=0 n=-1
 for image in $IMAGES_LIST; do
   name=${image##*/}; name=${name%%:*}
+  n=$((n + 1)); [ -z "${SHARD:-}" ] || [ $((n % ${SHARD#*/})) = "${SHARD%/*}" ] || continue
   if [ $# -gt 0 ]; then hit=0; for w in "$@"; do [[ $name == *$w* ]] && hit=1; done; [ $hit = 1 ] || continue; fi
+  # its tests, chosen before the pull: an image that has none of TESTS is not touched, its row and log as they were
+  tests= torun=0 nas=
+  for t in $($BASH4 $TMPD/tests.sh -c "$PWD/$OI/test/config.sh" "$image" 2>/dev/null | tail -1); do
+    if [ -n "${TESTS:-}" ] && [[ " $TESTS " != *" $t "* ]]; then continue; fi
+    if [[ " $OUT_OF_SCOPE " == *" $t "* ]]; then nas="$nas${nas:+, }$t (out of scope)"; continue; fi
+    tests="$tests $t"; torun=$((torun + 1))
+  done
+  [ -n "${TESTS:-}" ] && [ $torun = 0 ] && continue
   if ! pull "$image"; then
     fail=$((fail + 1)); echo "FAIL $name (pull)"
     row "$name" "pull: $(tail -1 $TMPD/pull.log)" - - - -
@@ -169,10 +184,8 @@ for image in $IMAGES_LIST; do
   at=0; [ -f "$LACKS" ] && at=$(wc -c < "$LACKS" | tr -d ' ')
   # each test by itself (run.sh -t), TIMEOUT seconds each: passed, failed or timed out
   : > .test-data/compat-$name-$ARCH.log
-  ok=0 ran=0 failed= nas=
-  for t in $($BASH4 $TMPD/tests.sh -c "$PWD/$OI/test/config.sh" "$image" 2>/dev/null | tail -1); do
-    if [ -n "${TESTS:-}" ] && [[ " $TESTS " != *" $t "* ]]; then continue; fi
-    if [[ " $OUT_OF_SCOPE " == *" $t "* ]]; then nas="$nas${nas:+, }$t (out of scope)"; continue; fi
+  ok=0 ran=0 failed=
+  for t in $tests; do
     # (run.sh's line for the test on stdout, the test's own stderr apart: it would come between)
     timeout "$TIMEOUT" $BASH4 $OI/test/run.sh -t "$t" "$image" > $TMPD/run.log 2> $TMPD/err.log
     r=$(grep -oE "^	'[^']+' \[[0-9]+/[0-9]+\]\.\.\.[a-z]*" $TMPD/run.log | sed -E 's/.*\.\.\.//')
@@ -203,6 +216,7 @@ done
 # permissions: scripts/perms.sh's probe as several users and capabilities, against Docker's own answers
 # (scripts/perms/docker.txt, from Docker Engine on Linux); arm64's (it builds its image)
 hit=1; if [ $# -gt 0 ]; then hit=0; for w in "$@"; do [[ perms == *$w* ]] && hit=1; done; fi
+[[ ${SHARD:-0/1} == 0/* && -z "${TESTS:-}" ]] || hit=0
 if [ $hit = 1 ] && [ $ARCH = arm64 ]; then
   DOCKER=$PWD/.test-data/tools/docker sh scripts/perms.sh > $TMPD/perms.txt 2>$TMPD/err.log
   if diff scripts/perms/docker.txt $TMPD/perms.txt > $TMPD/perms.diff; then
@@ -231,3 +245,4 @@ fi
   done
 } > "$OUT"
 echo "$pass passed, $fail failed ($ARCH; table in $OUT)"
+[ $fail = 0 ] && [ $pass -gt 0 ]

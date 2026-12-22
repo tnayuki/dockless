@@ -1,0 +1,128 @@
+name: Compatibility
+
+# Widely used arm64 images on dockless, each with Docker Hub's own tests for it (scripts/compat.sh), started
+# by hand before a release: it pulls images and packages, so a registry's bad day must hold up nothing. A
+# hosted runner has no Hypervisor.framework, so this is the translator; make compat on a Mac checks the
+# other, and make compat-amd64 the amd64 images.
+on:
+  workflow_dispatch:
+    inputs:
+      images:
+        description: Only the images whose name matches one of these words (space-separated; empty for all)
+        type: string
+        default: ''
+
+permissions:
+  contents: read
+
+concurrency:
+  group: compat-${{ github.ref }}-${{ inputs.images && github.run_id || 'all' }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    name: Build dockless
+    runs-on: xcode-27
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: dockless, from an earlier run
+        # (conformance.yml's too: the same key, the same build)
+        id: cache
+        uses: actions/cache/restore@v4
+        with:
+          path: bin/dockless
+          key: conformance-dockless-${{ hashFiles('Sources/**', 'Package.swift', 'Package.resolved', 'Makefile', 'signing/**') }}
+
+      - name: Build
+        if: steps.cache.outputs.cache-hit != 'true'
+        run: make release
+
+      - name: Keep dockless
+        if: steps.cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: bin/dockless
+          key: ${{ steps.cache.outputs.cache-primary-key }}
+
+      - name: docker-init, built with zig
+        # (tests run containers with --init)
+        run: |
+          set -euo pipefail
+          zig=zig-aarch64-macos-0.17.1
+          curl -fsSL -o "$RUNNER_TEMP/$zig.tar.xz" "https://ziglang.org/download/0.17.1/$zig.tar.xz"
+          echo "75f1bc7a1e9852f17ec9a0c1895f767c4ec56d46bc8a834920eece1d0359dd8d  $RUNNER_TEMP/$zig.tar.xz" | shasum -a 256 -c -
+          tar -xJf "$RUNNER_TEMP/$zig.tar.xz" -C "$RUNNER_TEMP"
+          PATH="$RUNNER_TEMP/$zig:$PATH" scripts/build-init.sh bin
+          # (an artifact keeps no modes: a tar does)
+          tar -cf bin.tar bin/dockless bin/docker-init
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: bin
+          path: bin.tar
+
+  images:
+    name: Images ${{ matrix.shard }}
+    needs: build
+    strategy:
+      fail-fast: false
+      matrix:
+        # SHARDS of them, one when only some images run
+        shard: ${{ fromJSON(inputs.images && '[0]' || '[0, 1, 2, 3, 4]') }}
+    runs-on: xcode-27
+    timeout-minutes: 180
+    env:
+      SHARDS: ${{ inputs.images && 1 || 5 }}
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: bin
+
+      - name: bash 4 and GNU getopt, for official-images's tests
+        run: |
+          set -euo pipefail
+          tar -xf bin.tar
+          missing=()
+          for formula in bash gnu-getopt; do
+            [ -d "$(brew --prefix "$formula")" ] || missing+=("$formula")
+          done
+          if [ "${#missing[@]}" -gt 0 ]; then brew install "${missing[@]}"; fi
+
+      - name: Run
+        env:
+          DOCKLESS: ${{ github.workspace }}/bin/dockless
+          DOCKLESS_TRANSLATE: '1'
+          SHARD: ${{ matrix.shard }}/${{ env.SHARDS }}
+          IMAGES: ${{ inputs.images }}
+          # the translator is several times slower than a VM: compat-amd64's waits, and more between tries
+          # (mysql's and mariadb's tests give up after 30); one image on disk at a time
+          TIMEOUT: '1800'
+          TRIES: '90'
+          SLEEP: '10'
+          COMPAT_RM: '1'
+        # (IMAGES unquoted: a word an image)
+        run: |
+          set -f
+          for word in $IMAGES; do
+            case "$word" in -*) echo "images: names, not options: $word" >&2; exit 1 ;; esac
+          done
+          scripts/compat.sh $IMAGES
+
+      - name: The table
+        if: always()
+        run: cat .test-data/compat.md >> "$GITHUB_STEP_SUMMARY" || true
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: results-${{ matrix.shard }}
+          include-hidden-files: true  # (.test-data's dot)
+          path: |
+            .test-data/compat.md
+            .test-data/compat-*.tsv
+            .test-data/compat-*.log
+            .test-data/perms.diff

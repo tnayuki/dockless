@@ -68,14 +68,15 @@ test-buildkit: dockless
 .PHONY: verify
 verify: all test integration
 
-# the widely used images, each pulled (once, kept for the next run) and checked: on a release build
+# the widely used images, each pulled (once, kept for the next run) and checked: on a release build, with
+# docker-init beside it (tests run containers with --init)
 .PHONY: compat
-compat: release
+compat: release init
 	@DOCKLESS="$(CURDIR)/bin/dockless" scripts/compat.sh $(IMAGES)
 
 # the same, their linux/amd64 images on FEX's JIT
 .PHONY: compat-amd64
-compat-amd64: release
+compat-amd64: release init
 	@DOCKLESS="$(CURDIR)/bin/dockless" scripts/compat.sh --amd64 $(IMAGES)
 
 # the compatibility run's store of images, this checkout's store format's, gone
