@@ -58,7 +58,7 @@ enum Fixture {
                 "pifutex", "vdso", "reclock", "sharedpriv", "getfattr", "setfattr", "stackperm", "cloneflags", "mmsg", "pipesz", "sysvipc", "mqueue", "argchecks", "sysvshm",
                 "vmsplice", "leases", "sigcalls", "epollctl", "eventfdcalls", "timercalls",
                 "filecalls", "synccalls", "proccalls", "memcalls", "sockpath", "pathflags", "fsizelimit", "txtbusy",
-                "newcalls", "tmpcalls", "memseals", "pipehup",
+                "newcalls", "tmpcalls", "memseals", "pipehup", "nodecalls",
             ] {
                 jobs.append((p, pie, p))
             }
@@ -72,6 +72,7 @@ enum Fixture {
                 // LTP's fixes on each ISA (the x86 calls' own numbers and structures)
                 x("x86_64-linux-musl", "timercalls-x86", "timercalls"), x("x86-linux-musl", "timercalls-i386", "timercalls"),
                 x("x86-linux-musl", "tmpcalls-i386", "tmpcalls"),
+                x("x86_64-linux-musl", "nodecalls-x86", "nodecalls"), x("x86-linux-musl", "nodecalls-i386", "nodecalls"),
                 x("x86_64-linux-musl", "memcalls-x86", "memcalls"), x("x86_64-linux-musl", "proccalls-x86", "proccalls"),
                 x("x86-linux-musl", "proccalls-i386", "proccalls"), x("x86-linux-musl", "memcalls-i386", "memcalls"),
                 x("x86_64-linux-musl", "sockpath-x86", "sockpath"), x("x86-linux-musl", "sockpath-i386", "sockpath"),

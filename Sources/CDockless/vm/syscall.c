@@ -452,7 +452,7 @@ static uint8_t newfd[460];
 void fd_tables_init(void) {
   static const int a0[] = {29, 32, 44, 46, 47, 52, 55, 61, 62, 63, 64, 65, 66, 67, 68, 69, 70, 82, 83, 84, 86, 87, 22, 200, 201, 203, 204,
                            205, 206, 207, 208, 209, 210, 211, 212, 243, 269, 223, 286, 287, 33, 34, 35, 48, 439, 53, 54, 56,
-                           78, 79, 80, 88, 291, 25, 202, 242, 441, 7, 10, 13, 16};
+                           78, 79, 80, 88, 264, 291, 25, 202, 242, 441, 7, 10, 13, 16};
   for (unsigned k = 0; k < sizeof a0 / sizeof *a0; k++) fdargs[a0[k]] |= 1;
   fdargs[75] |= 1;
   fdargs[21] = fdargs[37] = fdargs[38] = fdargs[76] = fdargs[276] = fdargs[285] = 1 | 4;
@@ -1050,6 +1050,20 @@ int vm_syscall(vtask_t *t) {
     case 29: {  // ioctl: a terminal's (vm/tty.c); FIONREAD on an inotify fd is the size of its queued records
       if (snd_ioctl(t, (int)a[0], a[1], a[2], &r)) break;
       if (gpu_ioctl(t, (int)a[0], a[1], a[2], &r)) break;  // the GPU's node, a sync file (vm/gpu.c)
+      if ((uint32_t)a[1] >= 0xb701 && (uint32_t)a[1] <= 0xb704) {  // a namespace's (vm/procfs.c)
+        pthread_mutex_lock(&proc_lock);
+        int h = fd_host(p, (int)a[0]);
+        if (h >= 0) href_get(h);
+        pthread_mutex_unlock(&proc_lock);
+        if (h < 0) { r = -EBADF; break; }
+        int is_fd, ns = vm_ns_ioctl(m, h, (uint32_t)a[1], a[2], &r, &is_fd);
+        pthread_mutex_lock(&proc_lock);
+        href_put(h);
+        if (ns && is_fd) r = fd_adopt(p, (int)r, 0);
+        pthread_mutex_unlock(&proc_lock);
+        if (!ns) r = -25;
+        break;
+      }
       if (a[1] == 0x5452 || a[1] == 0x8901 || a[1] == 0x8902 || a[1] == 0x8903 || a[1] == 0x8904) {
         // FIOASYNC, and FIOSETOWN, SIOCSPGRP, FIOGETOWN, SIOCGPGRP: O_ASYNC and the owner, the engine's (vm/fasync.c)
         int32_t v = 0;

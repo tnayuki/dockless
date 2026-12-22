@@ -49,6 +49,31 @@ import Testing
         #expect(r.status == 0 && r.stdout == want, "\(r.stdout) \(r.stderr)")
     }
 
+    // devices and sockets made by mknod, file handles, namespaces and a few errors (Guest/nodecalls.c)
+    @Test(arguments: ["nodecalls", "nodecalls-x86", "nodecalls-i386"]) func nodesAndHandlesAsLinux(program: String) throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: false)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let r = try F.dockless(["/tmp/dockless-tests/\(program)", "/t"], options: ["-v", "\(dir.path):/t:tmpfs=1048576"], timeout: 30)
+        let want = """
+            null: ok 20640 1,3 entry 2 statx 20640 1,3 open ok 1 0 120 again File exists xattr Operation not permitted gone ok
+            zero: ok 20666 1,5 entry 2 statx 20666 1,5 open ok 1 1 0 again File exists xattr Operation not permitted gone ok
+            loop: ok 60600 7,300 entry 6 statx 60600 7,300 open Operation not permitted again File exists xattr Operation not permitted gone ok
+            sock: ok 140777 0,0 entry 12 statx 140777 0,0 open No such device or address again File exists xattr Operation not permitted gone ok
+            handle Value too large for data type 12 ok ok same 1 1 ok differ 1
+            handle errors Bad file descriptor, Not a directory, Bad address, Bad address, Invalid argument, Bad address, Invalid argument, No such file or directory, fid ok, Invalid argument
+            ns 1 12 0 Invalid argument, Invalid argument, Operation not permitted, Operation not permitted, 4000000 ok 0 owner 1 Not a tty
+            group Address not available, ok, Address in use, ok
+            setgroups Invalid argument, Bad address
+            bind Address family not supported by protocol
+
+            """
+        #expect(r.status == 0 && r.stdout == want, "\(r.stdout) \(r.stderr)")
+        // (a bind mount takes no device: the Mac's user makes none)
+        let b = try F.dockless(["/bin/busybox", "mknod", "/t/null", "c", "1", "3"], options: ["-v", "\(dir.path):/t"], timeout: 30)
+        #expect(b.status != 0 && b.stderr.contains("Operation not permitted"), "\(b.stderr)")
+    }
+
     // the same calls in a bind mount: inotify's events from the engine's own calls, as in a tmpfs mount
     @Test func bindMountCallsAsLinux() throws {
         let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)

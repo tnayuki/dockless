@@ -517,7 +517,14 @@ int i386_call(vtask_t *t, uint64_t n, uint64_t *a) {
     case 165: case 171: for (int i = 0; i < 3; i++) ARG(i, U16, 1, OUT); break; // getresuid, getresgid
     case 80: case 81:  // getgroups, setgroups
       if ((int32_t)a[0] < 0) return -EINVAL;
-      if (a[0] > 4096) { if (n == 81) return -EINVAL; a[0] = 4096; }
+      if (a[0] > 4096 && n == 81) {  // (more than kept here: Linux's checks, then ENOMEM, as sys/dispatch.c's 32-bit one)
+        if (!dkl_cap(&t->caps, 6)) return -EPERM;
+        if (a[0] > 65536) return -EINVAL;
+        uint16_t g[1024];
+        for (uint64_t k = 0; k < a[0]; k += 1024) if (user_read(m, a[1] + k * 2, g, (a[0] - k < 1024 ? a[0] - k : 1024) * 2)) return -EFAULT;
+        return -ENOMEM;
+      }
+      if (a[0] > 4096) a[0] = 4096;
       if (a[0]) ARG(1, U16, a[0], n == 80 ? OUT : IN);
       break;
     case 7: a[3] = 0; break;  // waitpid

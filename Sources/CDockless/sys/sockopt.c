@@ -42,6 +42,8 @@ struct sox {
   uint64_t cookie, pacing;
   char cong[16], dev[16];
   uint32_t icmp6f[8];
+  uint32_t mgroup[20];       // the IPv4 groups a stream socket joined (Darwin has none for one)
+  uint8_t nmgroup;
 };
 static struct sox **sox;
 static int nsox;
@@ -314,18 +316,43 @@ static int64_t timeo_get(int fd, int dopt, void *v, uint32_t *len, int narrow) {
   return 0;
 }
 
+// a stream socket's membership of an IPv4 group, which Linux keeps and no segment ever uses: at most 20
+// (igmp_max_memberships), its own, not those a listener's accepted sockets have
+static int64_t stream_group(int fd, uint32_t group, int join) {
+  if ((ntohl(group) >> 28) != 14) return -22;
+  int64_t r = join ? 0 : -99;
+  pthread_mutex_lock(&sox_mu);
+  struct sox *s = sx(fd, 1);
+  int k = 0;
+  while (s && k < s->nmgroup && s->mgroup[k] != group) k++;
+  if (!s) r = -12;
+  else if (join) {
+    if (k < s->nmgroup) r = -98;
+    else if (k == 20) r = -105;
+    else s->mgroup[s->nmgroup++] = group;
+  } else if (k < s->nmgroup) { s->mgroup[k] = s->mgroup[--s->nmgroup]; r = 0; }
+  pthread_mutex_unlock(&sox_mu);
+  return r;
+}
 // group_req and group_source_req (Linux: 8-aligned, 136 and 264 bytes) as Darwin's (4-packed, 132 and 260)
-static int64_t mcast_set(int fd, int lv, int o, const void *v, uint32_t len) {
+// (an i386 caller's: 4-aligned, 132 and 260)
+static int64_t mcast_set(int fd, int lv, int o, const void *v, uint32_t len, int stream) {
   static const int d[] = {80, 84, 85, 81, 82, 83};  // JOIN, BLOCK, UNBLOCK, LEAVE, JOIN_SOURCE, LEAVE_SOURCE
   int src = o == 43 || o == 44 || o == 46 || o == 47;
-  if (len < (src ? 264u : 136u)) return -22;
+  uint32_t at = sys_x86 == X86_32 ? 4 : 8;
+  if (len < at + (src ? 256u : 128u)) return -22;
   uint8_t q[260] = {0};
   uint32_t ifx;
   memcpy(&ifx, v, 4);
   ifx = if_g2h(ifx);
   memcpy(q, &ifx, 4);
-  ss_g2h((const uint8_t *)v + 8, q + 4);
-  if (src) ss_g2h((const uint8_t *)v + 136, q + 132);
+  ss_g2h((const uint8_t *)v + at, q + 4);
+  if (src) ss_g2h((const uint8_t *)v + at + 128, q + 132);
+  if (stream && lv == 0 && (o == 42 || o == 45)) {
+    uint32_t g;
+    memcpy(&g, (const uint8_t *)v + at + 4, 4);
+    return *((const uint16_t *)v + at / 2) == 2 ? stream_group(fd, g, o == 42) : -22;
+  }
   return darwin_set(fd, lv == 41 ? IPPROTO_IPV6 : IPPROTO_IP, d[o - 42], q, src ? 260 : 132);
 }
 
@@ -552,6 +579,7 @@ static int64_t sol_ip(int set, int fd, struct sk *k, int o, void *v, uint32_t le
       if (len < 8) return -22;
       struct ip_mreq m;
       memcpy(&m.imr_multiaddr, v, 4);
+      if (k->type == 1) return stream_group(fd, m.imr_multiaddr.s_addr, o == 35);
       memcpy(&m.imr_interface, (const char *)v + 4, 4);
       int ifx = 0;
       if (len >= 12) memcpy(&ifx, (const char *)v + 8, 4);
@@ -567,7 +595,7 @@ static int64_t sol_ip(int set, int fd, struct sk *k, int o, void *v, uint32_t le
       static const int dn[] = {73, 72, 70, 71};  // UNBLOCK, BLOCK, ADD, DROP
       return darwin_set(fd, IPPROTO_IP, dn[o - 37], d, 12);
     }
-    case 42: case 43: case 44: case 45: case 46: case 47: return set ? mcast_set(fd, 0, o, v, len) : -92;
+    case 42: case 43: case 44: case 45: case 46: case 47: return set ? mcast_set(fd, 0, o, v, len, k->type == 1) : -92;
   }
   int ix = kept_ix(0, o);
   if (ix < 0) return -92;
@@ -625,7 +653,7 @@ static int64_t sol_ipv6(int set, int fd, struct sk *k, int o, void *v, uint32_t 
     }
     case 24: if (!set) return mtu_get(fd, v, lenp, 0); if (x && x < 1280) return -22; break;  // IPV6_MTU
     case 75: if (set && !cap(12) && !cap(13)) return -1; break;  // IPV6_TRANSPARENT
-    case 42: case 43: case 44: case 45: case 46: case 47: return set ? mcast_set(fd, 41, o, v, len) : -92;
+    case 42: case 43: case 44: case 45: case 46: case 47: return set ? mcast_set(fd, 41, o, v, len, k->type == 1) : -92;
   }
   int ix = kept_ix(41, o);
   if (ix < 0) return -92;

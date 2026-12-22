@@ -1771,7 +1771,7 @@ import Testing
         #expect(Self.text(try Self.call("GET", "/containers/tm/logs?stdout=1&stderr=1").body) == "tmpfs 256\ntmpfs 512\n")
     }
 
-    // the calls of Guest/tmpcalls.c and memseals.c in a container with --tmpfs: its root a name store, their
+    // the calls of Guest/tmpcalls.c, memseals.c and nodecalls.c in a container with --tmpfs: its root a name store, their
     // answers those of a plain root (ContainerTests has what they are), i386's too
     @Test func tmpfsAndMemfdCallsInANameStore() throws {
         let server = try Self.startServer()
@@ -1780,7 +1780,7 @@ import Testing
             Self.stopServer(server)
         }
         try Self.alpine()
-        let programs = ["tmpcalls", "tmpcalls-i386", "memseals"]
+        let programs = ["tmpcalls", "tmpcalls-i386", "memseals", "nodecalls /t", "nodecalls-i386 /t", "nodecalls /tmp"]
         let body: [String: Any] = [
             "Image": "alpine:3.22", "Cmd": ["sh", "-c", programs.map { "/p/\($0); rm -rf /t/*" }.joined(separator: "; ")],
             "HostConfig": ["Tmpfs": ["/t": "rw,exec,size=1m"], "CapAdd": ["SYS_ADMIN"], "Binds": ["\(Fixture.root)/tmp/dockless-tests:/p:ro"]],
@@ -1792,7 +1792,8 @@ import Testing
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: false)
         defer { try? FileManager.default.removeItem(at: dir) }
         let calls = try Fixture.dockless(["/tmp/dockless-tests/tmpcalls"], options: ["-v", "\(dir.path):/t:tmpfs=1048576"], timeout: 30).stdout
-        let want = try calls + calls + Fixture.dockless(["/tmp/dockless-tests/memseals"]).stdout
+        let nodes = try Fixture.dockless(["/tmp/dockless-tests/nodecalls", "/t"], options: ["-v", "\(dir.path):/t:tmpfs=1048576"], timeout: 30).stdout
+        let want = try calls + calls + Fixture.dockless(["/tmp/dockless-tests/memseals"]).stdout + nodes + nodes + nodes
         let got = Self.text(try Self.call("GET", "/containers/tc/logs?stdout=1").body)
         #expect(got == want, "\(got)")
     }

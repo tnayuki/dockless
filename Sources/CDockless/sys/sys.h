@@ -418,4 +418,5 @@ int vfd_open(const struct ovr *o, int lflags);
 int vfd_close(int h);
 void vfd_lstat(int h, struct lstat *l);
 int statx_lstat(uint64_t addr, const struct lstat *l);
+int64_t handle_out(uint64_t va, uint64_t id_va, int unique, const struct lstat *l, int tm);
 int sys_resolve_w(const char *guest, char *out, int follow);
