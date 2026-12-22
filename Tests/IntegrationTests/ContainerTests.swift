@@ -1753,6 +1753,23 @@ import Testing
         #expect(r.status == 0 && r.stdout == want, "\(r.stdout) \(r.stderr)")
     }
 
+    // calls that differed from Linux's in LTP, a line each (MAP_32BIT x86-64's alone, 16-bit setgroups i386's)
+    @Test(arguments: ["smallcalls", "smallcalls-amd64", "smallcalls-i386"]) func smallCallsAsLinux(_ guest: String) throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("dkl-small-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: false)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let r = try F.dockless(["/tmp/dockless-tests/\(guest)"], options: ["-v", "\(dir.path):/t:tmpfs=1048576"], timeout: 60)
+        var want = [
+            "splice zero-epoll EINVAL dir-pipe EINVAL dir-epoll EINVAL vmsplice EBADF tee EINVAL",
+            "mlockall 0 some 1 future 0 munlockall 0 left 0",
+        ]
+        if guest.hasSuffix("amd64") { want.append("32bit low 1 ends 1 ENOMEM other 1 shared 1 hint 1 2GiB ENOMEM") }
+        want += ["ticks 1 1 children 1 clock 1", "unread 131072 read 131072", "link 0 mode 7755"]
+        if guest.hasSuffix("i386") { want.append("groups16 EFAULT") }
+        want.append("groups EFAULT")
+        #expect(r.status == 0 && r.stdout == want.joined(separator: "\n") + "\n", "\(r.stdout) \(r.stderr)")
+    }
+
     // file leases kept and answered, and F_SETPIPE_SZ below what a pipe holds
     @Test func leasesAndPipeSizeAsLinux() throws {
         let r = try F.dockless(["/tmp/dockless-tests/leases"], timeout: 30)
