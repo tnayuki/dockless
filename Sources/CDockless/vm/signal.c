@@ -284,6 +284,26 @@ void host_control(void) {
 _Static_assert(__builtin_offsetof(struct sigframe, fault) - 128 == 176, "mcontext offset");
 _Static_assert(__builtin_offsetof(struct sigframe, fp) % 16 == 0, "fpsimd alignment");
 
+// t's handler for sig found no room for its frame (the stack not mapped, read-only, wrapped round), as Linux's
+// force_sigsegv: the mask as it was, no handler begun, and a SIGSEGV instead (SI_KERNEL), to its handler, whose own
+// stack may be a good one; that signal's own frame, and one blocked or ignored, by default, which ends the process (1 then)
+static int frame_failed(vtask_t *t, int sig, uint64_t blocked, int in_suspend) {
+  pthread_mutex_lock(&proc_lock);
+  proc_t *p = t->proc;
+  t->blocked = blocked;
+  t->in_suspend = in_suspend;
+  int ends = sig == 11 || (t->blocked & SIGBIT(11)) || p->act[11].handler <= 1;
+  if (ends) {
+    p->exiting = 1;
+    proc_exit_locked(p, 11);
+  } else {
+    t->pending |= SIGBIT(11);
+    t->fault_sig = 11; t->fault_code = 0x80; t->fault_addr = 0;
+  }
+  pthread_mutex_unlock(&proc_lock);
+  return ends;
+}
+
 // run a pending signal's handler (or its default action) before the task goes back to EL0;
 // 1 when the process ends, 2 when it has just stopped (the caller waits, then looks again)
 int deliver(vtask_t *t, int restart) {
@@ -323,7 +343,8 @@ again:
     pthread_mutex_unlock(&proc_lock);
     return 1;
   }
-  uint64_t old = t->in_suspend ? t->suspend_mask : t->blocked;
+  uint64_t old = t->in_suspend ? t->suspend_mask : t->blocked, was = t->blocked;
+  int suspended = t->in_suspend;
   t->in_suspend = 0;
   t->blocked = old | amask | ((flags & 0x40000000) ? 0 : SIGBIT(sig));  // SA_NODEFER
   if (flags & 0x80000000) p->act[sig].handler = 0;                      // SA_RESETHAND
@@ -356,8 +377,9 @@ again:
     uint64_t tramp = t->mm->x86 == X86_32 ? vdso_sigreturn(t->mm, (flags & 4) != 0) : mm_stack_top(t->mm);
     if (!fex_signal(t->fex, sig, handler, flags, (flags & 0x04000000) ? restorer : tramp,
                     old, t->alt_sp, t->alt_size, f->siginfo)) return 0;
-    pthread_mutex_lock(&proc_lock); proc_exit_locked(p, 11); pthread_mutex_unlock(&proc_lock);
-    return 1;
+    if (frame_failed(t, sig, was, suspended)) return 1;
+    restart = 0;  // (done above, if it was to be)
+    goto again;
   }
   memcpy(f->regs, r.x, sizeof f->regs);
   f->sp = r.sp; f->pc = r.pc; f->pstate = r.pstate;
@@ -365,9 +387,12 @@ again:
   memcpy(f->fp.v, r.q, sizeof f->fp.v);
   f->uc_sigmask[0] = old;
   f->ss_sp = t->alt_sp; f->ss_size = t->alt_size;
-  if (wrapped || user_write(t->mm, sp, f, sizeof *f)) {  // (a stack it cannot be written to: SIGSEGV's end)
-    pthread_mutex_lock(&proc_lock); p->exiting = 1; proc_exit_locked(p, 11); pthread_mutex_unlock(&proc_lock);
-    return 1;
+  if (wrapped || user_write(t->mm, sp, f, sizeof *f)) {
+    vcpu_set_x(&t->vcpu, 0, r.x[0]);  // (a call to run again: set back above)
+    vcpu_set_pc(&t->vcpu, r.pc);
+    restart = 0;
+    if (frame_failed(t, sig, was, suspended)) return 1;
+    goto again;
   }
   vcpu_set_x(&t->vcpu, 0, sig);
   vcpu_set_x(&t->vcpu, 1, sp);

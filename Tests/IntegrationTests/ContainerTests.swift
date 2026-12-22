@@ -1726,10 +1726,12 @@ import Testing
         #expect(r.status == 0 && r.stdout == want, "\(r.stdout) \(r.stderr)")
     }
 
-    // signal calls' arguments: sigsetsize, a small alternate stack, rt_sigqueueinfo to a thread, RLIMIT_SIGPENDING
-    @Test func signalCallsAsLinux() throws {
-        let r = try F.dockless(["/tmp/dockless-tests/sigcalls"], timeout: 30)
+    // signal calls' arguments: sigsetsize, a small alternate stack, rt_sigqueueinfo to a thread, RLIMIT_SIGPENDING;
+    // a handler's frame that cannot be written, on each ISA
+    @Test(arguments: ["sigcalls", "sigcalls-amd64", "sigcalls-i386"]) func signalCallsAsLinux(_ guest: String) throws {
+        let r = try F.dockless(["/tmp/dockless-tests/\(guest)"], timeout: 30)
         let want = """
+            frame default 11 both 11 handled 100 code 0x80 ran 0 blocked 0 r 0 d 101.5 then 1
             action EINVAL mask EINVAL altstack ENOMEM
             bytid ok got 1 nopid ESRCH pending EAGAIN
 

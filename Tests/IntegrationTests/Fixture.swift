@@ -67,6 +67,7 @@ enum Fixture {
                 x("x86_64-linux-musl", "x86", "x86"), x("x86-linux-musl", "i386", "i386"), x("x86_64-linux-musl", "pifutex-x86", "pifutex"),
                 x("x86_64-linux-musl", "vdso-x86", "vdso"), x("x86_64-linux-musl", "getfattr-x86", "getfattr"), x("x86-linux-musl", "vdso-i386", "vdso"),
                 // record locks the same on each ISA, i386's two struct flocks too (FEX)
+                x("x86_64-linux-musl", "sigcalls-amd64", "sigcalls"), x("x86-linux-musl", "sigcalls-i386", "sigcalls"),
                 x("x86_64-linux-musl", "reclock-amd64", "reclock"), x("x86-linux-musl", "reclock-i386", "reclock"),
                 x("x86_64-linux-musl", "mremap-x86", "mremap"), x("x86_64-linux-musl", "sysvipc-x86", "sysvipc"), x("x86-linux-musl", "mremap-i386", "mremap"),
                 // LTP's fixes on each ISA (the x86 calls' own numbers and structures)
