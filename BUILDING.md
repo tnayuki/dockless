@@ -124,7 +124,8 @@ make compat-amd64              # their linux/amd64 images, on FEX
 make bench                     # where time goes: scripts/bench
 ```
 
-Both build release first. `make compat` runs docker-library/official-images's tests (`test/run.sh`, as
+All build release first, the `compat` ones `docker-init` too (`make init`, which needs zig).
+`make compat` runs docker-library/official-images's tests (`test/run.sh`, as
 Docker Hub's official images are checked; `scripts/fetch-official-images.sh` fetches them at one commit)
 through Docker's own CLI and a `dockless serve` of its own, and the permission probe against Docker's
 answers (`scripts/perms.sh`). `test/run.sh` needs bash 4 and GNU getopt (`brew install bash gnu-getopt`).
@@ -132,11 +133,20 @@ It writes `.test-data/compat.md`: each image's tests passed and failed, and what
 asked for that dockless lacks (their `Dockless.Unsupported`, which `dockless serve --unsupported-log FILE`
 collects as each container goes): what to work on next.
 `make compat-amd64` runs the same tests on the images' linux/amd64 builds, their x86-64 programs on
-FEXCore, with longer waits. The table shows both runs side by side.
+FEXCore, with longer waits. The table shows both runs side by side. Either fails when an image does.
 `DOCKLESS_UNIMPL=1` in an engine's environment puts the same record on its stderr, each thing once.
 `make bench` runs
 `scripts/bench/bench.c` (computation, system calls, files, threads, fork) and `fsbench.c` (the file
 calls Ruby's require makes) in a container, and `fsbench.c` natively on the same files.
+
+Run `make compat` and `make compat-amd64` before a release: CI has no Hypervisor.framework, so only a run
+on a Mac checks these programs under it. `.github/workflows/compat.yml`, started by hand, runs the arm64
+images under the translator:
+
+```sh
+gh workflow run compat.yml --ref BRANCH                          # all of them, in five jobs
+gh workflow run compat.yml --ref BRANCH -f images='redis php'    # the ones whose name matches
+```
 
 ## Install, format, clean
 
