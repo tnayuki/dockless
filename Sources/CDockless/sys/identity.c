@@ -367,6 +367,8 @@ static void host_ids_init(void) { me_u = getuid(); me_g = getgid(); }
 static void guest_owner_m(const struct stat *st, const char *path, int fd, uint32_t *u, uint32_t *g, int have) {
   char v[64];
   struct stat ns;
+  int64_t pu, pg, pm;
+  if (S_ISCHR(st->st_mode) && dkl_pty_attr(st->st_rdev, &pu, &pg, &pm, 0)) { *u = (uint32_t)pu; *g = (uint32_t)pg; return; }
   if ((have & 4) && ns_of(st, path, fd, &ns, NULL)) { *u = ns.st_uid; *g = ns.st_gid; return; }
   ssize_t n = -1;
   if ((have & 1) && S_ISLNK(st->st_mode) && path) {
@@ -456,6 +458,8 @@ static void caps_take(const char *path, int fd) {
 // too and with both ids -1; and its capabilities
 int set_owner(const char *path, int fd, int64_t u, int64_t g) {
   struct stat st;
+  int64_t keep = -1;
+  if (!(path ? lstat(path, &st) : fstat(fd, &st)) && S_ISCHR(st.st_mode) && dkl_pty_attr(st.st_rdev, &u, &g, &keep, 1)) return 0;
   int r = record_owner(path, fd, u, g, &st);
   if (!r && !S_ISDIR(st.st_mode) && !S_ISLNK(st.st_mode)) r = setid_take(path, fd, &st);
   if (!r && S_ISREG(st.st_mode) && caps_has(path, fd)) caps_take(path, fd);
@@ -613,6 +617,8 @@ static uint32_t guest_mode_m(const struct stat *st, const char *path, int fd, in
   if (S_ISLNK(st->st_mode)) return S_IFLNK | 0777;  // (a symlink's: always 0777 on Linux; the Mac's takes the umask)
   char v[16];
   struct stat ns;
+  int64_t pu, pg, pm;
+  if (S_ISCHR(st->st_mode) && dkl_pty_attr(st->st_rdev, &pu, &pg, &pm, 0)) return S_IFCHR | (uint32_t)pm;
   if ((have & 4) && ns_of(st, path, fd, &ns, NULL)) return ns.st_mode;
   ssize_t n = !(have & 2) ? -1 : path ? getxattr(path, MODE_XATTR, v, sizeof v - 1, 0, XATTR_NOFOLLOW_ANY) : fgetxattr(fd, MODE_XATTR, v, sizeof v - 1, 0, 0);
   if (n <= 0) return st->st_mode;
@@ -625,6 +631,8 @@ uint32_t guest_mode(const struct stat *st, const char *path, int fd) { return gu
 int set_mode(const char *path, int fd, mode_t m) {
   struct stat st;
   if (path ? lstat(path, &st) : fstat(fd, &st)) return -1;
+  int64_t keep = -1, pm = m & 07777;
+  if (S_ISCHR(st.st_mode) && dkl_pty_attr(st.st_rdev, &keep, &keep, &pm, 1)) return 0;
   if (memfd_mode_sealed(&st, guest_mode(&st, path, fd), m)) { errno = EPERM; return -1; }
   uint64_t ino;
   if (ns_ino_of(path, fd, &ino)) {  // (a name store's file: its inode's mode; the host file stays its owner's)

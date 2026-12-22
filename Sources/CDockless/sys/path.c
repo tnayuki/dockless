@@ -303,13 +303,14 @@ int resolve_at(const char *base_host, const char *guest, char *out, int follow, 
     const char *d = guest + 5;
     // (/dev/full, which the Mac lacks: its /dev/zero, reads its zeros; a write ENOSPC, vm/syscall.c hfull)
     if (!strcmp(d, "full")) { strlcpy(out, "/dev/zero", 4096); return 0; }
+    if (!strcmp(d, "ptmx") || !strcmp(d, "pts/ptmx")) { strlcpy(out, "/dev/ptmx", 4096); return 0; }  // (vm/tty.c)
     // the terminal (-t), by its own names. Without one, /dev/tty is still there (the Mac's, which
-    // openat refuses with ENXIO, as for a process with no controlling terminal); the others, ENXIO
+    // openat refuses with ENXIO, as for a process with no controlling terminal); /dev/console, ENXIO
     // An exec's (-t) is /dev/pts/1 on, as devpts numbers them; /dev/tty the caller's own; /dev/console the container's
     if (!strcmp(d, "tty") || !strcmp(d, "console") || (!strncmp(d, "pts/", 4) && d[4] && strspn(d + 4, "0123456789") == strlen(d + 4))) {
-      const char *t = d[0] == 't' ? dkl_tty_path() : d[0] == 'c' ? dkl_tty_by_index(0) : dkl_tty_by_index(atoi(d + 4));
+      const char *t = d[0] == 't' ? dkl_tty_path() : d[0] == 'c' ? dkl_tty_by_index(-1) : dkl_tty_by_index(atoi(d + 4));
       if (!t && d[0] == 't') { strlcpy(out, "/dev/tty", 4096); return 0; }
-      if (!t) return d[0] == 'p' && d[4] != '0' ? -2 : -6;
+      if (!t) return d[0] == 'p' ? -2 : -6;
       strlcpy(out, t, 4096);
       return 0;
     }

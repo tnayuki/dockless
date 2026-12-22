@@ -1093,6 +1093,7 @@ int vm_syscall(vtask_t *t) {
       break;
     }
     case 29: {  // ioctl: a terminal's (vm/tty.c); FIONREAD on an inotify fd is the size of its queued records
+      a[1] = (uint32_t)a[1];  // (Linux's is an unsigned int: musl's int comes with its sign extended)
       if (snd_ioctl(t, (int)a[0], a[1], a[2], &r)) break;
       if (gpu_ioctl(t, (int)a[0], a[1], a[2], &r)) break;  // the GPU's node, a sync file (vm/gpu.c)
       if ((uint32_t)a[1] >= 0xb701 && (uint32_t)a[1] <= 0xb704) {  // a namespace's (vm/procfs.c)
@@ -2019,6 +2020,7 @@ int vm_syscall(vtask_t *t) {
       if (nr == 200 && r == 0) peercred_bound(hfd0, p);
       if ((nr == 202 || nr == 242) && r >= 0) peercred_accepted(hfd0, (int)r);
       if (nr == 201) peercred_listened(hfd0, r == 0);  // its peer its own once listening; not a listener after all if it failed
+      if (nr >= 63 && nr <= 66) r = vm_pty_moved(hfd0, nr == 64 || nr == 66, io_vec(&io), io_count(&io), io.size, r);
       if (moving && (int64_t)c->x[0] > 0 && dst_off >= 0) sobj_sync(dst, (uint64_t)dst_off, (uint64_t)c->x[0], 1);
       if (rn && r == 0) cwd_follow(rn_from, rn_to, nr == 276 && (saved[4] & 2));
       if (coherent && (r > 0 || ((nr == 46 || nr == 45 || nr == 47) && r == 0) || (nr == 56 && r >= 0))) {  // shared file mappings: keep reads and writes in step
@@ -2144,6 +2146,10 @@ int vm_syscall(vtask_t *t) {
         // (marked once it is the table's: one refused, EMFILE, is closed as it is, and its number another's next)
         if (r >= 0 && hr < HREF_MAX && nr == 56 && (saved[2] & 010000000)) hopath[hr] = 1;  // (a record lock's close: none dropped)
         if (r >= 0 && hr < HREF_MAX && nr == 56 && args.path[1] && !strcmp(args.path[1], "/dev/full")) hfull[hr] = 1;
+        if (r >= 0 && nr == 56 && dkl_open_tty) {
+          int e = vm_pty_noted(t, hr, (int)saved[2]);
+          if (e) { fd_drop(p, (int)r); r = e; }
+        }
         if (r < 0 && dump_open) proc_closed_fd(hr);  // (closed by the failed adoption: its number may be another's next)
         pthread_mutex_unlock(&proc_lock);
       }

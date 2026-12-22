@@ -27,7 +27,6 @@ epoll_wait16 arm64 amd64 386
 fcntl40 arm64 amd64 386
 fcntl40_64 arm64 amd64 386
 fork05 386
-ioctl01 arm64 amd64 386
 ioctl10 arm64 amd64 386
 ioctl_pidfd01 arm64 amd64 386
 lseek11 arm64 amd64 386

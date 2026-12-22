@@ -265,7 +265,9 @@ void href_put(int h) {
     pthread_mutex_unlock(&v->lock);
   }
   snd_closed(h); gpu_closed(h);
+  int end = vm_pty_take(h);
   sys_close(h);
+  if (end) vm_pty_closed(end);
 }
 int fd_host(proc_t *p, int g) { return p->files && g >= 0 && g < p->files->n ? p->files->host[g] : -1; }
 static void fd_grow(files_t *f, int n) {
@@ -808,6 +810,7 @@ int vm_adopt(const int *h, int n, int *g) {
   }
   for (int j = 0; !r && j < n; j++) {
     gpu_node_adopt(hs[j]);
+    vm_pty_noted(NULL, hs[j], -1);
     proc_noted_open(hs[j]);  // one received on a coredump_filter is one still (SCM_RIGHTS)
   }
   // a socketpair's ends: this process's, each the other's peer (SO_PEERCRED), noted before the guest sees them

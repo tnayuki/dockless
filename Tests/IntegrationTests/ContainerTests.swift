@@ -25,6 +25,25 @@ import Testing
         #expect(result.status == 0 && result.stdout == "splice ok\n", "\(result.stderr)")
     }
 
+    // the program's own pseudo-terminals (vm/tty.c)
+    @Test(arguments: ["ptys", "ptys-amd64", "ptys-i386"]) func pseudoTerminalsAsLinux(_ guest: String) throws {
+        let want = """
+            open 1 gptn 0 0 locked EIO early EAGAIN 0 master 5:2 slave 136:0 20620 0:5 /dev/pts/0
+            termios 500 5 bf 8a3b 3 bad EFAULT EFAULT ENOTTY termio 0
+            line ab^J echo ab^M^J pending 3 set 0 kept x^M^J epoll 0 closed 1 last then 10 EIO epoll 1 10 again EAGAIN echo 0
+            packet ^@p peer /dev/pts/0 chown 0 chmod 0 1000:5 600 pgrp ENOTTY 0
+            gone No such file or directory
+            ctty none No such device or address open 1 1 1 scty 0
+            signals 0123 sid 1 hup 4 hung read 0 write EIO
+            run up ended by 2 read EIO
+            number 0 rights EIO
+            modes 0 write Bad file descriptor read 3 1 write 3 read Bad file descriptor slave 3
+
+            """
+        let r = try F.dockless(["/tmp/dockless-tests/\(guest)"], timeout: 60)
+        #expect(r.status == 0 && r.stdout == want, "\(r.stdout) \(r.stderr)")
+    }
+
     // descriptors the engine keeps as pipes are none to splice, tee and vmsplice (LTP's splice07)
     @Test func spliceRefusesAnonymousFiles() throws {
         let r = try F.dockless(["/tmp/dockless-tests/anonsplice"], timeout: 15)

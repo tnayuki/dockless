@@ -100,6 +100,10 @@ int sys_poll_each(struct pollfd *pf, unsigned int n, int now, const int64_t *to)
 int dkl_tty_open(void);
 const char *dkl_tty_path(void);                   // the calling process's controlling terminal (host path), or NULL
 const char *dkl_tty_by_index(int n);              // the container's terminal /dev/pts/n (host path), or NULL
+int64_t dkl_ptmx_open(int flags);                 // /dev/ptmx: a new pty's master, or -errno
+int dkl_pty_locked(const char *path);             // whether the slave at this host path is locked
+int dkl_pty_attr(dev_t rdev, int64_t *uid, int64_t *gid, int64_t *mode, int set);  // a slave's owner and mode in /dev/pts
+extern __thread int dkl_open_tty;                 // set by an open: a terminal's end, or a descriptor opened again
 int dkl_tty_index(const char *path, dev_t rdev);  // a terminal's n in /dev/pts/n, by host path (rdev: path NULL); -1 none
 
 int sys_guest_executable(const char *guest);  // sys/dispatch.c: a regular file the guest's mode lets someone run (a name store's host objects are 0600 on the Mac)

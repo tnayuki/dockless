@@ -50,7 +50,7 @@ uint64_t dev_d2l(dev_t d) { return dev_l(major(d), minor(d)); }
 // The devices a container sees (sys/path.c) are the Mac's, numbered as Linux numbers them: programs
 // check /dev/null for 1,3 and a terminal for a pty's major (136). Other numbers pass as they are.
 static struct { const char *host; uint32_t ma, mi; dev_t d; int ok; } devs[] = {
-  {"/dev/null", 1, 3}, {"/dev/zero", 1, 5}, {"/dev/random", 1, 8}, {"/dev/urandom", 1, 9}, {"/dev/tty", 5, 0}};
+  {"/dev/null", 1, 3}, {"/dev/zero", 1, 5}, {"/dev/random", 1, 8}, {"/dev/urandom", 1, 9}, {"/dev/tty", 5, 0}, {"/dev/ptmx", 5, 2}};
 static void devs_init(void) {
   for (size_t k = 0; k < sizeof devs / sizeof *devs; k++) {
     struct stat st;
@@ -63,7 +63,8 @@ void rdev_d2l(dev_t d, uint32_t *ma, uint32_t *mi) {
   int t = dkl_tty_index(NULL, d);  // the container's terminals first (-t's /dev/pts/0, an exec's): a pty's major, its number inside
   if (t >= 0) { *ma = 136; *mi = (uint32_t)t; return; }
   for (size_t k = sizeof devs / sizeof *devs; k-- > 0;)
-    if (devs[k].ok && devs[k].d == d) { *ma = devs[k].ma; *mi = devs[k].mi; return; }
+    if (devs[k].ok && (devs[k].d == d || (devs[k].ma == 5 && devs[k].mi == 2 && major(devs[k].d) == major(d)))) {  // (each open master a minor of its own)
+      *ma = devs[k].ma; *mi = devs[k].mi; return; }
   *ma = major(d); *mi = minor(d);
 }
 uint64_t rdev_d2l64(dev_t d) {

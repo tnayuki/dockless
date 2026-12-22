@@ -107,6 +107,7 @@ static int64_t tmpfile_open(int dirfd, const char *gp, int64_t flags, int64_t mo
 
 int (*dkl_proc_hook)(const char *guest, char *out, int follow, const char *dir) = 0;  // vm/procfs.c: a VM's processes
 int (*dkl_fd_hook)(int fd) = 0;  // vm/: the host fd behind a guest fd number
+__thread int dkl_open_tty;
 __thread int dkl_open_created;  // set by an open: whether it made its file
 __thread char dkl_open_host[4096];  // vm/: the host path the open in this call opens, resolved already (else none)
 int (*dkl_anon_hook)(int fd) = 0;  // vm/: whether host fd is a signalfd, an inotify instance or a pidfd
@@ -293,6 +294,11 @@ static int poll_own(struct pollfd *pf, unsigned int n, int now, const int64_t *t
         pf[k].revents = (short)(POLLERR | (pf[k].events & (POLLOUT | 0x100)));  // (0x100: Linux's POLLWRNORM)
       else if (!ioctl(pf[k].fd, FIONREAD, &left) && !left) pf[k].revents &= ~(POLLIN | POLLRDNORM);
     }
+    // a pseudo-terminal's master likewise, its terminal closed and all of it read (a terminal whose master is gone: both)
+    char tty[128];
+    if (hup && S_ISCHR(st.st_mode) && (pf[k].revents & (POLLIN | POLLRDNORM)) && !ioctl(pf[k].fd, TIOCPTYGNAME, tty) &&
+        !ioctl(pf[k].fd, FIONREAD, &left) && !left)
+      pf[k].revents &= ~(POLLIN | POLLRDNORM);
     if (pri && S_ISREG(st.st_mode)) pf[k].revents &= ~POLLPRI;
   }
   if (r > 0) { r = 0; for (unsigned k = 0; k < n; k++) r += pf[k].revents != 0; }  // (one left with none: not counted)
@@ -1017,7 +1023,7 @@ void sys_dispatch(ctx_t *c) {
     case 55: r = fd_read_only((int)A0) ? -30 : R(set_owner(NULL, (int)A0, (int32_t)A1, (int32_t)A2)); break;
     case 56: { // openat
       DBG("open %s\n", c->args->path[1]);
-      dkl_open_created = 0;
+      dkl_open_created = dkl_open_tty = 0;
       if ((A2 & 020000000) && !(A2 & 010000000)) { r = tmpfile_open((int)A0, c->args->path[1], (int64_t)A2, (int64_t)A3, p1); break; }  // O_TMPFILE
       { const char *gp = c->args->path[1]; size_t gl = strlen(gp); if ((A2 & 0100) && gl && gp[gl - 1] == '/') { r = sys_create_slash((int)A0, gp); break; } }
       char place[4096] = "";  // (in a mount: the guest path it is opened by, for a directory mounted twice)
@@ -1082,6 +1088,11 @@ void sys_dispatch(ctx_t *c) {
       } else if ((r = at_path((int)A0, c->args->path[1], p1, !(A2 & 0100000)))) break;
       if (!place[0] && !sys_ov_on() && sys_mount_aliased(p1) && !sys_resolved_place(p1, place, sizeof place)) place[0] = 0;  // (without the layers: the place reached)
       if (!dkl_tty_path() && !strcmp(p1, "/dev/tty")) { r = -6; break; }  // no controlling terminal: ENXIO (sys/path.c)
+      if (!strcmp(p1, "/dev/ptmx") && !(A2 & 010000000)) { dkl_open_tty = 1; r = dkl_ptmx_open((int)A2); break; }  // a pty's master (vm/tty.c)
+      if (!strncmp(p1, "/dev/ttys", 9)) {
+        if (dkl_pty_locked(p1)) { r = -5; break; }
+        dkl_open_tty = 1;
+      } else if (!strncmp(p1, "/dev/fd/", 8)) dkl_open_tty = 1;
       int sound = snd_node(p1);
       if (sound) { r = snd_open(sound, (int)A2); break; }
       if (gpu_node(p1)) { r = gpu_open((int)A2); break; }  // the GPU's render node (vm/gpu.c)
@@ -1128,7 +1139,7 @@ void sys_dispatch(ctx_t *c) {
       // path, which may be gone or renamed meanwhile
       if (via_fd && (A2 & 0300) == 0300) { r = -17; break; }
       if ((A2 & 3) && read_only(p1)) { r = -30; break; }  // EROFS
-      int fl = (oflags_l2d((int)A2) & ~O_NOFOLLOW) | O_NOFOLLOW_ANY, created = 0;  // (ANY covers the last too; both together is EINVAL)
+      int fl = (oflags_l2d((int)A2) & ~O_NOFOLLOW) | O_NOFOLLOW_ANY | (dkl_open_tty ? O_NOCTTY : 0), created = 0;  // (ANY covers the last too; both together is EINVAL)
       // O_TRUNC with O_RDONLY, or through /dev/fd/N: the file opened first, then what it is decides, as
       // Linux has it (a directory EISDIR, a regular file truncated, EROFS on a read-only mount, a FIFO's
       // or a device's ignored), by the descriptor itself, whatever is put at its path meanwhile
