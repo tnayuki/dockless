@@ -308,6 +308,9 @@ int hostev_slot(const char *path, int fd);  // the tree a host path's or descrip
 const char *hostev_host(int k);  // tree k's host path, NULL past the last
 int hostev_bind(int k);  // whether tree k is a bind mount (its Mac-side changes from FSEvents)
 void hostev_event(uint32_t mask, const char *path, int fd, const struct stat *obj, uint32_t cookie, int last);
+int tmp_node_add(const char *path, uint32_t type, uint64_t rdev);  // a device or socket mknod made in a tmpfs mount: 0, or -errno
+int tmp_node_any(void);
+int tmp_node(uint64_t dev, uint64_t ino, uint64_t *rdev);  // the type of one (S_IFCHR, S_IFBLK, S_IFSOCK), 0 another file
 int hostev_watched(void);  // whether any tree's events are watched
 uint64_t ov_ev_head(int t);
 // memfd seals (sys/path.c): F_SEAL_*

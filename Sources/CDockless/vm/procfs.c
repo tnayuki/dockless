@@ -1,5 +1,6 @@
 // /proc for the VM's processes (sys/ keeps the rest: meminfo, cpuinfo, sys/...).
 #include "vm.h"
+#include <removefile.h>
 
 static FILE *proc_file(const char *dir, int pid, const char *name, char *out);
 static void maps_lines(FILE *f, proc_t *p, int smaps);
@@ -407,6 +408,63 @@ static int sysvipc(const char *name, char *out, const char *dir) {
   snprintf(out, 4096, "%s/%s", dir, n);
   return 0;
 }
+// /proc/<pid>/ns: the namespaces, the container's one of each kind, every process's: a link "uts:[N]" whose
+// file, when followed, is an empty one of the container's own with N its inode number (stat's, as nsfs has
+// it), by which an ioctl on it tells what it is (vm_ns_ioctl)
+static const struct { const char *name, *kind; uint32_t clone; } ns_kinds[] = {
+    {"cgroup", "cgroup", 0x02000000}, {"ipc", "ipc", 0x08000000}, {"mnt", "mnt", 0x00020000}, {"net", "net", 0x40000000},
+    {"pid", "pid", 0x20000000}, {"pid_for_children", "pid", 0x20000000}, {"time", "time", 0x80}, {"time_for_children", "time", 0x80},
+    {"user", "user", 0x10000000}, {"uts", "uts", 0x04000000}};
+#define NS_KINDS (sizeof ns_kinds / sizeof *ns_kinds)
+static int ns_links(const char *dir, int pid, const char *rest, char *out, int follow) {
+  char d[4096], x[4200], f[4200], t[64];
+  snprintf(d, sizeof d, "%s/%d", dir, pid); mkdir(d, 0700);
+  snprintf(d, sizeof d, "%s/%d/ns", dir, pid); mkdir(d, 0700);
+  snprintf(f, sizeof f, "%s-threads", dir); mkdir(f, 0700);  // (beside the /proc directory, as thread_file's)
+  strlcpy(out, d, 4096);
+  int r = rest[0] ? -2 : 0;
+  for (size_t k = 0; k < NS_KINDS; k++) {
+    struct stat st;
+    snprintf(f, sizeof f, "%s-threads/ns-%s", dir, ns_kinds[k].kind);
+    int fd = open(f, O_CREAT | O_RDONLY | O_CLOEXEC, 0444);
+    if (fd < 0 || fstat(fd, &st)) { if (fd >= 0) close(fd); return -5; }
+    close(fd);
+    snprintf(x, sizeof x, "%s/%s", d, ns_kinds[k].name);
+    snprintf(t, sizeof t, "%s:[%llu]", ns_kinds[k].kind, (unsigned long long)st.st_ino);
+    if (symlink(t, x) && errno != EEXIST) return -5;
+    if (rest[0] && !strcmp(rest + 1, ns_kinds[k].name)) { r = 0; strlcpy(out, follow ? f : x, 4096); }
+  }
+  return r;
+}
+// an ioctl of nsfs's on host fd h: 1 with its result in *res (a descriptor of the namespace answered: the host's,
+// for the caller to give a guest fd), 0 h is no namespace's. The container's are seen from inside, the user
+// namespace the outermost: the owner of all but itself, no parent of any (EPERM; a kind that has none EINVAL)
+int vm_ns_ioctl(mm_t *m, int h, uint32_t req, uint64_t arg, int64_t *res, int *is_fd) {
+  char p[PATH_MAX], want[PATH_MAX];
+  *is_fd = 0;
+  if (req < 0xb701 || req > 0xb704 || !proc_root || fcntl(h, F_GETPATH, p) < 0) return 0;
+  char *s = strrchr(p, '/');
+  if (!s || strncmp(s, "/ns-", 4)) return 0;
+  size_t k = 0;
+  while (k < NS_KINDS && strcmp(s + 4, ns_kinds[k].kind)) k++;
+  if (k == NS_KINDS) return 0;
+  struct stat a, b;
+  snprintf(want, sizeof want, "%s-threads/ns-%s", proc_root, ns_kinds[k].kind);
+  if (fstat(h, &a) || stat(want, &b) || a.st_dev != b.st_dev || a.st_ino != b.st_ino) return 0;
+  int user = ns_kinds[k].clone == 0x10000000, pid = ns_kinds[k].clone == 0x20000000;
+  uint32_t root_uid = 0;
+  switch (req) {
+    case 0xb701:  // NS_GET_USERNS
+      if (user) { *res = -EPERM; break; }
+      snprintf(want, sizeof want, "%s-threads/ns-user", proc_root);
+      { int fd = open(want, O_CREAT | O_RDONLY | O_CLOEXEC, 0444); *res = fd < 0 ? -EMFILE : fd; *is_fd = fd >= 0; }
+      break;
+    case 0xb702: *res = user || pid ? -EPERM : -EINVAL; break;  // NS_GET_PARENT
+    case 0xb703: *res = ns_kinds[k].clone; break;               // NS_GET_NSTYPE
+    default: *res = !user ? -EINVAL : user_write(m, arg, &root_uid, 4) ? -EFAULT : 0;  // NS_GET_OWNER_UID
+  }
+  return 1;
+}
 int vm_proc(const char *guest, char *out, int follow, const char *dir) {
   proc_root = dir;  // (known from any lookup: a relative open from /proc/sys's directories too)
   if (!strcmp(guest, "/proc")) {  // the directory: one entry per live process
@@ -426,7 +484,8 @@ int vm_proc(const char *guest, char *out, int follow, const char *dir) {
       DIR *in = opendir(d); struct dirent *fe; char f[4096];
       while (in && (fe = readdir(in))) if (fe->d_name[0] != '.') { snprintf(f, sizeof f, "%s/%s", d, fe->d_name); unlink(f); }
       if (in) closedir(in);
-      snprintf(f, sizeof f, "%s/fd", d); rmdir(f);
+      static const char *const subs[] = {"fd", "fdinfo", "ns", "task"};
+      for (size_t k = 0; k < sizeof subs / sizeof *subs; k++) { snprintf(f, sizeof f, "%s/%s", d, subs[k]); removefile(f, NULL, REMOVEFILE_RECURSIVE); }
       rmdir(d);
     }
     if (dd) closedir(dd);
@@ -542,6 +601,7 @@ int vm_proc(const char *guest, char *out, int follow, const char *dir) {
     static const char *files[] = {"cmdline", "comm", "environ", "maps", "smaps", "stat", "statm", "status", "cgroup", "mountinfo", "mounts"};
     for (unsigned k = 0; k < sizeof files / sizeof *files; k++) { char x[4096]; snprintf(x, sizeof x, "%s/%s", out, files[k]); int fd = open(x, O_CREAT | O_WRONLY, 0600); if (fd >= 0) close(fd); }
     char cf[4096];
+    snprintf(cf, sizeof cf, "%s/ns", out); mkdir(cf, 0700);
     for (int k = 0; k < TUNES; k++) dump_filter_file(p, dir, k, cf);  // with their values: an open of one relative to this directory finds it
   } else if (!strcmp(name, "exe") || !strcmp(name, "cwd") || !strcmp(name, "root")) {
     char target[4096];
@@ -554,6 +614,8 @@ int vm_proc(const char *guest, char *out, int follow, const char *dir) {
     snprintf(out, 4096, "%s/%d/%s", dir, pid, name);
     unlink(out);
     if (symlink(target, out)) r = -2;
+  } else if (!strcmp(name, "ns") || !strncmp(name, "ns/", 3)) {
+    r = ns_links(dir, pid, name + 2, out, follow);
   } else if (!strcmp(name, "fdinfo") || !strncmp(name, "fdinfo/", 7)) {  // each fd's file, written as it is asked for
     char d[4096], x[4096];
     snprintf(d, sizeof d, "%s/%d", dir, pid); mkdir(d, 0700);

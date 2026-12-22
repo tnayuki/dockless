@@ -286,6 +286,8 @@ static int populate_proc(const char *guest, char *out, int follow) {
     if (OPEN()) fprintf(f, "%ld.%02ld 0.00\n", (long)ts.tv_sec, ts.tv_nsec / 10000000);
   } else if (!rest && !strcmp(name, "loadavg")) {
     if (OPEN()) fputs("0.00 0.00 0.00 1/1 1\n", f);
+  } else if (!rest && !strcmp(name, "filesystems")) {  // (those a container here has mounted, all without a device)
+    if (OPEN()) fputs("nodev\tsysfs\nnodev\ttmpfs\nnodev\tproc\nnodev\tmqueue\nnodev\tdevpts\nnodev\toverlay\n", f);
   } else if (!rest && !strcmp(name, "version")) {
     if (OPEN()) fputs("Linux version 6.8.0-dockless (dockless) #1 SMP\n", f);
   } else if (rest && (!strcmp(name, "cgroup") || !strcmp(name, "mountinfo") || !strcmp(name, "mounts")) ) {

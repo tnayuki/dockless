@@ -744,6 +744,7 @@ int64_t i386_post(mm_t *m, uint64_t n, const uint64_t *orig, int64_t r);
 void *i386_buffer(uint64_t va, size_t n);
 int64_t x86_post(int post, vtask_t *task, const uint64_t *orig, int64_t r);
 int vm_proc(const char *guest, char *out, int follow, const char *dir);
+int vm_ns_ioctl(mm_t *m, int h, uint32_t req, uint64_t arg, int64_t *res, int *is_fd);
 int vm_adopt(const int *h, int n, int *g);
 int vm_fd(int g);
 // a thread's state, as /proc/<pid>/status and capget show it and the priority calls answer it (vm/procfs.c)

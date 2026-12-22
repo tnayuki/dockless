@@ -579,6 +579,8 @@ static int path_flags(int nr, const uint64_t *x) {
       if ((x[4] & ~7ull) || ((x[4] & 2) && (x[4] & 5))) return -22;
       return (x[4] & 4) && !ids_cap(27) ? -1 : 0;
     case 48: case 439: return x[2] & ~7ull ? -22 : 0;
+    // name_to_handle_at: AT_SYMLINK_FOLLOW, AT_EMPTY_PATH, AT_HANDLE_FID, _MNT_ID_UNIQUE and _CONNECTABLE (not with FID)
+    case 264: return ((uint32_t)x[4] & ~0x1603u) || ((x[4] & 0x202) == 0x202) ? -22 : 0;
     case 291: return (x[2] & ~0x7900ull) || (x[2] & 0x6000) == 0x6000 || (x[3] & 0x80000000u) ? -22 : 0;
     default: return 0;
   }
@@ -607,7 +609,7 @@ int sys_prepare_args(sys_args_t *args, int nr, const uint64_t *x) {
   if (nr != 291) { int e = path_flags(nr, x); if (e) return e; }
   switch (nr) {
     case 5: case 6: case 8: case 9: case 11: case 12: case 14: case 15: case 43: case 45: first = 0; break;
-    case 33: case 34: case 35: case 48: case 439: case 53: case 54: case 56: case 78: case 79: case 291: first = 1; break;
+    case 33: case 34: case 35: case 48: case 439: case 53: case 54: case 56: case 78: case 79: case 264: case 291: first = 1; break;
     case 36: first = 0; second = 2; break;
     case 37: case 38: case 276: first = 1; second = 3; break;
     case 88:  // utimensat, including a bare fd
@@ -679,6 +681,29 @@ static int sock_args(int fam, uint32_t type, int proto) {
     case 3: return proto ? 0 : -93;
     default: return -94;
   }
+}
+// name_to_handle_at's answer for the file l in tmpfs mount tm (-1: none), its handle at va and its mount's id at
+// id_va (64 bits, unique): EOVERFLOW with the size it takes when the caller's has no room, as Linux's
+int64_t handle_out(uint64_t va, uint64_t id_va, int unique, const struct lstat *l, int tm) {
+  uint32_t h[5];
+  if (copy_from_guest(va, h, 8)) return -14;
+  if (h[0] > 128) return -22;
+  uint64_t id = tm >= 0 ? (uint64_t)tm + 2 : 1;  // (mountinfo's: sys/tmpfs.c)
+  int fits = h[0] >= 12;
+  h[0] = 12; h[1] = 0x81;
+  memcpy(h + 2, &l->ino, 8);
+  h[4] = (uint32_t)l->dev;
+  if (copy_to_guest(id_va, &id, unique ? 8 : 4) || copy_to_guest(va, h, fits ? 20 : 4)) return -14;
+  return fits ? 0 : -75;
+}
+// a device node or a socket's file opened: the Mac's device at hp (0) for one every container may use, by its
+// number; EPERM another, as the device cgroup Docker gives a container answers; a socket's ENXIO
+static int node_open(uint32_t mode, uint64_t rdev, char *hp) {
+  static const struct { uint32_t minor; const char *host; } mem[] = {{3, "/dev/null"}, {5, "/dev/zero"}, {8, "/dev/random"}, {9, "/dev/urandom"}};
+  if (S_ISSOCK(mode)) return -6;
+  if (S_ISCHR(mode) && (rdev >> 8) == 1)
+    for (size_t k = 0; k < sizeof mem / sizeof *mem; k++) if (mem[k].minor == (rdev & 0xff)) { strlcpy(hp, mem[k].host, 4096); return 0; }
+  return -1;
 }
 void sys_dispatch(ctx_t *c) {
   uint64_t *x = c->x;
@@ -786,13 +811,17 @@ void sys_dispatch(ctx_t *c) {
       break;
     }
     case 29: r = do_ioctl((int)A0, (uint32_t)A1, A2); break;  // (an unsigned int, as Linux's: a libc's int request may come sign-extended)
-    case 33: {  // mknodat: FIFOs and regular files; devices are not the container's to make
+    case 33: {  // mknodat; a device (CAP_MKNOD's to make) or a socket only in the name store and tmpfs mounts:
+      // the Mac's user makes none in a bind mount
       unsigned mode = (unsigned)A2, type = mode & 0170000;
-      // (a type there is none of, or a directory or link: EINVAL, as Linux's; a device or socket EPERM)
+      // (a type there is none of, or a directory or link: EINVAL, as Linux's)
       if (type && type != 0010000 && type != 0100000 && type != 0020000 && type != 0060000 && type != 0140000) { r = -22; break; }
-      if (type && type != 0010000 && type != 0100000) { r = -1; break; }  // EPERM
-      if (sys_ns_on() && (r = ov_ns_create((int)A0, c->args->path[1], (type ? type : 0100000) | (mode & 07777), 0, NULL, NULL)) != 1) break;
+      int dev = type == 0020000 || type == 0060000, node = dev || type == 0140000;
+      uint64_t rdev = dev ? (uint32_t)A3 : 0;
+      if (dev && !(type == 0020000 && !rdev) && !ids_cap(27)) { r = -1; break; }  // (0:0, overlayfs's whiteout, anyone's)
+      if (sys_ns_on() && (r = ov_ns_create((int)A0, c->args->path[1], (type ? type : 0100000) | (mode & 07777), rdev, NULL, NULL)) != 1) break;
       if ((r = at_path_w((int)A0, c->args->path[1], p1, OV_CREATE))) break;
+      if (node) { int k = hostev_slot(p1, -1); if (k < 0 || hostev_bind(k)) { r = -1; break; } }
       const char *b; int d = parent_fd(p1, &b);
       if (d < 0) { r = top_exists(p1) ? -17 : R(-1); break; }
       // (the set-ID bits recorded after: the Mac makes no FIFO set-group-ID for a group its user is not in)
@@ -800,6 +829,7 @@ void sys_dispatch(ctx_t *c) {
       if (type == 0010000) r = R(mkfifoat(d, b, mode & 01777 & ~um));
       else { int f = openat(d, b, O_CREAT | O_EXCL | O_WRONLY | O_NOFOLLOW | O_CLOEXEC, mode & 01777 & ~um); r = f < 0 ? R(-1) : (close(f), 0); }
       close(d);
+      if (!r && node && (r = tmp_node_add(p1, type, rdev))) { unlink(p1); break; }
       if (!r) guest_made_mode(p1, -1, mode);
       struct stat ms;
       if (!r && (mode & 06000) && !fstatat(AT_FDCWD, p1, &ms, NFA)) set_mode(p1, -1, (guest_mode(&ms, p1, -1) & 01777) | (mode & 06000));  // (the guest's mode: the host's may be kept usable)
@@ -975,6 +1005,9 @@ void sys_dispatch(ctx_t *c) {
       // an image's file reopened by its descriptor (/dev/fd/N, ov_resolve's held): what is opened is
       // checked to be that file (the image's entry's copy, or the copy it had) before anything of it
       // changes, O_TRUNC only then; another file put at its path meanwhile is ENOENT, untouched
+      int dev = 0;  // (a device node's: p1 the Mac's own, node_l and node_g what the guest has there)
+      struct lstat node_l;
+      char node_g[4096];
       int held = 0, ns_new = 0;  // (ns_new: made in the name store just now, its host file at p1)
       uint64_t held_ino = 0;
       struct stat held_st = {0};
@@ -1000,7 +1033,13 @@ void sys_dispatch(ctx_t *c) {
             // (a name store's: a directory, a link (O_PATH), anything without a host file opened as one of the image's is)
             int ns_own = sys_ns_on() && o.where == 1 && !S_ISREG(m) && !S_ISFIFO(m);
             if (ns_own && wr && S_ISDIR(m)) early = -21;
-            else if (ns_own && !S_ISDIR(m) && !S_ISLNK(m) && !(A2 & 010000000)) early = -6;  // ENXIO: a device or a socket is not opened
+            else if (ns_own && !S_ISDIR(m) && !S_ISLNK(m) && !(A2 & 010000000)) {  // (a device every container has, or not opened)
+              if ((early = node_open(m, (uint64_t)o.ust.st_rdev, p1)) == 0) {
+                dev = 1;
+                ov_upper_lstat(&o, &node_l);
+                strlcpy(node_g, o.canon, sizeof node_g);
+              }
+            }
             else if (!wr && ((o.where == 2 && (S_ISREG(m) || S_ISDIR(m) || S_ISLNK(m))) || merged || ns_own)) { r = vfd_open(&o, (int)A2); early = 1; }
             else if (sys_ns_on() && o.where == 0) {  // O_CREAT: made in the store, opened below as one there
               early = ov_ns_create_at(&o, S_IFREG | ((uint32_t)A3 & 07777), 0, NULL, p1, NULL);
@@ -1011,7 +1050,7 @@ void sys_dispatch(ctx_t *c) {
         ov_names_unlock();
         if (early == 1) break;  // (the vfd)
         if (early) { r = early; break; }
-        if (ns_new) {}
+        if (ns_new || dev) {}
         else if (ir == 0) {
           if ((r = ov_host_path((int)A0, gp, follow, wr, p1))) break;
           if (o.held == 1) { held = 1; held_ino = o.e->st.ino; }
@@ -1027,6 +1066,17 @@ void sys_dispatch(ctx_t *c) {
       int sound = snd_node(p1);
       if (sound) { r = snd_open(sound, (int)A2); break; }
       if (gpu_node(p1)) { r = gpu_open((int)A2); break; }  // the GPU's render node (vm/gpu.c)
+      struct stat nst;
+      uint64_t nd;
+      if (!dev && tmp_node_any() && (A2 & 0300) != 0300 && !lstat(p1, &nst)) {  // (one mknod made in a tmpfs mount)
+        int type = tmp_node((uint64_t)nst.st_dev, nst.st_ino, &nd);
+        if (type && !(A2 & 010000000)) {
+          stat_d2l(&nst, &node_l, p1, -1);
+          sys_host_to_guest(p1, node_g, sizeof node_g);
+          if ((r = node_open((uint32_t)type, nd, p1))) break;
+          dev = 1;
+        }
+      }
       // /proc/self/fd/N (or /dev/fd/N) of a host file or directory: the host's /dev/fd/N is a duplicate (its
       // offset the descriptor's, writable only if the descriptor is), where Linux opens the file anew (an
       // offset of its own; whatever the descriptor's mode, the file's own permissions, its mount's). The file
@@ -1043,6 +1093,12 @@ void sys_dispatch(ctx_t *c) {
         if (have && (sound = snd_fd_node(hn))) { r = snd_open(sound, (int)A2); break; }
         if (have && gpu_pipe_st(&via_st)) { r = gpu_open((int)A2); break; }
         if (have && S_ISSOCK(via_st.st_mode)) { r = -6; break; }
+        if (!(A2 & 010000000) && node_fd(hn, &node_l, node_g, sizeof node_g)) {  // (a device node's: the device opened anew)
+          if ((A2 & 0300) == 0300) { r = -17; break; }
+          node_fd_at(&via_st, NULL, hn, &node_l);  // (as it is now)
+          if ((r = node_open(node_l.mode, node_l.rdev, p1))) break;
+          dev = 1;
+        }
         if (have && (S_ISREG(via_st.st_mode) || S_ISDIR(via_st.st_mode)) && fcntl(hn, F_GETPATH, real) >= 0) {
           strlcpy(via_dev, p1, sizeof via_dev);
           strlcpy(p1, real, sizeof p1);
@@ -1140,7 +1196,8 @@ void sys_dispatch(ctx_t *c) {
       if (r >= 0) {
         fd_closed((int)r);
         dkl_open_created = created || ns_new;
-        if (hn >= 0) memfd_copy(hn, (int)r);
+        if (hn >= 0) { memfd_copy(hn, (int)r); node_fd_copy((int)r, hn); }
+        if (dev) node_fd_note((int)r, &node_l, node_g);
         if (place[0]) sys_fd_place_note((int)r, p1, place);
         if (created) { guest_made_mode(NULL, (int)r, (mode_t)A3); created_set_id((int)r, (mode_t)A3); owned_by_creator_asked(NULL, (int)r, (int)(A3 & 07777)); }
         else if ((A2 & 3) || trunc) setid_opened((int)r, (A2 & 01000) != 0);  // (O_RDONLY|O_TRUNC, truncated above, too)
@@ -1400,6 +1457,19 @@ void sys_dispatch(ctx_t *c) {
       if (!r) r = copy_to_guest(A2, &l, sizeof l);
       break;
     }
+    case 264: {  // name_to_handle_at: the file's inode number and its filesystem's, as FILEID_INO64_GEN has them, and its mount's id
+      const char *gp = c->args->path[1];
+      struct lstat l;
+      if (!gp[0] && !(A4 & 0x1000)) { r = -2; break; }
+      if ((r = sys_stat_at((int)A0, gp, (gp[0] ? 0 : 0x1000) | ((A4 & 0x400) ? 0 : 0x100), &l, NULL))) break;
+      r = handle_out(A2, A3, (A4 & 1) != 0, &l, !gp[0] ? tmpfs_index(NULL, (int)A0) : at_path((int)A0, gp, p1, (A4 & 0x400) != 0) ? -1 : tmpfs_index(p1, -1));
+      break;
+    }
+    case 265:  // open_by_handle_at: CAP_DAC_READ_SEARCH's, which a container has not unless given; then none is opened here
+      if (!ids_cap(2)) { r = -1; break; }
+      unsupported_note(U_SYSCALL, nr, 0);
+      r = -38;
+      break;
     case 80: { struct stat s; if (stat_host((int)A0, NULL, &s) < 0) { r = R(-1); break; } struct lstat l; stat_d2l(&s, &l, NULL, (int)A0); r = copy_to_guest(A1, &l, sizeof l); break; }
     case 82: case 83: {  // fsync, fdatasync: a pipe, FIFO, socket or character device has nothing to sync, EINVAL (the Mac's says 0)
       struct stat st;
@@ -1704,6 +1774,10 @@ void sys_dispatch(ctx_t *c) {
       const uint8_t *la = c->args->addr;
       socklen_t ln = A2 < sizeof c->args->addr ? (socklen_t)A2 : (socklen_t)sizeof c->args->addr;
       if (ln >= 2 && ((*(const uint16_t *)la == AF_INET && ln < 16) || (*(const uint16_t *)la == 10 && ln < 24))) { r = -22; break; }  // (inet's and inet6's length checks)
+      if (ln >= 2 && *(const uint16_t *)la == 1) {  // (a unix address for an internet socket: its path never looked up)
+        struct sockaddr_storage me; socklen_t ml = sizeof me;
+        if (!getsockname((int)A0, (void *)&me, &ml) && (me.ss_family == AF_INET || me.ss_family == AF_INET6)) { r = -97; break; }
+      }
       struct sockaddr_storage ss; socklen_t dl; if ((r = sockaddr_l2d(la, ln, &ss, &dl))) break;
       {  // an address of another family than an internet socket's: EAFNOSUPPORT (inet_bind's, inet6_bind's)
         struct sockaddr_storage me; socklen_t ml = sizeof me;
@@ -1905,7 +1979,7 @@ void sys_dispatch(ctx_t *c) {
       rr = stat_host((int)A0, byfd ? NULL : p1, &st);
       if (rr < 0) { r = R(-1); break; }
       struct lstat l;
-      if (stat_ns(&st, &l, byfd ? NULL : p1, byfd ? (int)A0 : -1)) {
+      if (node_fd_at(&st, byfd ? NULL : p1, (int)A0, &l) || stat_ns(&st, &l, byfd ? NULL : p1, byfd ? (int)A0 : -1)) {
         r = statx_lstat(A4, &l); break;
       }
       uint32_t ou, og;
@@ -1922,6 +1996,9 @@ void sys_dispatch(ctx_t *c) {
       int minor = snd_minor(st.st_dev, st.st_ino);
       if (minor >= 0) { *(uint16_t *)(o + 28) = 020666; *(uint32_t *)(o + 128) = 116; *(uint32_t *)(o + 132) = minor; }
       if (gpu_node_st(&st)) { *(uint16_t *)(o + 28) = GPU_NODE_MODE; *(uint32_t *)(o + 128) = GPU_NODE_MAJOR; *(uint32_t *)(o + 132) = GPU_NODE_MINOR; }
+      uint64_t nd;
+      int node = tmp_node((uint64_t)st.st_dev, st.st_ino, &nd);
+      if (node) { *(uint16_t *)(o + 28) = (uint16_t)((*(uint16_t *)(o + 28) & 07777) | node); *(uint32_t *)(o + 128) = (uint32_t)(nd >> 8) & 0xfff; *(uint32_t *)(o + 132) = (uint32_t)((nd & 0xff) | ((nd >> 12) & 0xfff00)); }
       *(uint32_t *)(o + 136) = major(st.st_dev); *(uint32_t *)(o + 140) = minor(st.st_dev);
       r = copy_to_guest(A4, o, sizeof o); break;
     }

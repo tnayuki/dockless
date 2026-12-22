@@ -36,7 +36,7 @@ extension Engine {
             try #require(call(34, 1, reg(dir), box.c("a"), 0o755) == 0)
             let how = box.buf(24)
             #expect(call(437, 1, reg(dir), box.c("a/b"), addr(how), 24) == -38)  // openat2
-            #expect(call(264, 1, reg(dir)) == -38)  // name_to_handle_at
+            #expect(call(264, 1, reg(dir)) == -14)  // name_to_handle_at, no path
             #expect(call(87, 1, reg(dir), addr(box.buf(32))) == -22)  // timerfd_gettime
             #expect(call(210, 1, reg(dir), 1) == -88)  // shutdown
             #expect(call(47, 1, reg(dir), 0, 0, 4096) == -9)  // fallocate

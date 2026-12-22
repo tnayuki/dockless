@@ -668,6 +668,7 @@ int stat_ns(const struct stat *s, struct lstat *l, const char *path, int fd) {
 }
 
 void stat_d2l(const struct stat *s, struct lstat *l, const char *path, int fd) {
+  if (node_fd_at(s, path, fd, l)) return;
   memset(l, 0, sizeof *l);
   int have = dk_xattrs(s, path, fd);  // one listing for both
   if ((have & 4) && stat_ns(s, l, path, fd)) return;
@@ -677,6 +678,9 @@ void stat_d2l(const struct stat *s, struct lstat *l, const char *path, int fd) {
   int minor = snd_minor(s->st_dev, s->st_ino);
   if (minor >= 0) { l->mode = 020666; l->rdev = (116 << 8) | minor; }
   if (gpu_node_st(s)) { l->mode = GPU_NODE_MODE; l->rdev = (GPU_NODE_MAJOR << 8) | GPU_NODE_MINOR; }  // the GPU's render node (vm/gpu.c)
+  uint64_t nd;
+  int node = tmp_node((uint64_t)s->st_dev, s->st_ino, &nd);  // (one mknod made in a tmpfs mount)
+  if (node) { l->mode = (l->mode & 07777) | (uint32_t)node; l->rdev = nd; }
   l->atime = s->st_atimespec.tv_sec; l->atime_ns = s->st_atimespec.tv_nsec;
   l->mtime = s->st_mtimespec.tv_sec; l->mtime_ns = s->st_mtimespec.tv_nsec;
   l->ctime = s->st_ctimespec.tv_sec; l->ctime_ns = s->st_ctimespec.tv_nsec;

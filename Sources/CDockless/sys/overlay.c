@@ -562,10 +562,11 @@ static void ov_proc_link(char *path, int follow) {
   if (k <= 0 || t[0] != '/') return;
   t[k] = 0;
   // an open file with no name left (unlinked, an O_TMPFILE's, a memfd): the link kept, for the file itself (its
-  // text is no path; O_CREAT would make a file by it)
+  // text is no path; O_CREAT would make a file by it); a device node's too, whatever has its path now
   if (p[0] == 'f' && !p[n] && !proc_path(lp, host, 1) && !strncmp(host, "/dev/fd/", 8)) {
     static const char gone[] = " (deleted)";
     struct stat st;
+    if (node_fd(atoi(host + 8), NULL, NULL, 0)) return;
     if (!fstat(atoi(host + 8), &st) && S_ISREG(st.st_mode) &&
         (!st.st_nlink || ((size_t)k > sizeof gone - 1 && !strcmp(t + k - (sizeof gone - 1), gone)))) return;
   }
@@ -937,6 +938,19 @@ void ov_upper_lstat(const struct ovr *o, struct lstat *l) {
     stat_d2l(&o->ust, l, p, -1);
   }
   ov_merged_stat(o->canon, o->cl, &o->ust, l);
+}
+
+// what guest path g's own entry (a device node: sys/path.c node_fd_at) is now: 0, or -1 none
+int ov_node_now(const char *g, struct lstat *l) {
+  struct ovr o;
+  struct stat st;
+  char h[4096];
+  int r = sys_ov_on() ? ov_at(-100, g, 0, &o) : 1;
+  if (r < 0 || (r == 0 && o.where != 1)) return -1;
+  if (r == 0) { ov_upper_lstat(&o, l); return 0; }
+  if (sys_resolve(g, h, 0) || !strncmp(h, "/dev/fd/", 8) || lstat(h, &st)) return -1;
+  stat_d2l(&st, l, h, -1);
+  return 0;
 }
 
 // ---- copying up

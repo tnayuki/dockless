@@ -263,6 +263,7 @@ uint64_t sys_fd_ino(int h) {  // the inode number the guest's fstat has for it
   struct lstat l;
   struct stat st;
   if (vf_get(h)) { vfd_lstat(h, &l); return l.ino; }
+  if (node_fd(h, &l, NULL, 0)) return l.ino;  // (no path looked up: a caller may hold proc_lock)
   if (stat_host(h, NULL, &st)) return 0;
   stat_d2l(&st, &l, NULL, h);
   return l.ino;
@@ -483,7 +484,7 @@ int statx_lstat(uint64_t addr, const struct lstat *l) {
   *(uint64_t *)(o + 32) = l->ino; *(uint64_t *)(o + 40) = (uint64_t)l->size; *(uint64_t *)(o + 48) = (uint64_t)l->blocks;
   int64_t t[4][2] = {{l->atime, l->atime_ns}, {l->mtime, l->mtime_ns}, {l->ctime, l->ctime_ns}, {l->mtime, l->mtime_ns}};
   for (int k = 0; k < 4; k++) { *(int64_t *)(o + 64 + 16 * k) = t[k][0]; *(uint32_t *)(o + 72 + 16 * k) = (uint32_t)t[k][1]; }
-  *(uint32_t *)(o + 128) = (uint32_t)((l->rdev >> 8) & 0xfff); *(uint32_t *)(o + 132) = (uint32_t)(l->rdev & 0xff);
+  *(uint32_t *)(o + 128) = (uint32_t)((l->rdev >> 8) & 0xfff); *(uint32_t *)(o + 132) = (uint32_t)((l->rdev & 0xff) | ((l->rdev >> 12) & 0xfff00));
   *(uint32_t *)(o + 136) = (uint32_t)((l->dev >> 8) & 0xfff); *(uint32_t *)(o + 140) = (uint32_t)(l->dev & 0xff);
   return copy_to_guest(addr, o, sizeof o);
 }
@@ -497,6 +498,7 @@ static int at_call_path(int nr, const ctx_t *c, int k) {  // the vfd in x[k] is 
     case 36: return k == 1;
     case 37: case 38: case 276: return k == 0 || k == 2;
     case 79: return k == 0 && !(c->args->path[1][0] == 0 && (x[3] & 0x1000));
+    case 264: return k == 0 && !(c->args->path[1][0] == 0 && (x[4] & 0x1000));
     case 291: return k == 0 && !(c->args->path[1][0] == 0 && (x[2] & 0x1000));
     case 54: return k == 0 && !(c->args->path[1][0] == 0 && (x[4] & 0x1000));
     case 88: return k == 0 && x[1] != 0;
@@ -585,6 +587,7 @@ static int vf_call(ctx_t *c, uint8_t mask) {
       r = copy_to_guest(nr == 80 ? x[1] : x[2], &l, sizeof l);
       break;
     }
+    case 264: { struct lstat l; vfd_lstat((int)x[0], &l); r = handle_out(x[2], x[3], (x[4] & 1) != 0, &l, -1); break; }
     case 291: { struct lstat l; vfd_lstat((int)x[0], &l); r = statx_lstat(x[4], &l); break; }
     case 21: if (!v) return 1; r = -22; break;  // epoll_ctl: epfd is not an epoll instance
     case 22: case 441: r = -22; break;  // epoll waits: same

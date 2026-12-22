@@ -144,6 +144,14 @@ A bind mount's file has none and takes none (`EOPNOTSUPP`), as Docker Desktop's 
 attributes of the host file, each name prefixed `dev.tnayuki.dockless.x.`. A Mac name is at most 127 bytes,
 so a name too long for the prefix cannot be set there (`ENOSPC`).
 
+`mknod` makes a device (with `CAP_MKNOD`) or a socket in the name store and in tmpfs mounts. The store keeps
+its type and number. In a tmpfs mount it is an empty host file that the engine knows by its inode number for
+as long as the mount lives. Opening one reaches the Mac's device for `null`, `zero`, `random` and `urandom`
+(1:3, 1:5, 1:8, 1:9), and `fstat` of its descriptor shows the node, as it was opened once its
+name is gone or another's; any other is `EPERM`, as Docker's device cgroup answers. A bind mount takes none
+(`EPERM`). `name_to_handle_at` gives a file's inode number as its handle. `open_by_handle_at` opens none:
+`EPERM` without `CAP_DAC_READ_SEARCH`, as in Docker's default container, and `ENOSYS` with it.
+
 `O_TMPFILE` works in a tmpfs mount; elsewhere it is `EOPNOTSUPP`, as on a Linux file system without it.
 The file is made in dockless's private directory, as a memfd's is, so the directory stays empty and the
 file goes with its last reference; its bytes count against the mount's size. `linkat` from its descriptor

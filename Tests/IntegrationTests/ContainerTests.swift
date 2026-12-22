@@ -49,6 +49,58 @@ import Testing
         #expect(r.status == 0 && r.stdout == want, "\(r.stdout) \(r.stderr)")
     }
 
+    // descriptors, and what is told of their files (Guest/fdcalls.c)
+    @Test(arguments: ["fdcalls", "fdcalls-x86", "fdcalls-i386"]) func descriptorsAsLinux(program: String) throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: false)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let r = try F.dockless(["/tmp/dockless-tests/\(program)", "/t"], options: ["-v", "\(dir.path):/t:tmpfs=1048576"], timeout: 30)
+        let want = """
+            tmpfile read Bad file descriptor size 3 links 0 cloexec 0 1 flags Invalid argument, Invalid argument
+            linked ok xy z links 1 elsewhere Cross-device link
+            limit ok No space left on device zeroed ok No space left on device
+            many 80 group 321 links 0 0 in 1
+            epoll level 1 2 none 0 0 edge 1 1 sum 5 then 0 drained 1 1 oneshot 0 1 4 then 0
+            opath Bad file descriptor, Bad file descriptor, Bad file descriptor, Bad file descriptor
+            async ok 0 0 dnotify 1 1 root ok
+            created 1 0 refused No file descriptors available 0 device 620 0 1 mode 0
+            pipes 5
+            in time 1:O:f 2:T 2:I; links 1 1:O:new 3:T 3:M; open 1:O:g 3:T; closed 3:M 3:DS 3:I;
+            trunc 1:M; exchange 3:MF:f 3:MT:h 1:MS 3:MF:h 3:MT:f 2:MS; itself; root 1:O/ 1:CN/;
+            named 1:C:t 2:T; closed 2:DS 2:I; oneshot 1 3:O 3:I;
+            fdinfo 3 1 reaped 0 0
+            group No such device, ok, Address in use
+            i386 1 1
+
+            """
+        #expect(r.status == 0 && r.stdout == want, "\(r.stdout) \(r.stderr)")
+    }
+
+    // devices and sockets made by mknod, file handles, namespaces and a few errors (Guest/nodecalls.c)
+    @Test(arguments: ["nodecalls", "nodecalls-x86", "nodecalls-i386"]) func nodesAndHandlesAsLinux(program: String) throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: false)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let r = try F.dockless(["/tmp/dockless-tests/\(program)", "/t"], options: ["-v", "\(dir.path):/t:tmpfs=1048576"], timeout: 30)
+        let want = """
+            null: ok 20640 1,3 entry 2 statx 20640 1,3 open ok 1 0 120 own 1 1 again File exists xattr Operation not permitted gone ok
+            zero: ok 20666 1,5 entry 2 statx 20666 1,5 open ok 1 1 0 own 1 1 again File exists xattr Operation not permitted gone ok
+            loop: ok 60600 7,300 entry 6 statx 60600 7,300 open Operation not permitted again File exists xattr Operation not permitted gone ok
+            sock: ok 140777 0,0 entry 12 statx 140777 0,0 open No such device or address again File exists xattr Operation not permitted gone ok
+            handle Value too large for data type 12 ok ok same 1 1 ok differ 1
+            handle errors Bad file descriptor, Not a directory, Bad address, Bad address, Invalid argument, Bad address, Invalid argument, No such file or directory, fid ok, Invalid argument
+            ns 1 12 0 Invalid argument, Invalid argument, Operation not permitted, Operation not permitted, 4000000 ok 0 owner 1 Not a tty
+            group Address not available, ok, Address in use, ok
+            setgroups Invalid argument, Bad address
+            bind Address family not supported by protocol
+
+            """
+        #expect(r.status == 0 && r.stdout == want, "\(r.stdout) \(r.stderr)")
+        // (a bind mount takes no device: the Mac's user makes none)
+        let b = try F.dockless(["/bin/busybox", "mknod", "/t/null", "c", "1", "3"], options: ["-v", "\(dir.path):/t"], timeout: 30)
+        #expect(b.status != 0 && b.stderr.contains("Operation not permitted"), "\(b.stderr)")
+    }
+
     // the same calls in a bind mount: inotify's events from the engine's own calls, as in a tmpfs mount
     @Test func bindMountCallsAsLinux() throws {
         let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)

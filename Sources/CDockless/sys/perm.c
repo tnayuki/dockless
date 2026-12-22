@@ -302,7 +302,7 @@ int64_t perm_gate(ctx_t *c) {
   switch (nr) {
     case 5: case 6: case 8: case 9: case 11: case 12: case 14: case 15: case 43:  // xattrs by path, statfs
     case 33: case 34: case 35: case 36: case 37: case 38: case 276: case 45: case 48: case 439:
-    case 52: case 53: case 54: case 55: case 56: case 78: case 79: case 88: case 291: break;
+    case 52: case 53: case 54: case 55: case 56: case 78: case 79: case 88: case 264: case 291: break;
     default: return 0;
   }
   struct who w;
@@ -321,6 +321,7 @@ int64_t perm_gate(ctx_t *c) {
       r = x[0] ? search_ok(&w, -100, c->args->path[0], nr != 6 && nr != 9 && nr != 12 && nr != 15) : 0; break;
     case 78: r = x[1] ? search_ok(&w, (int)x[0], c->args->path[1], 0) : 0; break;
     case 79: r = x[1] ? search_ok(&w, (int)x[0], c->args->path[1], !(x[3] & 0x100)) : 0; break;
+    case 264: r = search_ok(&w, (int)x[0], c->args->path[1], (x[4] & 0x400) != 0); break;
     case 291: r = x[1] ? search_ok(&w, (int)x[0], c->args->path[1], !(x[2] & 0x100)) : 0; break;
     case 33: case 34: case 35: r = search_ok(&w, (int)x[0], c->args->path[1], 0); break;
     case 36: r = search_ok(&w, (int)x[1], c->args->path[2], 0); break;

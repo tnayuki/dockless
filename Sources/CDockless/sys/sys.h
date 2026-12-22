@@ -257,6 +257,11 @@ int memfd_tmpfile_name(int fd, const char *to);
 int memfd_unnamed_at(const char *path, int fd);
 void tmpfs_to_guest(int i, const char *host, char *out, size_t n);
 int ov_node_now(const char *g, struct lstat *l);
+void node_fd_note(int fd, const struct lstat *l, const char *guest);  // a device node's descriptor, the Mac's device behind it
+void node_fd_copy(int to, int from);
+void node_fd_clear(int fd);
+int node_fd(int fd, struct lstat *l, char *guest, size_t n);
+int node_fd_at(const struct stat *s, const char *path, int fd, struct lstat *l);  // the same of a descriptor, or /dev/fd/N
 int memfd_mode_sealed(const struct stat *st, mode_t was, mode_t m);
 void tmpfs_grown(int fd);  // a file grown by other than tmpfs_write: its mount counted again
 void memfd_sending(int fd, int sent);
@@ -429,4 +434,5 @@ int vfd_open(const struct ovr *o, int lflags);
 int vfd_close(int h);
 void vfd_lstat(int h, struct lstat *l);
 int statx_lstat(uint64_t addr, const struct lstat *l);
+int64_t handle_out(uint64_t va, uint64_t id_va, int unique, const struct lstat *l, int tm);
 int sys_resolve_w(const char *guest, char *out, int follow);

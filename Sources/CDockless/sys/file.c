@@ -312,6 +312,8 @@ int64_t do_getdents64_room(int fd, char *buf, size_t n, size_t room) {
     struct dirent *e = readdir(dp);
     if (!e) { if (errno) err = R(-1); break; }  // (an error, not the end: what was read first, else the error)
     int type = (node && e->d_ino == node) || snd_minor(ds->dev, e->d_ino) >= 0 ? DT_CHR : e->d_type;
+    int made = tmp_node((uint64_t)ds->dev, e->d_ino, NULL);
+    if (made) type = made >> 12;
     size_t rec = linux_dirent(buf + off, n - off, e->d_ino, telldir(dp), type, e->d_name);
     if (rec > n - off) { seekdir(dp, pos); if (!off) err = rec > room ? -22 : -14; break; }
     off += rec;

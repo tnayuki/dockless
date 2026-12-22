@@ -98,6 +98,48 @@ int hostev_slot(const char *path, int fd) {
   }
   return best;
 }
+// The device nodes and sockets mknod made in tmpfs mounts: on the Mac an empty file each (its user makes no
+// device), known here by identity for as long as the engine and its tmpfs mounts are there. An open
+// hash by inode number, which APFS gives no other file, so one removed needs no taking out.
+static struct node { uint64_t dev, ino, rdev; uint32_t type; } *nodes;
+static uint32_t nnodes, capnodes;
+static os_unfair_lock nodes_lock = OS_UNFAIR_LOCK_INIT;
+static uint32_t node_at(const struct node *t, uint32_t cap, uint64_t dev, uint64_t ino) {
+  uint32_t k = (uint32_t)((ino * 0x9E3779B97F4A7C15ull) >> 32) & (cap - 1);
+  while (t[k].type && !(t[k].ino == ino && t[k].dev == dev)) k = (k + 1) & (cap - 1);
+  return k;
+}
+int tmp_node_add(const char *path, uint32_t type, uint64_t rdev) {
+  struct stat st;
+  if (lstat(path, &st)) return -(int)lerr(errno);
+  int r = 0;
+  os_unfair_lock_lock(&nodes_lock);
+  if ((nnodes + 1) * 2 > capnodes) {
+    uint32_t cap = capnodes ? capnodes * 2 : 64;
+    struct node *t = calloc(cap, sizeof *t);
+    if (!t) r = -12;
+    else {
+      for (uint32_t k = 0; k < capnodes; k++) if (nodes[k].type) t[node_at(t, cap, nodes[k].dev, nodes[k].ino)] = nodes[k];
+      free(nodes);
+      nodes = t; capnodes = cap;
+    }
+  }
+  if (!r) {
+    nodes[node_at(nodes, capnodes, (uint64_t)st.st_dev, st.st_ino)] = (struct node){(uint64_t)st.st_dev, st.st_ino, rdev, type};
+    __atomic_store_n(&nnodes, nnodes + 1, __ATOMIC_RELEASE);
+  }
+  os_unfair_lock_unlock(&nodes_lock);
+  return r;
+}
+int tmp_node_any(void) { return __atomic_load_n(&nnodes, __ATOMIC_ACQUIRE) != 0; }
+int tmp_node(uint64_t dev, uint64_t ino, uint64_t *rdev) {
+  if (!tmp_node_any()) return 0;
+  os_unfair_lock_lock(&nodes_lock);
+  struct node n = nodes[node_at(nodes, capnodes, dev, ino)];
+  os_unfair_lock_unlock(&nodes_lock);
+  if (rdev) *rdev = n.rdev;
+  return (int)n.type;
+}
 static size_t slot_len(int k, const char *path) {
   size_t l = prefix(path, hostev_host(k)), c = prefix(path, canon[k]);
   return l > c ? l : c;

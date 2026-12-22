@@ -432,10 +432,58 @@ void sys_fd_place_note(int h, const char *host, const char *g) {
   place_set(h, gg, strdup(host));
   place_mark(h, host, g);
 }
+// The descriptors of device nodes a program made (mknod's, opened as the Mac's own device: sys/dispatch.c node_open):
+// what the guest has at the path each was opened by, for fstat and its /proc link
+static struct nodefd { struct lstat l; char g[]; } *nodefds[FDPLACES];
+static int nnodefds;
+static os_unfair_lock nodefd_lock = OS_UNFAIR_LOCK_INIT;
+static void node_fd_set(int fd, struct nodefd *f) {
+  os_unfair_lock_lock(&nodefd_lock);
+  struct nodefd *old = nodefds[fd];
+  nodefds[fd] = f;
+  __atomic_store_n(&nnodefds, nnodefds + (f != NULL) - (old != NULL), __ATOMIC_RELAXED);
+  os_unfair_lock_unlock(&nodefd_lock);
+  free(old);
+}
+void node_fd_note(int fd, const struct lstat *l, const char *guest) {
+  if (fd < 0 || fd >= FDPLACES) return;
+  size_t n = strlen(guest) + 1;
+  struct nodefd *f = malloc(sizeof *f + n);
+  if (!f) return;
+  f->l = *l;
+  memcpy(f->g, guest, n);
+  node_fd_set(fd, f);
+}
+int node_fd(int fd, struct lstat *l, char *guest, size_t n) {
+  if (fd < 0 || fd >= FDPLACES || !__atomic_load_n(&nnodefds, __ATOMIC_RELAXED)) return 0;
+  os_unfair_lock_lock(&nodefd_lock);
+  const struct nodefd *f = nodefds[fd];
+  if (f && l) *l = f->l;
+  if (f && guest) strlcpy(guest, f->g, n);
+  os_unfair_lock_unlock(&nodefd_lock);
+  return f != NULL;
+}
+int node_fd_at(const struct stat *s, const char *path, int fd, struct lstat *l) {
+  if (!S_ISCHR(s->st_mode)) return 0;
+  char g[4096];
+  if (!node_fd(!path ? fd : !strncmp(path, "/dev/fd/", 8) ? atoi(path + 8) : -1, l, g, sizeof g)) return 0;
+  struct lstat now;  // (as it is by now, while its name is still its own; else as it was opened)
+  if (!ov_node_now(g, &now) && now.ino == l->ino && now.rdev == l->rdev && !((now.mode ^ l->mode) & S_IFMT)) *l = now;
+  return 1;
+}
+void node_fd_copy(int to, int from) {
+  struct lstat l;
+  char g[4096];
+  if (node_fd(from, &l, g, sizeof g)) node_fd_note(to, &l, g);
+}
+void node_fd_clear(int fd) { if (node_fd(fd, NULL, NULL, 0)) node_fd_set(fd, NULL); }
+
 void sys_fd_place_clear(int h) {
+  node_fd_clear(h);
   if (h >= 0 && h < FDPLACES && __atomic_load_n(&fdplace[h].g, __ATOMIC_RELAXED)) place_set(h, NULL, NULL);
 }
 void sys_fd_place_copy(int to, int from) {
+  node_fd_copy(to, from);
   if (to < 0 || to >= FDPLACES || from < 0 || from >= FDPLACES || !__atomic_load_n(&fdplace[from].g, __ATOMIC_RELAXED)) return;
   os_unfair_lock_lock(&fdplace_lock);
   char *g = fdplace[from].g ? strdup(fdplace[from].g) : NULL, *hp = fdplace[from].h ? strdup(fdplace[from].h) : NULL;
@@ -860,7 +908,7 @@ const char *sys_fd_anon(int h) {
 // the same from the fd alone: -1 if it has no path
 int sys_fd_guest(int h, char *out, size_t n) {
   char hp[4096];
-  if (!memfd_guest(h, out, n)) return 0;
+  if (!memfd_guest(h, out, n) || node_fd(h, NULL, out, n)) return 0;
   if (sys_fd_path(h, hp) < 0) return -1;
   sys_fd_place(h, hp, out, n);
   return 0;
