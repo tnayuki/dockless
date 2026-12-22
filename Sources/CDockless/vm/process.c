@@ -1,8 +1,9 @@
 // Processes and their fd tables; clone, execve, wait4, waitid, kill; host fds handed to a process.
 #include "vm.h"
+#include <sys/resource.h>
 
 static void fd_grow(files_t *f, int n);
-static int64_t do_wait(vtask_t *t, int kind, int id, int *status, int options, int exits, int *traced);
+static int64_t do_wait(vtask_t *t, int kind, int id, int *status, uint64_t cpu[2], int options, int exits, int *traced);
 
 int hrefs[HREF_MAX] = {0};
 uint64_t hwino[HREF_MAX] = {0};  // a name store's file opened to write: its inode (tagged, sys/overlay.c)
@@ -484,6 +485,12 @@ void proc_cpu_locked(proc_t *p, uint64_t out[4]) {
   out[0] = p->cpu[0]; out[1] = p->cpu[1]; out[2] = p->cpu[2]; out[3] = p->cpu[3];
   for (vtask_t *t = p->tasks; t; t = t->next) cpu_thread_add(t->mport, &out[0], &out[1]);
 }
+// the user and system time of p with that of the children it waited for (Linux's RUSAGE_BOTH)
+void proc_cpu_both_locked(proc_t *p, uint64_t out[2]) {
+  uint64_t c[4];
+  proc_cpu_locked(p, c);
+  out[0] = c[0] + c[2]; out[1] = c[1] + c[3];
+}
 
 // a program another descriptor of any process here has open for writing (deny_write_access's ETXTBSY)
 int exe_writers(int fd) {
@@ -596,14 +603,16 @@ int64_t do_execve_path(vtask_t *t, const char *gp, uint64_t gargv, uint64_t genv
 // a child's end, stop or continue, for wait4 and waitid: its pid (0 with WNOHANG and none yet) and its
 // wait status. exits: whether an exited child is what is waited for; options: WNOHANG, WNOWAIT, and
 // WUNTRACED (2) and WCONTINUED (8) for the stops and continues
+// cpu: the user and system time (ns) of the child answered for, its own and its waited-for children's
+// (Linux's RUSAGE_BOTH), of one stopped or continued too
 // which children: kind 0 any, 1 the one with pid id, 2 those in process group id. The tasks its process traces
 // too (vm/ptrace.c), stopped for their tracer whatever the options: *traced then
-static int64_t do_wait(vtask_t *t, int kind, int id, int *status, int options, int exits, int *traced) {
+static int64_t do_wait(vtask_t *t, int kind, int id, int *status, uint64_t cpu[2], int options, int exits, int *traced) {
   int parked = 0;
   pthread_mutex_lock(&proc_lock);
   proc_t *me = t->proc;
   for (;;) {
-    int any = 0, tr = pt_wait_locked(t, kind, id, options, exits, &any, status);
+    int any = 0, tr = pt_wait_locked(t, kind, id, options, exits, &any, status, cpu);
     if (tr) {
       *traced = 1;
       pthread_mutex_unlock(&proc_lock);
@@ -620,6 +629,7 @@ static int64_t do_wait(vtask_t *t, int kind, int id, int *status, int options, i
       if ((ev == 1 && (options & 2)) || (ev == 2 && (options & 8))) {
         int cpid = c->pid;
         *status = ev == 1 ? (c->stop_sig << 8) | 0x7f : 0xffff;
+        proc_cpu_both_locked(c, cpu);
         if (!(options & 0x1000000)) c->wait_event = 0;
         pthread_mutex_unlock(&proc_lock);
         unpark(t);
@@ -627,9 +637,10 @@ static int64_t do_wait(vtask_t *t, int kind, int id, int *status, int options, i
       }
       if (exits && c->zombie && !c->ntasks && !pt_held_locked(c)) {
         int cpid = c->pid, st = c->status;
+        proc_cpu_both_locked(c, cpu);
         if (!(options & 0x1000000)) {  // not WNOWAIT: its time and its children's its parent's children's now
-          me->cpu[2] += c->cpu[0] + c->cpu[2];
-          me->cpu[3] += c->cpu[1] + c->cpu[3];
+          me->cpu[2] += cpu[0];
+          me->cpu[3] += cpu[1];
           proc_reap_locked(c);
         }
         pthread_mutex_unlock(&proc_lock);
@@ -648,19 +659,42 @@ static int64_t do_wait(vtask_t *t, int kind, int id, int *status, int options, i
   }
 }
 
-int64_t do_wait4(vtask_t *t, int pid, uint64_t gstatus, int options) {
+// Linux's struct rusage as its 18 longs: the user and system time given (ns), the rest the host's (maxrss)
+void rusage_words(int64_t o[18], uint64_t user, uint64_t sys, int children) {
+  struct rusage ru;
+  getrusage(children ? RUSAGE_CHILDREN : RUSAGE_SELF, &ru);
+  memset(o, 0, 18 * sizeof *o);
+  o[0] = (int64_t)(user / 1000000000); o[1] = (int64_t)(user % 1000000000 / 1000);
+  o[2] = (int64_t)(sys / 1000000000); o[3] = (int64_t)(sys % 1000000000 / 1000);
+  o[4] = ru.ru_maxrss / 1024;
+}
+// a wait's rusage argument (0: none), once it has a child to answer for. An i386 program's longs are made words
+// here, not by i386.c: that would write them for a wait that found no child too (waitid's answer is 0 for both)
+static int put_rusage(vtask_t *t, uint64_t gru, const uint64_t cpu[2]) {
+  int64_t o[18];
+  int32_t w[18];
+  if (!gru) return 0;
+  rusage_words(o, cpu[0], cpu[1], 0);
+  if (t->mm->x86 != X86_32) return user_write(t->mm, gru, o, sizeof o);
+  for (int i = 0; i < 18; i++) w[i] = (int32_t)o[i];
+  return user_write(t->mm, gru, w, sizeof w);
+}
+
+int64_t do_wait4(vtask_t *t, int pid, uint64_t gstatus, int options, uint64_t gru) {
   if (pid == INT_MIN) return -ESRCH;  // (a group -INT_MIN cannot name, as Linux's kernel_wait4)
   int st = 0;
+  uint64_t cpu[2] = {0};
   if (options & ~(1 | 2 | 8 | 0xe0000000)) return -EINVAL;  // WNOHANG, WUNTRACED, WCONTINUED, __WNOTHREAD, __WALL, __WCLONE
   int kind = pid > 0 ? 1 : pid == -1 ? 0 : 2;
   int traced = 0;
-  int64_t r = do_wait(t, kind, pid > 0 ? pid : pid == 0 ? t->proc->pgid : -pid, &st, options & (1 | 2 | 8 | 0x1000000 | 0x20000000), 1, &traced);
+  int64_t r = do_wait(t, kind, pid > 0 ? pid : pid == 0 ? t->proc->pgid : -pid, &st, cpu, options & (1 | 2 | 8 | 0x1000000 | 0x20000000), 1, &traced);
   if (r > 0 && gstatus && user_write(t->mm, gstatus, &st, 4)) return -EFAULT;
+  if (r > 0 && put_rusage(t, gru, cpu)) return -EFAULT;  // (the child gone all the same, as in Linux)
   return r;
 }
 
-// waitid(idtype, id, infop, options): the same wait, its answer as a siginfo
-int64_t do_waitid(vtask_t *t, int idtype, int id, uint64_t infop, int options) {
+// waitid(idtype, id, infop, options, rusage): the same wait, its answer as a siginfo
+int64_t do_waitid(vtask_t *t, int idtype, int id, uint64_t infop, int options, uint64_t gru) {
   enum { WEXITED_ = 4, WSTOPPED_ = 2, WCONTINUED_ = 8, WNOHANG_ = 1, WNOWAIT_ = 0x1000000 };
   if (!(options & (WEXITED_ | WSTOPPED_ | WCONTINUED_)) || (options & ~(WEXITED_ | WSTOPPED_ | WCONTINUED_ | WNOHANG_ | WNOWAIT_ | 0xe0000000))) return -EINVAL;
   if (idtype < 0 || idtype > 3 || (idtype == 1 && id <= 0) || (idtype == 2 && id < 0)) return -EINVAL;  // P_ALL, P_PID, P_PGID, P_PIDFD
@@ -675,9 +709,11 @@ int64_t do_waitid(vtask_t *t, int idtype, int id, uint64_t infop, int options) {
   int gid = idtype == 2 ? (id ? id : t->proc->pgid) : id;
   if (infop && user_ok(t->proc->mm, infop, 128)) return -EFAULT;  // before a child is consumed
   int st = 0, traced = 0;
-  int64_t r = do_wait(t, idtype, gid, &st, options & (WNOHANG_ | WNOWAIT_ | WSTOPPED_ | WCONTINUED_ | 0x20000000), (options & WEXITED_) != 0, &traced);
+  uint64_t cpu[2] = {0};
+  int64_t r = do_wait(t, idtype, gid, &st, cpu, options & (WNOHANG_ | WNOWAIT_ | WSTOPPED_ | WCONTINUED_ | 0x20000000), (options & WEXITED_) != 0, &traced);
   if (r < 0) return r;
   if (!r && nonblock) return -11;  // (Linux's EAGAIN)
+  if (r > 0 && put_rusage(t, gru, cpu)) return -EFAULT;
   if (infop) {
     _Alignas(8) uint8_t si[128] = {0};
     if (r > 0 && ((st & 0xff) == 0x7f || st == 0xffff)) {  // CLD_STOPPED with the stop signal, CLD_CONTINUED

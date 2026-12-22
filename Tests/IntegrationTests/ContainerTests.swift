@@ -1176,6 +1176,23 @@ import Testing
                 == "nowait=0 pid_ok=1 code=1 status=7 again=0 pid_ok=1 nohang=0 pid=0 killed=0 code=1 sig=15 group=-1,0 own=1 none=-1 errno_ok=1\n")
     }
 
+    // wait4's and waitid's rusage: the child's CPU time and its waited-for children's, i386's words too
+    @Test(arguments: ["waitusage", "waitusage-amd64", "waitusage-i386"]) func waitUsageAsLinux(_ guest: String) throws {
+        let want = """
+            wait4 1 3 1
+            idle 1 1 1
+            grandchild 1 1
+            waitid nowait 0 1 reaped 0 3 1 no info 0 1
+            stopped 1 1 1
+            none 0 1 0 waitid 0 0 1 gone ECHILD 1
+            bad EFAULT 1 ECHILD waitid EFAULT ECHILD
+            traced 1 1 1 end 1 5 1 other's 1 6 1 parent 1 6 1
+
+            """
+        let r = try F.dockless(["/tmp/dockless-tests/\(guest)"], timeout: 60)
+        #expect(r.status == 0 && r.stdout == want, "\(r.stdout) \(r.stderr)")
+    }
+
     // a setuid program (sudo) runs as its owner: the bit a guest chmod sets is kept, and exec takes it
     @Test func setuidPrograms() throws {
         let r = try F.dockless([

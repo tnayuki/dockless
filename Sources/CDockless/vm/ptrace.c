@@ -612,8 +612,9 @@ void pt_task_done_locked(vtask_t *t) {
   }
 }
 
-// a stop or an end of a tracee of t's process (of t's own, __WNOTHREAD), for do_wait: its tid and status, or 0
-int pt_wait_locked(vtask_t *t, int kind, int id, int options, int exits, int *any, int *status) {
+// a stop or an end of a tracee of t's process (of t's own, __WNOTHREAD), for do_wait: its tid, its status and its
+// process's time, or 0
+int pt_wait_locked(vtask_t *t, int kind, int id, int options, int exits, int *any, int *status, uint64_t cpu[2]) {
   proc_t *me = t->proc;
   int own = (options & 0x20000000) != 0, keep = (options & 0x1000000) != 0;  // WNOWAIT
 #define MINE(tr) (own ? (tr) == t : (tr) && (tr)->proc == me)
@@ -626,6 +627,7 @@ int pt_wait_locked(vtask_t *t, int kind, int id, int options, int exits, int *an
     int tid = e->tid;
     proc_t *p = e->proc;
     *status = e->status;
+    proc_cpu_both_locked(p, cpu);
     if (!keep) {
       *at = e->next;
       free(e);
@@ -641,6 +643,7 @@ int pt_wait_locked(vtask_t *t, int kind, int id, int options, int exits, int *an
       *any = 1;
       if (!o->pt.stopped || !o->pt.code || o->pt.listening || killed(o)) continue;
       *status = o->pt.code << 8 | 0x7f;
+      proc_cpu_both_locked(p, cpu);
       if (!keep) o->pt.code = 0;
       return o->tid;
     }
@@ -649,6 +652,7 @@ int pt_wait_locked(vtask_t *t, int kind, int id, int options, int exits, int *an
     if (!exits || !p->zombie || p->ntasks || thread_ends(p)) continue;
     int pid = p->pid;
     *status = p->status;
+    proc_cpu_both_locked(p, cpu);
     if (!keep) { p->ptracer = NULL; released(p); }
     return pid;
   }
