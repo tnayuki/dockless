@@ -561,6 +561,14 @@ static void ov_proc_link(char *path, int follow) {
   ssize_t k = readlink(host, t, sizeof t - 1);
   if (k <= 0 || t[0] != '/') return;
   t[k] = 0;
+  // an open file with no name left (unlinked, an O_TMPFILE's, a memfd): the link kept, for the file itself (its
+  // text is no path; O_CREAT would make a file by it)
+  if (p[0] == 'f' && !p[n] && !proc_path(lp, host, 1) && !strncmp(host, "/dev/fd/", 8)) {
+    static const char gone[] = " (deleted)";
+    struct stat st;
+    if (!fstat(atoi(host + 8), &st) && S_ISREG(st.st_mode) &&
+        (!st.st_nlink || ((size_t)k > sizeof gone - 1 && !strcmp(t + k - (sizeof gone - 1), gone)))) return;
+  }
   if (strlcat(t, path + ll, sizeof t) >= sizeof t) return;
   strcpy(path, t);
 }

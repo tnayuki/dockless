@@ -98,6 +98,9 @@ import Testing
             write Operation not permitted Operation not permitted Permission denied 1 Operation not permitted ok
             resize ok 14 Operation not permitted Operation not permitted ok Operation not permitted 4096
             grow 4096 Operation not permitted Operation not permitted Operation not permitted Operation not permitted
+            trunc 1 0 1 0 1 0
+            again Operation not permitted, Operation not permitted, Operation not permitted, Operation not permitted, Operation not permitted, Resource temporarily unavailable, ok, Invalid argument, Operation not permitted 2 2 5 aio -1
+            exec 32 Operation not permitted ok 3e many 300 made 666 777 3e Operation not permitted
 
             """
         #expect(r.status == 0 && r.stdout == want, "\(r.stdout) \(r.stderr)")
