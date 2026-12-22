@@ -86,6 +86,15 @@ void so_new(int fd, int fam, int type, int proto) {
   // TCP's keepalive probes: Linux's 9 (Darwin's 8; the idle time and interval are the same)
   if ((fam == 2 || fam == 10) && type == 1) { int n = 9; setsockopt(fd, IPPROTO_TCP, TCP_KEEPCNT, &n, sizeof n); }
 }
+// a new unix stream's buffers: Linux's 208 KiB (Darwin's 8, which a program that writes more before it reads waits on
+// for ever); a connection accepted has its listener's. (Not so_new's: a socket SCM_RIGHTS brought keeps its own,
+// which may say it is a SEQPACKET one)
+void so_unix_room(int fd, int fam, int type) {
+  if (fam != 1 || type != 1) return;
+  int n = 212992;
+  setsockopt(fd, SOL_SOCKET, SO_SNDBUF, &n, sizeof n);
+  setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &n, sizeof n);
+}
 void so_listening(int fd) {
   pthread_mutex_lock(&sox_mu);
   struct sox *s = sx(fd, 1);

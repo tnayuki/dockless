@@ -766,7 +766,7 @@ void sys_dispatch(ctx_t *c) {
       if ((int)A0 != AF_UNIX) { r = -95; break; }  // EOPNOTSUPP: only unix sockets come in pairs
       r = R(socketpair((int)A0, seq ? SOCK_STREAM : (int)A1 & 0xf, (int)A2, sv));
       if (!r) { for (int k = 0; k < 2; k++) { if (A1 & 02000000) fcntl(sv[k], F_SETFD, FD_CLOEXEC); if (A1 & 04000) fcntl(sv[k], F_SETFL, O_NONBLOCK);
-          int one = 1; setsockopt(sv[k], SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof one); so_new(sv[k], (int)A0, (int)A1 & 0xf, (int)A2); }
+          int one = 1; setsockopt(sv[k], SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof one); so_new(sv[k], (int)A0, (int)A1 & 0xf, (int)A2); so_unix_room(sv[k], (int)A0, (int)A1 & 0xf); }
         if (seq && ((r = sp_new(sv[0])) || (r = sp_new(sv[1])))) { sp_forget(sv[0]); close(sv[0]); close(sv[1]); break; }
         int g[2];
         uint64_t refs[2] = {sp_ref(sv[0]), sp_ref(sv[1])};
@@ -1791,7 +1791,7 @@ void sys_dispatch(ctx_t *c) {
         int one = 1; setsockopt((int)r, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof one);
         int e = seq ? sp_new((int)r) : 0;
         if (e) { close((int)r); r = e; }
-        else so_new((int)r, (int)A0, type, (int)A2); }
+        else { so_new((int)r, (int)A0, type, (int)A2); so_unix_room((int)r, (int)A0, type); } }
       break; }
     case 200: case 203: { if (nnl && nl_index((int)A0) >= 0) { r = 0; break; }
       // Use the same bytes as the credential lookup, including the exact abstract name.

@@ -256,6 +256,7 @@ int sockaddr_abs_is(const struct sockaddr_un *u);
 void sockaddr_d2l(struct sockaddr_storage *ss, socklen_t dl, void *la, uint32_t *llen);
 int64_t so_opt(int set, int fd, int lv, int o, void *v, uint32_t len, uint32_t *lenp);
 void so_new(int fd, int fam, int type, int proto);
+void so_unix_room(int fd, int fam, int type);
 void so_accepted(int listener, int fd);
 void so_listening(int fd);
 void sun_done(void);
