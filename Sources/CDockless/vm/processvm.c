@@ -1,8 +1,7 @@
 // process_vm_readv and process_vm_writev, as Linux's mm/process_vm_access.c answers them: another process's
 // memory read or written through its page tables, as far as the first part that faults (the bytes moved so
-// far, EFAULT for none). The caller needs ptrace's attach access (PTRACE_MODE_ATTACH_REALCREDS): its real ids
-// every id of the target's and the target dumpable, or CAP_SYS_PTRACE; its own process it always has (an
-// undumpable one too, as Linux's same_thread_group).
+// far, EFAULT for none). The caller needs ptrace's attach access (pt_may_attach, vm/ptrace.c); its own process it
+// always has (an undumpable one too, as Linux's same_thread_group).
 #include "vm.h"
 
 #define UIO_MAXIOV 1024
@@ -25,11 +24,14 @@ static int64_t read_vec(mm_t *m, uint64_t va, uint64_t n, struct seg *out) {
   return (int64_t)total;
 }
 
+// whether t has ptrace's attach access to process q (its first thread's; proc_lock held)
 int vm_ptrace_may(vtask_t *t, proc_t *q) {
-  const struct dkl_ids *a = &t->ids, *b = &q->ids;
-  return q == t->proc || dkl_cap(&t->caps, 19) ||
-         (!__atomic_load_n(&q->pflags.undumpable, __ATOMIC_RELAXED) && a->r_uid == b->r_uid && a->r_uid == b->e_uid &&
-          a->r_uid == b->s_uid && a->r_gid == b->r_gid && a->r_gid == b->e_gid && a->r_gid == b->s_gid);
+  const vtask_t *o = NULL;
+  for (const vtask_t *k = q->tasks; k; k = k->next) if (k->tid == q->pid) o = k;
+  pthread_mutex_lock(&dkl_ids_mu);
+  int may = pt_may_attach(t, q, &q->ids, o ? &o->caps : &q->leader_caps);
+  pthread_mutex_unlock(&dkl_ids_mu);
+  return may;
 }
 
 int64_t do_process_vm(vtask_t *t, int write, int pid, uint64_t lva, uint64_t ln, uint64_t rva, uint64_t rn, uint64_t flags) {

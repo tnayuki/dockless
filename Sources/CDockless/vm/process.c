@@ -2,7 +2,7 @@
 #include "vm.h"
 
 static void fd_grow(files_t *f, int n);
-static int64_t do_wait(vtask_t *t, int kind, int id, int *status, int options, int exits);
+static int64_t do_wait(vtask_t *t, int kind, int id, int *status, int options, int exits, int *traced);
 
 int hrefs[HREF_MAX] = {0};
 uint64_t hwino[HREF_MAX] = {0};  // a name store's file opened to write: its inode (tagged, sys/overlay.c)
@@ -168,7 +168,7 @@ static int pid_used_here(int pid) {
     if (p->pid == pid || p->pgid == pid || p->sid == pid) return 1;
     for (vtask_t *t = p->tasks; t; t = t->next) if (t->tid == pid) return 1;
   }
-  return 0;
+  return pt_tid_kept_locked(pid);
 }
 int alloc_pid(void) {  // under proc_lock; tids and pids come from one counter as on Linux
   for (int k = 0; k < MAXPROC; k++) {
@@ -221,6 +221,7 @@ int proc_add(proc_t *p) {
 // a zombie with no thread left, waited for (its parent's wait, or an exec's end: vm/exec.c): gone (proc_lock held)
 void proc_reap_locked(proc_t *c) {
   c->reaped = 1;
+  pt_reaped_locked(c);
   pidfd_reaped_locked(c);
   for (int i = 0; i < MAXPROC; i++) if (procs[i] == c) procs[i] = NULL;
   if (c->mm) mm_put(c->mm);
@@ -429,10 +430,12 @@ int64_t do_clone(vtask_t *t, uint64_t flags, uint64_t newsp, uint64_t ptid, uint
   if (flags & 0x200000) nt->clear_tid = ctid;       // CLONE_CHILD_CLEARTID
   int vfork = (flags & 0x4000) && np != p;
   if (vfork) { np->vfork_parent = t; t->vfork_held = 1; }
+  int event = pt_clone_locked(t, nt, flags);
   pthread_mutex_unlock(&proc_lock);
   if ((flags & 0x100000) && ptid) user_write(t->mm, ptid, &tid, 4);  // PARENT_SETTID
   if ((flags & 0x1000000) && ctid) user_write(m, ctid, &tid, 4);     // CHILD_SETTID
   if (task_start(nt)) { DBG("clone: pthread_create failed: %s\n", strerror(errno)); return -11; }
+  if (event) pt_event(t, event, (uint64_t)tid);
   if (vfork) {
     park(t);
     pthread_mutex_lock(&proc_lock);
@@ -442,6 +445,7 @@ int64_t do_clone(vtask_t *t, uint64_t flags, uint64_t newsp, uint64_t ptid, uint
     if (t->vfork_held) { t->vfork_held = 0; np->vfork_parent = NULL; }
     pthread_mutex_unlock(&proc_lock);
     unpark(t);
+    pt_event(t, PT_VFORK_DONE, (uint64_t)tid);
   }
   return tid;
 }
@@ -540,12 +544,18 @@ int64_t do_execve_path(vtask_t *t, const char *gp, uint64_t gargv, uint64_t genv
   mm_t *old = t->mm;
   proc_t *p = t->proc;
   for (vtask_t *o = p->tasks; o; o = o->next) if (o != t && !o->dead) { o->dead = 1; kick(o); }
+  pthread_cond_broadcast(&proc_cond);  // (one stopped, for its tracer or with the process, ends too)
   // a set-ID program's (its bits taken, whatever ids it gave): personality's flags that would weaken it
   // go (PER_CLEAR_ON_SETID), as Linux has it
   if (exec_took_setid()) { t->persona &= ~0x0740000u; t->pdeath_sig = 0; }  // (PR_SET_PDEATHSIG too, as secure execution clears it)
   // an exec from a thread but the first: it takes the process's pid as its tid (de_thread), the first
   // thread's place, ended or ending now
-  if (t->tid != p->pid) t->tid = p->pid;
+  int old_tid = t->tid;
+  if (t->tid != p->pid) {
+    for (vtask_t *o = p->tasks; o; o = o->next) if (o->tid == p->pid) o->superseded = 1;
+    t->tid = p->pid;
+  }
+  p->ptracer = NULL;
   __atomic_store_n(&t->pi_gone, 0, __ATOMIC_RELEASE);  // (an owner again from now on)
   p->leader_gone = 0;
   // (dumpable again, but after a set-ID exec; the thread's name the program's)
@@ -579,19 +589,27 @@ int64_t do_execve_path(vtask_t *t, const char *gp, uint64_t gargv, uint64_t genv
   if (m->x86) x86_start(t, &z, NULL, 0, 0, 0);
   vcpu_set_regs(&t->vcpu, &z);
   vcpu_switch_mm(&t->vcpu, m);
+  pt_exec(t, old_tid);
   return 0;
 }
 
 // a child's end, stop or continue, for wait4 and waitid: its pid (0 with WNOHANG and none yet) and its
 // wait status. exits: whether an exited child is what is waited for; options: WNOHANG, WNOWAIT, and
 // WUNTRACED (2) and WCONTINUED (8) for the stops and continues
-// which children: kind 0 any, 1 the one with pid id, 2 those in process group id
-static int64_t do_wait(vtask_t *t, int kind, int id, int *status, int options, int exits) {
+// which children: kind 0 any, 1 the one with pid id, 2 those in process group id. The tasks its process traces
+// too (vm/ptrace.c), stopped for their tracer whatever the options: *traced then
+static int64_t do_wait(vtask_t *t, int kind, int id, int *status, int options, int exits, int *traced) {
   int parked = 0;
   pthread_mutex_lock(&proc_lock);
   proc_t *me = t->proc;
   for (;;) {
-    int any = 0;
+    int any = 0, tr = pt_wait_locked(t, kind, id, options, exits, &any, status);
+    if (tr) {
+      *traced = 1;
+      pthread_mutex_unlock(&proc_lock);
+      unpark(t);
+      return tr;
+    }
     for (int i = 0; i < MAXPROC; i++) {
       proc_t *c = procs[i];
       if (!c || c->parent != me || c->reaped) continue;
@@ -607,7 +625,7 @@ static int64_t do_wait(vtask_t *t, int kind, int id, int *status, int options, i
         unpark(t);
         return cpid;
       }
-      if (exits && c->zombie && !c->ntasks) {
+      if (exits && c->zombie && !c->ntasks && !pt_held_locked(c)) {
         int cpid = c->pid, st = c->status;
         if (!(options & 0x1000000)) {  // not WNOWAIT: its time and its children's its parent's children's now
           me->cpu[2] += c->cpu[0] + c->cpu[2];
@@ -635,7 +653,8 @@ int64_t do_wait4(vtask_t *t, int pid, uint64_t gstatus, int options) {
   int st = 0;
   if (options & ~(1 | 2 | 8 | 0xe0000000)) return -EINVAL;  // WNOHANG, WUNTRACED, WCONTINUED, __WNOTHREAD, __WALL, __WCLONE
   int kind = pid > 0 ? 1 : pid == -1 ? 0 : 2;
-  int64_t r = do_wait(t, kind, pid > 0 ? pid : pid == 0 ? t->proc->pgid : -pid, &st, options & (1 | 2 | 8 | 0x1000000), 1);
+  int traced = 0;
+  int64_t r = do_wait(t, kind, pid > 0 ? pid : pid == 0 ? t->proc->pgid : -pid, &st, options & (1 | 2 | 8 | 0x1000000 | 0x20000000), 1, &traced);
   if (r > 0 && gstatus && user_write(t->mm, gstatus, &st, 4)) return -EFAULT;
   return r;
 }
@@ -655,17 +674,17 @@ int64_t do_waitid(vtask_t *t, int idtype, int id, uint64_t infop, int options) {
   }
   int gid = idtype == 2 ? (id ? id : t->proc->pgid) : id;
   if (infop && user_ok(t->proc->mm, infop, 128)) return -EFAULT;  // before a child is consumed
-  int st = 0;
-  int64_t r = do_wait(t, idtype, gid, &st, options & (WNOHANG_ | WNOWAIT_ | WSTOPPED_ | WCONTINUED_), (options & WEXITED_) != 0);
+  int st = 0, traced = 0;
+  int64_t r = do_wait(t, idtype, gid, &st, options & (WNOHANG_ | WNOWAIT_ | WSTOPPED_ | WCONTINUED_ | 0x20000000), (options & WEXITED_) != 0, &traced);
   if (r < 0) return r;
   if (!r && nonblock) return -11;  // (Linux's EAGAIN)
   if (infop) {
     _Alignas(8) uint8_t si[128] = {0};
     if (r > 0 && ((st & 0xff) == 0x7f || st == 0xffff)) {  // CLD_STOPPED with the stop signal, CLD_CONTINUED
       *(int32_t *)si = 17;
-      *(int32_t *)(si + 8) = st == 0xffff ? 6 : 5;
+      *(int32_t *)(si + 8) = st == 0xffff ? 6 : traced ? 4 : 5;  // (CLD_TRAPPED, a tracee's stop: its status with the event)
       *(int32_t *)(si + 16) = (int32_t)r;
-      *(int32_t *)(si + 24) = st == 0xffff ? 18 : (st >> 8) & 0xff;
+      *(int32_t *)(si + 24) = st == 0xffff ? 18 : traced ? st >> 8 : (st >> 8) & 0xff;
     } else if (r > 0) {
       int sig = st & 0x7f;
       *(int32_t *)si = 17;                                   // si_signo: SIGCHLD
@@ -699,12 +718,12 @@ static int init_shielded(proc_t *q, vtask_t *to, int sig) {
     by = q->tasks;
     for (vtask_t *t = q->tasks; t; t = t->next) if (t->tid == q->pid) by = t;
   }
-  int blocked = by && (by->blocked & SIGBIT(sig));
-  if (q->act[sig].handler == 0 && !blocked) return 1;
+  int blocked = by && (by->blocked & SIGBIT(sig)), traced = by && by->pt.tracer;  // (traced: its tracer sees it first)
+  if (q->act[sig].handler == 0 && !blocked && !traced) return 1;
   // queued (handled now, or blocked): the guest's, dropped as it comes if unhandled by then, as Linux's
   // init does. Not marked if not to be queued at all (ignored, and not blocked: one blocked is kept, ignored
   // or not), nor if pending already: one the host sent, which it coalesces with, stays the host's.
-  if (dropped(q, sig) && !blocked) return 0;
+  if (dropped(q, sig) && !blocked && !traced) return 0;
   if (to && !(to->pending & SIGBIT(sig))) to->guest_sent |= SIGBIT(sig);
   if (!to && !(q->pending & SIGBIT(sig))) q->guest_sent |= SIGBIT(sig);
   return 0;

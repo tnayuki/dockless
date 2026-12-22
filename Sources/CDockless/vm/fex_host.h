@@ -53,6 +53,11 @@ FEX_API void fex_test_far(fex_context *c);  // every later link through the exit
 FEX_API int fex_svc(fex_thread *t, int op, regs_t *r, uint64_t *addr, pthread_mutex_t *lock);
 FEX_API void fex_spill(fex_thread *t, regs_t *r);
 FEX_API uint64_t fex_call(fex_thread *t, uint64_t *args, uint64_t *sp);
+// The x86 state at an instruction's boundary, for ptrace: x86-64's user_regs_struct (an i386 program's in it too),
+// orig_rax the last system call's number; and the XSAVE area (x87, SSE, the YMM registers' upper halves)
+enum { FEX_RAX = 10, FEX_ORIG_RAX = 15, FEX_RIP = 16, FEX_RSP = 19, FEX_USER_REGS = 27, FEX_XSTATE = 832 };
+FEX_API void fex_user_regs(fex_thread *t, uint64_t out[FEX_USER_REGS]);
+FEX_API void fex_user_fp(fex_thread *t, uint8_t out[FEX_XSTATE]);
 FEX_API void fex_result(fex_thread *t, uint64_t value);
 FEX_API void fex_restart(fex_thread *t);
 FEX_API int fex_arch_prctl(fex_thread *t, uint64_t op, uint64_t arg);

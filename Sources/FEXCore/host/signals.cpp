@@ -292,6 +292,35 @@ int fex_signal(fex_thread *t, int sig, U handler, U flags, U restorer, U mask, U
   return 0;
 }
 
+void fex_user_regs(fex_thread *t, U *out) {
+  auto &s = t->cpu();
+  // r15 r14 r13 r12 rbp rbx r11 r10 r9 r8 rax rcx rdx rsi rdi
+  constexpr int order[] = {15, 14, 13, 12, REG_RBP, REG_RBX, 11, 10, 9, 8, REG_RAX, REG_RCX, REG_RDX, REG_RSI, REG_RDI};
+  U mask = t->compat() ? UINT32_MAX : UINT64_MAX;
+  for (int i = 0; i < 15; i++) out[i] = s.gregs[order[i]] & mask;
+  out[15] = t->number;
+  out[16] = s.rip & mask;
+  out[18] = flags_of(t);
+  out[19] = s.gregs[REG_RSP] & mask;
+  out[21] = t->compat() ? 0 : s.fs_cached;
+  out[22] = t->compat() ? 0 : s.gs_cached;
+  if (t->compat()) {
+    out[17] = s.cs_idx; out[20] = s.ss_idx;
+    out[23] = s.ds_idx; out[24] = s.es_idx; out[25] = s.fs_idx; out[26] = s.gs_idx;
+  } else {  // Linux's selectors for 64-bit code and its stack
+    out[17] = 0x33; out[20] = 0x2b;
+    out[23] = out[24] = out[25] = out[26] = 0;
+  }
+}
+void fex_user_fp(fex_thread *t, uint8_t *out) {
+  static_assert(FEX_XSTATE == XState::SIZE);
+  uint8_t fx[XState::TOTAL];
+  xsave(t->cpu(), fx);
+  memset(fx + XState::SW, 0, 48);
+  memcpy(fx + XState::SW, &XState::FEATURES, 8);  // (XCR0, where a signal's frame has its magic number)
+  memcpy(out, fx, XState::SIZE);
+}
+
 int fex_sigreturn(fex_thread *t, U *mask, U *alt, U *size) {
   if (t->compat()) return Frame32::restore(t, mask, alt, size);
   using namespace Frame64;

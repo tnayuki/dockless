@@ -170,6 +170,25 @@ typedef struct proc proc_t;
 struct sinfo { int32_t code, pid, uid, status; uint64_t value; };
 // a real-time signal's instances after the first (pending with si[sig]), each its own, as Linux queues them
 struct rtq { struct sinfo *v; int n, cap; };
+// a task as ptrace's tracee (vm/ptrace.c; proc_lock, but what its own thread puts there before it stops)
+struct pt {
+  struct vtask *tracer;  // the task that traces it (NULL: none)
+  int seized;            // by PTRACE_SEIZE
+  int unsafe;            // its tracer without CAP_SYS_PTRACE: an exec takes no set-ID bits
+  uint32_t opts;         // PTRACE_O_*
+  int sys;               // PTRACE_SYSCALL: stopped at a system call's entry and exit
+  int in_call;           // the last thing it left the guest for was a system call
+  int trap;              // a stop asked for (PTRACE_INTERRUPT), or its process's stop or continue to tell of
+  int group_seen;        // let go on though its process is stopped
+  int stopped, listening;  // in a stop, waiting for the tracer; PTRACE_LISTEN's
+  int code;              // the stop, not waited for yet: the signal, an event above it
+  int let, data;         // let go on by the tracer, with this signal
+  int at, nr;            // where it stopped, the system call's number there (-1: none)
+  int has_si;
+  uint64_t msg;          // PTRACE_GETEVENTMSG's
+  uint8_t si[128];
+  uint64_t regs[34];     // user_pt_regs, or x86-64's user_regs_struct
+};
 typedef struct vtask {
   int tid;
   unsigned mport;      // its host thread's Mach port, once it runs: its CPU time (vm/cputime.c)
@@ -225,6 +244,9 @@ typedef struct vtask {
   uint32_t fault_arch;
   int sc_mode;                   // seccomp (vm/seccomp.c): 0 none, 1 strict, 2 filters
   struct sc_filter *sc_filter;   // the top of its stack of filters (a reference)
+  int exit_status;               // its own end's wait status, its process going on
+  int superseded;                // the first thread, another's exec having taken its place and its id
+  struct pt pt;
 } vtask_t;
 #define CALL_FDS 272  // SCM_MAX_FD (253) and a few paths
 #define ST_ADD(var, v) do { if (vm_stats) __atomic_add_fetch(&(var), (v), __ATOMIC_RELAXED); } while (0)
@@ -304,6 +326,7 @@ struct proc {
   int stopped, stop_sig;  // job control: stopped by stop_sig until a SIGCONT
   uint64_t guest_sent;  // pid 1's: signals pending that its own processes sent, while it blocked them (vm/process.c)
   int wait_event;       // a stop (1) or a continue (2) its parent has yet to see in wait (WUNTRACED, WCONTINUED)
+  vtask_t *ptracer;     // its first thread ended traced: the tracer, that waits for the process before its parent
   int subreaper;        // PR_SET_CHILD_SUBREAPER: its descendants' orphans come to it, not to init
   // its first thread ended (pthread_exit) while others run on: kept as Linux keeps it, a zombie counted among
   // its threads, its capabilities and mask as they were (proc_lock), until the process ends or an exec
@@ -674,6 +697,30 @@ void vm_pty_leader_ended(int sid);
 int64_t vm_pty_moved(int h, int wrote, const struct iovec *v, int n, size_t size, int64_t r);
 int pgrp_orphaned(int pgid);
 void do_sigreturn(vtask_t *t);
+// ptrace (vm/ptrace.c). The tracee's own thread, proc_lock not held: a system call's entry or exit; an event (1:
+// it was asked for); an exec done; a signal about to be taken (the one to take instead, 0 none); its process's
+// stop or a trap waited out (0: none)
+enum { PT_FORK = 1, PT_VFORK, PT_CLONE, PT_EXEC, PT_VFORK_DONE, PT_EXIT, PT_SECCOMP };
+void pt_syscall(vtask_t *t, int exit);
+int pt_event(vtask_t *t, int event, uint64_t msg);
+void pt_exec(vtask_t *t, int old_tid);
+int pt_signal(vtask_t *t, int sig, uint8_t info[128]);
+int pt_stop_wait(vtask_t *t);
+int pt_killed(vtask_t *t);
+int64_t do_ptrace(vtask_t *t, uint64_t req, int pid, uint64_t addr, uint64_t data);
+int pt_may_attach(const vtask_t *t, const proc_t *q, const struct dkl_ids *ids, const struct dkl_caps *caps);
+void pt_regs32(const uint64_t r[FEX_USER_REGS], uint32_t w[17]);
+void pt_job_locked(proc_t *p, int continued);
+int pt_first_traced_locked(const proc_t *p);
+int pt_by_parent_locked(const proc_t *p);
+int pt_clone_locked(vtask_t *t, vtask_t *nt, uint64_t flags);
+int pt_wait_locked(vtask_t *t, int kind, int id, int options, int exits, int *any, int *status);
+void pt_task_done_locked(vtask_t *t);
+int pt_held_locked(const proc_t *p);       // p's end not its parent's to see yet
+int pt_told_first_locked(proc_t *p);       // p ended: 1 if its tracer is told of it before its parent
+int pt_tid_kept_locked(int tid);           // an ended thread's, its tracer has yet to wait for
+void pt_reaped_locked(const proc_t *p);
+void parent_told(proc_t *p);               // (vm/task.c) p's parent sent its exit signal
 uint64_t mono_ns(void);
 int vtimer_new(proc_t *p, int notify, int signo, int tid, uint64_t value);
 void vtimer_free(int i);

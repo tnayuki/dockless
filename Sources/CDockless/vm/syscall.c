@@ -744,8 +744,11 @@ int vm_syscall(vtask_t *t) {
   }
   switch (nr) {
     case 93:  // exit: this thread
+      t->exit_status = ((int)a[0] & 255) << 8;
+      pt_event(t, PT_EXIT, (uint64_t)t->exit_status);
       return 1;
     case 94:  // exit_group
+      pt_event(t, PT_EXIT, (uint64_t)((int)a[0] & 255) << 8);
       pthread_mutex_lock(&proc_lock); p->exiting = 1; proc_exit_locked(p, ((int)a[0] & 255) << 8); pthread_mutex_unlock(&proc_lock);
       return 2;
     case 167:  // prctl: PR_SET_PDEATHSIG and PR_GET_PDEATHSIG, the thread's; PR_GET_SECCOMP and PR_SET_SECCOMP
@@ -973,6 +976,7 @@ int vm_syscall(vtask_t *t) {
     case 98: r = do_futex(t, a); if (vm_log && (vm_log > 2 || (r < 0 && (vm_log > 1 || (r != -11 && r != -110 && r != -4))))) fprintf(stderr, "[dockless] pid %d tid %d futex %llx op %llx val %llx ts %llx -> %lld\n", p->pid, t->tid, a[0], a[1], a[2], a[3], r); break;
     case 129: r = do_kill(t, (int)a[0], (int)a[1]); break;
     case 449: r = do_futex_waitv(t, a[0], (unsigned)a[1], (unsigned)a[2], a[3], (int)a[4]); break;  // (vm/futex.c)
+    case 117: r = do_ptrace(t, a[0], (int)a[1], a[2], a[3]); break;  // ptrace (vm/ptrace.c)
     case 270: case 271: r = do_process_vm(t, nr == 271, (int)a[0], a[1], a[2], a[3], a[4], a[5]); break;  // process_vm_readv, _writev
     case 217: case 218: case 219: r = -EPERM; break;  // add_key, request_key, keyctl: the kernel's keyrings, not the
     // container's (EPERM, as Docker's default seccomp profile refuses them)
@@ -1045,7 +1049,9 @@ int vm_syscall(vtask_t *t) {
       unpark(t);
       r = -4;
       if (is_x86) fex_result(t->fex, r); else vcpu_set_x(&t->vcpu, 0, (uint64_t)r);
-      return 0;  // no restart
+      t->restartable = 2;  // (once a handler has run it returns; stopped and continued, it waits on)
+      t->in_call = 0;
+      return 0;
     }
     case 137: {  // rt_sigtimedwait
       uint64_t set;

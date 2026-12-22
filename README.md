@@ -65,7 +65,7 @@ You can also [run it manually](docs/usage.md#connecting-clients) with `dockless 
 
 ## Compatibility
 
-dockless lacks full privileged mode, cgroups, iptables, FUSE and ptrace.
+dockless lacks full privileged mode, cgroups, iptables and FUSE, and has only part of ptrace.
 See [known limitations](docs/usage.md#known-limitations).
 
 If a program behaves differently, run `dockless unsupported CONTAINER` before

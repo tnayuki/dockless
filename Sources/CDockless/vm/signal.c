@@ -22,13 +22,20 @@ uint64_t sig_unignored(proc_t *p, uint64_t d) {
 // those a call's own mask (ppoll's, pselect's, epoll_pwait's) unblocked, ignored: taken and dropped before it
 // is put back, as Linux's get_signal takes them on the call's way out (proc_lock held)
 void drop_ignored_locked(vtask_t *t) {
+  if (t->pt.tracer) return;
   uint64_t d = pending_now(t), keep = sig_unignored(t->proc, d);
   for (uint64_t r = d & ~keep; r; r &= r - 1) {
     int sig = __builtin_ctzll(r) + 1;
     while (pending_now(t) & SIGBIT(sig)) sig_take_locked(t, sig);
   }
 }
-uint64_t deliverable(vtask_t *t) { return sig_unignored(t->proc, pending_now(t)) | (t->proc->stopped && !t->in_stop ? SIGBIT(64) : 0); }
+// (a traced one's ignored signals are its tracer's to see: kept; one stopped for its tracer waits for that alone)
+uint64_t deliverable(vtask_t *t) {
+  if (t->pt.stopped) return 0;
+  uint64_t d = pending_now(t);
+  if (!t->pt.tracer) d = sig_unignored(t->proc, d);
+  return d | ((t->proc->stopped && !t->in_stop && !t->pt.group_seen) || t->pt.trap ? SIGBIT(64) : 0);
+}
 
 void wake_waiters(void) {
   gpu_wake();
@@ -88,6 +95,7 @@ int pgrp_orphaned(int pgid) {
 }
 // the parent hears of a stop or a continue by SIGCHLD, unless it asked not to (SA_NOCLDSTOP)
 static void tell_parent(proc_t *p) {
+  if (p->stopped && pt_by_parent_locked(p)) return;  // (its tracer: told by each thread's own stop)
   struct sinfo si = {p->stopped ? 5 : 6, p->pid, (int32_t)p->ids.r_uid, p->stopped ? p->stop_sig : 18, 0};  // CLD_STOPPED, CLD_CONTINUED
   if (p->parent && !p->parent->zombie && !(p->parent->act[17].flags & 1)) signal_proc_from(p->parent, 17, &si);
   pthread_cond_broadcast(&proc_cond);
@@ -99,6 +107,7 @@ static void job_control(proc_t *p, int sig) {
     p->pending &= ~STOPSIGS; p->guest_sent &= ~STOPSIGS;  // (the mark goes with what was pending: vm/process.c)
     for (vtask_t *t = p->tasks; t; t = t->next) { t->pending &= ~STOPSIGS; t->guest_sent &= ~STOPSIGS; }
     if (p->stopped) { p->stopped = 0; p->wait_event = 2; tell_parent(p); }
+    pt_job_locked(p, 1);
   } else if (STOPSIGS & SIGBIT(sig)) {
     p->pending &= ~SIGBIT(18); p->guest_sent &= ~SIGBIT(18);
     for (vtask_t *t = p->tasks; t; t = t->next) { t->pending &= ~SIGBIT(18); t->guest_sent &= ~SIGBIT(18); }
@@ -106,18 +115,23 @@ static void job_control(proc_t *p, int sig) {
 }
 // the task's process is stopped: wait until it is continued, killed or ended; 1 when the task is to end
 int stop_wait(vtask_t *t) {
+again:
+  while (t->pt.tracer && pt_stop_wait(t)) {}
   pthread_mutex_lock(&proc_lock);
   proc_t *p = t->proc;
-  if (!p->stopped || t->dead) { int d = t->dead; pthread_mutex_unlock(&proc_lock); return d; }
+  int through = t->pt.tracer && (t->pt.group_seen || ((t->pending | p->pending) & SIGBIT(9)));  // (let go on, or killed)
+  if (!p->stopped || t->dead || through) { int d = t->dead; pthread_mutex_unlock(&proc_lock); return d; }
+  if (t->pt.tracer) { pthread_mutex_unlock(&proc_lock); goto again; }  // (attached just now)
   t->in_stop = 1;
   pthread_mutex_unlock(&proc_lock);
   park(t);
   pthread_mutex_lock(&proc_lock);
-  while (p->stopped && !t->dead && !((t->pending | p->pending) & SIGBIT(9))) pthread_cond_wait(&proc_cond, &proc_lock);
+  while (p->stopped && !t->dead && !t->pt.tracer && !((t->pending | p->pending) & SIGBIT(9))) pthread_cond_wait(&proc_cond, &proc_lock);
   t->in_stop = 0;
-  int d = t->dead;
+  int d = t->dead, traced = t->pt.tracer != NULL;
   pthread_mutex_unlock(&proc_lock);
   unpark(t);
+  if (traced && !d) goto again;  // (attached meanwhile: stopped for its tracer now)
   return d;
 }
 
@@ -204,7 +218,7 @@ void sig_ssi(uint8_t *o, int sig, const struct sinfo *s) {
 }
 void signal_task_from(vtask_t *t, int sig, const struct sinfo *si) {
   job_control(t->proc, sig);
-  if (!sfd_wants(t->proc, sig) && !blocked_at(t->proc, t, sig) && dropped(t->proc, sig)) return;
+  if (!sfd_wants(t->proc, sig) && !blocked_at(t->proc, t, sig) && dropped(t->proc, sig) && (!t->pt.tracer || sig == 9)) return;
   si_keep(&t->si[sig], &t->rtq[sig >= 32 ? sig - 32 : 0], t->pending, sig, si);
   t->pending |= SIGBIT(sig);
   if (!(t->blocked & SIGBIT(sig)) || sig == 9) kick(t);  // (one it blocks ends no wait of its: signalfd's and sigtimedwait's see it as woken)
@@ -213,7 +227,7 @@ void signal_task_from(vtask_t *t, int sig, const struct sinfo *si) {
 void signal_proc_from(proc_t *p, int sig, const struct sinfo *si) {
   if (p->zombie) return;
   job_control(p, sig);
-  if (!sfd_wants(p, sig) && dropped(p, sig)) {
+  if (!sfd_wants(p, sig) && dropped(p, sig) && (sig == 9 || !pt_first_traced_locked(p))) {
     // ignored: kept only as the thread it is sent to blocks it and so does every other; one that does not would
     // take it and drop it at once (Linux wakes it for that: get_signal drops it, its wait restarts, no EINTR)
     if (!blocked_at(p, NULL, sig)) return;
@@ -305,13 +319,17 @@ static int frame_failed(vtask_t *t, int sig, uint64_t blocked, int in_suspend) {
 }
 
 // run a pending signal's handler (or its default action) before the task goes back to EL0;
-// 1 when the process ends, 2 when it has just stopped (the caller waits, then looks again)
+// 1 when the task ends, 2 when its process has just stopped (the caller waits, then looks again), 3 when there
+// were signals and none ran a handler (an interrupted call is made again)
 int deliver(vtask_t *t, int restart) {
+  int none = 0;
 again:
   pthread_mutex_lock(&proc_lock);
   proc_t *p = t->proc;
   uint64_t d = pending_now(t);
-  if (!d) { pthread_mutex_unlock(&proc_lock); return 0; }
+  if (t->dead) { pthread_mutex_unlock(&proc_lock); return 1; }
+  if (!d) { pthread_mutex_unlock(&proc_lock); return none; }
+  if (d & SIGBIT(9)) d = SIGBIT(9);
   // Deliver the fault at the instruction that caused it, before any other handler.
   const uint64_t sync = SIGBIT(11) | SIGBIT(7) | SIGBIT(4) | SIGBIT(5) | SIGBIT(8) | SIGBIT(31);
   if (t->fault_sig && (d & SIGBIT(t->fault_sig))) d = SIGBIT(t->fault_sig);
@@ -324,20 +342,52 @@ again:
   uint64_t handler = p->act[sig].handler, flags = p->act[sig].flags, restorer = p->act[sig].restorer, amask = p->act[sig].mask;
   int guest = (*mark & SIGBIT(sig)) != 0;
   *mark &= ~SIGBIT(sig);
+  uint8_t info[128];
+  uint64_t fault = 0;
+  sig_siginfo(info, sig, &si);  // (who sent it, a timer's, a child's status)
+  if (t->fault_sig == sig) {    // si_code, si_addr
+    *(int32_t *)(info + 8) = t->fault_code;
+    *(uint64_t *)(info + 16) = t->fault_addr;
+    if (sig == 31) {  // seccomp's (vm/seccomp.c): si_errno its filter's data, si_syscall, si_arch; no fault address
+      *(int32_t *)(info + 4) = t->fault_errno;
+      *(int32_t *)(info + 24) = t->fault_sysno;
+      *(uint32_t *)(info + 28) = t->fault_arch;
+    } else fault = t->fault_addr;
+    t->fault_sig = 0;
+  }
+  if (t->pt.tracer && sig != 9) {  // the tracer's first: another, or none
+    pthread_mutex_unlock(&proc_lock);
+    int was = sig;
+    none = 3;
+    if (!(sig = pt_signal(t, was, info))) goto again;
+    if (sig != was) { guest = 0; fault = 0; }
+    pthread_mutex_lock(&proc_lock);
+    if (t->blocked & ~UNBLOCKABLE & SIGBIT(sig)) {  // (one it blocks: kept until it does not)
+      struct sinfo k = {0};
+      memcpy(&k.code, info + 8, 4); memcpy(&k.pid, info + 16, 4); memcpy(&k.uid, info + 20, 4);
+      memcpy(&k.status, info + 24, 4); memcpy(&k.value, info + 24, 8);
+      signal_task_from(t, sig, &k);
+      pthread_mutex_unlock(&proc_lock);
+      goto again;
+    }
+    handler = p->act[sig].handler; flags = p->act[sig].flags; restorer = p->act[sig].restorer; amask = p->act[sig].mask;
+  }
   // dropped: and the next looked at, as Linux's get_signal goes on (one ignored kept while blocked, unblocked with
   // a handled one after it: that one's handler runs now, not at the next exit)
-  if (handler == 1 || (handler == 0 && (default_ignored(sig) || guest))) { pthread_mutex_unlock(&proc_lock); goto again; }
+  if (handler == 1 || (handler == 0 && (default_ignored(sig) || guest))) { pthread_mutex_unlock(&proc_lock); none = 3; goto again; }
   if (handler == 0 && (STOPSIGS & SIGBIT(sig))) {  // default: the process stops (not init, nor an orphaned group by a terminal's stop)
     // (init: the container's pid 1; an exec's process, numbered after it, stops as any)
     if (!(p == init_proc && p->pid == 1) && (sig == 19 || !pgrp_orphaned(p->pgid))) {
-      p->stopped = 1; p->stop_sig = sig; p->wait_event = 1;
+      p->stopped = 1; p->stop_sig = sig; p->wait_event = !pt_by_parent_locked(p);
+      pt_job_locked(p, 0);
       for (vtask_t *o = p->tasks; o; o = o->next) if (o != t) kick(o);
       tell_parent(p);
     }
     pthread_mutex_unlock(&proc_lock);
-    return p->stopped ? 2 : 0;
+    return p->stopped ? 2 : 3;
   }
   if (handler == 0) {  // default: the process ends
+    if (t->pt.opts) { pthread_mutex_unlock(&proc_lock); pt_event(t, PT_EXIT, (uint64_t)sig); pthread_mutex_lock(&proc_lock); }
     p->exiting = 1;
     proc_exit_locked(p, sig);
     pthread_mutex_unlock(&proc_lock);
@@ -360,17 +410,8 @@ again:
   // Assemble on the host, then copy across pages, including on an alternate signal stack.
   struct sigframe fr, *f = &fr;
   memset(f, 0, sizeof *f);
-  sig_siginfo(f->siginfo, sig, &si);  // (who sent it, a timer's, a child's status)
-  if (t->fault_sig == sig) {  // si_code, si_addr
-    *(int32_t *)(f->siginfo + 8) = t->fault_code;
-    *(uint64_t *)(f->siginfo + 16) = t->fault_addr;
-    if (sig == 31) {  // seccomp's (vm/seccomp.c): si_errno its filter's data, si_syscall, si_arch; no fault address
-      *(int32_t *)(f->siginfo + 4) = t->fault_errno;
-      *(int32_t *)(f->siginfo + 24) = t->fault_sysno;
-      *(uint32_t *)(f->siginfo + 28) = t->fault_arch;
-    } else f->fault = t->fault_addr;
-    t->fault_sig = 0;
-  }
+  memcpy(f->siginfo, info, sizeof info);
+  f->fault = fault;
   if (t->fex) {
     if (restart == 2 || (restart && (flags & 0x10000000))) fex_restart(t->fex);
     // x86-64's stub page; i386's vDSO's __kernel_rt_sigreturn, or __kernel_sigreturn for a handler without SA_SIGINFO
@@ -378,7 +419,7 @@ again:
     if (!fex_signal(t->fex, sig, handler, flags, (flags & 0x04000000) ? restorer : tramp,
                     old, t->alt_sp, t->alt_size, f->siginfo)) return 0;
     if (frame_failed(t, sig, was, suspended)) return 1;
-    restart = 0;  // (done above, if it was to be)
+    restart = t->restartable = 0;  // (done above, if it was to be)
     goto again;
   }
   memcpy(f->regs, r.x, sizeof f->regs);
@@ -390,7 +431,7 @@ again:
   if (wrapped || user_write(t->mm, sp, f, sizeof *f)) {
     vcpu_set_x(&t->vcpu, 0, r.x[0]);  // (a call to run again: set back above)
     vcpu_set_pc(&t->vcpu, r.pc);
-    restart = 0;
+    restart = t->restartable = 0;
     if (frame_failed(t, sig, was, suspended)) return 1;
     goto again;
   }

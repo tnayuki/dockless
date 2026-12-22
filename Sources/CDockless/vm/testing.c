@@ -265,7 +265,7 @@ int dkl_test_deliver_dropped(vtask_t *t) {
   int sig = __builtin_ctzll(before) + 1;
   uint64_t h = t->proc->act[sig].handler;
   if (h > 1) return 0;
-  return deliver(t, 0) == 0 && !t->proc->zombie && !(deliverable(t) & SIGBIT(sig));
+  return deliver(t, 0) == 3 && !t->proc->zombie && !(deliverable(t) & SIGBIT(sig));
 }
 void dkl_test_set_control_fd(int fd) { dkl_control_fd = fd; }
 

@@ -2388,4 +2388,30 @@ import Testing
                 == "ppoll-none EINTR\nppoll-pipe EINTR\npselect6 EINTR\nepoll_pwait EINTR\nnanosleep EINTR\nrt_sigsuspend EINTR\nfutex-timeout EINTR\n"
                 + "ready 1 1\nleft ppoll -1 1 pselect6 -1 1 timed-out 0 1\nread-only 1 1 huge 1 1\nbad-timeout -1 1 -1 1\nread 1 z 1\n")
     }
+
+    // ptrace: every kind of stop, what is read at it, the errors, the ends (Guest/ptrace.c)
+    @Test(arguments: ["ptrace", "ptrace-amd64", "ptrace-i386"]) func ptraceAsLinux(_ guest: String) throws {
+        let want = """
+            signals 63 63 x7
+            swapped s12 s15 k15
+            fault s11 11 1 16 k11
+            calls s19 ok entry s133 80 1 1 args -1 77 123 regs 1 exit 33 2 -22 1 end x3
+            events ok last x5 fork 1 vfork 1 clone 1 exec 2 vdone 1 exit 4 first-stops 3 ends 4 named 3 codes 1 1
+            exec s5 x5
+            attached ok s19 1234567 bad EIO state t by 1 again EPERM cont ok running ESRCH s28 detach ok by 0 x5
+            seized ok none 0 interrupt s5.128 listen ok s19 s19.128 si 19 8013 ok none 0 busy ESRCH s5.128 s18 s10 x6
+            stopped s19 ok at once EINVAL s19 s19 then T x8
+            others ok waits x12 early 0 then x12
+            orphaned x0 x13
+            exitkill x0 k9
+            errors none ESRCH self EPERM untraced ESRCH seize-options EIO seize-addr EIO options EINVAL signal EIO request EIO interrupt EIO listen EIO regset EINVAL EINVAL kill ok k9
+            traceme ok twice EPERM
+            user EPERM
+
+            """
+        for mode in guest == "ptrace" ? ["0", "1"] : ["0"] {
+            let r = try F.dockless(["/tmp/dockless-tests/\(guest)"], timeout: 60, env: ["DOCKLESS_TRANSLATE": mode])
+            #expect(r.status == 0 && r.stdout == want, "translate=\(mode): \(r.stdout) \(r.stderr)")
+        }
+    }
 }

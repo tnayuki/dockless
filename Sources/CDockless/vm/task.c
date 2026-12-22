@@ -329,7 +329,8 @@ static struct sinfo child_si(const proc_t *c) {
 // its parent sent its exit signal (SIGCHLD), as Linux's exit_notify sends it: once it can be waited for, its
 // threads all ended (one killed, exit_group's caller, may end after it has become a zombie): a WNOHANG wait the
 // signal sets off finds it (tini's for its child, else waiting its next second out) (proc_lock held)
-static void parent_told(proc_t *p) {
+void parent_told(proc_t *p) {
+  if (pt_told_first_locked(p)) return;  // (traced: its tracer waits for it first, vm/ptrace.c)
   if (p->parent && p->exit_signal) { struct sinfo si = child_si(p); signal_proc_from(p->parent, p->exit_signal, &si); }
 }
 // the process is gone: wake its parent, hand its children to init (proc_lock held)
@@ -354,7 +355,7 @@ void proc_exit_locked(proc_t *p, int status) {
   for (int i = 0; i < MAXPROC; i++)
     if (procs[i] && procs[i]->parent == p) {
       procs[i]->parent = reaper;
-      if (reaper && procs[i]->zombie && !procs[i]->ntasks && !procs[i]->reaped && procs[i]->exit_signal) { struct sinfo si = child_si(procs[i]); signal_proc_from(reaper, procs[i]->exit_signal, &si); }  // (one already ended: its new parent told)
+      if (reaper && procs[i]->zombie && !procs[i]->ntasks && !procs[i]->reaped && procs[i]->exit_signal && !pt_held_locked(procs[i])) { struct sinfo si = child_si(procs[i]); signal_proc_from(reaper, procs[i]->exit_signal, &si); }  // (one already ended: its new parent told)
       procs[i]->parent_tid = procs[i]->parent && procs[i]->parent->tasks ? procs[i]->parent->tasks->tid : 0;  // (init's thread that took it)
     }
   p->zombie = 1;
@@ -383,11 +384,12 @@ static void task_done(vtask_t *t) {
   proc_t *p = t->proc;
   if (t->mport && pthread_equal(t->host, pthread_self())) cpu_thread_add(t->mport, &p->cpu[0], &p->cpu[1]);  // (its time the process keeps)
   for (vtask_t **pp = &p->tasks; *pp; pp = &(*pp)->next) if (*pp == t) { *pp = t->next; break; }
+  pt_task_done_locked(t);
   if (p->ntasks == 1) {  // the last: its capabilities and mask, the zombie's, as Linux shows them till it is reaped
     pthread_mutex_lock(&dkl_ids_mu); p->leader_caps = t->caps; pthread_mutex_unlock(&dkl_ids_mu);
     p->leader_blocked = t->blocked;
   }
-  if (t->tid == p->pid && p->ntasks > 1 && !p->zombie && !p->exiting) {  // the first thread, others running on
+  if (t->tid == p->pid && !t->superseded && p->ntasks > 1 && !p->zombie && !p->exiting) {  // the first thread, others running on
     p->leader_gone = 1;
     pthread_mutex_lock(&dkl_ids_mu); p->leader_caps = t->caps; pthread_mutex_unlock(&dkl_ids_mu);
     p->leader_blocked = t->blocked;
@@ -408,6 +410,8 @@ static void task_done(vtask_t *t) {
 static void task_run(vtask_t *t) {
   self = t;
   int retry = 0;  // the last exit was VCPU_RETRY
+  int spilled = 0;
+  int first = t->pt.tracer != NULL;  // (traced from its start: it stops before it runs)
   for (;;) {
     dkl_mm = t->mm;
     dkl_cwd = t->proc->cwd;
@@ -417,6 +421,7 @@ static void task_run(vtask_t *t) {
     dkl_pflags_cur = &t->proc->pflags;
     dkl_caps_cur = &t->caps;
     if (t->dead) return;
+    if (first) { first = 0; spilled = 1; goto resume; }
     if (t->fex) {
       fex_enter(t->fex, &t->mm->lock);
       if (t->dead) return; // killed while waiting for the arena
@@ -442,8 +447,9 @@ static void task_run(vtask_t *t) {
     __atomic_add_fetch(&t->guest_runs, 1, __ATOMIC_SEQ_CST);
     uint64_t g1 = vm_stats ? now_ns() : 0;
     ST_ADD(st_guest, g1 - g0);
-    int spilled = 0;
+    spilled = 0;
     t->restartable = 0;
+    t->pt.in_call = 0;
     if (ex.kind != VCPU_EXCEPTION) {
       ST_ADD(st_ncancel, 1);
       if (ex.kind == VCPU_RETRY) continue;
@@ -484,6 +490,11 @@ static void task_run(vtask_t *t) {
         }
         if (op != 0x502) goto resume;
       }
+      if (__atomic_load_n(&t->pt.sys, __ATOMIC_RELAXED)) {
+        pt_syscall(t, 0);
+        if (pt_killed(t)) goto resume;  // (the call not made)
+      }
+      t->pt.in_call = 1;
       int done = vm_syscall(t);
       if (vm_stats) {
         uint64_t d = now_ns() - g1;
@@ -493,6 +504,7 @@ static void task_run(vtask_t *t) {
         if (nr == 221) { ST_ADD(st_nexec, 1); ST_ADD(st_exec, d); }
       }
       if (done) return;
+      if (__atomic_load_n(&t->pt.sys, __ATOMIC_RELAXED)) pt_syscall(t, 1);
     } else if (ec == 0x24 && (esr & 0x3F) == 0x21) {  // alignment: an access the CPU will not split, not paging
       uint64_t bad = far;
       int code = 0;
@@ -562,6 +574,11 @@ static void task_run(vtask_t *t) {
       if (h > 1 && !(t->blocked & SIGBIT(kill_sig))) {
         t->pending |= SIGBIT(kill_sig);
         pthread_mutex_unlock(&proc_lock);
+      } else if (t->pt.tracer) {  // its tracer sees it first; then its default, blocked or ignored (Linux's force_sig)
+        if (h == 1 || (t->blocked & SIGBIT(kill_sig))) p->act[kill_sig].handler = 0;
+        t->blocked &= ~SIGBIT(kill_sig);
+        t->pending |= SIGBIT(kill_sig);
+        pthread_mutex_unlock(&proc_lock);
       } else {
         p->exiting = 1; proc_exit_locked(p, kill_sig); pthread_mutex_unlock(&proc_lock);
         return;
@@ -582,6 +599,11 @@ static void task_run(vtask_t *t) {
         vcpu_set_x(&t->vcpu, 0, t->orig_x0);
       }
       t->restartable = 0;
+      if (t->in_suspend) {  // (the mask the call puts in place itself: its caller's again)
+        pthread_mutex_lock(&proc_lock);
+        t->blocked = t->suspend_mask; t->in_suspend = 0;
+        pthread_mutex_unlock(&proc_lock);
+      }
     }
     if (t->fex && !spilled) {
       // An asynchronous kick may have interrupted a block or an ABI helper.
@@ -590,7 +612,7 @@ static void task_run(vtask_t *t) {
     }
     int dv = deliver(t, t->restartable == 1 ? 1 : t->restartable == 3 ? 2 : 0);  // (restartable 2: one a handler ends, SA_RESTART or not)
     if (dv == 1) return;
-    if (dv == 2) goto resume;  // stopped: wait, then the interrupted call runs again
+    if (dv >= 2) goto resume;  // stopped: wait; or no handler run: the interrupted call runs again
   flush: {
     // (its own changes, after the last of them; the mm's from a thread not a task's, their range unknown)
     int dirty = __atomic_exchange_n(&t->mm->tlb_dirty, 0, __ATOMIC_ACQ_REL);
