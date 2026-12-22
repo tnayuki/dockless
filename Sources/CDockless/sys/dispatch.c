@@ -238,7 +238,24 @@ static int poll_raw(struct pollfd *pf, unsigned int n, int now, const int64_t *t
 // CoreCLR polled on for it for the two seconds its exit waits); one whose readers are gone, POLLERR and
 // writable (the Mac's: POLLHUP);
 // a regular file is readable and writable, no more (DEFAULT_POLLMASK: the Mac's adds POLLPRI)
+static int poll_own(struct pollfd *pf, unsigned int n, int now, const int64_t *to);
 static int poll_each(struct pollfd *pf, unsigned int n, int now, const int64_t *to) {
+  int teed = 0;
+  for (unsigned k = 0; ntees && !teed && k < n; k++) teed = (pf[k].events & (POLLIN | POLLRDNORM)) && pf[k].fd >= 0 && tee_held(pf[k].fd) >= 0;
+  if (!teed) return poll_own(pf, n, now, to);
+  // (bytes a tee holds wake no poll of the Mac's: looked at again every few milliseconds)
+  uint64_t t0 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW), all = !to ? 0 : to[0] > INT64_MAX / 1000000000ll - 1 ? INT64_MAX : (uint64_t)(to[0] * 1000000000ll + to[1]);
+  for (;;) {
+    int r = poll_own(pf, n, 1, NULL);
+    if (r < 0) return r;
+    r = tee_poll(pf, n, &teed);
+    uint64_t gone = clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - t0;
+    if (r || now || (to && gone >= all)) return r;
+    uint64_t left = to && all - gone < 5000000 ? all - gone : 5000000;
+    if (poll_own(pf, n, 0, (int64_t[2]){0, (int64_t)left}) < 0) return -1;
+  }
+}
+static int poll_own(struct pollfd *pf, unsigned int n, int now, const int64_t *to) {
   int r;
   // (a pipe made smaller with no buffer free: not writable, waited for again, within what is left of the timeout)
   struct timespec t0;
@@ -738,7 +755,7 @@ void sys_dispatch(ctx_t *c) {
     }
   }
   switch (nr) {
-    case 59: { int fds[2]; r = R(pipe(fds)); if (!r) { pipe_cap_forget(fds[0]); if (A1 & 02000000) { fcntl(fds[0], F_SETFD, FD_CLOEXEC); fcntl(fds[1], F_SETFD, FD_CLOEXEC); }
+    case 59: { int fds[2]; r = R(pipe(fds)); if (!r) { pipe_cap_forget(fds[0]); tee_forget(fds[0]); if (A1 & 02000000) { fcntl(fds[0], F_SETFD, FD_CLOEXEC); fcntl(fds[1], F_SETFD, FD_CLOEXEC); }
         if (A1 & 04000) { fcntl(fds[0], F_SETFL, O_NONBLOCK); fcntl(fds[1], F_SETFL, O_NONBLOCK); }
         int g[2];
         if ((r = adopt(fds, 2, g))) break;  // (adopt closes both on failure)
@@ -1259,7 +1276,10 @@ void sys_dispatch(ctx_t *c) {
       }
       else if (at) r = R(preadv(fd, pv, n, (off_t)A3));
       else if (so_unix(fd)) r = c->io->size ? recv_plain(fd, pv, n, 0, NULL, NULL) : 0;
-      else r = R(readv(fd, pv, n));
+      else {
+        r = ntees ? tee_read(fd, pv, n, (sys_fd_getfl(fd) & O_NONBLOCK) != 0) : -1000;
+        if (r == -1000) r = R(readv(fd, pv, n));
+      }
       break;
     }
     case 47: {  // fallocate, Linux's checks in its order: a range (EINVAL), the modes ext4 has (EOPNOTSUPP past
@@ -1358,7 +1378,7 @@ void sys_dispatch(ctx_t *c) {
         }
         r = R(write((int)A0, buf, got));
       } else {
-        if (nb) { struct pollfd p = {(int)A0, POLLIN, 0}; if (poll(&p, 1, 0) == 0) { r = -11; break; } }
+        if (nb && tee_held((int)A0) < 0) { struct pollfd p = {(int)A0, POLLIN, 0}; if (poll(&p, 1, 0) == 0) { r = -11; break; } }
         // as much as the vectors can take, they looked at first: what is read from the pipe is gone from it
         size_t ok = 0;
         for (size_t k = 0; k < n && ok < sizeof buf; k++) {
@@ -1368,8 +1388,10 @@ void sys_dispatch(ctx_t *c) {
         }
         if (!ok) { r = -14; break; }
         size_t len = ok < sizeof buf ? ok : sizeof buf;
-        ssize_t got = read((int)A0, buf, len);
-        if (got < 0) { r = R(-1); break; }
+        r = tee_read((int)A0, &(struct iovec){buf, len}, 1, nb);
+        if (r == -1000) r = R(read((int)A0, buf, len));
+        if (r < 0) break;
+        ssize_t got = (ssize_t)r;
         size_t put = 0;
         for (size_t k = 0; k < n && put < (size_t)got; k++) {
           size_t give = iov[2 * k + 1] < (size_t)got - put ? iov[2 * k + 1] : (size_t)got - put;
@@ -1381,7 +1403,7 @@ void sys_dispatch(ctx_t *c) {
     vms_done:
       break;
     }
-    case 77: r = -22; break;  // tee: Darwin cannot copy pipe contents without consuming them
+    case 77: r = do_tee((int)A0, (int)A1, (size_t)A2, (unsigned)A3); break;  // (sys/tee.c)
     case 73: { // ppoll
       // the timeout: vm/'s copy of it (what is left of it written back by vm/), else the guest's
       int64_t gts[2] = {0, 0};

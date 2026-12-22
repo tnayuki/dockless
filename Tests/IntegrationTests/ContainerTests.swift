@@ -1739,6 +1739,20 @@ import Testing
         #expect(r.status == 0 && r.stdout == want, "\(r.stdout) \(r.stderr)")
     }
 
+    // tee: its copy, what is left for the pipe's readers and pollers, its errors, a stream through it
+    @Test(arguments: ["teecalls", "teecalls-amd64", "teecalls-i386"]) func teeAsLinux(_ guest: String) throws {
+        let r = try F.dockless(["/tmp/dockless-tests/\(guest)"], timeout: 60)
+        let want = """
+            empty EAGAIN part 5 all 11 left 11 poll 1 epoll 1 1 7 edge 1 0 copy hellohello world
+            order hello world!! poll 0 epoll 0 read EAGAIN splice 3 vmsplice 2 hup 17 tee 1 read 1 end 16 tee 0 read 0
+            other abcdefabcf same EINVAL file EINVAL ends EBADF flags EINVAL none 0 noreader EPIPE
+            waiting 4 late
+            stream 1048576 0 bad 0
+
+            """
+        #expect(r.status == 0 && r.stdout == want, "\(r.stdout) \(r.stderr)")
+    }
+
     // file leases kept and answered, and F_SETPIPE_SZ below what a pipe holds
     @Test func leasesAndPipeSizeAsLinux() throws {
         let r = try F.dockless(["/tmp/dockless-tests/leases"], timeout: 30)

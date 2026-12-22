@@ -804,7 +804,6 @@ extension Engine {
             #expect(sys(63, reg(r3), addr(data), 3) == 3 && cstring(data, 3) == "abc")
             close(r3)
             close(w3)
-            #expect(sys(77, reg(r), reg(w2), 3, 0) == -22)  // tee
             close(r)
             close(r2)
             close(w2)

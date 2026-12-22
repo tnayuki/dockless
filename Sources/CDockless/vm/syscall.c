@@ -460,9 +460,18 @@ static int may_wait(int nr, const uint64_t *a, const sys_args_t *args) {
     case 441: return !a[3] || args->times[0] || args->times[1];                                             // epoll_pwait2
     case 72: case 101: case 115: case 203: case 137: case 98: return 1;                                    // pselect, sleeps, connect
     case 76: return !(a[5] & 2);  // splice: either end may wait unless SPLICE_F_NONBLOCK
-    case 75: return !(a[3] & 2);  // vmsplice: likewise
+    case 75: case 77: return !(a[3] & 2);  // vmsplice, tee: likewise
   }
   return 0;
+}
+
+// a first tee on a pipe: those waiting in a read look again (sys/tee.c), the pipe's bytes held there now
+void vm_teed(void) {
+  pthread_mutex_lock(&proc_lock);
+  for (int i = 0; i < MAXPROC; i++)
+    for (vtask_t *o = procs[i] ? procs[i]->tasks : NULL; o; o = o->next)
+      if (__atomic_load_n(&o->asleep, __ATOMIC_RELAXED) == 2) kick(o);
+  pthread_mutex_unlock(&proc_lock);
 }
 
 // fd arguments: which registers hold a guest fd (bit k: x[k]); dirfds keep AT_FDCWD
@@ -581,7 +590,7 @@ int64_t vm_fdcall(vtask_t *t, int nr, int fd, uint64_t a1, uint64_t a2, uint64_t
   if (!r) {
     int parked = may_wait(nr, c.x, &args);
     int coherent = (nr == 64 || nr == 68) && __atomic_load_n(&nfile_sobjs, __ATOMIC_RELAXED) != 0;
-    if (parked) { park(t); __atomic_store_n(&t->asleep, 1, __ATOMIC_RELAXED); }
+    if (parked) { park(t); __atomic_store_n(&t->asleep, nr == 63 ? 2 : 1, __ATOMIC_RELAXED); }
     c.io = &io; c.args = &args;
     sys_dispatch_fds(&c, fdargs[nr]);
     c.io = NULL; c.args = NULL;
@@ -1931,7 +1940,7 @@ int vm_syscall(vtask_t *t) {
       if (nr == 201) peercred_listening((int)a[0], p);  // the listener's, before a connect on another vCPU can reach it
       int in_proc = nr == 56 && (int)a[0] >= 0 && proc_under_root((int)a[0]);  // openat relative to an open /proc/<pid>
       if (in_proc) proc_fresh_at((int)a[0], args.path[1], !(a[2] & 0100000));  // (its file written fresh, as a lookup by /proc's path writes it)
-      if (parked) { park(t); __atomic_store_n(&t->asleep, 1, __ATOMIC_RELAXED); }  // (a call that may wait: S meanwhile)
+      if (parked) { park(t); __atomic_store_n(&t->asleep, nr == 63 || nr == 65 || nr == 75 || nr == 76 ? 2 : 1, __ATOMIC_RELAXED); }  // (a call that may wait: S meanwhile)
       int hfd0 = (int)a[0];  // the host fd, before the result takes x[0]
       int coherent = __atomic_load_n(&nfile_sobjs, __ATOMIC_RELAXED) != 0;
       // splice and copy_file_range (in, &off_in, out, &off_out, len) and sendfile (out, in, &off, count)
@@ -2130,7 +2139,7 @@ int vm_syscall(vtask_t *t) {
         if (fl >= 0 && (fl & O_NONBLOCK)) r = -11;
       }
       if (r == -32 && ((nr == 206 && (saved[3] & 0x4000)) || (nr == 211 && (saved[2] & 0x4000)))) {}  // MSG_NOSIGNAL: no SIGPIPE
-      else if (r == -32 && (nr == 64 || nr == 66 || nr == 68 || nr == 70 || nr == 206 || nr == 211 || nr == 269 || nr == 287 || nr == 71 || nr == 76)) {
+      else if (r == -32 && (nr == 64 || nr == 66 || nr == 68 || nr == 70 || nr == 206 || nr == 211 || nr == 269 || nr == 287 || nr == 71 || nr == 76 || nr == 77)) {
         struct sinfo si = {0, p->pid, (int32_t)p->ids.r_uid, 0, 0};  // SI_USER, its own
         pthread_mutex_lock(&proc_lock); signal_task_from(t, 13, &si); pthread_mutex_unlock(&proc_lock);
       }

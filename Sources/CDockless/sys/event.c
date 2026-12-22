@@ -292,7 +292,7 @@ int64_t do_timerfd_gettime(int fd, int64_t *cur) {
 // from it as from the kqueue (fd_closed); one closed some other way leaves an entry that no longer matches:
 // the instance's serial (epoll_create1's) or the watched file's identity, and is dropped when looked at.
 // One added through a dup of the instance is kept under the number it came through.
-struct epreg { int ep, fd; uint32_t ser; dev_t dev; ino_t ino; void *ud; };  // (ud: its data, as the kqueue has it)
+struct epreg { int ep, fd; uint32_t ser; dev_t dev; ino_t ino; void *ud; uint32_t events; int owed; };  // (ud: its data, as the kqueue has it; owed: below, do_epoll_wait)
 static struct epreg *regs;
 static int nregs, capregs;
 static pthread_mutex_t regs_lock = PTHREAD_MUTEX_INITIALIZER;
@@ -320,10 +320,10 @@ static int reg_find(int ep, int fd) {
     }
   return -1;
 }
-static void reg_set(int ep, int fd, int on, void *ud) {
+static void reg_set(int ep, int fd, int on, void *ud, uint32_t events) {
   int i = reg_find(ep, fd);
   if (!on) { if (i >= 0) regs[i] = regs[--nregs]; return; }
-  if (i >= 0) { regs[i].ud = ud; return; }
+  if (i >= 0) { regs[i].ud = ud; regs[i].events = events; regs[i].owed = 1; return; }
   struct stat st;
   if (fstat(fd, &st)) return;
   if (nregs == capregs) {
@@ -332,7 +332,7 @@ static void reg_set(int ep, int fd, int on, void *ud) {
     if (!n) return;
     regs = n; capregs = c;
   }
-  regs[nregs++] = (struct epreg){ep, fd, ser_of(ep), st.st_dev, st.st_ino, ud};
+  regs[nregs++] = (struct epreg){ep, fd, ser_of(ep), st.st_dev, st.st_ino, ud, events, 1};
 }
 // an EPOLLONESHOT write interest disabled as the kqueue gave it, but not told: armed again, with the data it has by
 // now (another thread's EPOLL_CTL_MOD since: enabling sets the kqueue's)
@@ -393,7 +393,7 @@ int64_t do_epoll_ctl(int ep, int op, int fd, struct lepoll_event *ev) {
     int n2 = kevent(ep, k, 2, got, 2, NULL), gone = 0;
     for (int i = 0; i < n2; i++) gone += !(got[i].flags & EV_ERROR) || !got[i].data;
     int had = reg_find(ep, fd) >= 0;
-    reg_set(ep, fd, 0, NULL);
+    reg_set(ep, fd, 0, NULL, 0);
     pthread_mutex_unlock(&regs_lock);
     return had || gone ? 0 : -2;
   }
@@ -446,12 +446,72 @@ int64_t do_epoll_ctl(int ep, int op, int fd, struct lepoll_event *ev) {
     pthread_mutex_unlock(&regs_lock);
     return -2;
   }
-  reg_set(ep, fd, 1, ud);
+  reg_set(ep, fd, 1, ud, e);
   pthread_mutex_unlock(&regs_lock);
   return 0;
 }
 
+// A pipe with bytes tee holds (sys/tee.c) is readable, which its knote does not say. An instance that watches a pipe
+// tee was used on is looked at in turn with those bytes, every few milliseconds. An edge-triggered interest is owed
+// one event for them: once more bytes are held, or once it is added or modified while some are. An EPOLLONESHOT one
+// only by the latter, as whether its event was given before is not known here
+void epoll_tee_held(int fd) {
+  struct stat st;
+  if (fstat(fd, &st)) return;
+  pthread_mutex_lock(&regs_lock);
+  for (int i = 0; i < nregs; i++) if (!(regs[i].events & EPOLLONESHOT) && regs[i].ino == st.st_ino && regs[i].dev == st.st_dev) regs[i].owed = 1;
+  pthread_mutex_unlock(&regs_lock);
+}
+static int watches_teed(int ep) {
+  int found = 0;
+  pthread_mutex_lock(&regs_lock);
+  for (int i = 0; !found && i < nregs; i++) found = regs[i].ep == ep && (regs[i].events & EPOLLIN) && tee_held(regs[i].fd) >= 0;
+  pthread_mutex_unlock(&regs_lock);
+  return found;
+}
+// (an event in the guest's layout, at j)
+static char *event_at(struct lepoll_event *out, int j) { return (char *)out + j * (sys_x86 ? 12 : 16); }
+static int add_teed(int ep, struct lepoll_event *out, int n, int max) {
+  int at = sys_x86 ? 4 : 8, given = n;
+  pthread_mutex_lock(&regs_lock);
+  for (int i = 0; i < nregs; i++) {
+    struct epreg *g = &regs[i];
+    if (g->ep != ep || !(g->events & EPOLLIN) || tee_held(g->fd) < 0 || !reg_live(g)) continue;
+    int once = (g->events & (EPOLLET | EPOLLONESHOT)) != 0, j;
+    for (j = 0; j < given && memcmp(event_at(out, j) + at, &g->ud, 8); j++) {}
+    uint32_t ev = 0;
+    if (j < given) memcpy(&ev, event_at(out, j), 4);
+    if (tee_held(g->fd) > 0 && (j < given || ((!once || g->owed) && n < max))) {
+      if (j == given) { j = n++; memset(event_at(out, j), 0, sys_x86 ? 12 : 16); memcpy(event_at(out, j) + at, &g->ud, 8); }
+      ev |= EPOLLIN;
+      memcpy(event_at(out, j), &ev, 4);
+      if (g->events & EPOLLONESHOT) {
+        struct kevent off[2], got[2];
+        EV_SET(&off[0], g->fd, EVFILT_READ, EV_DISABLE | EV_RECEIPT, 0, 0, 0);
+        EV_SET(&off[1], g->fd, EVFILT_WRITE, EV_DISABLE | EV_RECEIPT, 0, 0, 0);
+        kevent(ep, off, 2, got, 2, NULL);
+      }
+    }
+    if (ev & EPOLLIN) g->owed = 0;
+  }
+  pthread_mutex_unlock(&regs_lock);
+  return n;
+}
+static int64_t epoll_wait_own(int ep, struct lepoll_event *out, int max, int ms);
 int64_t do_epoll_wait(int ep, struct lepoll_event *out, int max, int ms) {
+  if (!ntees || !watches_teed(ep)) return epoll_wait_own(ep, out, max, ms);
+  uint64_t due = ms > 0 ? clock_gettime_nsec_np(CLOCK_UPTIME_RAW) + (uint64_t)ms * 1000000ull : 0;
+  for (;;) {
+    int64_t r = epoll_wait_own(ep, out, max, 0);
+    if (r < 0) return r;
+    r = add_teed(ep, out, (int)r, max < 256 ? max : 256);
+    uint64_t now = due ? clock_gettime_nsec_np(CLOCK_UPTIME_RAW) : 0;
+    if (r || !ms || (due && now >= due)) return r;
+    int left = due && due - now < 5000000 ? (int)((due - now + 999999) / 1000000) : 5;
+    if (poll(&(struct pollfd){ep, POLLIN, 0}, 1, left) < 0) return R(-1);
+  }
+}
+static int64_t epoll_wait_own(int ep, struct lepoll_event *out, int max, int ms) {
   struct lepoll_event events[256], *guest = out;
   if (sys_x86) out = events;
   struct kevent k[256];

@@ -210,7 +210,7 @@ typedef struct vtask {
   int tlb_flush;                 // entries this thread changed: flushed before it goes back in (tlb_changed)
   uint64_t tlb_lo, tlb_hi;       // their range, [0, ~0) when not known
   int in_guest;                  // in vcpu_run now (membarrier: a barrier asked of it there)
-  int asleep;                    // (__atomic) waiting in a call: S in /proc, else R (sleep_wait)
+  int asleep;                    // (__atomic) waiting in a call: S in /proc, else R (sleep_wait); 2: in a read or a splice
   uint64_t guest_runs;           // times vcpu_run returned (membarrier: it has been out since)
   int restartable;               // the last call returned EINTR: 1, SA_RESTART runs it again; 2, not (vm/syscall.c)
   int reruns;                    // the same call run again in a row for an EINTR no signal came with (vm/task.c)
@@ -372,6 +372,8 @@ typedef struct {
 extern int (*dkl_proc_hook)(const char *guest, char *out, int follow, const char *dir);
 
 extern int (*dkl_fd_hook)(int fd);
+extern void (*dkl_tee_hook)(void);
+void vm_teed(void);  // (vm/syscall.c)
 extern int (*dkl_adopt_hook)(const int *h, int n, int *g);
 extern void (*dkl_rights_hook)(int via, const char *to, const int *h, int n, int sent);
 

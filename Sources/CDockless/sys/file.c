@@ -3,7 +3,7 @@
 #include <libproc.h>
 
 // Darwin gives the ends of an anonymous pipe different inodes. A named FIFO has one inode.
-static int one_pipe(int a, int b) {
+int one_pipe(int a, int b) {
   struct pipe_fdinfo x, y;
   if (proc_pidfdinfo(getpid(), a, PROC_PIDFDPIPEINFO, &x, sizeof x) != sizeof x ||
       proc_pidfdinfo(getpid(), b, PROC_PIDFDPIPEINFO, &y, sizeof y) != sizeof y) return 0;
@@ -136,7 +136,9 @@ int64_t do_splice(int in, int64_t *oi, int out, int64_t *oo, size_t len, unsigne
   int waitout = pin && (pout || (S_ISCHR(so.st_mode) && isatty(out)));
   // A pipe has no seek position to restore. Wait for input first (EOF must
   // not block on a full destination), then for room before taking any bytes.
-  if (pin && (nb || waitout || S_ISREG(so.st_mode))) {
+  int held = pin ? tee_held(in) : -1;  // (what a tee took of the pipe comes first: sys/tee.c)
+  if (held > 0) { if (len > (size_t)held) len = (size_t)held; }
+  else if (pin && (nb || waitout || S_ISREG(so.st_mode))) {
     struct pollfd p = {in, POLLIN, 0};
     int rc = poll(&p, 1, nb || (fi & O_NONBLOCK) ? 0 : -1);
     if (rc <= 0) return rc ? R(-1) : -11;
@@ -187,7 +189,9 @@ int64_t do_splice(int in, int64_t *oi, int out, int64_t *oo, size_t len, unsigne
     int64_t at = oo ? to : lseek(out, 0, SEEK_CUR);
     if (memfd_seal_check(out, 1, at < 0 ? -1 : at + (int64_t)len)) return -1;
   }
-  ssize_t got = oi ? sys_fd_pread(in, buf, len, from) : read(in, buf, len);
+  int64_t teed = pin ? tee_read(in, &(struct iovec){buf, len}, 1, nb || (fi & O_NONBLOCK)) : -1000;
+  if (teed != -1000 && teed <= 0) return teed;
+  ssize_t got = teed != -1000 ? (ssize_t)teed : oi ? sys_fd_pread(in, buf, len, from) : read(in, buf, len);
   if (got <= 0) return got < 0 ? R(-1) : 0;
   ssize_t put = 0;
   int err = 0;
@@ -374,6 +378,7 @@ void fd_closed(int fd) {
   so_forget(fd);
   cork_closed(fd);
   epoll_fd_closed(fd);
+  tee_closing(fd);
 }
 
 // The interfaces netlink shows (sys/net.c: lo 127.0.0.1/8, and eth0 with the container's address /16;
@@ -441,6 +446,8 @@ int64_t do_ioctl(int fd, unsigned long req, uint64_t arg) {
       struct stat st;
       if (!fstat(fd, &st) && S_ISFIFO(st.st_mode) && !sys_fd_anon(fd)) v = (int)st.st_size;
       else if (ioctl(fd, FIONREAD, &v) < 0) return R(-1);
+      int held = tee_held(fd);
+      if (held > 0) v += held;
       return copy_to_guest(arg, &v, 4);
     }
     case 0x5421: case 0x5452: case 0x8901: case 0x8902: {

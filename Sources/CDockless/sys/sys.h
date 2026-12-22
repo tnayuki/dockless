@@ -216,6 +216,16 @@ void epoll_fd_closed(int fd);
 void epoll_created(int ep);  // (sys/event.c: a new epoll instance's serial)
 int efd_flags(int fd, int set, int nonblock);  // (sys/event.c: an eventfd's or timerfd's F_GETFL, F_SETFL; -1: none)  // (sys/event.c: an fd gone from the epoll instances' interest lists)  // F_SETLEASE (set) and F_GETLEASE
 int device_pipe(int fd);
+int one_pipe(int a, int b);  // two ends of one anonymous pipe
+// tee (sys/tee.c): the bytes it took from a pipe, held for the pipe's readers
+extern int ntees;                 // pipes a tee was used on
+int64_t do_tee(int in, int out, size_t len, unsigned flags);
+int tee_held(int fd);             // -1: none was used on fd's pipe
+int64_t tee_read(int fd, const struct iovec *v, int n, int nonblock);  // -1000: likewise, read as any other
+int tee_poll(struct pollfd *pf, unsigned n, int *any);
+void tee_forget(int fd);
+void tee_closing(int fd);
+void epoll_tee_held(int fd);      // (sys/event.c)
 void pipe_cap_set(int fd, uint32_t cap);
 void pipe_cap_forget(int fd);
 int64_t pipe_room(int fd, uint32_t cap, int nonblock, size_t len);
