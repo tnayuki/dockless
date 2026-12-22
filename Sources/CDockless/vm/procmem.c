@@ -1,0 +1,112 @@
+// /proc/<pid>/mem and /proc/<pid>/pagemap, as Linux's fs/proc/base.c and task_mmu.c answer them: the opener needs
+// the access to the process ptrace would (vm/processvm.c), and the descriptor stays the address space's it was
+// opened on: once that is gone (an exec, the exit) a read is the end of the file. The host file behind one is
+// empty: it keeps the position, and what is read and written goes to the process's memory.
+#include "vm.h"
+
+enum { MEM = 1, PAGEMAP };
+static struct memfd_of { uint8_t kind, mode; int pid; uint64_t start, serial; } hmem[HREF_MAX];  // (proc_lock)
+static int nmem;  // how many (atomic): none, and a read or write need not look
+
+int proc_mem_name(const char *name) { return !strcmp(name, "mem") ? MEM : !strcmp(name, "pagemap") ? PAGEMAP : 0; }
+
+// proc_lock held, as for vm_mem_closed. Host fd h, opened by t (O_ACCMODE mode, or -1: the host fd's): 0, or -EACCES
+// when it is one of these and t has no access. One received in a message is judged by its receiver, and one that
+// may not is a descriptor of nothing
+int vm_mem_noted(vtask_t *t, int h, int mode) {
+  char path[PATH_MAX], name[16];
+  const char *rel;
+  int pid, end = 0;
+  if (h < 0 || h >= HREF_MAX || hmem[h].kind || fcntl(h, F_GETPATH, path) < 0 || !(rel = proc_root_rel(path))) return 0;
+  if (sscanf(rel, "/%d/%15[a-z]%n", &pid, name, &end) != 2 || rel[end] || !proc_mem_name(name)) return 0;
+  proc_t *q = proc_by_pid(pid);
+  int may = q && !q->zombie && q->mm && t && vm_ptrace_may(t, q);
+  if (!may && mode >= 0) return q && !q->zombie ? -EACCES : -ESRCH;
+  // (one not dumpable has them root's, 0600 and 0400: not even its own to open, once its ids are not root's)
+  if (mode >= 0 && __atomic_load_n(&q->pflags.undumpable, __ATOMIC_RELAXED) && t->ids.fs_uid && !dkl_cap(&t->caps, 1) &&
+      !(mode == O_RDONLY && dkl_cap(&t->caps, 2)))
+    return -EACCES;
+  hmem[h] = (struct memfd_of){(uint8_t)proc_mem_name(name), (uint8_t)(mode >= 0 ? mode : fcntl(h, F_GETFL) & O_ACCMODE), may ? pid : 0, may ? q->start_ns : 0, may ? q->mm->serial : 0};
+  __atomic_add_fetch(&nmem, 1, __ATOMIC_RELAXED);
+  return 0;
+}
+void vm_mem_closed(int h) {
+  if (!hmem[h].kind) return;
+  hmem[h].kind = 0;
+  __atomic_sub_fetch(&nmem, 1, __ATOMIC_RELAXED);
+}
+
+// one transfer at offset off: the bytes moved, or -errno
+static int64_t mem_move(mm_t *m, mm_t *of, int rd, uint64_t off, uint64_t va, uint64_t len) {
+  char buf[PG];
+  uint64_t done = 0;
+  while (done < len) {
+    uint64_t at = off + done, n = PG - (at & (PG - 1));
+    if (n > len - done) n = len - done;
+    if (rd ? mm_force(of, at, buf, n, 0) : 0) return done ? (int64_t)done : -EIO;
+    if (rd ? user_write(m, va + done, buf, n) : user_read(m, va + done, buf, n)) return done ? (int64_t)done : -EFAULT;
+    if (!rd && mm_force(of, at, buf, n, 1)) return done ? (int64_t)done : -EIO;
+    done += n;
+  }
+  return (int64_t)done;
+}
+// an 8-byte entry a page: bit 63 present, 61 a file's or shared, 56 mapped here alone; frame numbers 0, as Linux
+// shows them to a reader without CAP_SYS_ADMIN
+static int64_t map_read(mm_t *m, mm_t *of, uint64_t off, uint64_t va, uint64_t len) {
+  if ((off | len) & 7) return -EINVAL;
+  uint64_t end = mm_limit(of) / PG * 8, done = 0, out[256];
+  while (done < len && off + done < end) {
+    uint64_t n = (len - done < end - off - done ? len - done : end - off - done) / 8;
+    if (n > 256) n = 256;
+    mm_pagemap(of, (off + done) / 8 * PG, n, out);
+    if (user_write(m, va + done, out, n * 8)) return done ? (int64_t)done : -EFAULT;
+    done += n * 8;
+  }
+  return (int64_t)done;
+}
+
+// a read or write call (arm64's number nr, its arguments) on one of these: 1, with its result in *r
+int vm_mem_io(vtask_t *t, int nr, const uint64_t *a, int64_t *r) {
+  if (!__atomic_load_n(&nmem, __ATOMIC_RELAXED)) return 0;
+  mm_t *m = t->mm, *of = NULL;
+  pthread_mutex_lock(&proc_lock);
+  int h = fd_host(t->proc, (int)a[0]);
+  if (h < 0 || h >= HREF_MAX || !hmem[h].kind) { pthread_mutex_unlock(&proc_lock); return 0; }
+  struct memfd_of f = hmem[h];
+  proc_t *q = f.pid ? proc_by_pid(f.pid) : NULL;
+  if (q && !q->zombie && q->start_ns == f.start && q->mm && q->mm->serial == f.serial) {
+    of = q->mm;
+    __atomic_add_fetch(&of->users, 1, __ATOMIC_SEQ_CST);
+  }
+  href_get(h);
+  pthread_mutex_unlock(&proc_lock);
+
+  int rd = nr == 63 || nr == 65 || nr == 67 || nr == 69 || nr == 286, vec = nr == 65 || nr == 66 || nr == 69 || nr == 70 || nr == 286 || nr == 287;
+  int at = nr == 67 || nr == 68 || nr == 69 || nr == 70 || ((nr == 286 || nr == 287) && (int64_t)a[3] != -1);
+  uint64_t one[2] = {a[1], a[2]}, *iov = one, n = vec ? a[2] : 1, moved = 0;
+  int64_t e = 0;
+  if (f.mode == (rd ? O_WRONLY : O_RDONLY)) e = -EBADF;
+  else if (!rd && f.kind == PAGEMAP) e = -EINVAL;  // (a file with no write)
+  else if (vec && n > 1024) e = -EINVAL;
+  else if (vec && n) {
+    if (!(iov = malloc(n * 16))) e = -ENOMEM;
+    else if (user_read(m, a[1], iov, n * 16)) e = -EFAULT;
+  }
+  uint64_t off = at ? a[3] : (uint64_t)lseek(h, 0, SEEK_CUR);
+  if (!e && (int64_t)off < 0) e = -EINVAL;
+  for (uint64_t k = 0; !e && of && k < n; k++) {
+    uint64_t len = iov[2 * k + 1];
+    if (!len) continue;
+    if (len > 0x7ffff000) len = 0x7ffff000;
+    int64_t got = f.kind == PAGEMAP ? map_read(m, of, off, iov[2 * k], len) : mem_move(m, of, rd, off, iov[2 * k], len);
+    if (got < 0) { e = got; break; }
+    moved += (uint64_t)got; off += (uint64_t)got;
+    if ((uint64_t)got < len) break;
+  }
+  if (iov != one) free(iov);
+  if (moved && !at) lseek(h, (off_t)off, SEEK_SET);
+  *r = moved ? (int64_t)moved : e;
+  if (of) mm_put(of);
+  pthread_mutex_lock(&proc_lock); href_put(h); pthread_mutex_unlock(&proc_lock);
+  return 1;
+}

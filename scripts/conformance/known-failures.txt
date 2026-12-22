@@ -21,7 +21,6 @@ select02 flaky
 
 chroot02 arm64 amd64 386
 connect02 arm64 amd64 386
-dirtyc0w arm64 amd64 386
 epoll_wait06 arm64 amd64 386
 epoll_wait16 arm64 amd64 386
 fcntl40 arm64 amd64 386
@@ -33,7 +32,6 @@ lseek11 arm64 amd64 386
 madvise12 arm64 amd64 386
 memfd_create04 arm64 amd64 386
 mlock201 arm64 amd64 386
-mmap12 arm64 amd64 386
 modify_ldt01 386
 modify_ldt02 386
 prctl10 amd64 386

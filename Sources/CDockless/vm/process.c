@@ -247,6 +247,7 @@ void href_put(int h) {
   hfull[h] = 0;
   reclock_released(h);  // (its OFD locks and flock)
   proc_closed_fd(h);
+  vm_mem_closed(h);
   int i = vsfd_of(h);
   if (i >= 0) { close(vsfds[i].wfd); vsfds[i].used = 0; }
   pidfd_closed_locked(h);
@@ -811,6 +812,7 @@ int vm_adopt(const int *h, int n, int *g) {
   for (int j = 0; !r && j < n; j++) {
     gpu_node_adopt(hs[j]);
     vm_pty_noted(NULL, hs[j], -1);
+    vm_mem_noted(self, hs[j], -1);
     proc_noted_open(hs[j]);  // one received on a coredump_filter is one still (SCM_RIGHTS)
   }
   // a socketpair's ends: this process's, each the other's peer (SO_PEERCRED), noted before the guest sees them

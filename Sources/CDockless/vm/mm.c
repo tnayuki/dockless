@@ -1069,6 +1069,64 @@ int64_t vm_mincore(mm_t *m, uint64_t start, uint64_t len, uint64_t vec) {
   return 0;
 }
 
+// The page at va as ptrace and /proc/<pid>/mem reach it (Linux's FOLL_FORCE), whatever its area's protection: a
+// write to a private area goes to a copy of the program's own, never to the file, and the area stays as protected
+// as it was; a shared one is written only where the program may. NULL where Linux says EIO (m->lock held)
+static void *force_ptr(mm_t *m, uint64_t va, int write) {
+  void *h = guest_ptr_locked(m, va, write);
+  if (h || va >= mm_limit(m)) return h;
+  vma_t *v = vma_find(m, va);
+  if (!v || va < v->start || v->special) return NULL;
+  uint64_t va16 = CH_TRUNC(va), *e = pte_walk(m, m->root, va, 1);
+  if (v->obj || (v->flags & MAP_SHARED) || (*e & PTE_SINGLE)) {
+    if (!has_frame(*e) || (write && (v->flags & MAP_SHARED))) return NULL;
+    return (char *)pa_host(*e & PTE_ADDR) + (va & (PG - 1));
+  }
+  uint64_t pa16 = chunk_of(m, va16, NULL);
+  if (!has_frame(*e)) {
+    if (!pa16) pa16 = chunk_alloc();
+    else if (chunk_owners(pa16) > 1) { cow_break(m, va16); pa16 = chunk_of(m, va16, NULL); }
+    chunk_populate(m, va16, pa16);
+    if (!has_frame(*e)) return NULL;
+  }
+  if (write && ((*e & PTE_COW) || chunk_owners(chunk_of(m, va16, NULL)) > 1)) cow_break(m, va16);
+  return (char *)pa_host(*e & PTE_ADDR) + (va & (PG - 1));
+}
+// n bytes at va, within a page, copied so: 0, or -EIO
+int mm_force(mm_t *m, uint64_t va, void *buf, size_t n, int write) {
+  pthread_mutex_lock(&m->lock);
+  char *h = va ? force_ptr(m, va, write) : NULL;
+  if (h && !write) memcpy(buf, h, n);
+  else if (h) {
+    uint64_t *e = pte_walk(m, m->root, va, 0);
+    vma_t *v = vma_find(m, va);
+    memcpy(h, buf, n);
+    if ((v && (v->prot & PROT_EXEC)) || (e && (*e & PTE_FEX))) {  // code: what was made of it goes
+      sys_icache_invalidate(h, n);
+      if (m->fex) fex_invalidate(m->fex, PG_TRUNC(va), PG_TRUNC(va) + PG);
+      bt_mm_invalidate(m, PG_TRUNC(va), PG_TRUNC(va) + PG);
+    }
+  }
+  pthread_mutex_unlock(&m->lock);
+  return h ? 0 : -EIO;
+}
+// /proc/<pid>/pagemap's entries for the n pages from va: present once touched (a file's too, whatever mincore has
+// of the Mac's cache)
+void mm_pagemap(mm_t *m, uint64_t va, uint64_t n, uint64_t *out) {
+  pthread_mutex_lock(&m->lock);
+  for (uint64_t k = 0; k < n; k++, va += PG) {
+    vma_t *v = vma_find(m, va);
+    out[k] = 0;
+    if (!v || va < v->start) continue;
+    uint64_t *e = pte_walk(m, m->root, va, 0);
+    if (!e || !has_frame(*e)) continue;
+    out[k] = 1ull << 63;
+    if (v->file || v->obj) out[k] |= 1ull << 61;
+    if (chunk_owners(*e & PTE_ADDR) == 1) out[k] |= 1ull << 56;
+  }
+  pthread_mutex_unlock(&m->lock);
+}
+
 // MADV_DONTNEED: private anonymous pages read as zero afterwards; the vDSO's and the signal return page read as
 // they did (Linux faults its special mapping's pages in again), and [vvar] is refused (VM_PFNMAP's EINVAL)
 // msync: Linux's checks (its three flags, MS_ASYNC or MS_SYNC, a page-aligned start; MS_INVALIDATE of a locked

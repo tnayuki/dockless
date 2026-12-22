@@ -44,6 +44,20 @@ import Testing
         #expect(r.status == 0 && r.stdout == want, "\(r.stdout) \(r.stderr)")
     }
 
+    // /proc/<pid>/mem and pagemap (vm/procmem.c); under the translator too, whose copy of patched code goes
+    @Test(arguments: ["procmem", "procmem-amd64", "procmem-i386"], [false, true]) func processMemoryFilesAsLinux(_ guest: String, translated: Bool) throws {
+        let want = """
+            self 5 here write 6 there seek 1 readv 5 th ere moved 5 rdonly EBADF null EIO
+            readonly 3 MEMf file ffff shared EIO none 7 hidden cut 4096 hole EIO
+            code 2 2
+            pagemap 1 0 1 file 0 1 place EBADF EBADF EBADF odd EINVAL EINVAL end 0
+            child 6 child own 0 child sees poked after exec 0 other EACCES self EACCES
+
+            """
+        let r = try F.dockless(["/tmp/dockless-tests/\(guest)"], timeout: 60, env: translated ? ["DOCKLESS_TRANSLATE": "1"] : [:])
+        #expect(r.status == 0 && r.stdout == want, "\(r.stdout) \(r.stderr)")
+    }
+
     // descriptors the engine keeps as pipes are none to splice, tee and vmsplice (LTP's splice07)
     @Test func spliceRefusesAnonymousFiles() throws {
         let r = try F.dockless(["/tmp/dockless-tests/anonsplice"], timeout: 15)
