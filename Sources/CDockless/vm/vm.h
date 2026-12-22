@@ -487,6 +487,7 @@ int vma_add(mm_t *m, uint64_t start, uint64_t end, int prot, int flags, int fd, 
 // the same for a shared object's area (o at obj_off, skew as vma_t's): the object set before any page of it is given one
 void vma_add_obj(mm_t *m, uint64_t start, uint64_t end, int prot, sobj_t *o, uint64_t obj_off, int skew);
 uint64_t vma_gap(mm_t *m, uint64_t len);
+uint64_t vma_gap_low(mm_t *m, uint64_t len, uint64_t lo, uint64_t hi);
 int vdso_now(int64_t id, uint64_t *ns);
 int64_t vdso_map(mm_t *m);
 void vdso_page(int special, uint64_t rel, void *page);

@@ -659,6 +659,22 @@ uint64_t vma_gap(mm_t *m, uint64_t len) {
   return r;
 }
 
+// the lowest gap of len in [lo, hi) (MAP_32BIT's; 0: none), an object's chunks kept whole as vma_gap keeps them
+uint64_t vma_gap_low(mm_t *m, uint64_t len, uint64_t lo, uint64_t hi) {
+  size_t i = vidx_at(m, lo);
+  for (size_t k = i; k-- && m->vidx[k]->end + CH > lo;) {
+    uint64_t e = vma_gap_end(m->vidx[k]);
+    if (e > lo) lo = e;
+  }
+  for (; i < m->nvidx && m->vidx[i]->start < hi; i++) {
+    const vma_t *v = m->vidx[i];
+    uint64_t s = v->obj ? CH_TRUNC(v->start) : v->start, e = vma_gap_end(v);
+    if (s >= lo && s - lo >= len) break;
+    if (e > lo) lo = e;
+  }
+  return lo < hi && hi - lo >= len ? lo : 0;
+}
+
 // write access to a chunk this mm shares: copy it (or take it back when nobody else holds it)
 static void cow_break(mm_t *m, uint64_t va16) {
   uint64_t *e;

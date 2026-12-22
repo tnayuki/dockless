@@ -143,10 +143,17 @@ void unpark(vtask_t *t) {
   ST_ADD(st_unpark, now_ns() - t0);
 }
 
+// room for a mapping: below the stack, or for MAP_32BIT in the second GiB, from its start up, as Linux places it
+enum { LOW_START = 0x40000000 };
+#define LOW_END 0x80000000ull
+static uint64_t gap(mm_t *m, int low, uint64_t len) { return low ? vma_gap_low(m, len, LOW_START, LOW_END) : vma_gap(m, len); }
+
 int64_t vm_mmap(mm_t *m, uint64_t addr, uint64_t len, int prot, int lflags, int fd, uint64_t off) {
   if (!len || (off & (PG - 1))) return -EINVAL;
   if (len > mm_limit(m) - PG) return -ENOMEM;
   len = PG_ROUND(len);
+  int low = m->x86 == X86_64 && (lflags & 0x40);  // MAP_32BIT: x86-64's alone, no other type's or flag's meaning changed
+  if (low) lflags &= ~0x40;
   // the mapping's type (MAP_SHARED_VALIDATE a file's: MAP_SHARED, no flag Linux's legacy mask lacks, else EOPNOTSUPP;
   // MAP_DROPPABLE anonymous memory's, private here) and the file's access (one open for reading, a shared writable
   // one for writing too, else EACCES; a shared one not open for writing never made writable)
@@ -180,20 +187,20 @@ int64_t vm_mmap(mm_t *m, uint64_t addr, uint64_t len, int prot, int lflags, int 
   if ((lflags & 3) == MAP_SHARED && !fixed && !lead) len = (len + CH - 1) & ~(CH - 1);  // whole chunks: copy-on-write never splits them, objects line up
   if (!fixed) {
     addr = PG_TRUNC(addr);
-    int clash = !addr || !mm_range_ok(m, addr, len);
+    int clash = !addr || !mm_range_ok(m, addr, len) || (low && addr + len > LOW_END);
     if (!clash && vma_overlaps(m, addr, addr + len)) clash = 1;
-    if (clash && !(addr = vma_gap(m, len))) return -ENOMEM;
+    if (clash && !(addr = gap(m, low, len))) return -ENOMEM;
     if (lead) {  // (whole chunks for the object, including both ends, plus room to align the base)
       uint64_t span = (lead + len + CH - 1) & ~(CH - 1);
-      if (!(addr = vma_gap(m, span + CH))) return -ENOMEM;
+      if (!(addr = gap(m, low, span + CH))) return -ENOMEM;
       addr = ((addr + CH - 1) & ~(CH - 1)) + lead;
     } else if ((lflags & 3) == MAP_SHARED && (addr & (CH - 1))) {
-      if (!(addr = vma_gap(m, len + CH))) return -ENOMEM;
+      if (!(addr = gap(m, low, len + CH))) return -ENOMEM;
       addr = (addr + CH - 1) & ~(CH - 1);
     } else if (clash && !anon && (lflags & 3) == MAP_PRIVATE && ((addr - off) & (CH - 1))) {
       // a private file mapping where its 16 KB chunks line up with the file's 16 KB pages (Linux places
       // file mappings for its large pages too): a chunk of it can then be the layer's own (mm.c, lay_chunk)
-      uint64_t a = vma_gap(m, len + CH);
+      uint64_t a = gap(m, low, len + CH);
       if (a) addr = a + ((off - a) & (CH - 1));
     }
   }
