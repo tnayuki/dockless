@@ -46,6 +46,10 @@ FEX_API void fex_moved(fex_context *c, uint64_t begin, uint64_t end);
 // Tests: called by a miss while it compiles with the mm lock released
 FEX_API extern void (*fex_test_compiling)(mm_t *m);
 FEX_API void fex_poll(fex_thread *t);
+// Run one instruction at a time (on), set before each fex_enter: after each, a system call apart, fex_svc
+// gives its address the next one's and fex_stepped is 1, once
+FEX_API void fex_step(fex_thread *t, int on, pthread_mutex_t *lock);
+FEX_API int fex_stepped(fex_thread *t);
 FEX_API uint64_t fex_site(fex_context *c, uint64_t from, uint64_t to);
 FEX_API uint64_t fex_target(fex_thread *t, uint64_t pc);
 FEX_API void fex_test_far(fex_context *c);  // every later link through the exit's literal

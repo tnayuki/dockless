@@ -418,7 +418,7 @@ again:
     // x86-64's stub page; i386's vDSO's __kernel_rt_sigreturn, or __kernel_sigreturn for a handler without SA_SIGINFO
     uint64_t tramp = t->mm->x86 == X86_32 ? vdso_sigreturn(t->mm, (flags & 4) != 0) : mm_stack_top(t->mm);
     if (!fex_signal(t->fex, sig, handler, flags, (flags & 0x04000000) ? restorer : tramp,
-                    old, t->alt_sp, t->alt_size, f->siginfo)) return 0;
+                    old, t->alt_sp, t->alt_size, f->siginfo)) goto handled;
     if (frame_failed(t, sig, was, suspended)) return 1;
     t->restartable = 0;  // (done above, if it was to be)
     goto again;
@@ -443,6 +443,7 @@ again:
   vcpu_set_sp(&t->vcpu, sp);
   vcpu_set_pc(&t->vcpu, handler);
   vcpu_set_pstate(&t->vcpu, r.pstate);
+handled:
   t->restartable = t->pt.in_call = 0;
   pt_handler(t);
   return t->pt.tracer ? 3 : 0;

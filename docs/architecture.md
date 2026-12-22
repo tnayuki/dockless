@@ -42,7 +42,8 @@ use files directly on the Mac and release its memory when it exits.
   only reads and sets that state, under the process lock; what it wrote the
   tracee takes over itself as it goes on, a system call's number, arguments and
   result included. An arm64 single step is the CPU's own (`MDSCR_EL1.SS`), and
-  in the translator a block of one instruction.
+  in the translator a block of one instruction; an x86 one is
+  [FEX's block of one](x86.md#calls-into-the-engine).
   A [terminal](../Sources/CDockless/vm/tty.c) uses the Mac's line discipline
   and guest process groups and sessions. So do the pseudo-terminals programs
   open with `/dev/ptmx`: each is one of the Mac's, whose signals, hangups and

@@ -323,7 +323,7 @@ void fex_user_fp(fex_thread *t, uint8_t *out) {
 }
 
 // what a tracer wrote (its selectors checked already). The flags a program may set, as Linux's FLAG_MASK, but TF:
-// there is no single step
+// a step is PTRACE_SINGLESTEP's alone (fex_step)
 void fex_set_user_regs(fex_thread *t, const U *in) {
   constexpr U FLAGS = 0x40cd5;  // CF PF AF ZF SF DF OF AC
   auto &s = t->cpu();
