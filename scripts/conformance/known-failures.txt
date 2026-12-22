@@ -19,7 +19,6 @@ pselect01 flaky
 pselect01_64 flaky
 select02 flaky
 
-chroot02 arm64 amd64 386
 connect02 arm64 amd64 386
 epoll_wait06 arm64 amd64 386
 epoll_wait16 arm64 amd64 386
@@ -44,7 +43,6 @@ ptrace07 amd64
 ptrace08 amd64
 ptrace09 amd64 386
 ptrace10 amd64 386
-realpath01 arm64 amd64 386
 sendto02 arm64 amd64 386
 setsockopt02 arm64 amd64 386
 setsockopt10 arm64 amd64 386

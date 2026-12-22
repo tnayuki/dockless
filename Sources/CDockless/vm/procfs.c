@@ -614,7 +614,7 @@ int vm_proc(const char *guest, char *out, int follow, const char *dir) {
     if (name[0] == 'e') strlcpy(target, p->exe, sizeof target);
     else if (name[0] == 'c' && p->gcwd[0] == '/') strlcpy(target, p->gcwd, sizeof target);
     else if (name[0] == 'c') sys_host_to_guest(p->cwd, target, sizeof target);
-    else strcpy(target, "/");
+    else strlcpy(target, p->root[0] ? p->root : "/", sizeof target);
     if (follow) { pthread_mutex_unlock(&proc_lock); return name[0] == 'c' ? (strlcpy(out, p->cwd, 4096), 0) : sys_resolve(target, out, 1); }
     proc_file(dir, pid, "x", out); unlink(out);
     snprintf(out, 4096, "%s/%d/%s", dir, pid, name);

@@ -140,11 +140,12 @@ static int magic_link(const char *g) {  // /proc/<pid>/{exe,cwd,root}, /proc/<pi
          (!strncmp(s, "task/", 5) && strchr(s + 5, '/') && (strstr(s, "/fd/") || strstr(s, "/exe") || strstr(s, "/cwd") || strstr(s, "/root")));
 }
 static int resolve_walk(const char *dir, const char *path, uint64_t res, int nofollow_last, char *out, size_t n) {
+  const char *top = sys_rooted() ? dkl_groot : "/";
   char rest[8192], cur[4096], R[4096];
   strlcpy(R, dir, sizeof R);
   int beneath = (res & 8) != 0, inroot = (res & 16) != 0, links = 0, cls = mnt_class(dir);
   if (path[0] == '/' && beneath) return -18;  // (EXDEV)
-  strlcpy(cur, path[0] == '/' && !inroot ? "/" : dir, sizeof cur);
+  strlcpy(cur, path[0] == '/' && !inroot ? top : dir, sizeof cur);
   if ((res & 1) && mnt_class(cur) != cls) return -18;
   if (strlcpy(rest, path, sizeof rest) >= sizeof rest) return -36;
   char *p = rest;
@@ -158,10 +159,12 @@ static int resolve_walk(const char *dir, const char *path, uint64_t res, int nof
     memcpy(name, p, k); name[k] = 0;
     p += k;
     while (*p == '/') p++;
-    int last = !*p;
+    int last = !*p, bad = perm_search(cur, 0);  // (a directory, and searchable: the open looks at the resolved path alone)
+    if (bad) return bad;
     if (!strcmp(name, ".")) continue;
     if (!strcmp(name, "..")) {
       if ((beneath || inroot) && !strcmp(cur, R)) { if (beneath) return -18; continue; }
+      if (!strcmp(cur, top)) continue;
       char *s = strrchr(cur, '/');
       if (s && s != cur) *s = 0; else strlcpy(cur, "/", sizeof cur);
     } else {
@@ -176,10 +179,11 @@ static int resolve_walk(const char *dir, const char *path, uint64_t res, int nof
         if (l >= 0 && !(last && nofollow_last)) {
           if (res & 4) return -40;
           if (++links > 40) return -40;
+          if (last && (bad = perm_link(next, 0))) return bad;
           lt[l] = 0;
           if (lt[0] == '/') {
             if (beneath) return -18;
-            strlcpy(cur, inroot ? R : "/", sizeof cur);
+            strlcpy(cur, inroot ? R : top, sizeof cur);
           }
           char more[8192];
           if (snprintf(more, sizeof more, "%s/%s", lt, p) >= (int)sizeof more) return -36;
@@ -274,8 +278,12 @@ static int tev_path(proc_t *p, int raw, int h, const char *path, int follow, cha
 static void tev_fd(int h, uint32_t mask) {
   htmp_event(h, mask);
 }
-// a directory renamed from guest path from to to (exchange: each to the other's): the working directories at
-// it or below follow it, as Linux's follow the directory itself
+// a directory renamed from guest path from to to (exchange: each to the other's): the working directories and the
+// roots (chroot) at it or below follow it, as Linux's follow the directory itself
+static int guest_under(const char *g, const char *dir) {
+  size_t n = strlen(dir);
+  return !strncmp(g, dir, n) && (!g[n] || g[n] == '/');
+}
 static void cwd_follow(const char *from, const char *to, int exchange) {
   struct { proc_t *p; char was[4096], g[4096]; } *moved = NULL;
   int n = 0;
@@ -283,6 +291,11 @@ static void cwd_follow(const char *from, const char *to, int exchange) {
   pthread_mutex_lock(&proc_lock);
   for (int i = 0; i < MAXPROC; i++) {
     proc_t *q = procs[i];
+    if (q && !q->reaped && q->root[0]) {
+      const char *in = guest_under(q->root, from) ? to : exchange && guest_under(q->root, to) ? from : NULL;
+      char g[4096];
+      if (in && snprintf(g, sizeof g, "%s%s", in, q->root + (in == to ? fl : tl)) < (int)sizeof g) strcpy(q->root, g);
+    }
     if (!q || q->reaped || q->gcwd[0] != '/') continue;
     const char *dst = NULL, *rest = NULL;
     if (!strncmp(q->gcwd, from, fl) && (!q->gcwd[fl] || q->gcwd[fl] == '/')) { dst = to; rest = q->gcwd + fl; }
@@ -1478,6 +1491,11 @@ int vm_syscall(vtask_t *t) {
       char g[4096];
       if (p->gcwd[0] == '/') strlcpy(g, p->gcwd, sizeof g);
       else sys_host_to_guest(p->cwd, g, sizeof g);
+      if (sys_root_view(g)) {  // (outside its root: as Linux says it, no path to be used)
+        char was[4096];
+        strcpy(was, g);
+        if (snprintf(g, sizeof g, "(unreachable)%s", was) >= (int)sizeof g) { r = -36; break; }
+      }
       size_t n = strlen(g) + 1;
       if (n > a[1]) { r = -34; break; }
       r = user_write(m, a[0], g, n) ? -EFAULT : (int64_t)n; break;
@@ -1506,13 +1524,18 @@ int vm_syscall(vtask_t *t) {
       break;
     }
     case 51: {  // chroot: Linux's checks (the path, a directory searchable on the way, then CAP_SYS_CHROOT); the
-      // container's own root is taken as it is; another root for a process is not had here (ENOSYS)
+      // working directory stays where it is (sys/chroot.c has what a root of its own means)
       char path[4096], h[4096], g[4096];
       int e = user_str(m, a[0], path, sizeof path);
+      if (!e && sys_rooted() && !(e = sys_chroot_path(-100, path, 1, 0, g))) strcpy(path, g);
       if (!e) e = perm_chdir(path, -1);
       if (!e) e = sys_chdir_path(path, h, g);
       if (!e && !dkl_cap(&t->caps, 18)) e = -EPERM;
-      if (!e && strcmp(g, "/")) e = -38;  // (Linux ENOSYS)
+      if (!e) {
+        pthread_mutex_lock(&proc_lock);
+        strlcpy(p->root, strcmp(g, "/") ? g : "", sizeof p->root);
+        pthread_mutex_unlock(&proc_lock);
+      }
       r = e; break;
     }
     case 49: case 50: {  // chdir, fchdir
@@ -1520,6 +1543,7 @@ int vm_syscall(vtask_t *t) {
       if (nr == 49) {
         char path[4096];
         int e = user_str(m, a[0], path, sizeof path);
+        if (!e && sys_rooted() && !(e = sys_chroot_path(-100, path, 1, 0, g))) strcpy(path, g);
         if (!e) e = perm_chdir(path, -1);  // searchable, and each directory on the way
         if (!e) e = sys_chdir_path(path, h, g);
         if (e) { r = e; break; }

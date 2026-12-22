@@ -412,6 +412,7 @@ static void task_run(vtask_t *t) {
     dkl_mm = t->mm;
     dkl_cwd = t->proc->cwd;
     dkl_gcwd = t->proc->gcwd;
+    dkl_groot = t->proc->root;
     dkl_ids_cur = &t->ids;
     dkl_pflags_cur = &t->proc->pflags;
     dkl_caps_cur = &t->caps;
@@ -655,6 +656,7 @@ int proc_launch(proc_t *p, const char *path, char **argv, char **envp) {
   mm_t *m = mm_new();  // (the process's once loaded: till then no /proc reader walks it)
   dkl_cwd = p->cwd;
   dkl_gcwd = p->gcwd;
+  dkl_groot = p->root;
   uint64_t entry, sp;
   char ran[4096];  // what was loaded (for a script, its interpreter), whole until /proc normalizes it
   int r = setup_exec(m, path, argv, envp, &entry, &sp, &p->ids, ran, sizeof ran);
@@ -732,7 +734,7 @@ int vm_start(const char *path, char **argv, char **envp, const char *host, const
   host_control();
   r = proc_launch(p, path, argv, envp);
   if (r) {
-    dkl_cwd = dkl_gcwd = NULL;
+    dkl_cwd = dkl_gcwd = dkl_groot = NULL;
     pthread_mutex_lock(&proc_lock);
     init_proc = NULL;
     proc_discard_locked(p);

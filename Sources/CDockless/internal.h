@@ -38,6 +38,10 @@ extern __thread int sys_nofollow;    // fchmodat2's AT_SYMLINK_NOFOLLOW, for its
 void efd_signal(int h);              // an eventfd's counter up by one (sys/event.c)
 int efd_is(int h);                   // whether h is an eventfd's (not a timerfd's)
 extern __thread const char *dkl_gcwd;  // the same, its guest path
+extern __thread const char *dkl_groot;  // its root when it has one of its own (chroot; a guest path), else "" or NULL (sys/chroot.c)
+int sys_rooted(void);                // whether it has
+int sys_chroot_path(int dirfd, const char *path, int follow, int real, char out[4096]);  // its path in the container's tree
+int sys_root_view(char *g);          // the other way, in place: -1 outside its root
 // Linux arm64's struct stat, shared with the x86 ABI converters.
 struct lstat {
   uint64_t dev, ino; uint32_t mode, nlink, uid, gid; uint64_t rdev, pad1; int64_t size; int32_t blksize, pad2;
@@ -352,6 +356,8 @@ void sys_host_to_guest(const char *host, char *out, size_t n);
 int64_t sys_guest_readlink(const char *guest, char *out, size_t n);  // readlinkat(AT_FDCWD)'s answer (sys/path.c)
 int sys_guest_canon(const char *path, char *out, size_t n);
 extern __thread const char *sys_path_override;  // openat's path, in place of the guest's (openat2's resolved one)
+int perm_search(const char *dir, int real);  // a directory of a walk of its own (a rooted process's, openat2's), searchable: 0, -EACCES, -ENOTDIR (or a lookup's error)
+int perm_link(const char *link, int real);  // its last link, followed as protected_symlinks lets it
 int proc_path(const char *guest, char *out, int follow);
 extern __thread int dkl_open_created;  // whether this call's open made its file
 extern __thread char dkl_open_host[4096];  // the host path this call's open opens, resolved already by vm/ (sys/dispatch.c)  // a /proc path's file, written fresh (sys/procfs.c)  // as Linux's d_path has it: links followed, no . or ..

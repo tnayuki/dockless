@@ -71,6 +71,14 @@ It also caches whether a file has dockless attributes against its change time.
 A concurrent directory swap during attribute lookup can make a file show the
 Mac's owner and mode until the file's change time advances.
 
+A process can have a root of its own (`chroot`,
+[chroot.c](../Sources/CDockless/sys/chroot.c)). Its calls' paths are made paths
+of the container's tree as they come in, walked a name at a time as Linux walks
+them: links are followed and `..` is held at the root, so nothing further in
+knows of it. The paths a call answers with have the root taken off. Finished
+walks are remembered until an owner, a mode or a name changes. As on Linux, a
+working directory or a descriptor left outside the root still leads out of it.
+
 ## Security
 
 **Run only trusted images and builds.** dockless is experimental and unaudited.

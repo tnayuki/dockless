@@ -435,6 +435,8 @@ int stat_host(int fd, const char *path, struct stat *st);
 void ov_upper_lstat(const struct ovr *o, struct lstat *l);
 const char *sys_mount_guest(int i);
 extern __thread const char *dkl_cwd, *dkl_gcwd;
+int sys_root_args(sys_args_t *args, int nr, const uint64_t *x);  // sys/chroot.c
+uint64_t perm_who(int real);
 int vfd_is(int h);
 int vfd_is_dir(int h);
 int vfd_canon(int h, char *out);  // its path now (4096 bytes): 0, -1 if h is none

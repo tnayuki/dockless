@@ -58,6 +58,32 @@ import Testing
         #expect(r.status == 0 && r.stdout == want, "\(r.stdout) \(r.stderr)")
     }
 
+    // a process's own root (sys/chroot.c), the answers Linux 6.8's
+    @Test(arguments: ["chroots", "chroots-amd64", "chroots-i386"]) func chrootAsLinux(_ guest: String) throws {
+        _ = try F.dockless(["/bin/rm", "-rf", "/tmp/chroots"], timeout: 15)
+        let want = """
+            errors ENOENT ENOTDIR
+            root x user second closed EACCES EACCES EACCES again EACCES chroot EPERM ENOENT access EACCES
+            chroot ok chdir ok cwd / /name inner ../../name inner /proc ENOENT /tmp ENOENT
+            links inner inner inner ELOOP nofollow ELOOP slash ok text /name lstat 1 dir ENOTDIR ENOTDIR ENOENT
+            make ok ok ok through move ok through ok gone ok ok ok EINVAL EBUSY EEXIST ok ok
+            calls ok ok ok ok 640 5:6 2 ok xattr ENOENT
+            changed deep ENOENT second new ENOENT new
+            openat2 in beneath EXDEV inroot ok fd in in
+            asked ENOTDIR ENOTDIR deep shut EACCES EACCES EACCES EACCES open ok
+            nested ok cwd (unreachable)/tmp/chroots/jail ok /inner deep ../name ELOOP fd ELOOP
+            outside ok cwd (unreachable)/tmp/chroots realpath ENOENT name outer jail/name in jail/../name in fd outer root / cwd /tmp/chroots through outer fchdir ok chroot . ok / root /
+            socket ok listen ok name /sub/sock connect ok by the container's ENOENT unlink ok watch 1 new
+            exec in / /name second
+            script in /sub /name second
+            renamed cwd /sub /name2 second
+            parent outer ENOENT
+
+            """
+        let r = try F.dockless(["/tmp/dockless-tests/\(guest)"], timeout: 60)
+        #expect(r.status == 0 && r.stdout == want, "\(r.stdout) \(r.stderr)")
+    }
+
     // descriptors the engine keeps as pipes are none to splice, tee and vmsplice (LTP's splice07)
     @Test func spliceRefusesAnonymousFiles() throws {
         let r = try F.dockless(["/tmp/dockless-tests/anonsplice"], timeout: 15)
@@ -1654,7 +1680,7 @@ import Testing
         let want = """
             times 1 1 1 1 1
             capset ok EPERM
-            adjtimex 0 EINVAL EPERM chroot ok ENOSYS ENOENT rnd 256 full EAGAIN sendfile EAGAIN
+            adjtimex 0 EINVAL EPERM chroot ok ENOENT rnd 256 full EAGAIN sendfile EAGAIN
             groups EFAULT pipe ESPIPE ESPIPE deadline EINVAL EPERM setpgid EACCES EPERM
             unshare 0 ok poll 1 0x5 core 2 3
             slack 70000 70000

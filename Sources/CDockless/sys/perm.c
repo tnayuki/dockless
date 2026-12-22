@@ -240,7 +240,7 @@ static int search_pass(const struct who *w, int dirfd, char *p, int follow) {
 // searched too, the trailing ones protected_symlinks'. A lookup that fails on the way is the call's to report
 // (0 here); so is a special file's (dockless's /proc), and a 41st link's (ELOOP).
 static int search_ok(const struct who *w, int dirfd, const char *gp, int follow) {
-  if (!gp[0]) return 0;
+  if (!gp[0] || sys_rooted()) return 0;  // (a chrooted process's: searched as its path was walked, sys/chroot.c)
   char p[4096];
   size_t n = strlcpy(p, gp, sizeof p);
   if (n >= sizeof p) return 0;
@@ -250,6 +250,32 @@ static int search_ok(const struct who *w, int dirfd, const char *gp, int follow)
     if (r <= 0) return r;
   }
   return 0;
+}
+uint64_t perm_who(int real) {  // who a walk is searched as, hashed
+  struct who w;
+  who_now(&w, real);
+  uint64_t h = fnv(fnv(1469598103934665603ull, &w.u, sizeof w.u), &w.g, sizeof w.g);
+  return fnv(fnv(h, w.groups, w.n * sizeof *w.groups), &w.caps, sizeof w.caps);
+}
+int perm_search(const char *dir, int real) {
+  struct who w;
+  struct lstat l;
+  int sp, r = sys_stat_at(-100, dir, 0x100, &l, &sp);
+  if (r || sp) return r;
+  if (!S_ISDIR(l.mode)) return -20;
+  who_now(&w, real);
+  return may(&w, &l, 1);
+}
+int perm_link(const char *link, int real) {
+  struct who w;
+  struct lstat l;
+  char p[4096];
+  int sp;
+  if (sys_stat_at(-100, link, 0x100, &l, &sp) || sp) return 0;
+  who_now(&w, real);
+  size_t s = strlcpy(p, link, sizeof p);
+  while (s > 0 && p[s - 1] != '/') s--;
+  return follow_ok(&w, -100, p, s, &l);
 }
 // whether call nr may change what is remembered above (an owner, a mode, a path, a link where there was none):
 // chmod, chown, rename, unlink and rmdir, symlink and link

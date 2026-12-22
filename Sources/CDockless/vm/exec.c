@@ -219,7 +219,7 @@ static void *serve(void *arg) {
   int r = status ? 0 : proc_launch(p, path, argv, envp);
   dkl_ids_cur = NULL;
   dkl_caps_cur = NULL;
-  dkl_cwd = dkl_gcwd = NULL;
+  dkl_cwd = dkl_gcwd = dkl_groot = NULL;
   if (r) status = vm_launch_error(err, argv[0], r, 1);
   close(err);
   if (status) {

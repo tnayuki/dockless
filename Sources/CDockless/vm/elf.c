@@ -99,7 +99,7 @@ void exec_first(int fd, int dir, int cloexec, int nofollow) { from_fd = fd; from
 // ran (when given): the program loaded, a script's interpreter for a script, as /proc/<pid>/exe names it
 static int setup_depth(mm_t *m, const char *path, char **argv, char **envp, uint64_t *entry, uint64_t *sp_out, int depth, struct dkl_ids *ids,
                        char *ran, size_t rn) {
-  char interp[512];
+  char interp[512], at[4096];  // (at: path in the container's tree, a chrooted process's)
   // one open file for all exec looks at (its kind, its set-ID bits and owner, its first bytes) and loads:
   // a file put in its place meanwhile is never run with another's credentials (sys/vfd.c)
   int fd; uint32_t mode, fu, fg;
@@ -121,7 +121,8 @@ static int setup_depth(mm_t *m, const char *path, char **argv, char **envp, uint
     for (int tries = 0, by_path = r == 1; by_path && tries < 8; tries++) {
       char dir[4096], below[4096];
       if (sys_fd_guest(from_dir, dir, sizeof dir) < 0) { r = -EBADF; break; }  // (the place it was opened through)
-      if (snprintf(below, sizeof below, "%s%s", strcmp(dir, "/") ? dir : "", name) >= (int)sizeof below) { r = -36; break; }
+      if (sys_rooted()) { if ((r = sys_chroot_path(from_dir, name + 1, !(xflags & 2), 0, below))) break; }
+      else if (snprintf(below, sizeof below, "%s%s", strcmp(dir, "/") ? dir : "", name) >= (int)sizeof below) { r = -36; break; }
       if (!sys_same_file(from_dir, dir)) { r = -2; continue; }
       if ((r = sys_exec_open(below, &fd, &mode, &fu, &fg, xflags))) break;
       if (sys_same_file(from_dir, dir)) break;
@@ -129,11 +130,14 @@ static int setup_depth(mm_t *m, const char *path, char **argv, char **envp, uint
       r = -2;
     }
     if (r == 1) r = -2;
-  } else r = sys_exec_open(path, &fd, &mode, &fu, &fg, xflags);
+  } else {
+    r = sys_rooted() ? sys_chroot_path(-100, path, !(xflags & 2), 0, at) : (int)(strlcpy(at, path, sizeof at) >= sizeof at) * -36;
+    if (!r) r = sys_exec_open(at, &fd, &mode, &fu, &fg, xflags);
+  }
   int whole = !byfd && !(!depth && from_dir >= 0);  // (path the program's own, each directory on it searched)
   if (!depth) { from_fd = from_dir = -1; from_cloexec = from_nofollow = 0; }
   if (r) return r;
-  if ((r = perm_exec(whole ? path : NULL, mode, fu, fg))) { sys_fd_close(fd); return r; }  // (the caller's x: sys/perm.c)
+  if ((r = perm_exec(whole ? at : NULL, mode, fu, fg))) { sys_fd_close(fd); return r; }  // (the caller's x: sys/perm.c)
   if (exe_writers(fd)) { sys_fd_close(fd); return -26; }  // ETXTBSY: open for writing somewhere
   // a script: its interpreter, with the script's path in front of the arguments
   char head[256] = {0};
@@ -188,7 +192,7 @@ static int setup_depth(mm_t *m, const char *path, char **argv, char **envp, uint
   // the file loaded, as /proc/<pid>/exe names it: its own path, from the descriptor the loader has it by (as
   // Linux's d_path of it), not the name looked up again (a link changed meanwhile would lead elsewhere); the
   // name only where the descriptor tells none
-  if (ran && sys_fd_guest(fd, ran, rn) < 0) strlcpy(ran, path, rn);
+  if (ran && sys_fd_guest(fd, ran, rn) < 0) strlcpy(ran, whole ? at : path, rn);
   image_t exe, ld = {0};
   uint64_t stack_top = mm_stack_top(m);
   vma_add(m, stack_top - STACK_SIZE, stack_top, PROT_READ | PROT_WRITE, MAP_PRIVATE, -1, 0, 0);
@@ -216,7 +220,8 @@ static int setup_depth(mm_t *m, const char *path, char **argv, char **envp, uint
   }
   *entry = exe.entry;
   if (interp[0]) {
-    if ((r = load_elf(m, interp, 0, &ld, NULL, 0))) return r;
+    if (sys_rooted() && (r = sys_chroot_path(-100, interp, 1, 0, at))) return r;
+    if ((r = load_elf(m, sys_rooted() ? at : interp, 0, &ld, NULL, 0))) return r;
     *entry = ld.entry;
   }
   int64_t vdso = vdso_map(m);  // (after the program and its interpreter, below them, as Linux places it)

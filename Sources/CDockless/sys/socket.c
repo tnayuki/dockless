@@ -359,6 +359,12 @@ int64_t sockaddr_l2d(const void *la, socklen_t len, struct sockaddr_storage *ss,
     char host[4096];
     const char *p = (const char *)la + 2;
     if (p[0]) {
+      char rp[4096];
+      if (sys_rooted()) {  // (a chrooted process's: in the container's tree)
+        int e = sys_chroot_path(-100, p, 0, 0, rp);
+        if (e) return e;
+        p = rp;
+      }
       int e = sys_ns_on() ? ov_ns_sock(p, host) : 1;  // (a name store's: its socket's host object)
       if (e == 1) e = sys_resolve_w(p, host, 0);  // (bind makes the socket's file)
       if (e) return e;  // (the caller passes it on: nothing was written to host)
@@ -409,6 +415,7 @@ void sockaddr_d2l(struct sockaddr_storage *ss, socklen_t dl, void *la, uint32_t 
     }
     if (host[0] == '/') {
       host_to_guest(host, guest, sizeof guest);
+      sys_root_view(guest);
       size_t gl = strlen(guest);
       // (its family, then the path and its NUL, as Linux counts them; one past 108 bytes cut there)
       uint8_t lu[2 + 108 + 1] = {0};
