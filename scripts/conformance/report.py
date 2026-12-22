@@ -3,6 +3,7 @@
 
     scripts/conformance/report.py RESULTS_DIR OUT_DIR [--expect LINUX_SHARDS DOCKLESS_SHARDS SUITE-ARCH...]
     scripts/conformance/report.py --passing SUITE ARCH LINUX_RESULTS_DIR OUT_FILE   (what passed on Linux)
+    scripts/conformance/report.py --new ARCH DOCKLESS_SHARD_DIR   (LTP's tests to run again: new failures)
 
 RESULTS_DIR holds a directory per run (the workflow's artifacts): results-SUITE-ARCH-linux-SHARD and
 results-SUITE-ARCH-dockless-SHARD, each with run-in-container.sh's status.txt and the tests' output.
@@ -15,6 +16,10 @@ run to its end (run-in-container.sh's `complete`). A dockless shard missing or c
 it did not run as lost; a Linux one shrinks the baseline (what did not run there is not run on dockless
 either). Both are listed in the report, and OUT_DIR/complete says "true" only when every dockless shard is
 there: the report to publish.
+
+LTP's failures are held against known-failures.txt: OUT_DIR/new.txt lists those not in it, a line each
+(empty: none), for the workflow to fail on. A shard's `again` directory is a second run of its new
+failures: a test that passes there passes.
 """
 import fnmatch
 import json
@@ -35,6 +40,78 @@ def ltp_status(rc):
     return f"fail (exit {rc})"
 
 
+KNOWN = os.path.join(os.path.dirname(os.path.abspath(__file__)), "known-failures.txt")
+ARCHES = ("arm64", "amd64", "386")
+
+
+def known_failures():
+    """{test: the architectures it is known to fail on} and the flaky tests, of known-failures.txt."""
+    known, flaky = {}, set()
+    for n, line in enumerate(open(KNOWN), 1):
+        words = line.split("#")[0].split()
+        if not words:
+            continue
+        test, on = words[0], words[1:]
+        if test in known or test in flaky or not on or (on != ["flaky"] and set(on) - set(ARCHES)):
+            sys.exit(f"report: known-failures.txt:{n}: not TEST ARCH... or TEST flaky, or a test twice: {line.strip()}")
+        if on == ["flaky"]:
+            flaky.add(test)
+        else:
+            known[test] = set(on)
+    return known, flaky
+
+
+def passed_again(d):
+    """The tests of the shard's directory D that passed when run a second time (D/again)."""
+    try:
+        lines = [line.split() for line in open(os.path.join(d, "again", "status.txt"))]
+    except OSError:
+        return set()
+    return {p[0] for p in lines if len(p) == 3 and p[1] == "0"}
+
+
+def new_failures(arch, d):
+    """The tests to run again: LTP's of the shard's directory D that failed and are not known to. (Only
+    what passed on Linux ran there. With many of them something is broken, not flaky: none.)"""
+    known, flaky = known_failures()
+    cases, _ = load([d], "ltp")
+    new = sorted(t for (t, _), st in cases.items() if st != "pass" and t not in flaky and arch not in known.get(t, ()))
+    if len(new) > 20:
+        print(f"report: {len(new)} new failures, not run again", file=sys.stderr)
+        return
+    print(" ".join(new))
+
+
+def against_known(runs):
+    """The report's section on LTP's failures against the known ones, and the new ones ("ARCH TEST: status")."""
+    known, flaky = known_failures()
+    new, gone, again = [], defaultdict(list), []
+    for (suite, arch), sides in sorted(runs.items()):
+        if suite != "ltp":
+            continue
+        lcases, _ = load(sides["linux"], suite)
+        dcases, dtests = load(sides["dockless"], suite)
+        again += [f"{arch} {t}" for d in sides["dockless"] for t in sorted(passed_again(d))]
+        for (t, _), st in compare(sorted(k for k, s in lcases.items() if s == "pass"), dcases, dtests):
+            # (not run: its shard was cut short, and the job of that failed by itself; or left out by ONLY)
+            if t in flaky or st == "not run":
+                continue
+            if st == "pass" and arch in known.get(t, ()):
+                gone[t].append(arch)
+            elif st != "pass" and arch not in known.get(t, ()):
+                new.append(f"{arch} {t}: {st}")
+    lines = []
+    if new:
+        lines += ["## New failures", "", "They pass on Linux and are not in `scripts/conformance/known-failures.txt`:", ""]
+        lines += [f"- {n}" for n in new] + [""]
+    if gone:
+        lines += ["## Known failures that pass now", "", "To take off `scripts/conformance/known-failures.txt`:", ""]
+        lines += [f"- {t} {' '.join(on)}" for t, on in sorted(gone.items())] + [""]
+    if again:
+        lines += ["## Passed only the second time", "", ", ".join(again), ""]
+    return lines, new
+
+
 def load(dirs, suite):
     """{(test, case): status} and {test: (exit status, seconds)} over the shards' directories."""
     cases, tests = {}, {}
@@ -49,7 +126,7 @@ def load(dirs, suite):
             name, rc, secs = parts[0], int(parts[1]), int(parts[2])
             tests[name] = (rc, secs)
             if suite == "ltp":
-                cases[(name, "")] = ltp_status(rc)
+                cases[(name, "")] = "pass" if name in passed_again(d) else ltp_status(rc)
                 continue
             # googletest's lines, every run of the test (run-in-container.sh runs it again past a case that hung
             # or killed it; those cases are in NAME.died)
@@ -153,6 +230,8 @@ def asked_for(only, runs):
 def main():
     if sys.argv[1] == "--passing":
         return passing(*sys.argv[2:6])
+    if sys.argv[1] == "--new":
+        return new_failures(*sys.argv[2:4])
     root, out = sys.argv[1], sys.argv[2]
     expect = None
     if len(sys.argv) > 3 and sys.argv[3] == "--expect":
@@ -240,10 +319,12 @@ def main():
     if only.strip():
         section, unmatched = asked_for(only, runs)
         md += [""] + section
-    md += [""] + details
+    section, new = against_known(runs)
+    md += [""] + section + details
     open(os.path.join(out, "report.md"), "w").write("\n".join(md) + "\n")
     json.dump(summary, open(os.path.join(out, "report.json"), "w"), indent=1)
     open(os.path.join(out, "complete"), "w").write("true\n" if complete else "false\n")
+    open(os.path.join(out, "new.txt"), "w").write("".join(n + "\n" for n in new))
     print("\n".join(md[: md.index("|---|---|---:|---:|---:|") + 1 + len(runs)]))
     if unmatched:
         sys.exit(f"report: no test ran for {' '.join(unmatched)}")

@@ -1,9 +1,11 @@
 name: Linux conformance
 
-# gVisor's syscall tests (arm64, amd64) and LTP's syscalls tests (arm64, amd64, i386), each run on Linux, as the
-# baseline, and on dockless under the translator on a hosted macOS runner; the report counts the cases
-# that pass on Linux and not on dockless (scripts/conformance). A report, not a gate: the run fails only
-# when a suite cannot be built or run.
+# LTP's syscalls tests (arm64, amd64, i386), and by hand gVisor's syscall tests (arm64, amd64), each run on
+# Linux, as the baseline, and on dockless under the translator on a hosted macOS runner; the report counts
+# the cases that pass on Linux and not on dockless (scripts/conformance). LTP runs on each push to main
+# that changes what it tests, and fails on a failure not in scripts/conformance/known-failures.txt, once
+# that has failed twice. It holds up no release. gVisor's is a report only: its shards do not all run to
+# their end yet.
 #
 # Caches: each suite per architecture under a key of its pinned version (scripts/conformance/versions.sh)
 # and its build script, so it is built once until one of them changes; dockless under a key of its
@@ -11,21 +13,23 @@ name: Linux conformance
 # workspace and across OSes, so the macOS jobs find what the Linux ones saved.
 on:
   push:
+    branches: [main]
     paths:
-      - .github/workflows/conformance.yml
+      - Sources/**
+      - Package.swift
+      - Package.resolved
+      - Makefile
+      - signing/**
       - scripts/conformance/**
-  schedule:
-    - cron: '0 18 * * *'  # 03:00 in Japan
+      - .github/workflows/conformance.yml
   workflow_dispatch:
     inputs:
       suites:
-        # ltp or gvisor: that suite's jobs alone, which wait on nothing of the other's (a fix checked on
-        # LTP waits neither on gVisor's 64 Linux shards nor on its 8 macOS ones). A run of one suite does not
-        # replace the issue's report.
+        # (a suite's jobs wait on nothing of the other's)
         description: The suites to run
         type: choice
-        options: [all, ltp, gvisor]
-        default: all
+        options: [ltp, gvisor, all]
+        default: ltp
       tests:
         # as "inotify* fcntl38": a fix checked in one job an architecture, on Linux and on dockless, with no
         # baseline cache read or kept. The names are the suite's: choose it above.
@@ -51,11 +55,11 @@ env:
 
 # Each suite has its own jobs (suite-, linux-, dockless-), so that one's need nothing of the other's; the
 # jobs of a kind share their steps (the YAML anchors) and differ in their matrix and needs. A run of one
-# suite (the workflow_dispatch input) skips the other's: inputs.suites is empty on a push or schedule.
+# suite skips the other's: inputs.suites, the workflow_dispatch input, is empty on a push, which is LTP's.
 jobs:
   suite-gvisor:
     name: Build ${{ matrix.suite }} ${{ matrix.arch }}
-    if: inputs.suites != 'ltp'
+    if: inputs.suites == 'gvisor' || inputs.suites == 'all'
     strategy:
       fail-fast: false
       matrix:
@@ -239,7 +243,7 @@ jobs:
     # after Linux: only what passed there runs here (what fails on Linux says nothing about dockless, and
     # what hangs there would cost each shard minutes a case)
     needs: [suite-gvisor, linux-gvisor, dockless-build]
-    if: ${{ !cancelled() && inputs.suites != 'ltp' && needs.dockless-build.result == 'success' }}
+    if: ${{ !cancelled() && (inputs.suites == 'gvisor' || inputs.suites == 'all') && needs.dockless-build.result == 'success' }}
     strategy:
       fail-fast: false
       matrix:
@@ -303,6 +307,19 @@ jobs:
           scripts/conformance/run.sh ${{ matrix.target.suite }} ${{ matrix.target.arch }} "$RUNNER_TEMP/suite" results ${{ matrix.shard }} "$DOCKLESS_SHARDS"
           bin/dockless version > results/host.txt
 
+      - name: Once more, what failed anew
+        # (a test that only sometimes fails on a shared runner is not a regression; report.py takes it as
+        # passed when it passes here)
+        if: matrix.target.suite == 'ltp'
+        env:
+          TIMEOUT: '1800'
+          LTP_TIMEOUT_MUL: '10'
+        run: |
+          new=$(python3 scripts/conformance/report.py --new ${{ matrix.target.arch }} results)
+          [ -n "$new" ] || exit 0
+          echo "again: $new"
+          ONLY=$new scripts/conformance/run.sh ltp ${{ matrix.target.arch }} "$RUNNER_TEMP/suite" results/again 0 1
+
       - name: The server's log
         if: always()
         run: cp "$RUNNER_TEMP/serve.log" results/serve.log 2>/dev/null || true
@@ -332,7 +349,7 @@ jobs:
   report:
     name: Report
     needs: [linux-gvisor, linux-ltp, dockless-gvisor, dockless-ltp]
-    if: always()
+    if: ${{ !cancelled() }}
     runs-on: ubuntu-24.04
     permissions:
       contents: read
@@ -353,9 +370,11 @@ jobs:
           SUITES: ${{ inputs.suites }}
           ONLY: ${{ inputs.tests }}
         run: |
-          targets=
-          [ "$SUITES" = ltp ] || targets="$targets gvisor-arm64 gvisor-amd64"
-          [ "$SUITES" = gvisor ] || targets="$targets ltp-arm64 ltp-amd64 ltp-386"
+          case "$SUITES" in
+            gvisor) targets="gvisor-arm64 gvisor-amd64" ;;
+            all) targets="gvisor-arm64 gvisor-amd64 ltp-arm64 ltp-amd64 ltp-386" ;;
+            *) targets="ltp-arm64 ltp-amd64 ltp-386" ;;
+          esac
           rc=0
           python3 scripts/conformance/report.py results report --expect "$LINUX_SHARDS" "$DOCKLESS_SHARDS" $targets || rc=$?
           cat report/report.md >> "$GITHUB_STEP_SUMMARY"
@@ -368,12 +387,12 @@ jobs:
           path: report
 
       - name: The report, on its issue
-        # (the nightly run's, on the default branch: one open issue labelled conformance-report, its
-        # description replaced each night, for those who read the repository and not the runs' artifacts,
-        # as an agent that picks a failure to fix; AGENTS.md. Only a complete report: when a dockless shard
-        # failed, the issue keeps the last one; and of both suites, whole)
+        # (LTP's, on the default branch: one open issue labelled conformance-report, its description
+        # replaced by each run, for those who read the repository and not the runs' artifacts, as an agent
+        # that picks a failure to fix; AGENTS.md. Only a complete report: when a dockless shard failed, the
+        # issue keeps the last one)
         if: >-
-          github.event_name != 'push' && (inputs.suites || 'all') == 'all' && !inputs.tests &&
+          !cancelled() && (inputs.suites || 'ltp') == 'ltp' && !inputs.tests &&
           github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
         env:
           GH_TOKEN: ${{ github.token }}
@@ -386,16 +405,24 @@ jobs:
           python3 - "$RUN" > body.md <<'PY'
           import sys
           md = open("report/report.md").read()
-          head = f"The nightly run's report, {sys.argv[1]} (every case in its report artifact's report.json).\n\n"
+          head = f"The last run's report, {sys.argv[1]} (every case in its report artifact's report.json).\n\n"
           limit = 65000 - len(head) - 200  # an issue's description holds 65536 characters
           if len(md) > limit:
               md = md[:md.rfind("\n", 0, limit)] + "\n\n… cut here: the rest is in the run's report artifact.\n"
           print(head + md)
           PY
-          gh label create conformance-report --color ededed --description "The nightly conformance report" 2>/dev/null || true
+          gh label create conformance-report --color ededed --description "The last conformance report on main" 2>/dev/null || true
           n=$(gh issue list --label conformance-report --state open --json number --jq '.[0].number')
           if [ -n "$n" ]; then
             gh issue edit "$n" --body-file body.md
           else
-            gh issue create --title "Linux conformance: the nightly report" --label conformance-report --body-file body.md
+            gh issue create --title "Linux conformance: the last report" --label conformance-report --body-file body.md
           fi
+
+      - name: New failures
+        # (last: the report is out either way)
+        if: ${{ !cancelled() }}
+        run: |
+          [ -s report/new.txt ] || exit 0
+          while read -r line; do echo "::error::$line"; done < report/new.txt
+          exit 1

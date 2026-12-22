@@ -16,10 +16,11 @@ the Linux programs' system calls, so there is no Linux kernel to lean on. [How i
 
 ## Fixing a Linux conformance failure
 
-The nightly workflow (`.github/workflows/conformance.yml`) runs gVisor's syscall tests and LTP's syscalls
-tests on Linux and on dockless, and lists every case that passes on Linux and not on dockless. Its report
-is the description of the open issue labelled `conformance-report`, refreshed each night (the whole of it,
-`report.json`, in the run's `report` artifact).
+`.github/workflows/conformance.yml` runs LTP's syscalls tests on Linux and on dockless at each push to main
+that changes the engine, and lists every test that passes on Linux and not on dockless. Its last report is
+the description of the open issue labelled `conformance-report` (the whole of it, `report.json`, in the
+run's `report` artifact). The failures known so far are in `scripts/conformance/known-failures.txt`; any
+other fails the run. gVisor's syscall tests run by hand only (`-f suites=gvisor`).
 
 1. Pick one row of the report: a test, or a group of its cases with one cause (the cases that hang or
    fail alike, as every `AllUDPSockets/...BasicReadWrite/N` of `socket_ip_udp_loopback_test`). One cause a
@@ -32,20 +33,15 @@ is the description of the open issue labelled `conformance-report`, refreshed ea
 3. Find the system call in the engine: `Sources/CDockless/sys` (`dispatch.c` routes them; `socket.c`,
    `file.c`, `procfs.c` ...). Fix the behavior, not the test's view of it: no special case for a test's
    name, path or values.
-4. Open a pull request whose description claims what now passes, a line each:
+4. Run the tests the fix is for, on each architecture, from the pushed branch (names or patterns; some ten
+   minutes, and the way to test a fix with no Mac at hand):
 
-       Conformance: gvisor amd64 socket_ip_udp_loopback_test AllUDPSockets/AllSocketPairTest.BasicReadWrite/*
-       Conformance: ltp arm64 accept01
+       gh workflow run conformance.yml --ref BRANCH -f suites=ltp -f tests='inotify* fcntl38'
 
-   `SUITE ARCH TEST [CASES]`: suite `gvisor` (arm64, amd64) or `ltp` (arm64, amd64, 386); CASES,
-   gVisor's only, googletest patterns joined by colons, none for every case of the test. Claim on each
-   architecture the fix is for (an engine fix is usually for all of them).
+   The run's summary has a table of them on both sides. When one fails, read its output and `serve.log` in the
+   run's `results-*` artifacts, fix, push, run again.
+5. Take the tests that pass now off `known-failures.txt`, in the same commit, and name them in the pull
+   request with the run's address.
 
-The pull request's check (`.github/workflows/conformance-pr.yml`) runs the claimed tests on Linux, then
-the claimed cases that pass there on dockless built from the pull request, and fails unless every one
-passes; its result is a comment on the pull request. dockless needs a Mac, so this check is where a fix is
-tested when there is none at hand: when it fails, read its comment and the run's `results-*` artifacts
-(each test's output, `serve.log`), fix, push again.
-
-Do not change `scripts/conformance/` or the workflows in a pull request that fixes a failure, and do not
-claim cases the change was not for.
+Do not add to `known-failures.txt` to get a run through, and do not change the rest of
+`scripts/conformance/` or the workflow in a pull request that fixes a failure.
