@@ -986,8 +986,8 @@ int vm_syscall(vtask_t *t) {
       if (!r) { call_fds_close(); return 0; }
       break;
     }
-    case 260: r = do_wait4(t, (int)a[0], a[1], (int)a[2]); break;
-    case 95: r = do_waitid(t, (int)a[0], (int)a[1], a[2], (int)a[3]); break;
+    case 260: r = do_wait4(t, (int)a[0], a[1], (int)a[2], a[3]); break;
+    case 95: r = do_waitid(t, (int)a[0], (int)a[1], a[2], (int)a[3], a[4]); break;
     case 140: case 141: r = do_sched(t, nr, a); break;  // setpriority, getpriority (vm/sched.c)
     case 283: r = do_membarrier(t, (int)a[0], (unsigned)a[1]); break;
     case 98: r = do_futex(t, a); if (vm_log && (vm_log > 2 || (r < 0 && (vm_log > 1 || (r != -11 && r != -110 && r != -4))))) fprintf(stderr, "[dockless] pid %d tid %d futex %llx op %llx val %llx ts %llx -> %lld\n", p->pid, t->tid, a[0], a[1], a[2], a[3], r); break;
@@ -1538,9 +1538,8 @@ int vm_syscall(vtask_t *t) {
       uint64_t u = c4[0], s = c4[1];
       if ((int)a[0] == -1) { u = c4[2]; s = c4[3]; }
       if ((int)a[0] == 1) { u = s = 0; cpu_thread_add(t->mport, &u, &s); }
-      struct rusage ru;
-      getrusage((int)a[0] == -1 ? RUSAGE_CHILDREN : RUSAGE_SELF, &ru);
-      int64_t o[18] = {(int64_t)(u / 1000000000), (int64_t)(u % 1000000000 / 1000), (int64_t)(s / 1000000000), (int64_t)(s % 1000000000 / 1000), ru.ru_maxrss / 1024};
+      int64_t o[18];
+      rusage_words(o, u, s, (int)a[0] == -1);
       r = user_write(m, a[1], o, sizeof o) ? -EFAULT : 0;
       break;
     }

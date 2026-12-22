@@ -740,7 +740,7 @@ void pt_job_locked(proc_t *p, int continued);
 int pt_first_traced_locked(const proc_t *p);
 int pt_by_parent_locked(const proc_t *p);
 int pt_clone_locked(vtask_t *t, vtask_t *nt, uint64_t flags);
-int pt_wait_locked(vtask_t *t, int kind, int id, int options, int exits, int *any, int *status);
+int pt_wait_locked(vtask_t *t, int kind, int id, int options, int exits, int *any, int *status, uint64_t cpu[2]);
 void pt_task_done_locked(vtask_t *t);
 int pt_held_locked(const proc_t *p);       // p's end not its parent's to see yet
 int pt_told_first_locked(proc_t *p);       // p ended: 1 if its tracer is told of it before its parent
@@ -801,10 +801,12 @@ int64_t do_execve(vtask_t *t, uint64_t gpath, uint64_t gargv, uint64_t genv);
 int exe_writers(int fd);
 unsigned cpu_thread_self(void);
 void cpu_thread_add(unsigned port, uint64_t *u, uint64_t *s);
-void proc_cpu_locked(proc_t *p, uint64_t out[4]);  // its user, system, children's user and system time (ns)  // a descriptor here has the file fd has open for writing
+void proc_cpu_locked(proc_t *p, uint64_t out[4]);
+void proc_cpu_both_locked(proc_t *p, uint64_t out[2]);  // its user, system, children's user and system time (ns)  // a descriptor here has the file fd has open for writing
 int64_t do_execve_path(vtask_t *t, const char *path, uint64_t gargv, uint64_t genv);
-int64_t do_wait4(vtask_t *t, int pid, uint64_t gstatus, int options);
-int64_t do_waitid(vtask_t *t, int idtype, int id, uint64_t infop, int options);
+void rusage_words(int64_t o[18], uint64_t user, uint64_t sys, int children);  // struct rusage, its times given (ns)
+int64_t do_wait4(vtask_t *t, int pid, uint64_t gstatus, int options, uint64_t gru);
+int64_t do_waitid(vtask_t *t, int idtype, int id, uint64_t infop, int options, uint64_t gru);
 int64_t do_kill(vtask_t *t, int pid, int sig);
 int64_t do_kill_pgrp_of(vtask_t *t, int pid, int sig);
 int64_t do_tkill(vtask_t *by, int tgid, int tid, int sig);
