@@ -368,6 +368,40 @@ enum Wire {
         for n in ["unit-in", "unit-out"] { #expect(Wire.call("DELETE", "/networks/\(n)").status == 204) }
     }
 
+    // -o dockless.egress.allow: the list as the engine's helper reads it, what is wrong with one said
+    @Test func egressLists() throws {
+        let made = try Egress.rules("Example.com, *.npmjs.org:443\nhost.docker.internal:* 10.0.0.0/8:22,192.168.1.9 *:0443, dotted.example.")
+        #expect(made == ["example.com web", "*.npmjs.org 443", "host.docker.internal *", "10.0.0.0/8 22", "192.168.1.9 web", "* 443", "dotted.example web"])
+        #expect(try Egress.rules("") == [])
+        for bad in [
+            "https://example.com", "example.com:0", "example.com:65536", "example.com:http", "a.*.com", "*example.com", "::1", "[::1]:80", "1.2.3", "10.0.0.0/33", "example.com/8",
+            "a..b",
+            "日本.jp", ":80", ".", "a b:c",
+        ] { #expect(throws: APIError.self, "\(bad)") { try Egress.rules(bad) } }
+
+        #expect(Wire.call("POST", "/networks/create", ["Name": "unit-eb", "Options": ["dockless.egress.allow": "http://x"]]).status == 400)
+        #expect(Wire.call("POST", "/networks/create", ["Name": "unit-eb", "Options": ["dockless.egress.alow": "x"]]).status == 400)
+        #expect(Wire.call("POST", "/networks/create", ["Name": "unit-e1", "Options": ["dockless.egress.allow": "b.test,a.test:22", "com.docker.network.x": "y"]]).status == 201)
+        #expect(Wire.call("POST", "/networks/create", ["Name": "unit-e2", "Internal": true, "Options": ["dockless.egress.allow": "c.test"]]).status == 201)
+        let ports: [String: Any] = ["80/tcp": [["HostPort": ""]]]
+        let a = create("unit-ea", ["Cmd": ["true"], "HostConfig": ["NetworkMode": "unit-e1", "PortBindings": ports]])
+        let s = create("unit-es", ["Cmd": ["true"], "HostConfig": ["NetworkMode": "container:unit-ea"]])
+        let i = create("unit-ei", ["Cmd": ["true"], "HostConfig": ["NetworkMode": "unit-e2", "PortBindings": ports]])
+        func rules(_ id: String) -> String? { try? String(contentsOfFile: "\(API.dir)/egress/\(id.prefix(12))", encoding: .utf8) }
+        func args(_ id: String) throws -> [String] { try API.launch(try #require(API.containers[id])).args }
+        #expect(rules(a) == "a.test 22\nb.test web\n" && rules(s) == rules(a) && rules(i) == "c.test web\n")
+        for id in [a, s, i] { #expect(try args(id).contains("--no-outbound") && args(id).contains("--egress")) }
+        #expect(try args(a).contains("-p") && !args(i).contains("-p"))
+        // both lists together; none on a network that leads out freely
+        #expect(Wire.call("POST", "/networks/unit-e2/connect", ["Container": "unit-ea"]).status == 200)
+        #expect(rules(a) == "a.test 22\nb.test web\nc.test web\n")
+        #expect(Wire.call("POST", "/networks/bridge/connect", ["Container": "unit-ea"]).status == 200)
+        #expect(try rules(a) == nil && !args(a).contains("--no-outbound") && !args(a).contains("--egress"))
+        for n in ["unit-es", "unit-ea", "unit-ei"] { remove(n) }
+        #expect(rules(i) == nil)
+        for n in ["unit-e1", "unit-e2"] { #expect(Wire.call("DELETE", "/networks/\(n)").status == 204) }
+    }
+
     @Test func mountOptions() throws {
         let mounts: [[String: Any]] = [
             ["Type": "bind", "Source": "~/files", "Target": "/files", "ReadOnly": true],

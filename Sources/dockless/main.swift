@@ -48,6 +48,9 @@ func dispatch(_ args: [String]) -> Int32 {
     case "service": return command(1) { try Service.main(rest) }
     case "unsupported": return command(1) { try Unsupported.main(rest) }
     case "__audio": return dkl_audio_main()
+    case "__egress":  // what a container kept in may reach outside, decided and connected (CDockless/egress.c)
+        guard rest.count == 1 else { return usage(2) }
+        return dkl_egress_main(rest[0])
     case "__gpu":
         guard rest.count == 2 else { return usage(2) }
         return dkl_gpu_renderer_main(rest[0], rest[1])

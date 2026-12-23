@@ -1,5 +1,6 @@
 // dockless's private directory, /etc/resolv.conf, the CPU count under /sys, and the /proc files sys/
 // answers (the VM's own processes are vm/procfs.c's).
+#include "../egress.h"
 #include "sys.h"
 
 static FILE *open_private(const char *path);
@@ -169,7 +170,7 @@ int sys_cpu_path(const char *name, char *out) {
 int resolv_path(char *out) {
   const char *priv = sys_private_dir();
   if (!priv) return -2;
-  snprintf(out, 4096, "%s/resolv.%s", priv, sys_net_closed() ? "closed" : "conf");  // (shared by every container)
+  snprintf(out, 4096, "%s/resolv.%s", priv, egress_on() ? "egress" : sys_net_closed() ? "closed" : "conf");  // (shared by every container)
   return 0;
 }
 
@@ -179,6 +180,10 @@ static void put_file(const char *path, const char *text);
 void sys_prepare_resolv(void) {
   char out[4096];
   if (resolv_path(out)) return;
+  if (egress_on()) {  // the helper's name server (egress.c)
+    put_file(out, "nameserver 10.89.255.253\n");
+    return;
+  }
   if (sys_net_closed()) {  // no name server is reached: a lookup not in /etc/hosts fails without a long wait
     put_file(out, "nameserver 127.0.0.1\noptions timeout:1 attempts:1\n");
     return;

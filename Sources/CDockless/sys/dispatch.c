@@ -1905,6 +1905,7 @@ void sys_dispatch(ctx_t *c) {
       r = recv_plain((int)A0, io_vec(c->io), io_count(c->io), msgf_l2d((int)A3), A4 ? &ss : NULL, &dl);
       if (r >= 0 && A4) {
         uint32_t len = c->args->namelen;
+        net_from((int)A0, &ss);
         so_addr4((int)A0, &ss, &dl);
         int nl = nnl && nl_index((int)A0) >= 0;
         if (!nl && sockaddr_unnamed(&ss, dl)) len = 0;

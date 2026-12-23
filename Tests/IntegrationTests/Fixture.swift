@@ -61,7 +61,7 @@ enum Fixture {
                 "filecalls", "synccalls", "proccalls", "memcalls", "sockpath", "pathflags", "fsizelimit", "txtbusy",
                 "newcalls", "tmpcalls", "memseals", "pipehup", "nodecalls", "fdcalls", "teecalls", "smallcalls", "anonsplice", "ptys", "procmem", "chroots", "residency",
                 "procinfo",
-                "ptrace", "ptraceset", "ptracedebug", "waitusage", "procdir", "retarget", "addrform",
+                "ptrace", "ptraceset", "ptracedebug", "waitusage", "procdir", "retarget", "addrform", "egress",
             ] {
                 jobs.append((p, pie, p))
             }
@@ -132,6 +132,24 @@ enum Fixture {
             return .failure(error)
         }
     }()
+
+    // a TCP listener of the Mac's own, on loopback: its descriptor and port
+    static func listener() -> (Int32, Int) {
+        let s = socket(AF_INET, SOCK_STREAM, 0)
+        var at = sockaddr_in()
+        at.sin_len = 16
+        at.sin_family = sa_family_t(AF_INET)
+        at.sin_addr.s_addr = UInt32(0x7f00_0001).bigEndian
+        var len = socklen_t(16)
+        withUnsafeMutablePointer(to: &at) {
+            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                _ = bind(s, $0, 16)
+                _ = getsockname(s, $0, &len)
+            }
+        }
+        listen(s, 16)
+        return (s, Int(UInt16(bigEndian: at.sin_port)))
+    }
 
     // zig, from PATH (or Homebrew's place, for a PATH without it)
     static var zig: String {

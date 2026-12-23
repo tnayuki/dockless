@@ -1,5 +1,6 @@
 // Process setup: the container's root, identities, network and sandbox, then the VM.
 #include "run.h"
+#include "egress.h"
 #include <dockless_store.h>
 #include "sys/sys.h"
 #include "vm/vcpu.h"
@@ -228,7 +229,8 @@ int dkl_exec(const dkl_options *o, const char *path, char *const argv[]) {
   if (o->no_outbound) {
     if (!o->net_dir || !o->ip) { fprintf(stderr, "dockless: --no-outbound needs --net and --ip\n"); return -22; }
     sys_net_close();
-  }
+    if (o->egress && egress_start(o->egress)) { fprintf(stderr, "dockless: cannot start the egress helper\n"); return -5; }
+  } else if (o->egress) { fprintf(stderr, "dockless: --egress needs --no-outbound\n"); return -22; }
   if (o->net_dir && o->ip) sys_net_config(o->net_dir, o->ip, (char **)o->publish, o->npublish);
   // keep the host cwd inside root when the caller's cwd is outside it
   char cwd[4096];
@@ -332,6 +334,7 @@ int dkl_main(int argc, char **argv) {
     else if (!strcmp(a, "--device") && !strcmp(v, "/dev/snd")) o.sound = 1;
     else if (!strcmp(a, "--gpu-dir")) o.gpu = v;
     else if (!strcmp(a, "--ip")) o.ip = v;
+    else if (!strcmp(a, "--egress")) o.egress = v;  // what --no-outbound still lets out (egress.c)
     else if (!strcmp(a, "--hosts")) { if (sys_net_hosts(v)) { fprintf(stderr, "dockless: --hosts %s: a file name in the --net directory\n", v); return 2; } }
     else if (!strcmp(a, "--publish") || !strcmp(a, "-p")) { if (o.npublish < 32) pubs[o.npublish++] = v; }
     else if (!strcmp(a, "--env") || !strcmp(a, "-e")) { if (nenv == 4096) { fprintf(stderr, "dockless: more than 4096 environment variables\n"); return 2; } envs[nenv++] = (char *)v; }
@@ -340,7 +343,7 @@ int dkl_main(int argc, char **argv) {
     i += 2;
   }
   if (argc - i < 2) {
-    fprintf(stderr, "usage: %s run [-t] [--device /dev/snd] [--net DIR --ip IP [--hosts FILE] [--no-outbound]] [-p GUEST:HOST]... [-e K=V]... ROOT PATH [ARGS...]\n", argv[0]);
+    fprintf(stderr, "usage: %s run [-t] [--device /dev/snd] [--net DIR --ip IP [--hosts FILE] [--no-outbound [--egress FILE]]] [-p GUEST:HOST]... [-e K=V]... ROOT PATH [ARGS...]\n", argv[0]);
     return 2;
   }
   o.root = argv[i];

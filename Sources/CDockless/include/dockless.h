@@ -23,6 +23,7 @@ typedef struct dkl_options {
   int tty;                         // the caller's stdin, a terminal, is the container's too (-t)
   const char *gpu;                 // --gpu-dir DIR: host renderer libraries, NULL disables the GPU
   int sound;                       // --device /dev/snd
+  const char *egress;              // --egress FILE: what no_outbound still lets out, through a helper process
   int no_outbound;                 // --no-outbound (with net_dir and ip): no connection leaves the containers' network
 } dkl_options;
 
@@ -31,17 +32,19 @@ typedef struct dkl_options {
 __attribute__((visibility("default"))) int dkl_exec(const dkl_options *o, const char *path, char *const argv[]);
 
 // Entry for `run [-t] [--ids U:U:U:G:G:G] [--env-fd N] [--path-cache 1] [--lower CHAIN]
-// [--net DIR --ip IP [--hosts FILE] [--no-outbound]] [-p G:H]... [-e K=V]... [-v HOST:GUEST[:ro]]... ROOT PATH [ARGS...]`: argv[0] is the
+// [--net DIR --ip IP [--hosts FILE] [--no-outbound [--egress FILE]]] [-p G:H]... [-e K=V]... [-v HOST:GUEST[:ro]]... ROOT PATH [ARGS...]`: argv[0] is the
 // program name and argv[1] is "run". --lower: ROOT holds only what the container changed, over an
 // image's chain (sys/overlay.c). -t: stdin is a terminal the container takes as its own; --env-fd
 // reads NUL-separated -e entries from an inherited fd (off the command line); --path-cache is for a
 // root only dockless changes; --hosts names the file of DIR that is /etc/hosts (DIR/hosts otherwise);
 // --no-outbound keeps the container from everything but the containers DIR/reach/IP lists;
+// --egress FILE lists what outside it may still reach (HOST PORT a line, egress.c), outside what the engine can write;
 // --hostname is the name uname gives (the Mac's otherwise); --control-fd: an inherited fd a server writes
 // Linux signal numbers to, a line each, for the container's first process. --accept-execs: the engine makes
 // docker exec's processes (vm/exec.c); --exec: PATH run in ROOT's engine instead, as its client (client.c).
 __attribute__((visibility("default"))) int dkl_main(int argc, char **argv);
 __attribute__((visibility("default"))) int dkl_audio_main(void);
+__attribute__((visibility("default"))) int dkl_egress_main(const char *rules);
 __attribute__((visibility("default"))) int dkl_gpu_renderer_main(const char *dir, const char *name);
 
 // 1 when the calling process is in a sandbox already (an app's App Sandbox): an engine it starts inherits

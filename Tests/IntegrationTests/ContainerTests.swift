@@ -736,6 +736,48 @@ import Testing
         #expect(try F.dockless(["/bin/true"], options: ["--no-outbound"]).status != 0)  // (its loopback would be the Mac's)
     }
 
+    // --egress: the helper's connections and name server, to a server of the Mac's (Guest/egress.c); the helper
+    // gone with the engine
+    @Test func egressHelper() throws {
+        let net = "\(F.data)/net-egress"
+        try? FileManager.default.removeItem(atPath: net)
+        try FileManager.default.createDirectory(atPath: net, withIntermediateDirectories: true)
+        try "127.0.0.1 localhost\n".write(toFile: "\(net)/hosts", atomically: true, encoding: .utf8)
+        let (fd, port) = F.listener()
+        defer { close(fd) }
+        let server = Thread {
+            while case let c = accept(fd, nil, nil), c >= 0 {
+                var buf = [UInt8](repeating: 120, count: 65536)
+                var total = 0
+                while case let n = read(c, &buf, buf.count), n > 0 { total += n }
+                var count = UInt32(total)
+                _ = write(c, &count, 4)
+                while total > 0 {
+                    let n = write(c, buf, min(total, buf.count))
+                    if n <= 0 { break }
+                    total -= n
+                }
+                close(c)
+            }
+        }
+        server.start()
+        let dir = "\(F.data)/egress-rules"
+        try FileManager.default.createDirectory(atPath: dir, withIntermediateDirectories: true)
+        let rules = "\(dir)/\(getpid())"
+        try "host.docker.internal \(port)\n".write(toFile: rules, atomically: true, encoding: .utf8)
+        defer { unlink(rules) }
+        let options = ["--net", net, "--ip", "10.89.0.2"]
+        let r = try F.dockless(["/tmp/dockless-tests/egress", "\(port)"], options: options + ["--no-outbound", "--egress", rules], timeout: 60)
+        #expect(r.status == 0 && r.stdout == "egress ok\n", "\(r.stdout) \(r.stderr)")
+        var left = true
+        for _ in 0..<50 where left {
+            left = F.run("/usr/bin/pgrep", ["-f", "__egress \(rules)"], timeout: 5).status == 0
+            if left { usleep(100_000) }
+        }
+        #expect(!left)
+        #expect(try F.dockless(["/bin/true"], options: options + ["--egress", rules]).status != 0)  // (not without --no-outbound)
+    }
+
     // Erlang's epmd on the virtual network: an IPv4 socket on 0.0.0.0 and an IPv6 one (IPV6_V6ONLY) on ::
     // of one port. A client by 127.0.0.1 is the IPv4 one's, by ::1 the IPv6 one's, each seeing a loopback
     // peer, as on Linux (checked on 6.8); the IPv6 one took both before, its IPv4 peer the container's

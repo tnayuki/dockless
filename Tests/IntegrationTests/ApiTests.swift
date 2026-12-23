@@ -318,21 +318,8 @@ import Testing
         try Self.alpine()
         for (n, inside) in [("inside", true), ("outside", false)] { #expect(try Self.call("POST", "/networks/create", ["Name": n, "Internal": inside]).status == 201) }
         // a server of the Mac's own
-        let mac = socket(AF_INET, SOCK_STREAM, 0)
+        let (mac, macPort) = Fixture.listener()
         defer { close(mac) }
-        var at = sockaddr_in()
-        at.sin_len = 16
-        at.sin_family = sa_family_t(AF_INET)
-        at.sin_addr.s_addr = UInt32(0x7f00_0001).bigEndian
-        var len = socklen_t(16)
-        withUnsafeMutablePointer(to: &at) {
-            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
-                _ = bind(mac, $0, 16)
-                _ = getsockname(mac, $0, &len)
-            }
-        }
-        listen(mac, 16)
-        let macPort = UInt16(bigEndian: at.sin_port)
 
         let serve = "while :; do nc -lk -p 8080 -e echo hello; done"
         for (name, net, cmd) in [("in-web", "inside", serve), ("out-web", "outside", serve), ("in-client", "inside", "sleep 1000"), ("alone", "none", serve)] {
@@ -359,9 +346,9 @@ import Testing
         #expect(try soon("in-client", "in-web"))
         #expect(try soon("out-web", "127.0.0.1"))
         #expect(try soon("alone", "127.0.0.1"))
-        #expect(try reaches("out-web", "host.docker.internal", Int(macPort)))
+        #expect(try reaches("out-web", "host.docker.internal", macPort))
         for name in ["in-client", "alone"] {
-            #expect(try !reaches(name, "10.89.255.254", Int(macPort)), "\(name)")
+            #expect(try !reaches(name, "10.89.255.254", macPort), "\(name)")
             #expect(try !reaches(name, try ip("out-web"), 8080), "\(name)")
             #expect(try !reaches(name, "1.1.1.1", 443), "\(name)")
         }
@@ -371,7 +358,56 @@ import Testing
         #expect(try Self.call("POST", "/networks/outside/connect", ["Container": "in-client"]).status == 409)
         // and one taken off its own: kept in at once
         #expect(try Self.call("POST", "/networks/outside/disconnect", ["Container": "out-web"]).status == 200)
-        #expect(try !reaches("out-web", "10.89.255.254", Int(macPort)))
+        #expect(try !reaches("out-web", "10.89.255.254", macPort))
+    }
+
+    // a network with -o dockless.egress.allow: what it lists is reached, nothing else outside, its containers and
+    // published ports as on any; another such network joined while it runs adds its list at once
+    @Test func networkWithAListOfWhatItAllows() throws {
+        let server = try Self.startServer()
+        let (mac, macPort) = Fixture.listener()
+        let (mac2, macPort2) = Fixture.listener()
+        defer {
+            close(mac)
+            close(mac2)
+            for n in ["eg-web", "eg-client"] { _ = try? Self.call("DELETE", "/containers/\(n)?force=1") }
+            for n in ["eg-one", "eg-two", "eg-open"] { _ = try? Self.call("DELETE", "/networks/\(n)") }
+            Self.stopServer(server)
+        }
+        try Self.alpine()
+        for (n, port) in [("eg-one", macPort), ("eg-two", macPort2)] {
+            let options = ["dockless.egress.allow": "example.com, host.docker.internal:\(port)"]
+            #expect(try Self.call("POST", "/networks/create", ["Name": n, "Options": options]).status == 201)
+        }
+        #expect(try Self.call("POST", "/networks/create", ["Name": "eg-open"]).status == 201)
+        let web: [String: Any] = [
+            "Image": "alpine:3.22", "Cmd": ["nc", "-lk", "-p", "8080", "-e", "echo", "hello"],
+            "HostConfig": ["NetworkMode": "eg-one", "PortBindings": ["8080/tcp": [["HostPort": ""]]]],
+        ]
+        #expect(try Self.call("POST", "/containers/create?name=eg-web", web).status == 201)
+        #expect(
+            try Self.call("POST", "/containers/create?name=eg-client", ["Image": "alpine:3.22", "Cmd": ["sleep", "1000"], "HostConfig": ["NetworkMode": "eg-one"]]).status == 201)
+        for n in ["eg-web", "eg-client"] { #expect(try Self.call("POST", "/containers/\(n)/start").status == 204) }
+        func sh(_ script: String) throws -> Int? {
+            let id = try Self.json("POST", "/containers/eg-client/exec", ["Cmd": ["sh", "-c", script]])["Id"] as? String ?? ""
+            _ = try Self.hijack("/exec/\(id)/start", ["Detach": false, "Tty": false], stdin: "")
+            return try Self.json("GET", "/exec/\(id)/json")["ExitCode"] as? Int
+        }
+        #expect(try sh("for i in $(seq 50); do nc -z eg-web 8080 && exit 0; sleep 0.1; done; exit 1") == 0)
+        let ports = ((try Self.json("GET", "/containers/eg-web/json")["NetworkSettings"] as? [String: Any])?["Ports"] as? [String: Any])?["8080/tcp"] as? [[String: String]]
+        let published = try #require(ports?.first?["HostPort"])
+        #expect(Fixture.words(Fixture.run("/usr/bin/nc", ["127.0.0.1", published], timeout: 10).stdout) == "hello")
+
+        #expect(try sh("nc -z -w 5 host.docker.internal \(macPort)") == 0)
+        #expect(try sh("nc -z -w 5 host.docker.internal \(macPort2)") != 0)
+        #expect(try sh("wget -T 20 -qO- http://example.com | grep -q 'Example Domain'") == 0)
+        #expect(try sh("nc -z -w 5 1.1.1.1 443 || nslookup www.example.com") != 0)
+
+        #expect(try Self.call("POST", "/networks/eg-two/connect", ["Container": "eg-client"]).status == 200)
+        #expect(try sh("nc -z -w 5 host.docker.internal \(macPort2)") == 0)
+        #expect(try Self.call("POST", "/networks/eg-two/disconnect", ["Container": "eg-client"]).status == 200)
+        #expect(try sh("nc -z -w 5 host.docker.internal \(macPort2)") != 0)
+        #expect(try Self.call("POST", "/networks/eg-open/connect", ["Container": "eg-client"]).status == 409)
     }
 
     // --link on the default bridge: the alias (and the linked container's name) resolves to it from the

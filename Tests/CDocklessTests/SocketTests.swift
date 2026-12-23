@@ -546,6 +546,39 @@ extension Engine {
             #expect(sys(206, reg(socketFd(2, 2)), addr(b.buf(4)), 4, 0, b.sin("8.8.8.8", 53), 16) == -101)
         }
 
+        // the egress helper's rules, and the addresses a name allowed is followed to
+        @Test func egressRules() {
+            defer { _ = egress_rules("") }
+            #expect(egress_rules("example.com web\n*.npmjs.org 443\ndb.test 5432\nany.test *\n10.1.0.0/16 22\n192.168.1.9 web\nbad\n") == 6)
+            for (name, port, ok) in [
+                ("example.com", 80, true), ("EXAMPLE.com", 443, true), ("example.com", 22, false), ("example.com", 0, true), ("www.example.com", 443, false),
+                ("notexample.com", 443, false), ("registry.npmjs.org", 443, true), ("a.b.npmjs.org", 443, true), ("npmjs.org", 443, false), ("evilnpmjs.org", 443, false),
+                ("registry.npmjs.org", 80, false), ("db.test", 5432, true), ("db.test", 443, false), ("any.test", 9, true), ("10.1.0.0", 22, false), ("", 443, false),
+            ] as [(String, Int32, Bool)] { #expect((egress_name_ok(name, port) == 1) == ok, "\(name):\(port)") }
+            for (ip, port, ok) in [(0x0A01_0203, 22, true), (0x0A02_0203, 22, false), (0x0A01_0203, 80, false), (0xC0A8_0109, 80, true), (0xC0A8_0108, 80, false)]
+                as [(UInt32, Int32, Bool)]
+            {
+                #expect((egress_ip_ok(ip, port) == 1) == ok, "\(String(ip, radix: 16)):\(port)")
+            }
+            #expect(egress_rules("* web\n") == 1 && egress_name_ok("a.b", 443) == 1 && egress_ip_ok(0x0808_0808, 443) == 0)
+            #expect(egress_rules("") == 0 && egress_name_ok("a.b", 443) == 0)
+
+            func isPublic(_ ip: String) -> Bool {
+                var ss = sockaddr_storage()
+                return withUnsafeMutableBytes(of: &ss) { raw in
+                    let v6 = ip.contains(":")
+                    raw.storeBytes(of: UInt8(v6 ? AF_INET6 : AF_INET), toByteOffset: 1, as: UInt8.self)
+                    #expect(inet_pton(v6 ? AF_INET6 : AF_INET, ip, raw.baseAddress!.advanced(by: v6 ? 8 : 4)) == 1)
+                    return egress_public(raw.baseAddress!.assumingMemoryBound(to: sockaddr.self)) == 1
+                }
+            }
+            for ip in ["1.1.1.1", "172.32.0.1", "100.128.0.1", "198.18.0.5", "2606:4700::1", "64:ff9b::101:101", "::ffff:1.1.1.1"] { #expect(isPublic(ip), "\(ip)") }
+            for ip in [
+                "0.0.0.0", "10.0.0.1", "127.0.0.1", "100.64.0.1", "169.254.169.254", "172.31.0.1", "192.168.0.1", "224.0.0.1", "255.255.255.255", "::1", "::", "fe80::1", "fd00::1",
+                "ff02::1", "::ffff:10.0.0.1", "64:ff9b::a00:1", "2002:a00:1::1", "2001::1",
+            ] { #expect(!isPublic(ip), "\(ip)") }
+        }
+
         // two UDP sockets on one published port (SO_REUSEPORT), connected to two places: each its own peer
         @Test func aPeerIsTheConnections() throws {
             let b = Box()

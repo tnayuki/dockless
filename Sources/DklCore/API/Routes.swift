@@ -26,6 +26,7 @@ extension API {
             let n = Network(id: newID(), name: name, driver: b["Driver"] as? String ?? "bridge", labels: b["Labels"] as? [String: String] ?? [:])
             n.options = b["Options"] as? [String: String] ?? [:]
             n.internal = b["Internal"] as? Bool ?? false
+            try Egress.check(n.options)
             networks[n.id] = n
             saveNetworks()
             event("network", "create", id: n.id, attrs: ["name": n.name, "type": n.driver])
@@ -57,12 +58,14 @@ extension API {
             let (networksBefore, configBefore) = (c.networks, c.hostConfig)
             if p[2] == "connect" {
                 if n.name == "none" ? !c.networks.isEmpty : c.networks["none"] != nil { throw APIError(403, noneAlone) }
-                // (its engine's sandbox was closed to the outside as it started, and does not open again)
-                if leadsOutside(n), keptIn(c), launched(c),
+                // (its engine's sandbox was closed to the outside as it started, and does not open again; nor is a helper
+                // started later. One it has takes the new network's list at once)
+                if leadsOutside(n) || n.options[Egress.option] != nil, keptIn(c), launched(c),
                     let spec = (try? Data(contentsOf: URL(fileURLWithPath: c.specPath))).flatMap({ try? JSONDecoder().decode(MonitorSpec.self, from: $0) }),
-                    spec.args.prefix(while: { $0 != c.rootfs }).contains("--no-outbound")
+                    case let options = spec.args.prefix(while: { $0 != c.rootfs }), options.contains("--no-outbound"),
+                    leadsOutside(n) || !options.contains("--egress")
                 {
-                    throw APIError(409, "Container \(c.id) was started with no network that leads outside: stop it, connect it to \(n.name) and start it again")
+                    throw APIError(409, "Container \(c.id) was started without the access \(n.name) gives: stop it, connect it to \(n.name) and start it again")
                 }
                 let ep = b["EndpointConfig"] as? [String: Any] ?? [:]
                 var ls = c.hostConfig["DklLinks"] as? [[String: String]] ?? []

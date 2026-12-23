@@ -142,6 +142,12 @@ int net_dest(int fd, struct sockaddr_storage *ss);
 int64_t net_bind(int fd, struct sockaddr_storage *ss, socklen_t dl);
 void net_view(int fd, struct sockaddr_storage *ss, int local);
 
+// ---- egress.c
+int egress_rules(const char *text);
+int egress_name_ok(const char *name, int port);
+int egress_ip_ok(uint32_t ip, int port);
+int egress_public(const struct sockaddr *sa);
+
 // ---- sys/procfs.c
 void sys_set_private_dir(const char *d);
 const char *sys_private_dir(void);
