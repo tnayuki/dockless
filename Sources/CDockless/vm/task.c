@@ -384,6 +384,7 @@ static void task_done(vtask_t *t) {
   proc_t *p = t->proc;
   if (t->mport && pthread_equal(t->host, pthread_self())) cpu_thread_add(t->mport, &p->cpu[0], &p->cpu[1]);  // (its time the process keeps)
   for (vtask_t **pp = &p->tasks; *pp; pp = &(*pp)->next) if (*pp == t) { *pp = t->next; break; }
+  if (!p->zombie) retarget_locked(t, ~t->blocked);
   pt_task_done_locked(t);
   if (p->ntasks == 1) {  // the last: its capabilities and mask, the zombie's, as Linux shows them till it is reaped
     pthread_mutex_lock(&dkl_ids_mu); p->leader_caps = t->caps; pthread_mutex_unlock(&dkl_ids_mu);
@@ -623,7 +624,7 @@ static void task_run(vtask_t *t) {
       t->restartable = 0;
       if (t->in_suspend) {  // (the mask the call puts in place itself: its caller's again)
         pthread_mutex_lock(&proc_lock);
-        t->blocked = t->suspend_mask; t->in_suspend = 0;
+        set_blocked_locked(t, t->suspend_mask); t->in_suspend = 0;
         pthread_mutex_unlock(&proc_lock);
       }
     }

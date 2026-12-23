@@ -235,8 +235,21 @@ void signal_proc_from(proc_t *p, int sig, const struct sinfo *si) {
   }
   si_keep(&p->si[sig], &p->rtq[sig >= 32 ? sig - 32 : 0], p->pending, sig, si);
   p->pending |= SIGBIT(sig);
-  for (vtask_t *t = p->tasks; t; t = t->next) if (!(t->blocked & SIGBIT(sig)) || sig == 9) { kick(t); break; }
+  for (vtask_t *t = p->tasks; t; t = t->next) if (!t->dead && (!(t->blocked & SIGBIT(sig)) || sig == 9)) { kick(t); break; }
   wake_waiters();
+}
+// t takes the lost signals no more (it blocks them now, or ends): its process's that are pending, which t may have
+// been the one woken for, go to another that does not block them, as Linux's retarget_shared_pending (proc_lock held)
+void retarget_locked(vtask_t *t, uint64_t lost) {
+  for (uint64_t r = t->proc->pending & lost; r; r &= r - 1) {
+    uint64_t bit = r & -r;
+    for (vtask_t *o = t->proc->tasks; o; o = o->next) if (o != t && !o->dead && !(o->blocked & bit)) { kick(o); break; }
+  }
+}
+void set_blocked_locked(vtask_t *t, uint64_t mask) {
+  uint64_t lost = mask & ~t->blocked;
+  t->blocked = mask;
+  retarget_locked(t, lost);
 }
 
 void kick_noop(int sig) { (void)sig; }
@@ -396,7 +409,7 @@ again:
   uint64_t old = t->in_suspend ? t->suspend_mask : t->blocked, was = t->blocked;
   int suspended = t->in_suspend;
   t->in_suspend = 0;
-  t->blocked = old | amask | ((flags & 0x40000000) ? 0 : SIGBIT(sig));  // SA_NODEFER
+  set_blocked_locked(t, old | amask | ((flags & 0x40000000) ? 0 : SIGBIT(sig)));  // SA_NODEFER
   if (flags & 0x80000000) p->act[sig].handler = 0;                      // SA_RESETHAND
   pthread_mutex_unlock(&proc_lock);
   regs_t r;
@@ -462,7 +475,7 @@ void do_sigreturn(vtask_t *t) {
     vcpu_set_fp(&t->vcpu, f->fp.fpcr, f->fp.fpsr, f->fp.v);
   }
   pthread_mutex_lock(&proc_lock);
-  t->blocked = f->uc_sigmask[0] & ~UNBLOCKABLE;
+  set_blocked_locked(t, f->uc_sigmask[0] & ~UNBLOCKABLE);
   pthread_mutex_unlock(&proc_lock);
 }
 
