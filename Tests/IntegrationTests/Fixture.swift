@@ -67,6 +67,7 @@ enum Fixture {
             jobs += [
                 x("x86_64-linux-musl", "x86", "x86"), x("x86-linux-musl", "i386", "i386"), x("x86_64-linux-musl", "pifutex-x86", "pifutex"),
                 x("x86_64-linux-musl", "vdso-x86", "vdso"), x("x86_64-linux-musl", "getfattr-x86", "getfattr"), x("x86-linux-musl", "vdso-i386", "vdso"),
+                x("x86-linux-musl", "ldt", "ldt"),
                 // record locks the same on each ISA, i386's two struct flocks too (FEX)
                 x("x86_64-linux-musl", "smallcalls-amd64", "smallcalls"), x("x86-linux-musl", "smallcalls-i386", "smallcalls"),
                 x("x86_64-linux-musl", "procmem-amd64", "procmem"), x("x86-linux-musl", "procmem-i386", "procmem"),

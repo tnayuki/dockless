@@ -225,6 +225,7 @@ struct fex_context {
   Calls calls;
   FEXCore::SignalDelegator signals{};
   CPU::gdt_segment gdt[8192]{};
+  fex_ldt ldt;
   decltype(Context::CreateNewContext(FEXCore::HostFeatures{})) ctx;
   std::vector<fex_thread *> live;
   LookupTable table;
@@ -521,7 +522,13 @@ fex_context *fex_create(mm *m, int compat) {
     c->gdt[5] = *cs;
     c->gdt[5].Type = 3;
   }
-  c->publish(segments, c->gdt, sizeof c->gdt, PROT_READ);
+  if (compat) {
+    // The GDT lives in each task's slot. The shared segment area is its LDT.
+    for (size_t i = 0; i < std::size(c->ldt.part); i++) {
+      c->ldt.part[i] = static_cast<U *>(fex_map(m, segments + i * chunk, PROT_READ));
+      memset(c->ldt.part[i], 0, chunk);
+    }
+  } else c->publish(segments, c->gdt, sizeof c->gdt, PROT_READ);
   c->table.map(m, 1);
   return c;
 }
@@ -535,11 +542,28 @@ mm *fex_thread::space() const { return owner->space; }
 bool fex_thread::compat() const { return owner->compat; }
 Context *fex_thread::context() const { return owner->ctx.get(); }
 
+// Linux reloads DS and ES on the CPUs using this mm. Bring running threads
+// back to the dispatcher so each can refresh its own saved bases there.
+void fex_thread::ldt_changed(pthread_mutex_t *lock) {
+  pthread_mutex_lock(lock);
+  for (auto t : owner->live) if (t->active) fex_poll(t);
+  pthread_mutex_unlock(lock);
+}
+
 void fex_enter(fex_thread *t, pthread_mutex_t *lock) {
   if (t->active) return; // resume a helper, retried fault or interrupted instruction
   auto c = t->owner;
   pthread_mutex_lock(lock);
   while (c->draining) pthread_cond_wait(&c->ready, lock);
+  if (t->ldt) {
+    auto &s = t->cpu();
+    auto base = [&](unsigned sel) {
+      auto bits = __atomic_load_n(&t->ldt->entry(sel >> 3), __ATOMIC_ACQUIRE);
+      return CPU::CalculateGDTBase(std::bit_cast<CPU::gdt_segment>(bits));
+    };
+    if (s.ds_idx & 4) s.ds_cached = base(s.ds_idx);
+    if (s.es_idx & 4) s.es_cached = base(s.es_idx);
+  }
   auto ranges = reinterpret_cast<CacheRange *>(t->poll() + 2);
   *std::copy(c->patches.begin(), c->patches.end(), ranges) = {};
   c->patches.clear();
@@ -631,6 +655,13 @@ fex_thread *fex_start(fex_context *c, regs_t *r, fex_thread *parent, U flags, U 
   s.callret_sp = 0;
   s.segment_arrays[0] = s.segment_arrays[1] = reinterpret_cast<CPU::gdt_segment *>(segments);
   if (c->compat) {
+    t->ldt = &c->ldt;
+    if (parent && parent->ldt != t->ldt) {
+      std::lock_guard guard(parent->ldt->lock);
+      t->ldt->installed = parent->ldt->installed;
+      if (t->ldt->installed)
+        for (size_t i = 0; i < std::size(t->ldt->part); i++) memcpy(t->ldt->part[i], parent->ldt->part[i], chunk);
+    }
     // mov %ax,%gs loads the base from this table in generated code. Keep
     // all 8192 selector offsets clear of other tasks, even invalid ones.
     t->gdt = static_cast<CPU::gdt_segment *>(fex_map(c->space, base + stride, PROT_READ));

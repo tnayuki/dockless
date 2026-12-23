@@ -78,6 +78,7 @@ FEX_API void fex_restart(fex_thread *t);
 FEX_API int fex_arch_prctl(fex_thread *t, uint64_t op, uint64_t arg);
 FEX_API int fex_read_tls(fex_thread *t, uint64_t addr, fex_tls *desc, int allocate);
 FEX_API void fex_set_tls(fex_thread *t, const fex_tls *desc);
+FEX_API int fex_modify_ldt(fex_thread *t, unsigned op, uint64_t addr, uint64_t count, pthread_mutex_t *lock);
 FEX_API int fex_thread_area(fex_thread *t, uint64_t addr, int set);
 FEX_API int fex_signal(fex_thread *t, int sig, uint64_t handler, uint64_t flags, uint64_t restorer,
                uint64_t mask, uint64_t alt, uint64_t size, const void *info);

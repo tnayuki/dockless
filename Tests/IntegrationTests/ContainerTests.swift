@@ -922,6 +922,11 @@ import Testing
         #expect(r.stderr.contains("FEX reset 50\n"))
     }
 
+    @Test(arguments: Fixture.hypervisor ? ["0", "1"] : ["1"]) func i386LocalDescriptors(mode: String) throws {
+        let r = try F.dockless(["/tmp/dockless-tests/ldt"], timeout: 30, env: ["DOCKLESS_TRANSLATE": mode])
+        #expect(r.status == 0 && r.stdout == "LDT ok\n", "translate=\(mode): \(r.stdout) \(r.stderr)")
+    }
+
     @Test func i386ProgramsRunWithFEX() throws {
         let r = try F.dockless(["/tmp/dockless-tests/i386"], env: ["DKL_TEST_FEX_RESET": "1"])
         #expect(r.status == 0 && r.stdout.split(separator: "\n") == ["i686 renamed", "i386 ok"], "\(r.stderr.suffix(300))")

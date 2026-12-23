@@ -1,5 +1,9 @@
 // x86-64 FS/GS bases and the i386 TLS descriptors in each thread's GDT.
 #include "FEXHost.h"
+#include <algorithm>
+#include <bit>
+#include <cstring>
+#include <vector>
 
 int fex_arch_prctl(fex_thread *t, U op, U arg) {
   if (op < 0x1001 || op > 0x1004) return -22;
@@ -41,8 +45,8 @@ void fex_set_tls(fex_thread *t, const fex_tls *d) {
     g.AVL = !!(d->flags & 64);
   }
   auto &s = t->cpu();
-  if ((s.gs_idx >> 3) == d->entry) s.gs_cached = d->base;
-  if ((s.fs_idx >> 3) == d->entry) s.fs_cached = d->base;
+  if (!(s.gs_idx & 4) && (s.gs_idx >> 3) == d->entry) s.gs_cached = d->base;
+  if (!(s.fs_idx & 4) && (s.fs_idx >> 3) == d->entry) s.fs_cached = d->base;
 }
 int fex_thread_area(fex_thread *t, U addr, int set) {
   fex_tls d{};
@@ -65,8 +69,55 @@ void fex_thread::restore_segment_bases() {
   auto &s = cpu();
   auto base = [&](uint16_t selector) {
     unsigned i = selector >> 3;
-    return !(selector & 4) && i >= first_tls && i < end_tls ? CPU::CalculateGDTBase(gdt[i]) : 0U;
+    if (selector & 4) {
+      std::lock_guard guard(ldt->lock);
+      return CPU::CalculateGDTBase(std::bit_cast<CPU::gdt_segment>(ldt->entry(i)));
+    }
+    return i >= first_tls && i < end_tls ? CPU::CalculateGDTBase(gdt[i]) : 0U;
   };
   s.gs_cached = base(s.gs_idx); s.fs_cached = base(s.fs_idx);
   s.es_cached = base(s.es_idx); s.ds_cached = base(s.ds_idx);
+}
+
+// modify_ldt reads packed descriptors but writes a struct user_desc. Take a
+// snapshot before copying to guest memory: user_write can take the mm lock.
+int fex_modify_ldt(fex_thread *t, unsigned op, U addr, U count, pthread_mutex_t *lock) {
+  auto &table = *t->ldt;
+  if (op == 0 || op == 2) {
+    size_t n = std::min<U>(count, op ? 128 : fex_ldt::size);
+    std::vector<uint8_t> bytes(n);
+    if (!op) {
+      std::lock_guard guard(table.lock);
+      if (!table.installed) return 0;
+      for (size_t at = 0; at < n; at += FEX_CHUNK)
+        memcpy(bytes.data() + at, table.part[at / FEX_CHUNK], std::min<size_t>(FEX_CHUNK, n - at));
+    }
+    return n && user_write(t->space(), addr, bytes.data(), n) ? -14 : int(n);
+  }
+  if (op != 1 && op != 0x11) return -38;
+  fex_tls d{};
+  if (count != sizeof d) return -22;
+  if (user_read(t->space(), addr, &d, sizeof d)) return -14;
+  d.flags &= 0x7f;
+  if (d.entry >= 8192 || ((d.flags & 6) == 6 && (op == 1 || !(d.flags & 32)))) return -22;
+  CPU::gdt_segment g{};
+  if (d.base || d.limit || (op != 1 && d.flags != 0x28)) {
+    CPU::SetGDTBase(&g, d.base);
+    CPU::SetGDTLimit(&g, d.limit);
+    g.Type = 1 | ((d.flags & 6) << 1) | ((d.flags & 8) ? 0 : 2);
+    g.S = 1;
+    g.DPL = 3;
+    g.D = d.flags & 1;
+    g.G = !!(d.flags & 16);
+    g.P = !(d.flags & 32);
+    g.AVL = op != 1 && (d.flags & 64);
+  }
+  {
+    std::lock_guard guard(table.lock);
+    // The translated selector load reads all eight bytes at once.
+    __atomic_store_n(&table.entry(d.entry), std::bit_cast<U>(g), __ATOMIC_RELEASE);
+    table.installed = true;
+  }
+  t->ldt_changed(lock);
+  return 0;
 }

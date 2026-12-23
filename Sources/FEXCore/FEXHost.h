@@ -2,6 +2,7 @@
 #pragma once
 #include "SwiftPM.h"
 #include "fex_host.h"
+#include <mutex>
 #include <FEXCore/Debug/InternalThreadState.h>
 
 using U = uint64_t;
@@ -14,12 +15,23 @@ void tell_cpuinfo(Context *ctx);
 
 constexpr U table_chunks = 256;  // of the lookup table each address space shares
 
+// All i386 threads in an address space use the same local descriptor table.
+// Its four guest chunks need not be contiguous in the host alias.
+struct fex_ldt {
+  static constexpr size_t size = 8192 * sizeof(U);
+  std::mutex lock;
+  bool installed = false;
+  U *part[size / FEX_CHUNK]{};
+  U &entry(unsigned i) { return part[i / (FEX_CHUNK / 8)][i % (FEX_CHUNK / 8)]; }
+};
+
 struct fex_thread {
   fex_context *owner;
   Thread *jit;
   Frame *frame;
   U base, number;
   CPU::gdt_segment *gdt = nullptr;  // host alias of this thread's i386 GDT
+  fex_ldt *ldt = nullptr;
   U watch_seq = 0;
   bool active = false;
   // Single step: this task looks up in a set of its own, holding one block of one instruction (host.cpp, step).
@@ -33,4 +45,5 @@ struct fex_thread {
   bool compat() const;
   Context *context() const;
   void restore_segment_bases();
+  void ldt_changed(pthread_mutex_t *lock);
 };

@@ -676,6 +676,10 @@ int vm_syscall(vtask_t *t) {
   }
   if (compat) {
     DBG("i386 sys %llu (%llx, %llx, %llx, %llx, %llx, %llx) tid %d\n", guest_nr, a[0], a[1], a[2], a[3], a[4], a[5], t->tid);
+    if (guest_nr == 123) {
+      fex_result(t->fex, fex_modify_ldt(t->fex, (unsigned)a[0], a[1], a[2], &m->lock));
+      return 0;
+    }
     if (guest_nr == 243 || guest_nr == 244) {
       fex_result(t->fex, fex_thread_area(t->fex, a[0], guest_nr == 243));
       return 0;
