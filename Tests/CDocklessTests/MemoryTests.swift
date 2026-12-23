@@ -676,6 +676,56 @@ extension Engine {
             #expect(c == 0xDD)
         }
 
+        @Test func sharedWritebackKeepsHostEdits() throws {
+            let b = Box()
+            let path = b.file("/shared", "abcd")
+            let fd = open(path, O_RDWR)
+            defer { close(fd) }
+            let m = mm_new()!
+            defer { mm_put(m) }
+            let s = UInt64(bitPattern: vm_mmap(m, 0, 4096, rw, 1, fd, 0))
+            #expect(peek(m, s) == 97)
+            // Edits on the Mac bypass the guest's write path, including on a page the guest later changes.
+            var edit: UInt8 = 88
+            try #require(pwrite(fd, &edit, 1, 0) == 1)
+            writeback(m, s, s + 4096)
+            #expect(b.text(path) == "Xbcd")
+            poke(m, s + 1, 89)
+            #expect(vm_madvise(m, s, 4096, 4) == 0)
+            writeback(m, s, s + 4096)
+            #expect(b.text(path) == "XYcd")
+            try #require(pwrite(fd, &edit, 1, 1) == 1)
+            munmap(m, s, 4096)
+            #expect(b.text(path) == "XXcd")
+        }
+
+        @Test func readOnlySharedFileGainsAWriter() throws {
+            let b = Box()
+            let path = b.host("/promoted")
+            try Data(repeating: 65, count: 4096 + 32768).write(to: URL(fileURLWithPath: path))
+            let reader = open(path, O_RDONLY)
+            let writer = open(path, O_RDWR)
+            defer {
+                close(reader)
+                close(writer)
+            }
+            let m = mm_new()!
+            defer { mm_put(m) }
+            let first = UInt64(bitPattern: vm_mmap(m, 0, 32768, 1, 1, reader, 4096))
+            #expect(peek(m, first + 16383) == 65 && peek(m, first + 16384) == 65)
+            // Both chunks were in memory before there was a writable view.
+            var edit: UInt8 = 88
+            try #require(pwrite(writer, &edit, 1, 4096 + 16382) == 1)
+            try #require(pwrite(writer, &edit, 1, 4096 + 16385) == 1)
+            let second = UInt64(bitPattern: vm_mmap(m, 0, 32768, rw, 1, writer, 4096))
+            poke(m, second + 16383, 89)
+            poke(m, second + 16384, 90)
+            writeback(m, second, second + 32768)
+            var bytes = [UInt8](repeating: 0, count: 4)
+            try #require(pread(writer, &bytes, 4, 4096 + 16382) == 4)
+            #expect(bytes == [88, 89, 90, 88])
+        }
+
         // CoreCLR's double mapping: a memfd mapped RX at a fixed address from an offset of a 4 KB page, and each page
         // written through a RW view of its own offset: all of them one object's pages
         @Test func sharedViewsAtPageOffsets() throws {

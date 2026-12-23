@@ -208,17 +208,11 @@ void unmap_range(mm_t *m, uint64_t start, uint64_t end) {
 void writeback(mm_t *m, uint64_t start, uint64_t end) {
   for (vma_t *v = vma_from(m, start); v && v->start < end; v = v->next) {
     if (v->obj && v->obj->fd >= 0 && v->end > start && v->start < end) {  // a shared file: its chunks, to its size
-      struct stat st;
-      if (sys_fd_fstat(v->obj->fd, &st)) continue;
-      uint64_t s0 = v->start > start ? v->start : start, e0 = v->end < end ? v->end : end;
-      for (uint64_t va = PG_TRUNC(s0); va < e0; va += PG) {
-        uint64_t off = (uint64_t)sobj_base(v->obj) + v->obj_off + (va - v->start);  // (the file's offset)
-        if (off >= (uint64_t)st.st_size) break;
-        uint64_t *e = pte_walk(m, m->root, va, 0);
-        if (!e || !has_frame(*e)) continue;
-        size_t n = st.st_size - off < PG ? st.st_size - off : PG;
-        if (pwrite(v->obj->fd, pa_host(*e & PTE_ADDR), n, off) < 0) {}
-      }
+      // The object owns its chunks even after MADV_DONTNEED removes their
+      // PTEs. Include those chunks in msync and in the final writeback.
+      uint64_t lo = v->start > start ? v->start : start, hi = v->end < end ? v->end : end;
+      uint64_t off = (uint64_t)sobj_base(v->obj) + v->obj_off + (lo - v->start);
+      sobj_sync(v->obj->fd, off, hi - lo, 0);
       continue;
     }
     if (!v->file || !(v->flags & MAP_SHARED) || v->end <= start || v->start >= end) continue;
@@ -1194,7 +1188,16 @@ int64_t vm_madvise(mm_t *m, uint64_t addr, uint64_t len, int advice) {
     uint64_t *e = pte_walk(m, m->root, va, 0);
     if (!e || !has_frame(*e)) continue;  // (a page without a frame first: most of a GC's range, and no area to look up)
     if (!v || va < v->start || va >= v->end) v = vma_find(m, va);  // (the same area while the range is in it)
-    if (!v || v->file || (v->flags & MAP_SHARED)) continue;
+    if (!v) continue;
+    if ((v->file && !(v->flags & MAP_SHARED)) || (v->obj && v->obj->fd >= 0)) {
+      // Drop private copies so the next fault reads the file again. A shared
+      // mapping gives up just its PTEs: the object keeps the file's contents.
+      uint64_t to = v->end < end ? v->end : end;
+      unmap_range(m, va, to);
+      va = to - PG;
+      continue;
+    }
+    if (v->flags & MAP_SHARED) continue;
     if (!(*e & PTE_SINGLE) && chunk_owners(*e & PTE_ADDR) > 1) cow_break(m, CH_TRUNC(va));
     if (v->special) pages_init(v, va, *e & PTE_ADDR, PG);  // (no file behind it: it cannot fail)
     else memset(pa_host(*e & PTE_ADDR), 0, PG);

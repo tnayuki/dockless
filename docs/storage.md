@@ -411,6 +411,14 @@ RUN, locked users hold it through RUN, and a private user finding it busy gets a
 - **File contents** are not part of a transaction. A write reaches the host file as it would on Linux, and
   `fsync` is the guest's to call.
 
+On APFS a sync can allocate a small file's holes. Before `fsync` or `fdatasync` the
+[engine](../Sources/CDockless/sys/file.c) walks a sparse file of up to 16 MiB through
+a separate open description, leaving the caller's offset alone. If the allocation
+grows it keeps the old extents for `SEEK_DATA` and `SEEK_HOLE` in a cache of 64 files
+with up to 64 holes each. It checks the device, inode, size, modification and change
+times, and reads back the hole to check it still holds zeros. An incomplete walk,
+an evicted entry or a failed check leaves the answer to the host filesystem.
+
 ### Several processes
 
 Every dockless process on a root (the container's engine, `docker exec`'s, a build step's) opens the database

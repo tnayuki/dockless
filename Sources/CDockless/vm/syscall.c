@@ -2020,6 +2020,11 @@ int vm_syscall(vtask_t *t) {
       if (parked) { park(t); __atomic_store_n(&t->asleep, nr == 63 || nr == 65 || nr == 75 || nr == 76 ? 2 : 1, __ATOMIC_RELAXED); }  // (a call that may wait: S meanwhile)
       int hfd0 = (int)a[0];  // the host fd, before the result takes x[0]
       int coherent = __atomic_load_n(&nfile_sobjs, __ATOMIC_RELAXED) != 0;
+      // SEEK_DATA and SEEK_HOLE must see stores through shared mappings, including
+      // in an extent that was a hole at the last fsync.
+      if (coherent && nr == 62 && (a[2] == 3 || a[2] == 4) && (int64_t)a[1] >= 0)
+        sobj_sync(hfd0, a[1], INT64_MAX - a[1], 0);
+      if (coherent && (nr == 82 || nr == 83)) sobj_sync(hfd0, 0, INT64_MAX, 0);
       // splice and copy_file_range (in, &off_in, out, &off_out, len) and sendfile (out, in, &off, count)
       int inout = nr == 76 || nr == 285;
       int moving = coherent && (inout || nr == 71);

@@ -1230,7 +1230,7 @@ void sys_dispatch(ctx_t *c) {
     case 61: r = do_getdents64_room((int)A0, c->io->flat.iov_base, c->io->size, A2 < 65536 ? A2 : 65536); break;
     case 62: {  // lseek (Linux's SEEK_DATA 3 and SEEK_HOLE 4 the Mac's 4 and 3)
       int wh = (int)A2 == 3 ? SEEK_DATA : (int)A2 == 4 ? SEEK_HOLE : (int)A2 > 4 ? -1 : (int)A2;
-      r = wh < 0 ? -22 : R(lseek((int)A0, (off_t)A1, wh));
+      r = wh < 0 ? -22 : wh == SEEK_DATA || wh == SEEK_HOLE ? R(seek_extent((int)A0, (off_t)A1, wh)) : R(lseek((int)A0, (off_t)A1, wh));
       if (r == 0 && A1 == 0 && A2 == 0) dir_rewound((int)A0);
       break;
     }
@@ -1512,15 +1512,17 @@ void sys_dispatch(ctx_t *c) {
     case 80: { struct stat s; if (stat_host((int)A0, NULL, &s) < 0) { r = R(-1); break; } struct lstat l; stat_d2l(&s, &l, NULL, (int)A0); r = copy_to_guest(A1, &l, sizeof l); break; }
     case 82: case 83: {  // fsync, fdatasync: a pipe, FIFO, socket or character device has nothing to sync, EINVAL (the Mac's says 0)
       struct stat st;
-      if (!fstat((int)A0, &st) && (S_ISFIFO(st.st_mode) || S_ISSOCK(st.st_mode) || S_ISCHR(st.st_mode))) { r = -22; break; }
-      r = R(fsync((int)A0)); break;
+      if (fstat((int)A0, &st)) { r = R(-1); break; }
+      if (S_ISFIFO(st.st_mode) || S_ISSOCK(st.st_mode) || S_ISCHR(st.st_mode)) { r = -22; break; }
+      r = R(sync_file((int)A0, &st)); break;
     }
     case 84: {  // sync_file_range: the whole file (macOS has no range); Linux's checks first (its three flags, no
       // negative offset or length, nothing past the largest offset; what is no file, directory, link or block device ESPIPE)
       struct stat st;
       if ((A3 & ~7ull) || (int64_t)A1 < 0 || (int64_t)A2 < 0 || (int64_t)(A1 + A2) < (int64_t)A1) { r = -22; break; }
-      if (!fstat((int)A0, &st) && !S_ISREG(st.st_mode) && !S_ISDIR(st.st_mode) && !S_ISLNK(st.st_mode) && !S_ISBLK(st.st_mode)) { r = -29; break; }
-      r = R(fsync((int)A0)); break;
+      if (fstat((int)A0, &st)) { r = R(-1); break; }
+      if (!S_ISREG(st.st_mode) && !S_ISDIR(st.st_mode) && !S_ISLNK(st.st_mode) && !S_ISBLK(st.st_mode)) { r = -29; break; }
+      r = R(sync_file((int)A0, &st)); break;
     }
     case 223: {  // fadvise64: advice only, taken as read (a pipe's: ESPIPE; advice there is none of, or a negative length: EINVAL)
       struct stat st;

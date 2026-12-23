@@ -1597,6 +1597,11 @@ import Testing
             "\(r.stdout) \(r.stderr)")
     }
 
+    @Test(arguments: ["seekholes", "seekholes-amd64", "seekholes-i386"]) func seekHolesAfterSync(_ guest: String) throws {
+        let r = try F.dockless(["/tmp/dockless-tests/\(guest)"], timeout: 30)
+        #expect(r.status == 0 && r.stdout == "sparse seek ok\n", "\(r.stdout) \(r.stderr)")
+    }
+
     // F_GETPIPE_SZ and F_SETPIPE_SZ (Guest/pipesz.c): a pipe says it holds 64 KiB and does, can grow to 1 MiB,
     // a larger size EPERM, FIONREAD what is in it at either end, a file, an
     // eventfd and a signalfd EBADF

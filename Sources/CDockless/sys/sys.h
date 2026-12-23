@@ -104,6 +104,8 @@ extern int (*dkl_proc_hook)(const char *guest, char *out, int follow, const char
 extern int (*dkl_anon_hook)(int fd);
 extern void (*dkl_rights_hook)(int via, const char *to, const int *h, int n, int sent);
 extern int dc_wanted;
+int sync_file(int fd, const struct stat *st);
+off_t seek_extent(int fd, off_t off, int whence);
 void dir_rewound(int fd);  // sys/file.c: lseek(fd, 0, SEEK_SET) on a directory, its listing from the start
 struct efds_entry {
   int rfd, wfd, sem, nonblock;

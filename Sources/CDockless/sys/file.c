@@ -287,6 +287,90 @@ wait_input:
   return put;
 }
 
+// APFS can allocate the holes in a small file on fsync. Remember the extents
+// it reported before the flush, while the file stays unchanged. Walk a new
+// open description so a simultaneous read never sees our seek position.
+// If any part of the walk fails, leave SEEK_DATA and SEEK_HOLE to the host.
+struct sparse_file {
+  dev_t dev;
+  ino_t ino;
+  off_t size;
+  struct timespec mtime, ctime;
+  int n;
+  struct { off_t start, end; } holes[64];
+};
+static struct sparse_file sparse[64];
+static pthread_mutex_t sparse_lock = PTHREAD_MUTEX_INITIALIZER;
+static unsigned sparse_next;
+static int unchanged(const struct sparse_file *s, const struct stat *st) {
+  return s->dev == st->st_dev && s->ino == st->st_ino && s->size == st->st_size &&
+         s->mtime.tv_sec == st->st_mtimespec.tv_sec && s->mtime.tv_nsec == st->st_mtimespec.tv_nsec &&
+         s->ctime.tv_sec == st->st_ctimespec.tv_sec && s->ctime.tv_nsec == st->st_ctimespec.tv_nsec;
+}
+int sync_file(int fd, const struct stat *st) {
+  if (!S_ISREG(st->st_mode) || st->st_size <= 0 || st->st_size > (16 << 20) || st->st_blocks * 512 >= st->st_size)
+    return fsync(fd);
+  struct sparse_file s = {st->st_dev, st->st_ino, st->st_size, st->st_mtimespec, st->st_ctimespec};
+  char path[PATH_MAX];
+  int f = fcntl(fd, F_GETPATH, path) < 0 ? -1 : open(path, O_RDONLY | O_NONBLOCK | O_CLOEXEC | O_NOFOLLOW_ANY);
+  if (f < 0) return fsync(fd);
+  struct stat check;
+  if (!fstat(f, &check) && unchanged(&s, &check)) {
+    off_t at = 0;
+    while (at < s.size) {
+      off_t hole = lseek(f, at, SEEK_HOLE);
+      if (hole == s.size) break;
+      if (hole < at || hole > s.size || s.n == 64) { s.n = 0; break; }
+      off_t data = lseek(f, hole, SEEK_DATA);
+      if (data < 0 && errno == ENXIO) data = s.size;
+      if (data <= hole || data > s.size) { s.n = 0; break; }
+      s.holes[s.n].start = hole;
+      s.holes[s.n++].end = at = data;
+    }
+  }
+  close(f);
+  if (fsync(fd)) return -1;
+  if (s.n && !fstat(fd, &check) && unchanged(&s, &check) && check.st_blocks > st->st_blocks) {
+    pthread_mutex_lock(&sparse_lock);
+    sparse[sparse_next++ % 64] = s;
+    pthread_mutex_unlock(&sparse_lock);
+  }
+  return 0;
+}
+off_t seek_extent(int fd, off_t off, int whence) {
+  struct stat st;
+  if (fstat(fd, &st) || !S_ISREG(st.st_mode) || off < 0 || off >= st.st_size) return lseek(fd, off, whence);
+  off_t target = -1, start = 0, end = 0;
+  pthread_mutex_lock(&sparse_lock);
+  for (unsigned i = 0; i < 64; i++) {
+    const struct sparse_file *s = &sparse[i];
+    if (!s->n || !unchanged(s, &st)) continue;
+    for (int j = 0; j < s->n; j++) {
+      if (s->holes[j].end <= off) continue;
+      if (whence == SEEK_HOLE) target = off < s->holes[j].start ? s->holes[j].start : off;
+      else if (off >= s->holes[j].start) target = s->holes[j].end;
+      start = s->holes[j].start;
+      end = s->holes[j].end;
+      break;
+    }
+    break;
+  }
+  pthread_mutex_unlock(&sparse_lock);
+  if (target < 0) return lseek(fd, off, whence);
+  // A host MAP_SHARED store may precede its timestamp change. Never skip
+  // nonzero data, even when size and both timestamps still match.
+  static const char zero[16384];
+  char buf[sizeof zero];
+  for (off_t pos = start; pos < end; ) {
+    size_t n = end - pos < (off_t)sizeof buf ? (size_t)(end - pos) : sizeof buf;
+    if (pread(fd, buf, n, pos) != (ssize_t)n || memcmp(buf, zero, n))
+      return lseek(fd, off, whence);
+    pos += n;
+  }
+  if (target == st.st_size && whence == SEEK_DATA) { errno = ENXIO; return -1; }
+  return lseek(fd, target, SEEK_SET);
+}
+
 // A directory's stream by its host fd. Host fds are the engine's, every guest process's in one: thousands of them
 // in a big program, so the table grows with the highest one listed. The table's lock only finds, adds and takes
 // out a stream, and pins it (refs: the table's and each call's); each stream has its own lock for reading it, so

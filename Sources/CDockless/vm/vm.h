@@ -114,6 +114,7 @@ typedef struct sobj {
   uint64_t phase;           // the file offsets its chunks start at, modulo 16 KB: the first mapping's. One object a
                             // file: a mapping at another phase is a skew area of it (vma_t), its pages the same memory
   uint64_t *chunks; size_t nchunks;
+  uint8_t **clean;           // writable shared files only, the bytes last loaded or written (NULL chunk for zeros)
   void (*release)(struct sobj *o);  // a device's memory (vm/gpu.c): its chunks given back by it, not chunk_put
   int fixed;                // a device's memory (Linux's VM_DONTEXPAND | VM_PFNMAP): mremap neither grows a mapping of it nor
                             // leaves one behind (MREMAP_DONTUNMAP)

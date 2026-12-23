@@ -182,6 +182,19 @@ static sobj_t *sobjs;
 static pthread_mutex_t sobj_lock = PTHREAD_MUTEX_INITIALIZER;
 int nfile_sobjs = 0;  // objects of files: while there are none, reads and writes skip the coherence step
 
+// Dirty bytes belong to the object. A view can discard its PTEs while other
+// views keep writing, and the Mac can edit the file behind all of them.
+static const uint8_t zeros[CH];
+static void saved_bytes(sobj_t *o, size_t i, size_t in, const uint8_t *data, size_t n) {
+  if (!o->clean) return;
+  if (!o->clean[i]) {
+    if (!memcmp(data, zeros, n)) return;
+    o->clean[i] = calloc(1, CH);
+    if (!o->clean[i]) DIE("shared file snapshot allocation failed");
+  }
+  memcpy(o->clean[i] + in, data, n);
+}
+
 sobj_t *sobj_file(int fd, uint64_t phase) {
   struct stat st;
   if (sys_fd_fstat(fd, &st)) return NULL;
@@ -194,6 +207,12 @@ sobj_t *sobj_file(int fd, uint64_t phase) {
     int acc = sys_fd_getfl(fd) & O_ACCMODE, have = o->fd >= 0 ? sys_fd_getfl(o->fd) & O_ACCMODE : -1;
     if (acc != O_RDONLY && have == O_RDONLY && o->fd_old < 0) { int d = sys_fd_dup(fd); if (d >= 0) { o->fd_old = o->fd; __atomic_store_n(&o->fd, d, __ATOMIC_RELEASE); } }
   } else { o = calloc(1, sizeof *o); o->refs = 1; o->dev = st.st_dev; o->ino = st.st_ino; o->fd = sys_fd_dup(fd); o->fd_old = -1; o->phase = phase; o->next = sobjs; sobjs = o; __atomic_add_fetch(&nfile_sobjs, 1, __ATOMIC_RELAXED); }
+  if (!o->clean && o->fd >= 0 && o->fd < VFD_BASE && (sys_fd_getfl(o->fd) & O_ACCMODE) == O_RDWR) {
+    // The first writable fd can arrive after a read-only view faulted pages in.
+    o->clean = calloc(o->nchunks ? o->nchunks : 1, sizeof *o->clean);
+    if (!o->clean) DIE("shared file snapshot table allocation failed");
+    for (size_t i = 0; i < o->nchunks; i++) if (o->chunks[i]) saved_bytes(o, i, 0, pa_host(o->chunks[i]), CH);
+  }
   pthread_mutex_unlock(&sobj_lock);
   return o;
 }
@@ -238,6 +257,10 @@ void sobj_put(sobj_t *o) {
   for (size_t k = 0; k < o->nchunks; k++) if (o->chunks[k]) chunk_put(o->chunks[k]);
   if (o->fd >= 0) sys_fd_close(o->fd);
   if (o->fd_old >= 0) sys_fd_close(o->fd_old);
+  if (o->clean) {
+    for (size_t i = 0; i < o->nchunks; i++) free(o->clean[i]);
+    free(o->clean);
+  }
   free(o->chunks);
   free(o);
 }
@@ -247,13 +270,20 @@ uint64_t sobj_chunk(sobj_t *o, size_t i) {
   if (i >= o->nchunks) {
     size_t n = i + 16;
     o->chunks = realloc(o->chunks, n * 8);
+    if (!o->chunks) DIE("shared object table allocation failed");
     memset(o->chunks + o->nchunks, 0, (n - o->nchunks) * 8);
+    if (o->clean) {
+      o->clean = realloc(o->clean, n * sizeof *o->clean);
+      if (!o->clean) DIE("shared file snapshot table allocation failed");
+      memset(o->clean + o->nchunks, 0, (n - o->nchunks) * sizeof *o->clean);
+    }
     o->nchunks = n;
   }
   if (!o->chunks[i]) {
     uint64_t pa = chunk_alloc();
     int64_t at = sobj_base(o) + (int64_t)(i * CH), skip = at < 0 ? -at : 0;  // (chunk 0 of a phase: from the file's start)
     if (o->fd >= 0 && sys_fd_pread(o->fd, (uint8_t *)pa_host(pa) + skip, CH - skip, (off_t)(at + skip)) < 0) {}
+    saved_bytes(o, i, 0, pa_host(pa), CH);
     o->chunks[i] = pa;
   }
   uint64_t pa = o->chunks[i];
@@ -296,15 +326,46 @@ void sobj_written(int hfd, uint64_t fileoff, uint64_t len, const uint8_t *src) {
       if (i < o->nchunks && o->chunks[i]) {
         uint8_t *c = (uint8_t *)pa_host(o->chunks[i]) + in;
         memcpy(c, src + done, n);
+        saved_bytes(o, i, in, src + done, n);
       }
       done += n;
     }
   }
   pthread_mutex_unlock(&sobj_lock);
 }
-// for calls that move file bytes (splice, copy_file_range, sendfile): the bytes about to
-// be read, written from the object's chunks to the file first; the bytes written, read back into
-// them after. Only those ranges, so nothing else of the file is touched.
+// A fault can bring in a whole chunk. Leave clean pages and sparse holes
+// alone. When the host edited a dirty page too, write only the runs the
+// guest changed. Snapshot each page before writing so a concurrent store
+// is still visible as a change on the next sync.
+static void sync_pages(sobj_t *o, size_t i, size_t in, uint64_t off, const uint8_t *src, size_t len) {
+  uint8_t disk[PG], data[PG];
+  while (len) {
+    size_t n = PG - (off & (PG - 1));
+    if (n > len) n = len;
+    const uint8_t *old = (o->clean[i] ? o->clean[i] : zeros) + in;
+    memcpy(data, src, n);
+    if (memcmp(data, old, n)) {
+      int same = pread(o->fd, disk, n, off) == (ssize_t)n && !memcmp(disk, old, n);
+      for (size_t at = 0; at < n;) {
+        if (!same && old[at] == data[at]) { at++; continue; }
+        size_t end = same ? n : at + 1;
+        while (end < n && old[end] != data[end]) end++;
+        ssize_t wrote = pwrite(o->fd, data + at, end - at, off + at);
+        if (wrote < 0 && errno == EINTR) continue;
+        if (wrote <= 0) break;
+        saved_bytes(o, i, in + at, data + at, (size_t)wrote);
+        at += (size_t)wrote;
+      }
+    }
+    in += n;
+    off += n;
+    src += n;
+    len -= n;
+  }
+}
+
+// File transfers flush their source before reading and reload the destination
+// afterwards. Only the ranges involved in the transfer are synchronized.
 void sobj_sync(int hfd, uint64_t off, uint64_t len, int reload) {
   struct stat st;
   if (hfd < 0 || !len || sys_fd_fstat(hfd, &st) || !S_ISREG(st.st_mode)) return;
@@ -318,8 +379,18 @@ void sobj_sync(int hfd, uint64_t off, uint64_t len, int reload) {
       uint64_t i = (at - base) / CH, in = (at - base) % CH, n = CH - in < end - at ? CH - in : end - at;
       if (o->chunks[i]) {
         uint8_t *c = (uint8_t *)pa_host(o->chunks[i]) + in;
-        if (reload) { ssize_t got = sys_fd_pread(o->fd, c, n, (off_t)at); if (got >= 0 && (uint64_t)got < n) memset(c + got, 0, n - got); }
-        else if (at < (uint64_t)st.st_size && pwrite(o->fd, c, at + n > (uint64_t)st.st_size ? st.st_size - at : n, (off_t)at) < 0) {}
+        if (reload) {
+          // Keep the file bytes separate until the snapshot is recorded.
+          // The guest can store to c without taking the object lock.
+          uint8_t data[CH];
+          ssize_t got = sys_fd_pread(o->fd, data, n, (off_t)at);
+          if (got >= 0) {
+            if ((uint64_t)got < n) memset(data + got, 0, n - got);
+            saved_bytes(o, i, in, data, n);
+            memcpy(c, data, n);
+          }
+        } else if (o->clean && at < (uint64_t)st.st_size)
+          sync_pages(o, i, in, at, c, at + n > (uint64_t)st.st_size ? st.st_size - at : n);
       }
       at += n;
     }
@@ -339,6 +410,7 @@ void sobj_truncate_st(const struct stat *stp, uint64_t size) {
       if (!o->chunks[i]) continue;
       uint64_t from = i == rel / CH ? rel % CH : 0;
       memset((uint8_t *)pa_host(o->chunks[i]) + from, 0, CH - from);
+      if (o->clean && o->clean[i]) memset(o->clean[i] + from, 0, CH - from);
     }
   }
   pthread_mutex_unlock(&sobj_lock);

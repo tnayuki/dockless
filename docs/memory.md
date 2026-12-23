@@ -111,7 +111,15 @@ that size. `MREMAP_DONTUNMAP` leaves the old range mapped without its pages: pri
 read zero, and other pages come from the file or object again. A device's memory and the vDSO's
 areas neither grow nor take `MREMAP_DONTUNMAP`, as with Linux's `VM_DONTEXPAND`.
 
-A file's object holds what its shared mappings wrote until `munmap` or `msync` writes it back.
+A file's object holds what its shared mappings wrote. Unmapping, `msync`, a file
+sync and a search for data or holes can write it back. A writable shared file
+keeps the bytes last loaded or written for each resident chunk, with a null
+entry for an all-zero initial chunk. Writeback compares each 4 KiB page with
+that snapshot. It skips clean pages and sparse holes. If the Mac also edited
+a dirty page, it writes only the runs of bytes changed by the guest. A host
+edit does not by itself refresh an already resident mapping. `MADV_DONTNEED`
+drops the file mapping's PTEs. A shared object retains its contents for the next
+fault, while a private mapping loses its private changes to those pages.
 A private mapping of the same file reads its first contents from the file, then overlays the
 bytes any shared object of the file holds (`sobj_overlay`, keyed by the device and inode
 `mapped_file_t` records). On Linux an untouched private page is the page cache's, so it sees
