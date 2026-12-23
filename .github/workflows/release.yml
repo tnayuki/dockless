@@ -29,14 +29,13 @@ jobs:
         run: make check
 
       - name: zig, for tini and the integration tests' guest programs
-        run: |
-          set -euo pipefail
-          zig=zig-aarch64-macos-0.17.1
-          curl -fsSL -o "$RUNNER_TEMP/$zig.tar.xz" "https://ziglang.org/download/0.17.1/$zig.tar.xz"
-          echo "75f1bc7a1e9852f17ec9a0c1895f767c4ec56d46bc8a834920eece1d0359dd8d  $RUNNER_TEMP/$zig.tar.xz" | shasum -a 256 -c -
-          tar -xJf "$RUNNER_TEMP/$zig.tar.xz" -C "$RUNNER_TEMP"
-          echo "$RUNNER_TEMP/$zig" >> "$GITHUB_PATH"
-          echo "ZIG_GLOBAL_CACHE_DIR=$RUNNER_TEMP/zig-cache" >> "$GITHUB_ENV"
+        # (its cache is .zig-cache, kept by the steps below)
+        # (it takes a mirror at random, and waits long for one that does not answer)
+        timeout-minutes: 10
+        uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29  # v2.2.1
+        with:
+          version: 0.17.1
+          use-cache: false
 
       - name: zig's cache, from an earlier run
         # The integration tests build their guest programs (Tests/IntegrationTests/Guest) with zig for
@@ -44,7 +43,7 @@ jobs:
         id: zigcache
         uses: actions/cache/restore@v4
         with:
-          path: ${{ runner.temp }}/zig-cache
+          path: .zig-cache
           key: zig-0.17.1-${{ hashFiles('Tests/IntegrationTests/Guest/**', 'scripts/build-init.sh') }}
           restore-keys: zig-0.17.1-
 
@@ -81,7 +80,7 @@ jobs:
         if: always() && steps.zigcache.outputs.cache-hit != 'true'
         uses: actions/cache/save@v4
         with:
-          path: ${{ runner.temp }}/zig-cache
+          path: .zig-cache
           key: zig-0.17.1-${{ hashFiles('Tests/IntegrationTests/Guest/**', 'scripts/build-init.sh') }}${{ steps.integration.outcome != 'success' && format('-partial-{0}', github.run_id) || '' }}
 
       - name: The GPU's sources and build, from an earlier run
@@ -140,7 +139,7 @@ jobs:
 
       - name: Publish the tag's Release
         if: ${{ startsWith(github.ref, 'refs/tags/v') }}
-        uses: softprops/action-gh-release@v3
+        uses: softprops/action-gh-release@b8fc24e13ab96efed5a0dd7ec0e96411a26065e3  # v3.1.0
         with:
           files: dockless.zip
           # a re-run leaves the published archive as it is; the cask's sha256 is that archive's
