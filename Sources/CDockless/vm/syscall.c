@@ -712,7 +712,7 @@ int vm_syscall(vtask_t *t) {
     int bad = fex_sigreturn(t->fex, &mask, &alt, &size);
     pthread_mutex_lock(&proc_lock);
     if (bad) proc_exit_locked(p, 11);
-    else { t->blocked = mask & ~UNBLOCKABLE; t->alt_sp = alt; t->alt_size = size; }
+    else { set_blocked_locked(t, mask & ~UNBLOCKABLE); t->alt_sp = alt; t->alt_size = size; }
     pthread_mutex_unlock(&proc_lock);
     return bad != 0;
   }
@@ -751,7 +751,7 @@ int vm_syscall(vtask_t *t) {
       if (user_read(m, mp, &set, sizeof set)) { r = -EFAULT; goto call_done; }
       pthread_mutex_lock(&proc_lock);
       t->suspend_mask = t->blocked; t->in_suspend = 1;
-      t->blocked = set & ~UNBLOCKABLE;
+      set_blocked_locked(t, set & ~UNBLOCKABLE);
       drop_ignored_locked(t);  // (those its mask lets through, ignored: gone now, as Linux's)
       pthread_mutex_unlock(&proc_lock);
       masked = 1;
@@ -1036,8 +1036,7 @@ int vm_syscall(vtask_t *t) {
       pthread_mutex_lock(&proc_lock);
       r = a[2] ? user_write(m, a[2], &t->blocked, 8) : 0;
       if (!r && a[1]) {
-        if (a[0] == 0) t->blocked |= set; else if (a[0] == 1) t->blocked &= ~set; else t->blocked = set;
-        t->blocked &= ~UNBLOCKABLE;
+        set_blocked_locked(t, (a[0] == 0 ? t->blocked | set : a[0] == 1 ? t->blocked & ~set : set) & ~UNBLOCKABLE);
       }
       pthread_mutex_unlock(&proc_lock);
       break;
@@ -1056,7 +1055,7 @@ int vm_syscall(vtask_t *t) {
       if (user_read(m, a[0], &set, 8)) { r = -EFAULT; break; }
       pthread_mutex_lock(&proc_lock);
       t->suspend_mask = t->blocked; t->in_suspend = 1;
-      t->blocked = set & ~UNBLOCKABLE;
+      set_blocked_locked(t, set & ~UNBLOCKABLE);
       drop_ignored_locked(t);  // (those its mask lets through, ignored: gone now, as Linux's)
       if (!deliverable(t) && !t->dead) { pthread_mutex_unlock(&proc_lock); park(t); pthread_mutex_lock(&proc_lock); }
       while (!deliverable(t) && !t->dead) sleep_wait(&proc_cond, &proc_lock, NULL);
@@ -2219,7 +2218,7 @@ call_done:
   if (masked) {
     pthread_mutex_lock(&proc_lock);
     drop_ignored_locked(t);  // (those the call's mask let through, ignored: gone, as on Linux)
-    if (!(r == -4 && deliverable(t))) { t->blocked = t->suspend_mask; t->in_suspend = 0; }
+    if (!(r == -4 && deliverable(t))) { set_blocked_locked(t, t->suspend_mask); t->in_suspend = 0; }
     pthread_mutex_unlock(&proc_lock);
   }
   t->in_call = 0;

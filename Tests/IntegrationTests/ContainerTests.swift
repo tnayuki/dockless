@@ -1180,6 +1180,12 @@ import Testing
                 == "nowait=0 pid_ok=1 code=1 status=7 again=0 pid_ok=1 nohang=0 pid=0 killed=0 code=1 sig=15 group=-1,0 own=1 none=-1 errno_ok=1\n")
     }
 
+    // a process's signal goes to another thread when the one told of it blocks it or ends
+    @Test(arguments: ["retarget", "retarget-amd64", "retarget-i386"], [false, true]) func processSignalsFindAnotherThread(_ guest: String, translated: Bool) throws {
+        let r = try F.dockless(["/tmp/dockless-tests/\(guest)"], timeout: 60, env: translated ? ["DOCKLESS_TRANSLATE": "1"] : [:])
+        #expect(r.status == 0 && r.stdout == "blocks ok\nends ok\n", "\(r.stdout) \(r.stderr)")
+    }
+
     // wait4's and waitid's rusage: the child's CPU time and its waited-for children's, i386's words too
     @Test(arguments: ["waitusage", "waitusage-amd64", "waitusage-i386"]) func waitUsageAsLinux(_ guest: String) throws {
         let want = """

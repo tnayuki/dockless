@@ -689,6 +689,8 @@ void signal_task_locked(vtask_t *t, int sig);
 void signal_proc_locked(proc_t *p, int sig);
 void signal_task_from(vtask_t *t, int sig, const struct sinfo *si);  // (si: what it carries; NULL none, SI_USER from outside)
 void signal_proc_from(proc_t *p, int sig, const struct sinfo *si);
+void retarget_locked(vtask_t *t, uint64_t lost);
+void set_blocked_locked(vtask_t *t, uint64_t mask);
 struct sinfo sig_take_locked(vtask_t *t, int sig);  // a pending signal taken (the thread's, else its process's): what it carries
 void sig_siginfo(uint8_t *out, int sig, const struct sinfo *s);   // as a siginfo_t (128 bytes, zeroed first)
 void sig_ssi(uint8_t *out, int sig, const struct sinfo *s);       // as a signalfd_siginfo (128 bytes)
