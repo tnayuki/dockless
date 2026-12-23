@@ -110,7 +110,7 @@ Separate entries with commas or spaces.
 | `example.com` | That name on ports 80 and 443 |
 | `example.com:5432`, `example.com:*` | One port, or every port |
 | `*.example.com` | The names below it, not `example.com` itself |
-| `*` | Every name |
+| `*` | Every name except the Mac's |
 | `192.168.1.9:22`, `10.0.0.0/8:*` | IPv4 addresses, for programs that connect to an address and for names that resolve to a private one |
 | `host.docker.internal:3000` | A service on the Mac |
 
@@ -125,10 +125,26 @@ too gives it full access.
 - The name server answers A queries. Programs that need SRV, TXT or MX records will not find them.
 - dockless connects to the host after the program's own connect has succeeded. If the host
   cannot be reached, the program sees a connection reset.
-- A list is fixed when the network is created. `docker network connect` to a second network
-  with a list takes effect at once if the container already started with one. Otherwise
-  stop it first.
+- A container started with a list can join and leave other networks while it runs, and
+  what it may reach changes at once. On an ordinary network it reaches everything except by UDP, until it is restarted.
+  A container started without outside access must be stopped first.
+- A container started on an ordinary network and a network with a list has full access and no use for the list.
+  If it leaves the ordinary network while it runs, it reaches nothing outside, listed hosts included, until it is restarted.
 - The lists do not apply to `docker build`.
+
+See what a container connected to and what was refused, then change the list. Changes
+apply to running containers at once. Connections already open stay open.
+
+```sh
+dockless egress log CONTAINER              # --refused: only what was refused
+dockless egress list agent
+dockless egress allow agent pypi.org files.pythonhosted.org
+dockless egress remove agent db.example.com:5432
+```
+
+To find out what a program needs, start with an empty list (`dockless.egress.allow=`) and
+allow what the log shows. The log leaves out refused UDP, keeps the latest 4 to 8 MB and goes with the container.
+A changed list is not written back to a Compose file.
 
 ### Platforms
 

@@ -179,8 +179,11 @@ mounted read-only still accepts connections.
     and relays the data. It takes no connection the engine did not announce.
   - A name that resolves to a private, link-local or loopback address, or to one of the Mac's own,
     is not followed unless a rule allows that address.
+  - It logs each connection and refusal to `egress.log` in the container's directory.
+  - If the container joins an ordinary network while it runs, its engine's profile cannot open
+    again. The server then writes rules that allow everything, and connections still go through the helper.
   - The helper parses the guest's DNS queries, so it runs in a Seatbelt profile that allows
-    IP connections, the system resolver and reading the rules. If the helper
+    IP connections, the system resolver, reading the rules and writing the log. If the helper
     ends, the container reaches nothing outside.
 - **No seccomp profile is applied by default.** Use
   `docker run --security-opt seccomp=FILE` to apply a Docker profile to a

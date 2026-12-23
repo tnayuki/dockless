@@ -370,7 +370,7 @@ import Testing
         defer {
             close(mac)
             close(mac2)
-            for n in ["eg-web", "eg-client"] { _ = try? Self.call("DELETE", "/containers/\(n)?force=1") }
+            for n in ["eg-web", "eg-client", "eg-other"] { _ = try? Self.call("DELETE", "/containers/\(n)?force=1") }
             for n in ["eg-one", "eg-two", "eg-open"] { _ = try? Self.call("DELETE", "/networks/\(n)") }
             Self.stopServer(server)
         }
@@ -407,7 +407,47 @@ import Testing
         #expect(try sh("nc -z -w 5 host.docker.internal \(macPort2)") == 0)
         #expect(try Self.call("POST", "/networks/eg-two/disconnect", ["Container": "eg-client"]).status == 200)
         #expect(try sh("nc -z -w 5 host.docker.internal \(macPort2)") != 0)
-        #expect(try Self.call("POST", "/networks/eg-open/connect", ["Container": "eg-client"]).status == 409)
+
+        // its published ports stay the ones it started with, and are said to be
+        #expect(try Self.call("POST", "/networks/eg-one/disconnect", ["Container": "eg-web"]).status == 200)
+        let still = ((try Self.json("GET", "/containers/eg-web/json")["NetworkSettings"] as? [String: Any])?["Ports"] as? [String: Any])?["8080/tcp"] as? [[String: String]]
+        #expect(still?.first?["HostPort"] == published)
+        #expect(Fixture.words(Fixture.run("/usr/bin/nc", ["127.0.0.1", published], timeout: 10).stdout) == "hello")
+        #expect(try Self.call("POST", "/networks/eg-one/connect", ["Container": "eg-web"]).status == 200)
+
+        // the list changed by the command, while the container runs
+        func command(_ args: String...) -> (status: Int32, stdout: String, stderr: String) {
+            let r = Fixture.run(Fixture.binary, ["egress"] + args + ["--socket", Self.sock], timeout: 20, env: ["DOCKLESS_HOME": Self.home])
+            return (r.status, r.stdout, r.stderr)
+        }
+        #expect(command("allow", "eg-one", "host.docker.internal:\(macPort2)").status == 0)
+        #expect(try sh("nc -z -w 5 host.docker.internal \(macPort2)") == 0)
+        #expect(command("list", "eg-one").stdout == "example.com\nhost.docker.internal:\(macPort)\nhost.docker.internal:\(macPort2)\n")
+        #expect(command("remove", "eg-one", "host.docker.internal:\(macPort2)").status == 0)
+        #expect(try sh("nc -z -w 5 host.docker.internal \(macPort2)") != 0)
+        let missing = command("remove", "eg-one", "nope.test")
+        #expect(missing.status == 1 && missing.stderr.contains("nope.test is not in the list"), "\(missing.stderr)")
+
+        // what it asked for
+        let log = command("log", "eg-client").stdout
+        for want in ["connected  example.com:80", "connected  host.docker.internal:\(macPort)", "refused  1.1.1.1:443", "refused  www.example.com (lookup)"] {
+            #expect(log.contains(want), "\(want)")
+        }
+        let refused = command("log", "--refused", "eg-client").stdout
+        #expect(refused.contains("refused  1.1.1.1:443") && !refused.contains("connected"))
+
+        // an ordinary network joined while it runs: out freely, to the Mac and to containers of any network; and
+        // back to its list when it leaves
+        #expect(try Self.call("POST", "/containers/create?name=eg-other", ["Image": "alpine:3.22", "Cmd": ["nc", "-lk", "-p", "8080", "-e", "echo", "hi"]]).status == 201)
+        #expect(try Self.call("POST", "/containers/eg-other/start").status == 204)
+        let other = (try Self.json("GET", "/containers/eg-other/json")["NetworkSettings"] as? [String: Any])?["IPAddress"] as? String ?? ""
+        #expect(try sh("nc -z -w 5 \(other) 8080") != 0)
+        #expect(try Self.call("POST", "/networks/eg-open/connect", ["Container": "eg-client"]).status == 200)
+        #expect(try sh("nc -z -w 5 1.1.1.1 443 && nc -z -w 5 host.docker.internal \(macPort2) && nc -z -w 5 www.example.com 443 && nc -z -w 5 eg-web 8080") == 0)
+        #expect(try sh("for i in $(seq 50); do nc -z \(other) 8080 && exit 0; sleep 0.1; done; exit 1") == 0)
+        #expect(try Self.call("POST", "/networks/eg-open/disconnect", ["Container": "eg-client"]).status == 200)
+        #expect(try sh("nc -z -w 5 1.1.1.1 443 || nc -z -w 5 \(other) 8080") != 0)
+        #expect(try sh("nc -z -w 5 host.docker.internal \(macPort)") == 0)
     }
 
     // --link on the default bridge: the alias (and the linked container's name) resolves to it from the

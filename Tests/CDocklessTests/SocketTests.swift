@@ -561,6 +561,10 @@ extension Engine {
                 #expect((egress_ip_ok(ip, port) == 1) == ok, "\(String(ip, radix: 16)):\(port)")
             }
             #expect(egress_rules("* web\n") == 1 && egress_name_ok("a.b", 443) == 1 && egress_ip_ok(0x0808_0808, 443) == 0)
+            // (the Mac by its own name only)
+            #expect(egress_name_ok("host.docker.internal", 443) == 0)
+            #expect(egress_rules("*.docker.internal *\nhost.docker.internal 3000\n") == 2)
+            #expect(egress_name_ok("host.docker.internal", 3000) == 1 && egress_name_ok("host.docker.internal", 443) == 0 && egress_name_ok("x.docker.internal", 443) == 1)
             #expect(egress_rules("") == 0 && egress_name_ok("a.b", 443) == 0)
 
             func isPublic(_ ip: String) -> Bool {

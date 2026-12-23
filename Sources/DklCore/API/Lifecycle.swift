@@ -121,7 +121,9 @@ extension API {
     // lock held
     static func launchMonitor(_ c: Ctr) throws {
         if c.storeWriters == 0, Layers.isStore(c.rootfs) { Layers.gc(c.rootfs) }  // (no engine on it yet, nor docker cp's writes)
+        c.helped = false  // (the last run's)
         let l = try launch(c)
+        c.helped = l.args.prefix { $0 != c.rootfs }.contains("--egress")
         c.publishing = !portsToPublish(c).isEmpty
         c.save()
         rewriteHostsAround(c)

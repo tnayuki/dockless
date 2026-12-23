@@ -392,6 +392,26 @@ enum Wire {
         #expect(rules(a) == "a.test 22\nb.test web\n" && rules(s) == rules(a) && rules(i) == "c.test web\n")
         for id in [a, s, i] { #expect(try args(id).contains("--no-outbound") && args(id).contains("--egress")) }
         #expect(try args(a).contains("-p") && !args(i).contains("-p"))
+        // a network's list changed: its containers' at once, and kept
+        func change(_ net: String, _ body: [String: Any]) -> Wire.Response { Wire.call("POST", "/networks/\(net)/egress", body) }
+        #expect(change("unit-e2", ["Allow": ["d.test:*", "c.test"]]).json["Allow"] as? [String] == ["c.test", "d.test:*"])
+        #expect(rules(i) == "c.test web\nd.test *\n")
+        #expect(change("unit-e2", ["Remove": ["e.test"]]).status == 404 && change("unit-e2", ["Allow": ["http://x"]]).status == 400)
+        #expect(change("unit-e2", ["Remove": ["d.test:*"]]).status == 200 && rules(i) == "c.test web\n")
+        #expect(change("unit-e2", [:]).json["Allow"] as? [String] == ["c.test"])
+        #expect((Wire.call("GET", "/networks/unit-e2").json["Options"] as? [String: String])?["dockless.egress.allow"] == "c.test")
+        // the rules not written: said, and the list as it was
+        chmod("\(API.dir)/egress", 0o555)
+        #expect(change("unit-e2", ["Remove": ["c.test"]]).status == 500 && change("unit-e2", [:]).json["Allow"] as? [String] == ["c.test"])
+        #expect(Wire.call("POST", "/networks/unit-e1/connect", ["Container": "unit-ei"]).status == 500 && API.containers[i]?.networks["unit-e1"] == nil)
+        // nor taken away, as the container leaves its last network with a list
+        #expect(Wire.call("POST", "/networks/unit-e2/disconnect", ["Container": "unit-ei"]).status == 500 && API.containers[i]?.networks["unit-e2"] != nil)
+        chmod("\(API.dir)/egress", 0o755)
+        #expect(rules(i) == "c.test web\n")
+        #expect(change("bridge", [:]).status == 409 && change("unit-nope", [:]).status == 404)
+        #expect(Egress.shown("0.500\tconnected\ta.test\t443") == "1970-01-01T00:00:00.500Z  connected  a.test:443")
+        #expect(Egress.shown("0\trefused\ta.test\t-")?.hasSuffix("  refused  a.test (lookup)") == true && Egress.shown("0\tref") == nil)
+
         // both lists together; none on a network that leads out freely
         #expect(Wire.call("POST", "/networks/unit-e2/connect", ["Container": "unit-ea"]).status == 200)
         #expect(rules(a) == "a.test 22\nb.test web\nc.test web\n")

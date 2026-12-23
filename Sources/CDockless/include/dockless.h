@@ -24,6 +24,7 @@ typedef struct dkl_options {
   const char *gpu;                 // --gpu-dir DIR: host renderer libraries, NULL disables the GPU
   int sound;                       // --device /dev/snd
   const char *egress;              // --egress FILE: what no_outbound still lets out, through a helper process
+  const char *egress_log;          // --egress-log FILE: where the helper writes what it connected and refused, or NULL
   int no_outbound;                 // --no-outbound (with net_dir and ip): no connection leaves the containers' network
 } dkl_options;
 
@@ -32,7 +33,7 @@ typedef struct dkl_options {
 __attribute__((visibility("default"))) int dkl_exec(const dkl_options *o, const char *path, char *const argv[]);
 
 // Entry for `run [-t] [--ids U:U:U:G:G:G] [--env-fd N] [--path-cache 1] [--lower CHAIN]
-// [--net DIR --ip IP [--hosts FILE] [--no-outbound [--egress FILE]]] [-p G:H]... [-e K=V]... [-v HOST:GUEST[:ro]]... ROOT PATH [ARGS...]`: argv[0] is the
+// [--net DIR --ip IP [--hosts FILE] [--no-outbound [--egress FILE [--egress-log FILE]]]] [-p G:H]... [-e K=V]... [-v HOST:GUEST[:ro]]... ROOT PATH [ARGS...]`: argv[0] is the
 // program name and argv[1] is "run". --lower: ROOT holds only what the container changed, over an
 // image's chain (sys/overlay.c). -t: stdin is a terminal the container takes as its own; --env-fd
 // reads NUL-separated -e entries from an inherited fd (off the command line); --path-cache is for a
@@ -44,7 +45,7 @@ __attribute__((visibility("default"))) int dkl_exec(const dkl_options *o, const 
 // docker exec's processes (vm/exec.c); --exec: PATH run in ROOT's engine instead, as its client (client.c).
 __attribute__((visibility("default"))) int dkl_main(int argc, char **argv);
 __attribute__((visibility("default"))) int dkl_audio_main(void);
-__attribute__((visibility("default"))) int dkl_egress_main(const char *rules);
+__attribute__((visibility("default"))) int dkl_egress_main(const char *rules, const char *log);
 __attribute__((visibility("default"))) int dkl_gpu_renderer_main(const char *dir, const char *name);
 
 // 1 when the calling process is in a sandbox already (an app's App Sandbox): an engine it starts inherits
