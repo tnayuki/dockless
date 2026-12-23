@@ -313,6 +313,61 @@ enum Wire {
         #expect(Wire.call("GET", "/networks/unit-net").status == 404)
     }
 
+    // --network none and --internal: the engine told to keep the container in, and whom it reaches
+    @Test func keptInNetworks() throws {
+        func reach(_ id: String) throws -> [String]? {
+            let ip = try #require(API.containers[id]?.ip)
+            return (try? String(contentsOfFile: "\(API.netDir)/reach/\(ip)", encoding: .utf8)).map { $0.split(separator: "\n").map(String.init) }
+        }
+        func args(_ id: String) throws -> [String] { try API.launch(try #require(API.containers[id])).args }
+        func ip(_ id: String) -> String { API.containers[id]?.ip ?? "?" }
+        for (n, inside) in [("unit-in", true), ("unit-out", false)] { #expect(Wire.call("POST", "/networks/create", ["Name": n, "Internal": inside]).status == 201) }
+        let ports: [String: Any] = ["80/tcp": [["HostPort": ""]]]
+        let none = create("unit-k0", ["Cmd": ["true"], "HostConfig": ["NetworkMode": "none", "PortBindings": ports]])
+        let a = create("unit-k1", ["Cmd": ["true"], "HostConfig": ["NetworkMode": "unit-in", "PortBindings": ports]])
+        let b = create("unit-k2", ["Cmd": ["true"], "HostConfig": ["NetworkMode": "unit-in"]])
+        let open = create("unit-k3", ["Cmd": ["true"], "HostConfig": ["NetworkMode": "unit-out", "PortBindings": ports]])
+        let shares = create("unit-k4", ["Cmd": ["true"], "HostConfig": ["NetworkMode": "container:unit-k1"]])
+        #expect(try reach(none) == [] && reach(a) == [ip(b)] && reach(b) == [ip(a)] && reach(open) == nil)
+        for id in [none, a, b, shares] { #expect(try args(id).contains("--no-outbound") && !args(id).contains("-p")) }
+        #expect(try !args(open).contains("--no-outbound") && args(open).contains("-p"))
+
+        let settings = Wire.call("GET", "/containers/unit-k0/json").json["NetworkSettings"] as? [String: Any]
+        #expect((settings?["Networks"] as? [String: Any])?.keys.sorted() == ["none"] && settings?["IPAddress"] as? String == "")
+
+        // on a network that leads outside too: out, and still met on the internal one
+        #expect(Wire.call("POST", "/networks/unit-out/connect", ["Container": "unit-k2"]).status == 200)
+        #expect(try reach(b) == nil && reach(a) == [ip(b)] && !args(b).contains("--no-outbound"))
+        #expect(Wire.call("POST", "/networks/unit-out/disconnect", ["Container": "unit-k2"]).status == 200)
+        #expect(try reach(b) == [ip(a)] && args(b).contains("--no-outbound"))
+        // off its last network: nobody
+        #expect(Wire.call("POST", "/networks/unit-in/disconnect", ["Container": "unit-k2"]).status == 200)
+        #expect(try reach(b) == [] && reach(a) == [])
+
+        // none goes with no other
+        #expect(Wire.call("POST", "/networks/unit-out/connect", ["Container": "unit-k0"]).status == 403)
+        #expect(Wire.call("POST", "/networks/none/connect", ["Container": "unit-k1"]).status == 403)
+        let both: [String: Any] = ["Image": "unit/base:1", "HostConfig": ["NetworkMode": "none"], "NetworkingConfig": ["EndpointsConfig": ["unit-in": [String: Any]()]]]
+        #expect(Wire.call("POST", "/containers/create?name=unit-k5", both).status == 400)
+
+        // a record of an older dockless, which had it on the bridge; one put there since by its user stays
+        let record: [String: Any] = ["Id": "old", "Name": "old", "HostConfig": ["NetworkMode": "none"], "Networks": ["bridge": [String: Any]()]]
+        #expect(Ctr.from(record)?.networks.keys.sorted() == ["none"])
+        #expect(Ctr.from(record.merging(["NoneKept": true]) { $1 })?.networks.keys.sorted() == ["bridge"])
+
+        // (by its id too)
+        let noneID = Wire.call("GET", "/networks/none").json["Id"] as? String ?? ""
+        for (mode, other) in [(noneID, "unit-in"), ("unit-in", String(noneID.prefix(12)))] {
+            let byID: [String: Any] = ["Image": "unit/base:1", "HostConfig": ["NetworkMode": mode], "NetworkingConfig": ["EndpointsConfig": [other: [String: Any]()]]]
+            #expect(Wire.call("POST", "/containers/create?name=unit-k5", byID).status == 400)
+        }
+
+        let gone = ip(none)
+        for n in ["unit-k4", "unit-k0", "unit-k1", "unit-k2", "unit-k3"] { remove(n) }
+        #expect(!FileManager.default.fileExists(atPath: "\(API.netDir)/reach/\(gone)"))
+        for n in ["unit-in", "unit-out"] { #expect(Wire.call("DELETE", "/networks/\(n)").status == 204) }
+    }
+
     @Test func mountOptions() throws {
         let mounts: [[String: Any]] = [
             ["Type": "bind", "Source": "~/files", "Target": "/files", "ReadOnly": true],

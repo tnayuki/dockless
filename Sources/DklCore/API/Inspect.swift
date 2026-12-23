@@ -5,10 +5,11 @@ extension API {
     // lock held
     static func portsList(_ c: Ctr) -> [[String: Any]] {
         var out: [[String: Any]] = []
-        for p in c.ports { out.append(["IP": "0.0.0.0", "PrivatePort": p.guest, "PublicPort": p.host, "Type": p.proto]) }
+        let ports = published(c)
+        for p in ports { out.append(["IP": "0.0.0.0", "PrivatePort": p.guest, "PublicPort": p.host, "Type": p.proto]) }
         for k in (c.config["ExposedPorts"] as? [String: Any] ?? [:]).keys {
             let pp = k.split(separator: "/")
-            if let g = Int(pp.first ?? ""), !c.ports.contains(where: { $0.guest == g }) { out.append(["PrivatePort": g, "Type": pp.count > 1 ? String(pp[1]) : "tcp"]) }
+            if let g = Int(pp.first ?? ""), !ports.contains(where: { $0.guest == g }) { out.append(["PrivatePort": g, "Type": pp.count > 1 ? String(pp[1]) : "tcp"]) }
         }
         return out
     }
@@ -34,7 +35,8 @@ extension API {
                 "IPAMConfig": NSNull(), "Links": links.isEmpty ? NSNull() as Any : links as Any,
                 "Aliases": e.aliases.isEmpty ? NSNull() as Any : e.aliases as Any, "NetworkID": network(n)?.id ?? "",
                 "EndpointID": e.endpoint,
-                "Gateway": gateway, "IPAddress": c.ip, "IPPrefixLen": 16, "IPv6Gateway": "", "GlobalIPv6Address": "", "GlobalIPv6PrefixLen": 0, "MacAddress": "",
+                "Gateway": n == "none" ? "" : gateway, "IPAddress": n == "none" ? "" : c.ip, "IPPrefixLen": n == "none" ? 0 : 16, "IPv6Gateway": "",
+                "GlobalIPv6Address": "", "GlobalIPv6PrefixLen": 0, "MacAddress": "",
                 "DriverOpts": NSNull(), "DNSNames": [c.name, c.short] + e.aliases,
             ]
         }
@@ -68,7 +70,7 @@ extension API {
     // lock held
     static func inspect(_ c: Ctr) -> [String: Any] {
         var ports: [String: Any] = [:]
-        for p in c.ports {
+        for p in published(c) {
             ports["\(p.guest)/\(p.proto)", default: [[String: String]]()] =
                 ((ports["\(p.guest)/\(p.proto)"] as? [[String: String]]) ?? []) + [["HostIp": "0.0.0.0", "HostPort": "\(p.host)"]]
         }
@@ -94,7 +96,8 @@ extension API {
             "NetworkSettings": [
                 "Bridge": "", "SandboxID": c.id, "HairpinMode": false, "LinkLocalIPv6Address": "", "LinkLocalIPv6PrefixLen": 0, "Ports": ports,
                 "SandboxKey": "", "SecondaryIPAddresses": NSNull(), "SecondaryIPv6Addresses": NSNull(), "EndpointID": c.networks[firstNet]?.endpoint ?? "",
-                "Gateway": gateway, "GlobalIPv6Address": "", "GlobalIPv6PrefixLen": 0, "IPAddress": c.ip, "IPPrefixLen": 16, "IPv6Gateway": "", "MacAddress": "",
+                "Gateway": firstNet == "none" ? "" : gateway, "GlobalIPv6Address": "", "GlobalIPv6PrefixLen": 0,
+                "IPAddress": firstNet == "none" ? "" : c.ip, "IPPrefixLen": firstNet == "none" ? 0 : 16, "IPv6Gateway": "", "MacAddress": "",
                 "Networks": networkSettings(c),
             ],
             "Dockless": Unsupported.inspect(Unsupported.file(c.cdir)),  // what it asked for that dockless lacks

@@ -305,6 +305,75 @@ import Testing
         #expect(try Self.call("GET", "/containers/web/json").status == 404)
     }
 
+    // --network none and --internal: the containers of the same internal network are reached, nothing else is
+    // (the Mac, one on another network, the outside), whichever end asks
+    @Test func networksThatLeadNowhere() throws {
+        let server = try Self.startServer()
+        let names = ["in-web", "in-client", "out-web", "alone"]
+        defer {
+            for n in names { _ = try? Self.call("DELETE", "/containers/\(n)?force=1") }
+            for n in ["inside", "outside"] { _ = try? Self.call("DELETE", "/networks/\(n)") }
+            Self.stopServer(server)
+        }
+        try Self.alpine()
+        for (n, inside) in [("inside", true), ("outside", false)] { #expect(try Self.call("POST", "/networks/create", ["Name": n, "Internal": inside]).status == 201) }
+        // a server of the Mac's own
+        let mac = socket(AF_INET, SOCK_STREAM, 0)
+        defer { close(mac) }
+        var at = sockaddr_in()
+        at.sin_len = 16
+        at.sin_family = sa_family_t(AF_INET)
+        at.sin_addr.s_addr = UInt32(0x7f00_0001).bigEndian
+        var len = socklen_t(16)
+        withUnsafeMutablePointer(to: &at) {
+            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                _ = bind(mac, $0, 16)
+                _ = getsockname(mac, $0, &len)
+            }
+        }
+        listen(mac, 16)
+        let macPort = UInt16(bigEndian: at.sin_port)
+
+        let serve = "while :; do nc -lk -p 8080 -e echo hello; done"
+        for (name, net, cmd) in [("in-web", "inside", serve), ("out-web", "outside", serve), ("in-client", "inside", "sleep 1000"), ("alone", "none", serve)] {
+            #expect(
+                try Self.call("POST", "/containers/create?name=\(name)", ["Image": "alpine:3.22", "Cmd": ["sh", "-c", cmd], "HostConfig": ["NetworkMode": net]]).status == 201)
+            #expect(try Self.call("POST", "/containers/\(name)/start").status == 204)
+        }
+        func ip(_ name: String) throws -> String {
+            let nets = (try Self.json("GET", "/containers/\(name)/json")["NetworkSettings"] as? [String: Any])?["Networks"] as? [String: [String: Any]]
+            return nets?.values.first?["IPAddress"] as? String ?? ""
+        }
+        func reaches(_ name: String, _ host: String, _ port: Int) throws -> Bool {
+            let id = try Self.json("POST", "/containers/\(name)/exec", ["Cmd": ["nc", "-z", "-w", "3", host, "\(port)"]])["Id"] as? String ?? ""
+            _ = try Self.hijack("/exec/\(id)/start", ["Detach": false, "Tty": false], stdin: "")
+            return try Self.json("GET", "/exec/\(id)/json")["ExitCode"] as? Int == 0
+        }
+        func soon(_ name: String, _ host: String) throws -> Bool {
+            for _ in 0..<50 {
+                if try reaches(name, host, 8080) { return true }
+                usleep(100_000)
+            }
+            return false
+        }
+        #expect(try soon("in-client", "in-web"))
+        #expect(try soon("out-web", "127.0.0.1"))
+        #expect(try soon("alone", "127.0.0.1"))
+        #expect(try reaches("out-web", "host.docker.internal", Int(macPort)))
+        for name in ["in-client", "alone"] {
+            #expect(try !reaches(name, "10.89.255.254", Int(macPort)), "\(name)")
+            #expect(try !reaches(name, try ip("out-web"), 8080), "\(name)")
+            #expect(try !reaches(name, "1.1.1.1", 443), "\(name)")
+        }
+        #expect(try !reaches("alone", try ip("in-web"), 8080))
+        #expect(try !reaches("out-web", try ip("in-web"), 8080))
+        // a network that leads outside, for one started without: refused while it runs
+        #expect(try Self.call("POST", "/networks/outside/connect", ["Container": "in-client"]).status == 409)
+        // and one taken off its own: kept in at once
+        #expect(try Self.call("POST", "/networks/outside/disconnect", ["Container": "out-web"]).status == 200)
+        #expect(try !reaches("out-web", "10.89.255.254", Int(macPort)))
+    }
+
     // --link on the default bridge: the alias (and the linked container's name) resolves to it from the
     // linker, inspect gives the link back as Docker does, and a link to no container is refused
     @Test func linkAliasResolvesAndConnects() throws {
@@ -1189,6 +1258,16 @@ import Testing
             FROM alpine:3.22
             RUN test "$(ulimit -Sn)" = 321 && test "$(ulimit -Hn)" = 654
             """, options: ["--ulimit=nofile=321:654", "--no-cache"])
+    }
+
+    // RUN --network=none and docker build --network none
+    @Test func buildKitNetworkNone() throws {
+        let server = try Self.startServer()
+        defer { Self.stopServer(server) }
+        try Self.alpine()
+        let refused = "wget -T 3 -O- http://1.1.1.1/ 2>&1 | grep -q 'Network unreachable'"
+        try Self.build("", "FROM alpine:3.22\nRUN --network=none \(refused)\n", options: ["--no-cache"])
+        try Self.build("", "FROM alpine:3.22\nRUN \(refused)\n", options: ["--network", "none", "--no-cache"])
     }
 
     @Test func buildKitShmSize() throws {

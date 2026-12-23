@@ -148,7 +148,9 @@ extension API {
             c.ip = o.ip
             c.networks = o.networks.mapValues { _ in Endpoint() }
         } else {
-            let first = ["default", "host", "none"].contains(mode) ? "bridge" : mode
+            let first = ["default", "host"].contains(mode) ? "bridge" : mode
+            let asked = Set(([first] + eps.keys).map { network($0)?.name ?? $0 })  // (by name, id or its beginning)
+            if asked.contains("none"), asked.count > 1 { throw APIError(400, noneAlone) }
             for n in [first] + eps.keys.filter({ $0 != first }) {
                 guard network(n) != nil else { throw APIError(404, "network \(n) not found") }
                 c.networks[network(n)!.name] = Endpoint(aliases: (eps[n]?["Aliases"] as? [String] ?? []).filter { $0 != name })

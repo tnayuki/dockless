@@ -4,15 +4,20 @@ import Foundation
 
 extension Build.Builder {
     // ---- RUN: dockless run [--ids ...] [-v HOST:GUEST[:ro]]... ROOT ARGV... in the stage's working directory
-    func run(_ st: Stage, _ argv: [String], volumes: [String] = [], hosts: [String] = [], limits: [[String: Any]] = [], env extra: [String] = [], step: BuildStep? = nil) throws {
+    func run(
+        _ st: Stage, _ argv: [String], volumes: [String] = [], hosts: [String] = [], limits: [[String: Any]] = [], env extra: [String] = [], offline: Bool = false,
+        step: BuildStep? = nil
+    ) throws {
         var a = ["run", "--path-cache", "1"]  // a stage's root is dockless's own
         let network = sdir + "/net-" + UUID().uuidString
-        defer { if !hosts.isEmpty { Store.rmrf(network) } }
-        if !hosts.isEmpty {
+        let virtual = offline || !hosts.isEmpty  // (offline, RUN --network=none: loopback its own too)
+        defer { if virtual { Store.rmrf(network) } }
+        if virtual {
             try FileManager.default.createDirectory(atPath: network, withIntermediateDirectories: false)
             let lines = ["127.0.0.1 localhost", "::1 localhost ip6-localhost"] + hosts
             try (lines.joined(separator: "\n") + "\n").write(toFile: network + "/hosts", atomically: true, encoding: .utf8)
             a += ["--net", network, "--ip", "10.89.0.2"]
+            if offline { a.append("--no-outbound") }
         }
         let accounts = Run.Accounts(st.root, lower: st.lower)
         let user = try st.user.isEmpty ? nil : accounts.lookupUser(st.user)

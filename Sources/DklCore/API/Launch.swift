@@ -94,7 +94,8 @@ extension API {
         ]
         a += ["--unsupported", Unsupported.file(c.cdir)]  // what it lacks, the container's and its execs' together
         a += try ulimits(c.hostConfig)  // (its execs' too, as runc gives an exec the container's)
-        for p in c.ports where p.proto == "tcp" { a += ["-p", "\(p.guest):\(p.host)"] }
+        if keptIn(c) { a.append("--no-outbound") }
+        for p in portsToPublish(c) where p.proto == "tcp" { a += ["-p", "\(p.guest):\(p.host)"] }
         for m in try mounts(c) { a += ["-v", m] }
         // HostConfig.Init (--init): the container's first process docker-init (tini), read-only at /sbin/docker-init as
         // Docker puts it there (its execs see it too), the command its child (not an exec's: Docker's runs beside it, as

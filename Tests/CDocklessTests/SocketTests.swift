@@ -485,6 +485,67 @@ extension Engine {
             for fd in [s, c, c2, p, q, w] { sys_close(fd) }
         }
 
+        // who a container reaches: reach/ADDRESS lists the others for one kept in, asked for both ends; the
+        // outside and the Mac are refused to it, and a datagram for nobody goes to no port of the Mac's
+        @Test func aContainerKeptInReachesItsNetworksOnly() throws {
+            let b = Box()
+            let net = b.base + "/net"
+            for d in [net, net + "/reach"] { mkdir(d, 0o755) }
+            sys_net_config(net, "10.89.0.5", nil, 0)
+            defer { dkl_test_net_reset() }
+            func file(_ name: String, _ text: String) { #expect(FileManager.default.createFile(atPath: net + "/" + name, contents: Data(text.utf8))) }
+            for (ip, port) in [("10.89.0.6", 6006), ("10.89.0.7", 6007)] { file("ports/tcp-\(ip)-80", "\(port)\n") }
+            func dest(_ ip: String, _ to: UInt16, udp: Bool = false) -> (Int32, String, UInt16) {
+                let v6 = ip.contains(":")
+                let fd = socket(v6 ? AF_INET6 : AF_INET, udp ? SOCK_DGRAM : SOCK_STREAM, 0)
+                defer { close(fd) }
+                var ss = sockaddr_storage()
+                return withUnsafeMutableBytes(of: &ss) { raw in
+                    raw.storeBytes(of: UInt8(v6 ? 28 : 16), as: UInt8.self)
+                    raw.storeBytes(of: UInt8(v6 ? AF_INET6 : AF_INET), toByteOffset: 1, as: UInt8.self)
+                    raw.storeBytes(of: to.bigEndian, toByteOffset: 2, as: UInt16.self)
+                    let at = raw.baseAddress!.advanced(by: v6 ? 8 : 4)
+                    inet_pton(v6 ? AF_INET6 : AF_INET, ip, at)
+                    let r = net_dest(fd, raw.baseAddress!.assumingMemoryBound(to: sockaddr_storage.self))
+                    var out = [CChar](repeating: 0, count: 64)
+                    inet_ntop(v6 ? AF_INET6 : AF_INET, at, &out, 64)
+                    return (r, str(out), port(raw.baseAddress!))
+                }
+            }
+            let outside = ["8.8.8.8", "10.89.255.254", "192.168.1.1", "2001:db8::1", "::ffff:8.8.8.8", "::ffff:10.89.255.254"]
+            // kept from nothing: but from another kept in that does not list it
+            #expect(dest("8.8.8.8", 443).0 == 0 && dest("10.89.255.254", 443).0 == 0)
+            #expect(dest("10.89.0.6", 80) == (0, "127.0.0.1", 6006))
+            file("reach/10.89.0.6", "10.89.0.50\n")  // (not this one, whose address begins alike)
+            #expect(dest("10.89.0.6", 80).0 == -101)
+            #expect(dest("::ffff:10.89.0.6", 80).0 == -101)
+            file("reach/10.89.0.6", "10.89.0.5\n")
+            #expect(dest("10.89.0.6", 80).0 == 0)
+            // taken off its networks while it runs: seen by the next connection, by datagrams within a tenth of a second
+            #expect(dest("8.8.8.8", 53, udp: true).0 == 0)
+            file("reach/10.89.0.5", "10.89.0.6\n")
+            for ip in outside { #expect(dest(ip, 443).0 == -101, "\(ip)") }
+            usleep(150_000)
+            #expect(dest("8.8.8.8", 53, udp: true).0 == -101)
+            // started kept in, with its file and without
+            sys_net_close()
+            for ip in outside {
+                #expect(dest(ip, 443).0 == -101, "\(ip)")
+                #expect(dest(ip, 53, udp: true).0 == -101, "\(ip)")
+            }
+            #expect(dest("10.89.0.6", 80) == (0, "127.0.0.1", 6006))
+            #expect(dest("10.89.0.7", 80).0 == -101)
+            #expect(dest("127.0.0.1", 81).0 == -111)  // itself: reached, nothing there
+            #expect(dest("127.0.0.1", 53, udp: true) == (0, "127.0.0.1", 9))
+            #expect(dest("::1", 53, udp: true) == (0, "::1", 9))
+            #expect(dest("10.89.0.6", 53, udp: true) == (0, "127.0.0.1", 9))
+            unlink(net + "/reach/10.89.0.5")
+            #expect(dest("10.89.0.6", 80).0 == -101)
+            // and as a program sees it, connecting and sending
+            #expect(sys(203, reg(socketFd(2, 1)), b.sin("8.8.8.8", 443), 16) == -101)
+            #expect(sys(206, reg(socketFd(2, 2)), addr(b.buf(4)), 4, 0, b.sin("8.8.8.8", 53), 16) == -101)
+        }
+
         // two UDP sockets on one published port (SO_REUSEPORT), connected to two places: each its own peer
         @Test func aPeerIsTheConnections() throws {
             let b = Box()
