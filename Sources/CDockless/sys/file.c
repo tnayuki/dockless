@@ -227,8 +227,12 @@ int64_t do_splice(int in, int64_t *oi, int out, int64_t *oo, size_t len, unsigne
 // listing that has it (dp NULL then: that fd's stream gone). A stream is its directory's (dev, ino): the fd
 // number another file's now (a close that raced a listing, or a number given again by dup, a socket, a pipe,
 // which do not come here), the stream is closed and the file's own made
+// (of a directory of /proc's, read whole, in Linux's order: ent, of which at is the next)
+struct listed { uint64_t ino; long num; int type, as_read; char *name; };
 typedef struct {
   DIR *dp;
+  struct listed *ent;
+  int n, at;
   dev_t dev;
   ino_t ino;
   int refs;
@@ -237,11 +241,39 @@ typedef struct {
 static dirstream_t **dirs;
 static int ndirs;
 static pthread_mutex_t dirs_lock = PTHREAD_MUTEX_INITIALIZER;
+static void listed_free(dirstream_t *ds) {
+  for (int k = 0; k < ds->n; k++) free(ds->ent[k].name);
+  free(ds->ent);
+  ds->ent = NULL; ds->n = ds->at = 0;
+}
+// what is no number first, as read; then the numbers (processes, threads, descriptors) as they rise
+static int listed_order(const void *a, const void *b) {
+  const struct listed *x = a, *y = b;
+  return x->num != y->num ? (x->num < y->num ? -1 : 1) : x->as_read - y->as_read;
+}
+static void listed_read(dirstream_t *ds) {
+  listed_free(ds);
+  int room = 0;
+  for (struct dirent *e; (e = readdir(ds->dp));) {
+    if (ds->n == room) {
+      struct listed *g = realloc(ds->ent, (size_t)(room += 64) * sizeof *g);
+      if (!g) break;
+      ds->ent = g;
+    }
+    const char *s = e->d_name;
+    int number = s[0] && strlen(s) < 11 && strspn(s, "0123456789") == strlen(s);
+    char *name = strdup(s);
+    if (!name) break;
+    ds->ent[ds->n] = (struct listed){e->d_ino, number ? atol(s) : -1, e->d_type, ds->n, name};
+    ds->n++;
+  }
+  if (ds->n) qsort(ds->ent, (size_t)ds->n, sizeof *ds->ent, listed_order);
+}
 static void dir_put(dirstream_t *ds) {
   pthread_mutex_lock(&dirs_lock);
   int last = --ds->refs == 0;
   pthread_mutex_unlock(&dirs_lock);
-  if (last) { pthread_mutex_destroy(&ds->lock); free(ds); }
+  if (last) { listed_free(ds); pthread_mutex_destroy(&ds->lock); free(ds); }
 }
 // a stream out of the table: closed once a listing that has it is done, and the table's pin let go
 static void dir_drop(dirstream_t *ds) {
@@ -277,6 +309,9 @@ static dirstream_t *dir_take(int fd, int open, int64_t *err) {
     ds->dp = dp, ds->dev = st.st_dev, ds->ino = st.st_ino;
     pthread_mutex_init(&ds->lock, NULL);
     ds->refs = 1;  // (the table's)
+    char at[PATH_MAX];
+    size_t l = strlen(proc_dir);
+    if (l && fcntl(fd, F_GETPATH, at) >= 0 && !strncmp(at, proc_dir, l) && (!at[l] || at[l] == '/')) listed_read(ds);
     dirs[fd] = ds;
   }
   if (ds) ds->refs++;
@@ -323,7 +358,13 @@ int64_t do_getdents64_room(int fd, char *buf, size_t n, size_t room) {
   DIR *dp = ds->dp;
   ino_t node = gpu_node_ino(ds->dev, ds->ino);
   size_t off = 0;
-  for (;;) {
+  for (; ds->ent && ds->at < ds->n; ds->at++) {
+    struct listed *e = &ds->ent[ds->at];
+    size_t rec = linux_dirent(buf + off, n - off, e->ino, (uint64_t)ds->at + 1, e->type, e->name);
+    if (rec > n - off) { if (!off) err = rec > room ? -22 : -14; break; }
+    off += rec;
+  }
+  while (!ds->ent) {
     long pos = telldir(dp);
     errno = 0;
     struct dirent *e = readdir(dp);
@@ -345,6 +386,7 @@ void dir_rewound(int fd) {
   dirstream_t *ds = dir_take(fd, 0, &err);
   if (!ds) return;
   rewinddir(ds->dp);
+  if (ds->ent) listed_read(ds);
   dir_release(ds);
 }
 // File leases (F_SETLEASE): the type each host fd holds, 1 + Linux's F_RDLCK or F_WRLCK, 0 for none. Kept
