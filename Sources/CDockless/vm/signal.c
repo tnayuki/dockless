@@ -445,6 +445,7 @@ again:
   vcpu_set_pstate(&t->vcpu, r.pstate);
 handled:
   t->restartable = t->pt.in_call = 0;
+  if (t->fex) { t->pt.hits = t->pt.over = t->pt.rf = 0; fex_once(t->fex, 0); }  // (an instruction to run again: from the start)
   pt_handler(t);
   return t->pt.tracer ? 3 : 0;
 }

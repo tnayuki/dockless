@@ -147,9 +147,9 @@ epoll, are omitted. Builds print warnings after the affected `RUN` step.
   the `mount` system call, iptables, FUSE, raw sockets and io_uring.
   Only limited CPU information is available in `/sys`.
 - `ptrace` covers what `strace`, LeakSanitizer and `gdb` use: stops, system call
-  tracing, events, reading and writing registers and memory, and single-step.
-  There are no hardware breakpoints or watchpoints: `gdb` watches by stepping, in
-  x86 containers once told `set can-use-hw-watchpoints 0`.
+  tracing, events, reading and writing registers and memory, single-step, and
+  hardware breakpoints and watchpoints. A watchpoint does not see what a system
+  call reads or writes.
 - macOS allows 128 VMs shared across hypervisor users. In practice, plan for
   about a hundred simultaneous containers at most.
 - Docker networks control which names and aliases appear in each container's

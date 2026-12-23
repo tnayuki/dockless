@@ -241,6 +241,11 @@ static bt_block_t *lookup_locked(bt_mm_t *b, uint64_t pc) {
   return NULL;
 }
 
+int bt_break_at(const bt_mm_t *b, uint64_t pc) {
+  for (int k = 0; k < b->nbreaks; k++) if (b->breaks[k] == pc) return 1;
+  return 0;
+}
+
 static struct bt_alias **alias_slot(bt_mm_t *b, uint64_t pa) { return &b->alias[(pa >> 12) & 1023]; }
 static void alias_add(bt_mm_t *b, uint64_t pa, uint64_t page) {
   for (struct bt_alias *a = *alias_slot(b, pa); a; a = a->next) if (a->pa == pa && a->page == page) return;
@@ -281,6 +286,21 @@ static void insert_locked(bt_mm_t *b, bt_block_t *x) {
   alias_add(b, x->pa, page);
   x->pnext = b->pages[i].blocks;
   b->pages[i].blocks = x;
+}
+
+// The breakpoints of m's tasks (bt_debug has this vCPU's own). Blocks end before each and none starts there, so a
+// task comes to one through a miss, which sees whether it is its own (bt_pass). The rest of the block at one that
+// goes away stays cut in two.
+void bt_breaks(mm_t *m, const uint64_t *pc, int n) {
+  bt_mm_t *b = bt_mm(m);
+  uint64_t *now = malloc((size_t)(n ? n : 1) * sizeof *now);
+  memcpy(now, pc, (size_t)n * sizeof *now);
+  pthread_mutex_lock(&b->lock);
+  free(b->breaks);
+  b->breaks = now;
+  b->nbreaks = n;
+  pthread_mutex_unlock(&b->lock);
+  for (int k = 0; k < n; k++) bt_mm_invalidate(m, pc[k], pc[k] + 4);
 }
 
 static void poke_mm(mm_t *m) {
@@ -365,6 +385,7 @@ void bt_mm_destroy(mm_t *m) {
   pthread_mutex_unlock(&mms_lock);
   free(b->hash);
   free(b->pages);
+  free(b->breaks);
   alias_free(b);
   pthread_mutex_destroy(&b->lock);
   free(b);  // (its blocks stay until the arena is flushed: a stale note maps host faults, the arena holds their code)
@@ -649,6 +670,7 @@ void bt_create(vcpu_t *cpu, mm_t *m, int tso) {
   c->jc_gen = 0;
   c->kicked = 0;
   c->in_code = 0;
+  c->nbreak = c->nwatch = c->once = 0;
   bt_mm(m);
   pthread_mutex_lock(&bt_lock);
   c->next = cpus;
@@ -730,6 +752,41 @@ static vcpu_exit_t fault(uint64_t esr, uint64_t far, uint64_t pc) {
   return (vcpu_exit_t){.kind = VCPU_EXCEPTION, .esr = esr, .far = far, .pc = pc};
 }
 
+// ---- breakpoints and watchpoints
+// No page with a watched byte stays in the TLB, so each access to one comes to mem_exit. One that touches no watched
+// byte gets the page for that instruction alone (c->once).
+void bt_debug(vcpu_t *cpu, const vcpu_debug_t *d, uint32_t gen) {
+  bt_cpu_t *c = cpu->state;
+  c->nbreak = c->nwatch = c->once = 0;
+  if (gen) c->dbg = *d;
+  for (int k = 0; gen && k < VCPU_BPS; k++) c->nbreak += d->bcr[k] & 1;
+  for (int k = 0; gen && k < VCPU_WPS; k++) c->nwatch += d->wcr[k] & 1;
+  cpu->debug = gen;
+}
+static int own_break(const bt_cpu_t *c, uint64_t pc) {
+  for (int k = 0; c->nbreak && k < VCPU_BPS; k++) if ((c->dbg.bcr[k] & 1) && c->dbg.bvr[k] == pc) return 1;
+  return 0;
+}
+// the first watched byte an access of size at va touches, in *at; 0 if none, and then *page: whether a page of it has one
+static int watched(const bt_cpu_t *c, uint64_t va, int size, int write, uint64_t *at, int *page) {
+  int hit = 0;
+  *page = 0;
+  for (int k = 0; c->nwatch && k < VCPU_WPS; k++) {
+    uint32_t w = c->dbg.wcr[k], bas = (w >> 5) & 0xFF;
+    uint64_t base = c->dbg.wvr[k];
+    if (!(w & 1) || !bas) continue;
+    *page |= base >> 12 >= va >> 12 && base >> 12 <= (va + size - 1) >> 12;
+    if (!((w >> 3) & (write ? 2 : 1))) continue;
+    for (int j = 0; j < 8; j++) {
+      if (!((bas >> j) & 1) || base + j < va || base + j >= va + size) continue;
+      if (!hit || base + j < *at) *at = base + j;
+      hit = 1;
+      break;
+    }
+  }
+  return hit;
+}
+
 // a memory exit: the TLB filled and the access run again, a page-crossing access bounced, or the guest's fault
 static int mem_exit(bt_cpu_t *c, vcpu_exit_t *out) {
   uint64_t va = CTX64(c, BT_FVA), info = CTX64(c, BT_FINFO), pc = CTX64(c, BT_PC);
@@ -740,9 +797,15 @@ static int mem_exit(bt_cpu_t *c, vcpu_exit_t *out) {
   uint64_t last = va + size - 1;
   int st = tlb_fill(c, va, write);
   if (st) { *out = fault(dabt | (uint64_t)st, va, pc); return 1; }
-  if ((va >> 12) == (last >> 12)) return 0;
-  st = tlb_fill(c, last, write);
+  if ((va >> 12) != (last >> 12)) st = tlb_fill(c, last, write);
   if (st) { *out = fault(dabt | (uint64_t)st, last & ~(PG - 1), pc); return 1; }
+  uint64_t at;
+  if (watched(c, va, size, write, &at, &c->once)) {
+    c->once = 0;
+    *out = fault((0x34ull << 26) | (1ull << 25) | (write ? 1ull << 6 : 0) | 0x22, at, pc);
+    return 1;
+  }
+  if ((va >> 12) == (last >> 12)) return 0;
   if (!(info & BT_MEM_BOUNCE)) { *out = fault(dabt | 0x21, va, pc); return 1; }  // (cannot happen: aligned within a granule)
   if (!write) {  // (through the host addresses just filled in, as bounce_store)
     uint8_t *h0 = (uint8_t *)(uintptr_t)(va + c->tlb[bt_tlb_index(va)].addend);
@@ -817,7 +880,7 @@ static void ic_ivau(bt_cpu_t *c, uint64_t va) {
 }
 
 // one pass of the run loop: translated code entered once and its exit taken; 1 with *out for the caller
-// step: of a block of one instruction, 1 as well once that has run
+// step: of a block of one instruction, 1 as well once that has run (c->once: such a block too, 0 once it has)
 static int one_block(bt_cpu_t *c, vcpu_exit_t *out);
 static int stepped(bt_cpu_t *c, vcpu_exit_t *out) {
   *out = fault((0x32ull << 26) | (1ull << 25) | 0x22, 0, CTX64(c, BT_PC));
@@ -830,14 +893,24 @@ static int bt_pass(bt_cpu_t *c, int step, vcpu_exit_t *out) {
   bt_sync(c);
   if (__atomic_exchange_n(&c->kicked, 0, __ATOMIC_SEQ_CST)) {
     __atomic_store_n(&c->in_code, 0, __ATOMIC_SEQ_CST);
+    c->once = 0;  // (a signal may send it elsewhere)
     *out = (vcpu_exit_t){.kind = VCPU_KICK};
     return 1;
   }
   uint64_t from = CTX64(c, BT_PC);
-  if (step && !one_block(c, out)) { __atomic_store_n(&c->in_code, 0, __ATOMIC_SEQ_CST); return 1; }
+  int one = step || c->once;
+  if (step && !c->once && own_break(c, from)) {
+    __atomic_store_n(&c->in_code, 0, __ATOMIC_SEQ_CST);
+    *out = fault((0x30ull << 26) | (1ull << 25) | 0x22, 0, from);
+    return 1;
+  }
+  for (int k = 0; !c->once && c->nwatch && k < VCPU_WPS; k++)
+    if (c->dbg.wcr[k] & 1) tlb_drop(c, c->dbg.wvr[k], c->dbg.wvr[k] + 1);
+  c->once = 0;
+  if (one && !one_block(c, out)) { __atomic_store_n(&c->in_code, 0, __ATOMIC_SEQ_CST); return 1; }
   CTX64(c, BT_LINK) = 0;
   uint64_t reason = bt_enter(c->ctx);
-  if (step) jc_empty(c, (int)((bt_jc_slot(from) - BT_JC) / 16));
+  if (one) jc_empty(c, (int)((bt_jc_slot(from) - BT_JC) / 16));
   if (vm_stats) __atomic_add_fetch(&exits[reason & 15], 1, __ATOMIC_RELAXED);
   uint64_t pc = CTX64(c, BT_PC), info = CTX64(c, BT_FINFO);
   // (still in code for the memory exits: they read and write guest memory through the page tables, which a
@@ -850,7 +923,7 @@ static int bt_pass(bt_cpu_t *c, int step, vcpu_exit_t *out) {
   }
   __atomic_store_n(&c->in_code, 0, __ATOMIC_SEQ_CST);
   if (c->tlb_seen != tlb_flush_current()) flush_progress();
-  if (step && (reason == BT_EXIT_POLL || reason == BT_EXIT_MISS)) return CTX64(c, BT_LINK) ? stepped(c, out) : 0;
+  if (one && (reason == BT_EXIT_POLL || reason == BT_EXIT_MISS)) return step && CTX64(c, BT_LINK) ? stepped(c, out) : 0;
   switch (reason) {
   case BT_EXIT_POLL: return 0;  // (a kick is seen above; otherwise a flush, invalidation or arena flush to take in)
   case BT_EXIT_MISS: {
@@ -858,6 +931,12 @@ static int bt_pass(bt_cpu_t *c, int step, vcpu_exit_t *out) {
     if (pc & 3) { *out = fault((0x22ull << 26) | (1ull << 25), pc, pc); return 1; }
     bt_mm_t *b = bt_mm(c->mm);
     pthread_mutex_lock(&b->lock);
+    if (bt_break_at(b, pc)) {
+      pthread_mutex_unlock(&b->lock);
+      if (own_break(c, pc)) { *out = fault((0x30ull << 26) | (1ull << 25) | 0x22, 0, pc); return 1; }
+      c->once = 1;  // (another task's)
+      return 0;
+    }
     bt_block_t *x = lookup_locked(b, pc);
     uint64_t esr = 0, far = 0;
     if (!x) {

@@ -441,7 +441,8 @@ static void task_run(vtask_t *t) {
       // (a flush still pending from before then may be past its tlbi already: it begins again)
       if (t->vcpu.flush_gen < want) vcpu_flush(&t->vcpu, 0, ~0ull);
     }
-    int step = __atomic_load_n(&t->pt.step, __ATOMIC_RELAXED) && !t->fex;
+    int step = t->fex ? t->pt.in_place : __atomic_load_n(&t->pt.step, __ATOMIC_RELAXED);
+    if ((t->pt.dbg_gen | t->vcpu.debug) && !retry) pt_debug(t);
     if (step != t->vcpu.step && !retry) vcpu_step(&t->vcpu, step);
     vcpu_exit_t ex = vcpu_run(&t->vcpu);
     retry = ex.kind == VCPU_RETRY;
@@ -493,10 +494,15 @@ static void task_run(vtask_t *t) {
           if (vm_log) fprintf(stderr, "dockless: x86 signal %d at %#llx (svc %#x)\n", kill_sig, far, op);
           goto fault;
         }
+        if (!spilled) goto resume;
         if (op != 0x502) {
-          if (fex_stepped(t->fex)) pt_step(t, 2, far);
+          int ev = fex_event(t->fex);
+          if (ev != FEX_BREAK) kill_sig = pt_ran(t, ev == FEX_RAN, far);
+          else if (!(kill_sig = pt_ran(t, 0, far)) && !(kill_sig = pt_break(t, far))) fex_once(t->fex, 1);
+          if (kill_sig) goto fault;
           goto resume;
         }
+        if ((kill_sig = pt_ran(t, 0, far))) goto fault;  // (before the call, not made yet)
       }
       int skip = 0;
       if (__atomic_load_n(&t->pt.sys, __ATOMIC_RELAXED)) {
@@ -519,6 +525,7 @@ static void task_run(vtask_t *t) {
       uint64_t bad = far;
       int code = 0;
       int r = t->fex ? align_emulate(t, pc, &bad, &code) : -ENOSYS;
+      if (r == -EINTR) { pt_watch_exit(t, pc, 0, bad); r = 0; }
       if (r == -EFAULT) { kill_sig = 11; t->fault_sig = 11; t->fault_addr = bad; t->fault_code = code; }  // (the page that failed)
       else if (r == -EINVAL) { kill_sig = 11; t->fault_sig = 11; t->fault_addr = 0; t->fault_code = 0x80; }  // x86's #GP: SI_KERNEL
       else if (r && t->fex) {  // (FEX's code: an access it should not have made)
@@ -558,7 +565,10 @@ static void task_run(vtask_t *t) {
       if (rt != 31) vcpu_set_x(&t->vcpu, rt, v);
       vcpu_set_pc(&t->vcpu, pc + 4);
       if (t->vcpu.step) pt_step(t, 2, pc + 4);
-    } else if (ec == 0x32) pt_step(t, 2, pc);  // an instruction run, let go on to the next (vcpu_step)
+    } else if (ec == 0x34 && t->fex) pt_watch_exit(t, pc, esr, far);
+    else if (ec == 0x32 && t->fex) { t->pt.in_place = 0; fex_poll(t->fex); }  // (past the access: on to the block's end)
+    else if (ec == 0x32) pt_step(t, 2, pc);  // an instruction run, let go on to the next (vcpu_step)
+    else if (ec == 0x30 || ec == 0x34) { kill_sig = 5; t->fault_sig = 5; t->fault_code = 4; t->fault_addr = ec == 0x30 ? pc : far; }  // TRAP_HWBKPT
     else if (ec == 0x3C) { kill_sig = 5; t->fault_sig = 5; t->fault_code = 1; t->fault_addr = pc; }  // brk: SIGTRAP
     else if (ec == 0x22 || ec == 0x26) { kill_sig = 7; t->fault_sig = 7; t->fault_code = 1; t->fault_addr = ec == 0x22 ? pc : vcpu_sp(&t->vcpu); }  // misaligned pc or sp: SIGBUS at it, as Linux
     else {

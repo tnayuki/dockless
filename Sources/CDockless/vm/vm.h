@@ -195,6 +195,18 @@ struct pt {
   // call is made anew after a seccomp filter's stop, the filters' RET_TRACE let through
   int written, set, rechecked;
   uint64_t x0;
+  // the debug registers: arm64's 6 breakpoints then 4 watchpoints, or x86's 4 of either kind (type: 1 read, 2 write,
+  // 4 execute); as a vCPU has them, with a number that changes as they do, and whether any is on
+  struct hwbp { uint64_t addr; uint8_t len, type, on, used; } bp[10];
+  uint64_t dr6, dr7;     // x86's, dr6 the bits set
+  vcpu_debug_t dbg;
+  uint32_t dbg_gen;
+  int dbg_on;
+  // (t's own thread's) dbg_gen last told to the backend; x86's: the watchpoints hit by an instruction not reported yet
+  // (over: run again alone without them, 1, or let go on, 2, past the access for now with in_place); rf: the
+  // breakpoint at the next instruction has been reported
+  uint32_t dbg_seen;
+  int hits, over, in_place, rf;
 };
 typedef struct vtask {
   int tid;
@@ -711,6 +723,11 @@ enum { PT_FORK = 1, PT_VFORK, PT_CLONE, PT_EXEC, PT_VFORK_DONE, PT_EXIT, PT_SECC
 int pt_syscall(vtask_t *t, int exit);  // 1: an entry whose call its tracer has not made
 void pt_step(vtask_t *t, int code, uint64_t at);
 void pt_handler(vtask_t *t);
+void pt_debug(vtask_t *t);  // its debug registers in place, before it enters the guest
+int pt_break(vtask_t *t, uint64_t rip);                               // x86: 5 for a breakpoint of its own there
+int pt_watched(vtask_t *t, uint64_t va, int size, int write);         // x86: 1 for an access that touches a watched byte
+void pt_watch_exit(vtask_t *t, uint64_t pc, uint64_t esr, uint64_t far);  // x86: a watchpoint's exception
+int pt_ran(vtask_t *t, int ran, uint64_t rip);                        // x86: at a boundary: 5 for hits to report
 int pt_event(vtask_t *t, int event, uint64_t msg);
 void pt_exec(vtask_t *t, int old_tid);
 int pt_signal(vtask_t *t, int sig, uint8_t info[128]);

@@ -158,13 +158,30 @@ __attribute__((noreturn)) static void die_exit(hv_vcpu_t c, const hv_vcpu_exit_t
 // instruction, then comes the software step exception. SPSR_EL1.SS is set here once: an exception or a kick
 // before the instruction has run keeps it set, and one after it leaves the step's own to come.
 static void to_el1(hv_vcpu_t c);
+static void mdscr(vcpu_t *cpu) {
+  HV(hv_vcpu_set_sys_reg(cpu->id, HV_SYS_REG_MDSCR_EL1, (cpu->step ? 1 : 0) | (cpu->debug ? 1u << 15 : 0)));
+}
 void hvf_step(vcpu_t *cpu, int on) {
   uint64_t spsr;
   to_el1(cpu->id);
   hv_vcpu_get_sys_reg(cpu->id, HV_SYS_REG_SPSR_EL1, &spsr);
   hv_vcpu_set_sys_reg(cpu->id, HV_SYS_REG_SPSR_EL1, on ? spsr | (1u << 21) : spsr & ~(1ull << 21));
-  HV(hv_vcpu_set_sys_reg(cpu->id, HV_SYS_REG_MDSCR_EL1, on));
   cpu->step = on;
+  mdscr(cpu);
+}
+
+// Breakpoints and watchpoints, the CPU's: MDSCR_EL1.MDE lets them fire at EL0
+void hvf_debug(vcpu_t *cpu, const vcpu_debug_t *d, uint32_t gen) {
+  for (int k = 0; gen && k < VCPU_BPS; k++) {
+    HV(hv_vcpu_set_sys_reg(cpu->id, HV_SYS_REG_DBGBVR0_EL1 + 8 * k, d->bvr[k]));
+    HV(hv_vcpu_set_sys_reg(cpu->id, HV_SYS_REG_DBGBCR0_EL1 + 8 * k, d->bcr[k]));
+  }
+  for (int k = 0; gen && k < VCPU_WPS; k++) {
+    HV(hv_vcpu_set_sys_reg(cpu->id, HV_SYS_REG_DBGWVR0_EL1 + 8 * k, d->wvr[k]));
+    HV(hv_vcpu_set_sys_reg(cpu->id, HV_SYS_REG_DBGWCR0_EL1 + 8 * k, d->wcr[k]));
+  }
+  cpu->debug = gen;
+  mdscr(cpu);
 }
 
 vcpu_exit_t hvf_run(vcpu_t *cpu) {
