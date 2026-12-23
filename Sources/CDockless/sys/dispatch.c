@@ -294,6 +294,11 @@ static int poll_own(struct pollfd *pf, unsigned int n, int now, const int64_t *t
         pf[k].revents = (short)(POLLERR | (pf[k].events & (POLLOUT | 0x100)));  // (0x100: Linux's POLLWRNORM)
       else if (!ioctl(pf[k].fd, FIONREAD, &left) && !left) pf[k].revents &= ~(POLLIN | POLLRDNORM);
     }
+    // a pseudo-terminal's master likewise, its terminal closed and all of it read (a terminal whose master is gone: both)
+    char tty[128];
+    if (hup && S_ISCHR(st.st_mode) && (pf[k].revents & (POLLIN | POLLRDNORM)) && !ioctl(pf[k].fd, TIOCPTYGNAME, tty) &&
+        !ioctl(pf[k].fd, FIONREAD, &left) && !left)
+      pf[k].revents &= ~(POLLIN | POLLRDNORM);
     if (pri && S_ISREG(st.st_mode)) pf[k].revents &= ~POLLPRI;
   }
   if (r > 0) { r = 0; for (unsigned k = 0; k < n; k++) r += pf[k].revents != 0; }  // (one left with none: not counted)

@@ -30,7 +30,7 @@ import Testing
         let want = """
             open 1 gptn 0 0 locked EIO early EAGAIN 0 master 5:2 slave 136:0 20620 0:5 /dev/pts/0
             termios 500 5 bf 8a3b 3 bad EFAULT EFAULT ENOTTY termio 0
-            line ab^J echo ab^M^J pending 3 set 0 kept x^M^J epoll 0 closed 1 last then 11 EIO epoll 1 10 again EAGAIN echo 0
+            line ab^J echo ab^M^J pending 3 set 0 kept x^M^J epoll 0 closed 1 last then 10 EIO epoll 1 10 again EAGAIN echo 0
             packet ^@p peer /dev/pts/0 chown 0 chmod 0 1000:5 600 pgrp ENOTTY 0
             gone No such file or directory
             ctty none No such device or address open 1 1 1 scty 0
