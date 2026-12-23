@@ -29,6 +29,7 @@ FEX_API void fex_cache_dir(const char *dir);
 FEX_API const char *fex_cache_path(void);
 void *fex_map_frame(mm_t *m, uint64_t va);
 FEX_API void fex_enter(fex_thread *t, pthread_mutex_t *lock);
+FEX_API void fex_trap_tsc(fex_thread *t, int on);
 void *fex_map(mm_t *m, uint64_t va, int prot);
 int fex_watch(mm_t *m, uint64_t pc, uint64_t *seen);
 const uint8_t *fex_fetch(mm_t *m, uint64_t va, int *writable);

@@ -19,7 +19,7 @@ for dep in External/{fmt,xxhash,unordered_dense,range-v3}; do
   rev=$(git -C "$input" rev-parse "$commit:$dep")
   git -C "$input/$dep" archive "$rev" | tar -xf - -C "$src/$dep"
 done
-for patch in musl-libcxx safepoints fex-darwin; do
+for patch in musl-libcxx safepoints fex-darwin tsc; do
   git apply --directory="${src#"$PWD"/}" "scripts/fex/$patch.patch"
 done
 

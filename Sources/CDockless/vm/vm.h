@@ -225,6 +225,7 @@ typedef struct vtask {
   int vfork_held;      // in vfork, until the child execs or exits (or this task is killed)
   regs_t *start;       // the EL0 state a new task begins with
   int tso;             // PR_SET_MEM_MODEL: x86's memory order, for FEX
+  int trap_tsc;        // PR_SET_TSC: SIGSEGV on RDTSC and RDTSCP, inherited across clone and exec
   uint32_t persona;    // personality(2): the task's, inherited on clone
   char comm[16];       // PR_SET_NAME's, a thread but its process's first (that one's is its process's name); "" none
   struct sinfo si[65]; // what each signal pending on it carries (the first, while it stays pending; proc_lock)

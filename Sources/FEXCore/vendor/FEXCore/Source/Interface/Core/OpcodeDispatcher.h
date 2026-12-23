@@ -460,7 +460,7 @@ public:
     Ref CounterLow;
     Ref CounterHigh;
   };
-  CycleCounterPair CycleCounter(bool SelfSynchronizingLoads);
+  CycleCounterPair CycleCounter(OpcodeArgs, bool SelfSynchronizingLoads);
   void RDTSCOp(OpcodeArgs);
   void INCOp(OpcodeArgs);
   void DECOp(OpcodeArgs);

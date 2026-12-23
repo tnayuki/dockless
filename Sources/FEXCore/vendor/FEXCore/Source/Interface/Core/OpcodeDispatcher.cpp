@@ -3191,7 +3191,28 @@ void OpDispatchBuilder::SLDTOp(OpcodeArgs) {
   StoreResultGPR_WithOpSize(Op, Op->Dest, Const, DstSize);
 }
 
-OpDispatchBuilder::CycleCounterPair OpDispatchBuilder::CycleCounter(bool SelfSynchronizingLoads) {
+OpDispatchBuilder::CycleCounterPair OpDispatchBuilder::CycleCounter(OpcodeArgs, bool SelfSynchronizingLoads) {
+  // dockless: PR_SET_TSC is per thread, while translations are shared. Read
+  // its flag next to the poll word. A #GP retries at the counter instruction.
+  FlushRegisterCache();
+  auto Disabled = _LoadContextGPR(OpSize::i64Bit, FEXCore::Core::GuestPollOffset + 8);
+  auto Allowed = CondJump(Disabled, CondClass::EQ);
+  auto Fault = CreateNewCodeBlockAfter(GetCurrentBlock());
+  SetFalseJumpTarget(Allowed, Fault);
+  SetCurrentCodeBlock(Fault);
+  StartNewBlock();
+  _StoreContextGPR(GetGPROpSize(), GetRelocatedPC(Op, -Op->InstSize), offsetof(FEXCore::Core::CPUState, rip));
+  Break(FEXCore::IR::BreakDefinition {
+    .ErrorRegister = 0,
+    .Signal = SIGSEGV,
+    .TrapNumber = X86State::X86_TRAPNO_GP,
+    .si_code = 0x80,
+  });
+  auto Read = CreateNewCodeBlockAfter(Fault);
+  SetTrueJumpTarget(Allowed, Read);
+  SetCurrentCodeBlock(Read);
+  StartNewBlock();
+
   Ref CounterLow {};
   Ref CounterHigh {};
   auto Counter = _CycleCounter(SelfSynchronizingLoads);
@@ -3210,7 +3231,7 @@ OpDispatchBuilder::CycleCounterPair OpDispatchBuilder::CycleCounter(bool SelfSyn
 }
 
 void OpDispatchBuilder::RDTSCOp(OpcodeArgs) {
-  auto Counter = CycleCounter(false);
+  auto Counter = CycleCounter(Op, false);
   StoreGPRRegister(X86State::REG_RAX, Counter.CounterLow);
   StoreGPRRegister(X86State::REG_RDX, Counter.CounterHigh);
 }
@@ -5196,7 +5217,7 @@ void OpDispatchBuilder::RDTSCPOp(OpcodeArgs) {
     UnimplementedOp(Op);
     return;
   }
-  auto Counter = CycleCounter(true);
+  auto Counter = CycleCounter(Op, true);
 
   auto ID = _ProcessorID();
   StoreGPRRegister(X86State::REG_RAX, Counter.CounterLow);

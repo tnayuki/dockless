@@ -423,6 +423,7 @@ int64_t do_clone(vtask_t *t, uint64_t flags, uint64_t newsp, uint64_t ptid, uint
   seccomp_fork(t, nt);  // (and its seccomp mode and filters)
   nt->blocked = t->blocked;
   nt->tso = t->tso;
+  nt->trap_tsc = t->trap_tsc;
   if (t->fex) x86_start(nt, r, t, flags, newsp, tls);
   if (tls32) fex_set_tls(nt->fex, &desc);
   nt->persona = t->persona;

@@ -1192,6 +1192,8 @@ static int lookup(fex_thread *t, regs_t *r, pthread_mutex_t *lock) {
 }
 
 void fex_poll(fex_thread *t) { __atomic_store_n(t->poll(), 1, __ATOMIC_RELEASE); }
+// Second word of the read-only poll page, before the list of cache ranges.
+void fex_trap_tsc(fex_thread *t, int on) { t->poll()[1] = on; }
 
 extern "C" U fex_fallback(U func, U a, U b, U c, void *vectors);
 static int fallback(fex_thread *t, regs_t *r) {

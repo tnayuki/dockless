@@ -73,6 +73,7 @@ void x86_start(vtask_t *t, regs_t *r, vtask_t *parent, uint64_t flags, uint64_t 
   pthread_mutex_lock(&m->lock);
   if (!m->fex) m->fex = fex_create(m, m->x86 == X86_32);
   t->fex = fex_start(m->fex, r, parent ? parent->fex : NULL, flags, sp, tls);
+  fex_trap_tsc(t->fex, t->trap_tsc);
   t->tso = !vcpu_translate;  // (the translator: FEX's own ordering, set in host.cpp)
   pthread_mutex_unlock(&m->lock);
 }

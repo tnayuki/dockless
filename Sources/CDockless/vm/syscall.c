@@ -775,6 +775,18 @@ int vm_syscall(vtask_t *t) {
     case 167:  // prctl: PR_SET_PDEATHSIG and PR_GET_PDEATHSIG, the thread's; PR_GET_SECCOMP and PR_SET_SECCOMP
       // (vm/seccomp.c); the memory model; the rest in sys/
       if ((int)a[0] == 21 || (int)a[0] == 22) { r = seccomp_prctl(t, (int)a[0], a[1], a[2]); break; }
+      if (is_x86 && (int)a[0] == 25) {  // PR_GET_TSC
+        uint32_t mode = t->trap_tsc ? 2 : 1;
+        r = user_write(m, a[1], &mode, sizeof mode);
+        break;
+      }
+      if (is_x86 && (int)a[0] == 26) {  // PR_SET_TSC
+        if ((unsigned)a[1] != 1 && (unsigned)a[1] != 2) { r = -EINVAL; break; }
+        t->trap_tsc = (unsigned)a[1] == 2;
+        fex_trap_tsc(t->fex, t->trap_tsc);
+        r = 0;
+        break;
+      }
       if (a[0] == 0x6d4d444c) { r = t->tso; break; }  // PR_GET_MEM_MODEL: 0 default, 1 TSO
       if (a[0] == 0x4d4d444c) {                         // PR_SET_MEM_MODEL
         if (a[1] > 1 || (is_x86 && !a[1])) { r = -EINVAL; break; }
