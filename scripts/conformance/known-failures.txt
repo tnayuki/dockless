@@ -38,15 +38,6 @@ mmap12 arm64 amd64 386
 modify_ldt01 386
 modify_ldt02 386
 prctl10 amd64 386
-ptrace01 arm64 amd64 386
-ptrace02 arm64 amd64 386
-ptrace03 arm64 amd64 386
-ptrace05 arm64 amd64 386
-ptrace06 arm64 amd64 386
-ptrace07 amd64
-ptrace08 amd64
-ptrace09 amd64 386
-ptrace10 amd64 386
 realpath01 arm64 amd64 386
 sendto02 arm64 amd64 386
 setsockopt02 arm64 amd64 386
