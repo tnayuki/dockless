@@ -68,13 +68,7 @@ public enum Unsupported {
         let json = args.contains("--json")
         let refs = args.filter { $0 != "--json" }
         guard refs.count == 1 else { throw Failure("usage: dockless unsupported [--json] CONTAINER") }
-        let r = refs[0].hasPrefix("/") ? String(refs[0].dropFirst()) : refs[0]
-        let d = "\(API.dir)/containers"
-        let all = ((try? FileManager.default.contentsOfDirectory(atPath: d)) ?? []).filter { $0.hasSuffix(".json") }
-            .compactMap { API.load("\(d)/\($0)").flatMap(Ctr.from) }
-        let m = all.first { $0.id == r || $0.name == r }.map { [$0] } ?? all.filter { $0.id.hasPrefix(r) }
-        guard m.count == 1 else { throw Failure(m.isEmpty ? "No such container: \(r)" : "\(r): more than one container") }
-        let es = read(file(m[0].cdir))
+        let es = read(file(try Ctr.stored(refs[0]).cdir))
         if json {
             let data = try JSONSerialization.data(withJSONObject: es.map(\.json), options: [.prettyPrinted, .sortedKeys])
             print(String(decoding: data, as: UTF8.self))

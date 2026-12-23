@@ -68,9 +68,10 @@ enum API {
         arc4random_buf(&b, b.count)
         return Store.hex(b)
     }
-    static func save(_ obj: Any, _ path: String) {
+    static func save(_ obj: Any, _ path: String) { try? saveOrThrow(obj, path) }
+    static func saveOrThrow(_ obj: Any, _ path: String) throws {
         Store.mkdirs((path as NSString).deletingLastPathComponent)
-        if let d = try? JSONSerialization.data(withJSONObject: obj, options: [.withoutEscapingSlashes]) { try? d.write(to: URL(fileURLWithPath: path), options: .atomic) }
+        try JSONSerialization.data(withJSONObject: obj, options: [.withoutEscapingSlashes]).write(to: URL(fileURLWithPath: path), options: .atomic)
     }
     static func load(_ path: String) -> [String: Any]? {
         FileManager.default.contents(atPath: path).flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] }
@@ -158,7 +159,8 @@ extension API {
         let m = networks.values.filter { $0.id.hasPrefix(ref) }
         return m.count == 1 ? m[0] : nil
     }
-    static func saveNetworks() { save(networks.values.map { $0.record }, "\(dir)/networks.json") }
+    static func saveNetworks() { try? saveNetworksOrThrow() }
+    static func saveNetworksOrThrow() throws { try saveOrThrow(networks.values.map { $0.record }, "\(dir)/networks.json") }
     static func loadNetworks() {
         for r in (FileManager.default.contents(atPath: "\(dir)/networks.json").flatMap { try? JSONSerialization.jsonObject(with: $0) as? [[String: Any]] }) ?? [] {
             guard let id = r["Id"] as? String, let name = r["Name"] as? String else { continue }
@@ -194,6 +196,7 @@ final class Ctr: @unchecked Sendable {
     var ip = ""
     var ports: [(guest: Int, proto: String, host: Int)] = []
     var publishing = true  // its last start gave its engine its ports to publish
+    var helped = false  // its last start gave its engine an egress helper (CDockless/egress.c)
     var removing = false
     var pendingAttach = 0  // clients attached before the start: its monitor waits for them
     var watching = false  // the server follows its monitor's events
@@ -263,9 +266,19 @@ final class Ctr: @unchecked Sendable {
     var record: [String: Any] {
         [
             "Id": id, "Name": name, "Created": created, "Image": image, "ImageID": imageID, "Config": config, "HostConfig": hostConfig,
-            "Networks": networks.mapValues { ["Aliases": $0.aliases, "EndpointID": $0.endpoint] }, "IP": ip, "NoneKept": true, "Publishing": publishing,
+            "Networks": networks.mapValues { ["Aliases": $0.aliases, "EndpointID": $0.endpoint] }, "IP": ip, "NoneKept": true, "Helped": helped, "Publishing": publishing,
             "Ports": ports.map { ["guest": $0.guest, "proto": $0.proto, "host": $0.host] },
         ]
+    }
+    // a container by id, id prefix or name, from the store: for a command, with no server
+    static func stored(_ ref: String) throws -> Ctr {
+        let r = ref.hasPrefix("/") ? String(ref.dropFirst()) : ref
+        let d = "\(API.dir)/containers"
+        let all = ((try? FileManager.default.contentsOfDirectory(atPath: d)) ?? []).filter { $0.hasSuffix(".json") }
+            .compactMap { API.load("\(d)/\($0)").flatMap(Ctr.from) }
+        let m = all.first { $0.id == r || $0.name == r }.map { [$0] } ?? all.filter { $0.id.hasPrefix(r) }
+        guard m.count == 1 else { throw Failure(m.isEmpty ? "No such container: \(r)" : "\(r): more than one container") }
+        return m[0]
     }
     func save() { API.save(record, "\(API.dir)/containers/\(id).json") }
     static func from(_ r: [String: Any]) -> Ctr? {
@@ -280,6 +293,7 @@ final class Ctr: @unchecked Sendable {
         if r["NoneKept"] == nil, c.hostConfig["NetworkMode"] as? String == "none", c.networks["bridge"] != nil { c.networks = ["none": Endpoint()] }
         c.created = r["Created"] as? String ?? c.created
         c.ip = r["IP"] as? String ?? ""
+        c.helped = r["Helped"] as? Bool ?? false
         c.publishing = r["Publishing"] as? Bool ?? true
         c.ports = (r["Ports"] as? [[String: Any]] ?? []).compactMap { p in
             guard let g = p["guest"] as? Int, let h = p["host"] as? Int else { return nil }
@@ -401,17 +415,21 @@ extension API {
     static func publishes(_ n: Network) -> Bool { !n.internal && n.name != "none" }
     // lock held: what a container kept in may reach outside, its networks' lists together; nil: nothing
     static func egress(_ c: Ctr) -> [String]? {
-        guard keptIn(c) else { return nil }
+        // (one started with a list, now on a network that leads outside freely: its engine stays closed, and its
+        // helper lets everything through)
+        guard keptIn(c) else { return opened(c) ? ["* *", "0.0.0.0/0 *", "host.docker.internal *"] : nil }
         let lists = networkOwner(c).networks.keys.compactMap { network($0)?.options[Egress.option] }
         return lists.isEmpty ? nil : Set(lists.flatMap { (try? Egress.rules($0)) ?? [] }).sorted()
     }
+    // lock held
+    static func opened(_ c: Ctr) -> Bool { !keptIn(c) && c.helped && launched(c) }
+    // lock held: its engine started, or being started (again): with what its last launch gave it
+    static func launched(_ c: Ctr) -> Bool { c.starting || ["running", "restarting"].contains(c.state) }
     // its file, where its engine cannot write (the engine's sandbox opens netDir, not this)
     static func egressFile(_ c: Ctr) -> String { "\(dir)/egress/\(c.short)" }
     // lock held: on no network that leads outside freely (--network none, --internal ones or ones with a list
     // of what they allow alone, or none left)
     static func keptIn(_ c: Ctr) -> Bool { !networkOwner(c).networks.keys.contains { network($0).map(leadsOutside) ?? false } }
-    // lock held: its engine started, or being started (again): with what its last launch gave it
-    static func launched(_ c: Ctr) -> Bool { c.starting || ["running", "restarting"].contains(c.state) }
     // lock held: the ports to publish at a start, none where Docker publishes none; and those published: a running
     // container's are the ones it started with, whatever networks it joined or left since
     static func portsToPublish(_ c: Ctr) -> [(guest: Int, proto: String, host: Int)] {
@@ -437,9 +455,11 @@ extension API {
         Store.mkdirs(d)
         let owners = containers.values.filter { !$0.ip.isEmpty && networkOwner($0) === $0 }
         var files = Set<String>()
-        for c in owners where keptIn(c) {
+        let free = Set(owners.filter { !keptIn($0) }.map { $0.id })
+        for c in owners where !free.contains(c.id) || opened(c) {
             let nets = Set(c.networks.keys).subtracting(["none"])
-            let peers = owners.filter { $0 !== c && !nets.isDisjoint(with: $0.networks.keys) }.map { $0.ip }.sorted()
+            // (one opened: its engine still goes by the list, which has every container not kept in then)
+            let peers = owners.filter { $0 !== c && (!nets.isDisjoint(with: $0.networks.keys) || free.contains(c.id) && free.contains($0.id)) }.map { $0.ip }.sorted()
             files.insert(c.ip)
             let text = Data(peers.map { $0 + "\n" }.joined().utf8)
             if FileManager.default.contents(atPath: "\(d)/\(c.ip)") != text {

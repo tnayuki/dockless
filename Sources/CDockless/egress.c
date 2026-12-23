@@ -46,7 +46,7 @@ static int transfer(int fd, void *p, size_t n, int out) {
 }
 static void quiet(int fd) { int one = 1; setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof one); }
 
-int egress_start(const char *rules) {
+int egress_start(const char *rules, const char *log) {
   int pair[2];
   if (socketpair(AF_UNIX, SOCK_STREAM, 0, pair)) return -1;
   int theirs = fcntl(pair[1], F_DUPFD_CLOEXEC, CONTROL + 1), ok = 0;  // (above the descriptor it becomes)
@@ -55,7 +55,7 @@ int egress_start(const char *rules) {
   quiet(pair[0]);
   posix_spawnattr_t attr;
   posix_spawn_file_actions_t actions;
-  char *args[] = {self_exe, "__egress", (char *)rules, NULL};
+  char *args[] = {self_exe, "__egress", (char *)rules, (char *)log, NULL};
   pid_t pid;
   if (!posix_spawnattr_init(&attr)) {
     if (!posix_spawn_file_actions_init(&actions)) {
@@ -92,7 +92,7 @@ int egress_ask(uint32_t addr, int port, int from) {
 }
 
 // ---- the rules
-// HOST: a name, *.NAME (the names below it), * (every name), an IPv4 address or ADDRESS/BITS. PORT: a number,
+// HOST: a name, *.NAME (the names below it), * (every name but the Mac's, which is named itself), an IPv4 address or ADDRESS/BITS. PORT: a number,
 // * (every one) or web (80 and 443)
 struct rule { char host[256]; int is_ip, port; uint32_t net, mask; };
 static struct rule *rules;
@@ -141,7 +141,9 @@ int egress_name_ok(const char *name, int port) {
   for (int k = 0; k < nrules; k++) {
     const struct rule *r = &rules[k];
     if (r->is_ip || !port_ok(r, port)) continue;
-    if (!strcmp(r->host, "*") || !strcasecmp(r->host, name)) return 1;
+    if (!strcasecmp(r->host, name)) return 1;
+    if (!strcasecmp(name, GATEWAY_NAME)) continue;
+    if (!strcmp(r->host, "*")) return 1;
     size_t h = strlen(r->host);
     if (!strncmp(r->host, "*.", 2) && n > h - 1 && !strcasecmp(name + n - (h - 1), r->host + 1)) return 1;
   }
@@ -230,6 +232,39 @@ static int allowed(uint32_t addr, int port) {
   return name ? egress_name_ok(name, port) : egress_ip_ok(addr, port);
 }
 
+// ---- the log: a line a connection, or a name refused ("TIME TAB WHAT TAB HOST TAB PORT", PORT - for a name), for
+// dockless egress log. LOG_MAX bytes and as many before them (LOG.1) are kept, whatever the guest asks for
+#define LOG_MAX (4 << 20)
+static const char *log_path;
+static int log_fd = -1;
+static off_t log_size;
+static pthread_mutex_t log_lock = PTHREAD_MUTEX_INITIALIZER;
+static void log_open(void) {
+  struct stat st;
+  log_fd = open(log_path, O_WRONLY | O_APPEND | O_CREAT | O_CLOEXEC, 0600);
+  log_size = log_fd >= 0 && !fstat(log_fd, &st) ? st.st_size : 0;
+}
+static void note(const char *what, const char *name, uint32_t addr, int port) {
+  if (!log_path) return;
+  char line[400], host[256], number[8] = "-";
+  if (name) strlcpy(host, name, sizeof host);
+  else snprintf(host, sizeof host, "%u.%u.%u.%u", addr >> 24, addr >> 16 & 255, addr >> 8 & 255, addr & 255);
+  if (port) snprintf(number, sizeof number, "%d", port);
+  struct timespec now;
+  clock_gettime(CLOCK_REALTIME, &now);
+  int n = snprintf(line, sizeof line, "%ld.%03ld\t%s\t%s\t%s\n", now.tv_sec, now.tv_nsec / 1000000, what, host, number);
+  pthread_mutex_lock(&log_lock);
+  if (log_fd >= 0 && log_size + n > LOG_MAX) {
+    char old[PATH_MAX];
+    snprintf(old, sizeof old, "%s.1", log_path);
+    rename(log_path, old);
+    close(log_fd);
+    log_open();
+  }
+  if (log_fd >= 0 && write(log_fd, line, (size_t)n) == n) log_size += n;
+  pthread_mutex_unlock(&log_lock);
+}
+
 // A query's answer in out (512 bytes at least), its length; 0: none is given. A for a name allowed; its other
 // types have no records; a name not allowed does not exist
 size_t egress_answer(const uint8_t *q, size_t n, uint8_t *out) {
@@ -265,7 +300,11 @@ size_t egress_answer(const uint8_t *q, size_t n, uint8_t *out) {
   int ok = class == 1 && egress_name_ok(name, 0);
   uint32_t a = ok && type == 1 ? address_of(name) : 0;
   pthread_mutex_unlock(&lock);
-  if (!ok) { out[3] |= 3; return p; }  // NXDOMAIN
+  if (!ok) {  // NXDOMAIN
+    if (type == 1 && class == 1) note("refused", name, 0, 0);  // (once a lookup: AAAA is asked beside it)
+    out[3] |= 3;
+    return p;
+  }
   if (type != 1) return p;
   if (!a) { out[3] |= 2; return p; }  // SERVFAIL
   const uint8_t record[16] = {0xC0, 12, 0, 1, 0, 1, 0, 0, 0, 60, 0, 4, (uint8_t)(a >> 24), (uint8_t)(a >> 16), (uint8_t)(a >> 8), (uint8_t)a};
@@ -322,21 +361,22 @@ static int dial(const struct sockaddr *to, socklen_t len, int ms) {
   return -1;
 }
 // where a connection asked for goes, looked up now; -1 not reached, or not allowed (any more)
-static int reach(uint32_t addr, int port) {
-  char name[256] = "";
+static int reach(uint32_t addr, int port, char name[256], const char **what) {
+  *what = "refused";
   pthread_mutex_lock(&lock);
   int ok = allowed(addr, port);
   const char *n = name_of(addr);
-  if (n) strlcpy(name, n, sizeof name);
+  strlcpy(name, n ? n : "", 256);
   pthread_mutex_unlock(&lock);
   if (!ok) return -1;
+  *what = "failed";
   struct sockaddr_in to = {.sin_len = sizeof to, .sin_family = AF_INET, .sin_port = htons((uint16_t)port), .sin_addr.s_addr = htonl(addr == GATEWAY ? INADDR_LOOPBACK : addr)};
   if (addr == GATEWAY || !name[0]) return dial((void *)&to, sizeof to, 30000);
   char service[8];
   snprintf(service, sizeof service, "%d", port);
   struct addrinfo hints = {.ai_socktype = SOCK_STREAM, .ai_flags = AI_NUMERICSERV}, *list = NULL;
   if (getaddrinfo(name, service, &hints, &list)) return -1;
-  int s = -1;
+  int s = -1, tried = 0;
   for (struct addrinfo *i = list; i && s < 0; i = i->ai_next) {
     int fine = egress_public(i->ai_addr) && !is_own(i->ai_addr);
     if (!fine && i->ai_family == AF_INET) {
@@ -344,8 +384,10 @@ static int reach(uint32_t addr, int port) {
       fine = egress_ip_ok(ntohl(((struct sockaddr_in *)(void *)i->ai_addr)->sin_addr.s_addr), port);
       pthread_mutex_unlock(&lock);
     }
+    tried |= fine;
     if (fine) s = dial(i->ai_addr, i->ai_addrlen, i->ai_next ? 5000 : 30000);
   }
+  if (!tried) *what = "refused-private";
   freeaddrinfo(list);
   return s;
 }
@@ -382,7 +424,10 @@ static void *serve_connection(void *arg) {
   pthread_mutex_unlock(&lock);
   if (!port) { reset(guest); return NULL; }  // (no socket of the guest's)
   if (addr == EGRESS_NAMESERVER) { names_over_tcp(guest); close(guest); return NULL; }
-  int out = reach(addr, port), one = 1;
+  char name[256];
+  const char *what;
+  int out = reach(addr, port, name, &what), one = 1;
+  note(out >= 0 ? "connected" : what, name[0] ? name : NULL, addr, port);
   struct way *w = out >= 0 ? calloc(2, sizeof *w) : NULL;
   if (!w) {
     if (out >= 0) close(out);
@@ -431,18 +476,27 @@ static void *serve_connections(void *arg) {
 }
 
 // The helper reads what the guest sends (its name queries), so it has a profile of its own: IP connections,
-// loopback listening, the system's resolver and the rules, no other file and no program
-static int confine(void) {
-  if (getenv("DOCKLESS_NO_SANDBOX") || sandbox_check(getpid(), NULL, 0) == 1) return 0;
-  char dir[PATH_MAX], real[PATH_MAX], quoted[2 * PATH_MAX], profile[2 * PATH_MAX + 1024];
-  strlcpy(dir, rules_path, sizeof dir);
+// loopback listening, the system's resolver, the rules and the log, no other file and no program
+static int quote_dir(const char *file, char out[2 * PATH_MAX]) {  // the directory of a file, as a rule spells it
+  char dir[PATH_MAX], real[PATH_MAX];
+  strlcpy(dir, file, sizeof dir);
   char *slash = strrchr(dir, '/');
   if (!slash) return -1;
   *slash = 0;
   if (!realpath(dir, real)) return -1;
   size_t k = 0;
-  for (const char *s = real; *s; s++) { if (*s == '"' || *s == '\\') quoted[k++] = '\\'; quoted[k++] = *s; }
-  quoted[k] = 0;
+  for (const char *s = real; *s; s++) { if (*s == '"' || *s == '\\') out[k++] = '\\'; out[k++] = *s; }
+  out[k] = 0;
+  return 0;
+}
+static int confine(void) {
+  if (getenv("DOCKLESS_NO_SANDBOX") || sandbox_check(getpid(), NULL, 0) == 1) return 0;
+  char quoted[2 * PATH_MAX], logs[2 * PATH_MAX], profile[6 * PATH_MAX + 1536], extra[4 * PATH_MAX + 128] = "";
+  if (quote_dir(rules_path, quoted) || (log_path && quote_dir(log_path, logs))) return -1;
+  if (log_path) {
+    const char *file = strrchr(log_path, '/') + 1;  // (dockless's own name for it: nothing to quote)
+    snprintf(extra, sizeof extra, "(allow file-read* file-write* (literal \"%s/%s\") (literal \"%s/%s.1\"))", logs, file, logs, file);
+  }
   snprintf(profile, sizeof profile,
            "(version 1)(deny default)(allow sysctl-read)"
            "(allow network-outbound (remote ip \"*:*\") (literal \"/private/var/run/mDNSResponder\"))"
@@ -450,7 +504,7 @@ static int confine(void) {
            "(allow file-read* (subpath \"/usr/lib\") (subpath \"/System/Library\") (subpath \"/System/Cryptexes\") (subpath \"/private/var/db/dyld\")"
            " (literal \"/\") (literal \"/private/etc/hosts\") (literal \"/private/etc/resolv.conf\") (literal \"/private/var/run/resolv.conf\")"
            " (literal \"/private/etc/services\") (literal \"/dev/null\") (literal \"/dev/urandom\") (subpath \"%s\"))"
-           "(allow file-read-metadata)", quoted);
+           "(allow file-read-metadata)%s", quoted, extra);
   char *err = NULL;
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wdeprecated-declarations"
@@ -459,12 +513,14 @@ static int confine(void) {
   return 0;
 }
 
-int dkl_egress_main(const char *path) {
+int dkl_egress_main(const char *path, const char *log) {
   rules_path = path;
+  log_path = log;
   signal(SIGPIPE, SIG_IGN);
   struct rlimit files = {0};
   if (!getrlimit(RLIMIT_NOFILE, &files) && files.rlim_cur < 10240) { files.rlim_cur = files.rlim_max < 10240 ? files.rlim_max : 10240; setrlimit(RLIMIT_NOFILE, &files); }
   if (confine()) return 1;
+  if (log_path) log_open();
   struct ports p;
   int proxy = listener(SOCK_STREAM, &p.proxy), dns = listener(SOCK_DGRAM, &p.dns);
   pthread_t t;
@@ -475,6 +531,7 @@ int dkl_egress_main(const char *path) {
     pthread_mutex_lock(&lock);
     int32_t r = q.port && ((q.addr == EGRESS_NAMESERVER && q.port == 53) || allowed(q.addr, q.port)) ? 0 : 1;
     if (!r) { asked[q.from].addr = q.addr; asked[q.from].port = q.port; }
+    else note("refused", name_of(q.addr), q.addr, q.port);
     pthread_mutex_unlock(&lock);
     if (transfer(CONTROL, &r, sizeof r, 1)) break;
   }

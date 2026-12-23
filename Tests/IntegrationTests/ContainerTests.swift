@@ -765,10 +765,19 @@ import Testing
         try FileManager.default.createDirectory(atPath: dir, withIntermediateDirectories: true)
         let rules = "\(dir)/\(getpid())"
         try "host.docker.internal \(port)\n".write(toFile: rules, atomically: true, encoding: .utf8)
-        defer { unlink(rules) }
+        // (a log almost full: the lines before go to its .1 on the way)
+        let log = "\(rules).log"
+        let line = "1.000\tconnected\told.test\t443\n"
+        try String(repeating: line, count: (4 << 20) / line.utf8.count).write(toFile: log, atomically: true, encoding: .utf8)
+        defer { for f in [rules, log, log + ".1"] { unlink(f) } }
         let options = ["--net", net, "--ip", "10.89.0.2"]
-        let r = try F.dockless(["/tmp/dockless-tests/egress", "\(port)"], options: options + ["--no-outbound", "--egress", rules], timeout: 60)
+        let r = try F.dockless(["/tmp/dockless-tests/egress", "\(port)"], options: options + ["--no-outbound", "--egress", rules, "--egress-log", log], timeout: 60)
         #expect(r.status == 0 && r.stdout == "egress ok\n", "\(r.stdout) \(r.stderr)")
+        let logged = (try? String(contentsOfFile: log, encoding: .utf8)) ?? ""
+        for want in ["connected\thost.docker.internal\t\(port)", "refused\t1.1.1.1\t443", "refused\tnot-allowed.example\t-", "refused\thost.docker.internal\t"] {
+            #expect(logged.contains(want), "\(want)")
+        }
+        #expect(!logged.contains("old.test") && ((try? String(contentsOfFile: log + ".1", encoding: .utf8)) ?? "").hasPrefix(line))
         var left = true
         for _ in 0..<50 where left {
             left = F.run("/usr/bin/pgrep", ["-f", "__egress \(rules)"], timeout: 5).status == 0

@@ -19,6 +19,7 @@ func usage(_ code: Int32) -> Int32 {
                                        the server in the foreground
           dockless run [-t] [options] ROOTFS_DIR PATH [ARGS...]
                                        the engine, on a root directory (what each container runs)
+          dockless egress COMMAND      what a network's containers may reach outside, and what they asked for
           dockless unsupported [--json] CONTAINER
                                        what the container asked for that dockless lacks or only
                                        approximates: its results may not be Linux's
@@ -46,11 +47,12 @@ func dispatch(_ args: [String]) -> Int32 {
         return dkl_main(Int32(args.count), &cargs)
     case "serve": return command(1) { try Serve.main(rest) }
     case "service": return command(1) { try Service.main(rest) }
+    case "egress": return command(1) { try Egress.main(rest) }
     case "unsupported": return command(1) { try Unsupported.main(rest) }
     case "__audio": return dkl_audio_main()
     case "__egress":  // what a container kept in may reach outside, decided and connected (CDockless/egress.c)
-        guard rest.count == 1 else { return usage(2) }
-        return dkl_egress_main(rest[0])
+        guard rest.count == 1 || rest.count == 2 else { return usage(2) }
+        return dkl_egress_main(rest[0], rest.count == 2 ? rest[1] : nil)
     case "__gpu":
         guard rest.count == 2 else { return usage(2) }
         return dkl_gpu_renderer_main(rest[0], rest[1])

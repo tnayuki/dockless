@@ -41,6 +41,25 @@ extension API {
         case ("GET", 2, let ref):
             guard let n = network(ref) else { throw APIError(404, "network \(ref) not found") }
             conn.json(200, n.inspect)
+        case ("POST", 3, let ref) where p[2] == "egress":  // (dockless's own: dockless egress allow, remove, list)
+            guard let n = network(ref) else { throw APIError(404, "network \(ref) not found") }
+            guard let list = n.options[Egress.option] else {
+                throw APIError(409, "network \(n.name) has no list of allowed hosts: create one with docker network create -o \(Egress.option)=LIST")
+            }
+            let made = try Egress.change(list, allow: r.json["Allow"] as? [String] ?? [], remove: r.json["Remove"] as? [String] ?? [])
+            if made != list {
+                n.options[Egress.option] = made
+                do {
+                    try saveNetworksOrThrow()
+                    try writeReach()
+                } catch {
+                    n.options[Egress.option] = list
+                    saveNetworks()
+                    try? writeReach()
+                    throw error
+                }
+            }
+            conn.json(200, ["Allow": made.split(separator: ",").map(String.init)])
         case ("DELETE", 2, let ref):
             guard let n = network(ref) else { throw APIError(404, "network \(ref) not found") }
             if builtinNetworks.contains(n.name) { throw APIError(403, "\(n.name) is a pre-defined network and cannot be removed") }
@@ -59,11 +78,10 @@ extension API {
             if p[2] == "connect" {
                 if n.name == "none" ? !c.networks.isEmpty : c.networks["none"] != nil { throw APIError(403, noneAlone) }
                 // (its engine's sandbox was closed to the outside as it started, and does not open again; nor is a helper
-                // started later. One it has takes the new network's list at once)
+                // started later. One it has takes what the new network allows at once)
                 if leadsOutside(n) || n.options[Egress.option] != nil, keptIn(c), launched(c),
                     let spec = (try? Data(contentsOf: URL(fileURLWithPath: c.specPath))).flatMap({ try? JSONDecoder().decode(MonitorSpec.self, from: $0) }),
-                    case let options = spec.args.prefix(while: { $0 != c.rootfs }), options.contains("--no-outbound"),
-                    leadsOutside(n) || !options.contains("--egress")
+                    case let options = spec.args.prefix(while: { $0 != c.rootfs }), options.contains("--no-outbound"), !options.contains("--egress")
                 {
                     throw APIError(409, "Container \(c.id) was started without the access \(n.name) gives: stop it, connect it to \(n.name) and start it again")
                 }
