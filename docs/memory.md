@@ -89,6 +89,11 @@ touching it. Ordinary locking and `MAP_LOCKED` populate accessible pages.
 64 MiB of an unlocked mapping. The engine offers no huge page sizes, so
 `/sys/kernel/mm/hugepages` is empty and a huge-page memfd returns `ENODEV`.
 
+An open `/proc/<pid>/maps` descriptor records the process start time and address
+space serial. `PROCMAP_QUERY` looks up a live mapping there, using the same
+description as the text listing. A later exec or reuse of the pid cannot
+redirect the query to a different address space.
+
 A host write, including a file read into guest memory, asks for write access **before** it gets
 a pointer. `PTE_COW` or read-only permission sends it through the fault path. A writable private
 VMA gets a copy if another owner still needs the original. A sole owner can recover write

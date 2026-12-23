@@ -393,6 +393,7 @@ static void task_done(vtask_t *t) {
   for (vtask_t **pp = &p->tasks; *pp; pp = &(*pp)->next) if (*pp == t) { *pp = t->next; break; }
   if (!p->zombie) retarget_locked(t, ~t->blocked);
   pt_task_done_locked(t);
+  pidfd_thread_done_locked(t);
   if (p->ntasks == 1) {  // the last: its capabilities and mask, the zombie's, as Linux shows them till it is reaped
     pthread_mutex_lock(&dkl_ids_mu); p->leader_caps = t->caps; pthread_mutex_unlock(&dkl_ids_mu);
     p->leader_blocked = t->blocked;

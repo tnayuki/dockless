@@ -67,6 +67,9 @@ use files directly on the Mac and release its memory when it exits.
   This is how a container can see edits to a project on the Mac. `O_ASYNC`
   [watches](../Sources/CDockless/vm/fasync.c) its descriptors with one kqueue and
   signals the owner `F_SETOWN` gave, kept as guest ids, whoever wrote the input.
+  A [pidfd](../Sources/CDockless/vm/pidfd.c) keeps the identity of the process or
+  thread it was opened for. `PIDFD_GET_INFO` can return its wait status even
+  after the process has been reaped.
 
 An anonymous pipe starts with 64 KiB. `F_SETPIPE_SZ` can grow one made by
 the guest up to the 1 MiB in `/proc/sys/fs/pipe-max-size`. The [queue used

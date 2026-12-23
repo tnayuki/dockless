@@ -60,6 +60,7 @@ enum Fixture {
                 "vmsplice", "leases", "sigcalls", "epollctl", "epollpipe", "eventfdcalls", "timercalls",
                 "filecalls", "synccalls", "proccalls", "memcalls", "sockpath", "pathflags", "fsizelimit", "txtbusy",
                 "newcalls", "tmpcalls", "memseals", "pipehup", "nodecalls", "fdcalls", "teecalls", "smallcalls", "anonsplice", "ptys", "procmem", "chroots", "residency",
+                "procinfo",
                 "ptrace", "ptraceset", "ptracedebug", "waitusage", "procdir", "retarget", "addrform",
             ] {
                 jobs.append((p, pie, p))
@@ -70,6 +71,7 @@ enum Fixture {
                 x("x86_64-linux-musl", "vdso-x86", "vdso"), x("x86_64-linux-musl", "getfattr-x86", "getfattr"), x("x86-linux-musl", "vdso-i386", "vdso"),
                 x("x86-linux-musl", "ldt", "ldt"),
                 x("x86_64-linux-musl", "addrform-amd64", "addrform"), x("x86-linux-musl", "addrform-i386", "addrform"),
+                x("x86_64-linux-musl", "procinfo-amd64", "procinfo"), x("x86-linux-musl", "procinfo-i386", "procinfo"),
                 x("x86_64-linux-musl", "tsc-amd64", "tsc"), x("x86-linux-musl", "tsc-i386", "tsc"),
                 x("x86_64-linux-musl", "residency-amd64", "residency"), x("x86-linux-musl", "residency-i386", "residency"),
                 // record locks the same on each ISA, i386's two struct flocks too (FEX)

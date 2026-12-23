@@ -45,6 +45,33 @@ static int read_headers(int fd, int x86, ehdr_t *eh, phdr_t ph[64]) {
   return eh->e_type == 2 || eh->e_type == 3 ? 0 : -ENOEXEC;
 }
 
+// The GNU build ID in a mapped ELF's PT_NOTE, for PROCMAP_QUERY. As in
+// Linux's build_id_parse_file, an unavailable or malformed note gives no ID.
+unsigned elf_build_id(int fd, int x86, uint8_t id[20]) {
+  ehdr_t eh;
+  phdr_t ph[64];
+  if (read_headers(fd, x86, &eh, ph)) return 0;
+  for (int i = 0; i < eh.e_phnum; i++) {
+    if (ph[i].p_type != 4 || ph[i].p_offset > INT64_MAX - PG) continue;
+    uint8_t buf[PG];
+    size_t n = ph[i].p_filesz < PG ? ph[i].p_filesz : PG;
+    if (sys_fd_pread(fd, buf, n, ph[i].p_offset) != (ssize_t)n) continue;
+    for (size_t at = 0; at + 12 <= n;) {
+      uint32_t note[3];
+      memcpy(note, buf + at, sizeof note);
+      at += sizeof note;
+      size_t name = ((size_t)note[0] + 3) & ~3ull, data = ((size_t)note[1] + 3) & ~3ull;
+      if (name + data > n - at) break;
+      if (note[2] == 3 && note[0] == 4 && !memcmp(buf + at, "GNU", 4) && note[1] && note[1] <= 20) {
+        memcpy(id, buf + at + name, note[1]);
+        return note[1];
+      }
+      at += name + data;
+    }
+  }
+  return 0;
+}
+
 // from an open file: the one exec checked (vma_add maps what it needs while the file is open)
 static int load_elf_fd(mm_t *m, int fd, uint64_t want_base, image_t *im, char *interp, size_t ilen) {
   ehdr_t eh; phdr_t ph[64];

@@ -4,7 +4,7 @@
 // empty: it keeps the position, and what is read and written goes to the process's memory.
 #include "vm.h"
 
-enum { MEM = 1, PAGEMAP };
+enum { MEM = 1, PAGEMAP, MAPS };
 static struct memfd_of { uint8_t kind, mode; int pid; uint64_t start, serial; } hmem[HREF_MAX];  // (proc_lock)
 static int nmem;  // how many (atomic): none, and a read or write need not look
 
@@ -18,22 +18,48 @@ int vm_mem_noted(vtask_t *t, int h, int mode) {
   const char *rel;
   int pid, end = 0;
   if (h < 0 || h >= HREF_MAX || hmem[h].kind || fcntl(h, F_GETPATH, path) < 0 || !(rel = proc_root_rel(path))) return 0;
-  if (sscanf(rel, "/%d/%15[a-z]%n", &pid, name, &end) != 2 || rel[end] || !proc_mem_name(name)) return 0;
+  if (sscanf(rel, "/%d/%15[a-z]%n", &pid, name, &end) != 2 || rel[end]) return 0;
+  int kind = !strcmp(name, "maps") ? MAPS : proc_mem_name(name);
+  if (!kind) return 0;
   proc_t *q = proc_by_pid(pid);
   int may = q && !q->zombie && q->mm && t && vm_ptrace_may(t, q);
   if (!may && mode >= 0) return q && !q->zombie ? -EACCES : -ESRCH;
   // (one not dumpable has them root's, 0600 and 0400: not even its own to open, once its ids are not root's)
-  if (mode >= 0 && __atomic_load_n(&q->pflags.undumpable, __ATOMIC_RELAXED) && t->ids.fs_uid && !dkl_cap(&t->caps, 1) &&
+  if (kind != MAPS && mode >= 0 && __atomic_load_n(&q->pflags.undumpable, __ATOMIC_RELAXED) && t->ids.fs_uid && !dkl_cap(&t->caps, 1) &&
       !(mode == O_RDONLY && dkl_cap(&t->caps, 2)))
     return -EACCES;
-  hmem[h] = (struct memfd_of){(uint8_t)proc_mem_name(name), (uint8_t)(mode >= 0 ? mode : fcntl(h, F_GETFL) & O_ACCMODE), may ? pid : 0, may ? q->start_ns : 0, may ? q->mm->serial : 0};
-  __atomic_add_fetch(&nmem, 1, __ATOMIC_RELAXED);
+  hmem[h] = (struct memfd_of){(uint8_t)kind, (uint8_t)(mode >= 0 ? mode : fcntl(h, F_GETFL) & O_ACCMODE), may ? pid : 0, may ? q->start_ns : 0, may ? q->mm->serial : 0};
+  if (kind != MAPS) __atomic_add_fetch(&nmem, 1, __ATOMIC_RELAXED);
   return 0;
 }
 void vm_mem_closed(int h) {
   if (!hmem[h].kind) return;
+  if (hmem[h].kind != MAPS) __atomic_sub_fetch(&nmem, 1, __ATOMIC_RELAXED);
   hmem[h].kind = 0;
-  __atomic_sub_fetch(&nmem, 1, __ATOMIC_RELAXED);
+}
+
+// Pin the address space named at open, never one installed since by exec.
+static mm_t *mem_target(struct memfd_of f) {
+  proc_t *q = f.pid ? proc_by_pid(f.pid) : NULL;
+  if (!q || q->zombie || q->start_ns != f.start || !q->mm || q->mm->serial != f.serial) return NULL;
+  __atomic_add_fetch(&q->mm->users, 1, __ATOMIC_SEQ_CST);
+  return q->mm;
+}
+
+int64_t vm_maps_query(vtask_t *t, int fd, uint64_t addr) {
+  pthread_mutex_lock(&proc_lock);
+  int h = fd_host(t->proc, fd);
+  if (h < 0 || h >= HREF_MAX || hmem[h].kind != MAPS) {
+    int bad = h < 0 || (h < HREF_MAX && hopath[h]);
+    pthread_mutex_unlock(&proc_lock);
+    return bad ? -EBADF : -ENOTTY;
+  }
+  mm_t *of = mem_target(hmem[h]);
+  pthread_mutex_unlock(&proc_lock);
+  if (!of) return -ESRCH;
+  int64_t r = proc_maps_query(t->mm, of, addr);
+  mm_put(of);
+  return r;
 }
 
 // one transfer at offset off: the bytes moved, or -errno
@@ -71,13 +97,9 @@ int vm_mem_io(vtask_t *t, int nr, const uint64_t *a, int64_t *r) {
   mm_t *m = t->mm, *of = NULL;
   pthread_mutex_lock(&proc_lock);
   int h = fd_host(t->proc, (int)a[0]);
-  if (h < 0 || h >= HREF_MAX || !hmem[h].kind) { pthread_mutex_unlock(&proc_lock); return 0; }
+  if (h < 0 || h >= HREF_MAX || !hmem[h].kind || hmem[h].kind == MAPS) { pthread_mutex_unlock(&proc_lock); return 0; }
   struct memfd_of f = hmem[h];
-  proc_t *q = f.pid ? proc_by_pid(f.pid) : NULL;
-  if (q && !q->zombie && q->start_ns == f.start && q->mm && q->mm->serial == f.serial) {
-    of = q->mm;
-    __atomic_add_fetch(&of->users, 1, __ATOMIC_SEQ_CST);
-  }
+  of = mem_target(f);
   href_get(h);
   pthread_mutex_unlock(&proc_lock);
 

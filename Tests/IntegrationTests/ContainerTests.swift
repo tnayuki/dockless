@@ -218,6 +218,11 @@ import Testing
         }
     }
 
+    @Test(arguments: ["procinfo", "procinfo-amd64", "procinfo-i386"]) func processInfoIoctls(_ guest: String) throws {
+        let r = try F.dockless(["/tmp/dockless-tests/\(guest)"], timeout: 30)
+        #expect(r.status == 0 && r.stdout == "proc ioctls ok\n", "\(r.stdout) \(r.stderr)")
+    }
+
     @Test(arguments: ["residency", "residency-amd64", "residency-i386"]) func pageResidency(_ guest: String) throws {
         let r = try F.dockless(["/tmp/dockless-tests/\(guest)"], timeout: 30)
         #expect(r.status == 0 && r.stdout == "page residency ok\n", "\(r.stdout) \(r.stderr)")

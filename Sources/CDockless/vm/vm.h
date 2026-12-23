@@ -662,6 +662,7 @@ int64_t do_aio(vtask_t *t, int nr, const uint64_t *a);
 void aio_mm_gone(mm_t *m);
 // pidfds (vm/pidfd.c; proc_lock held for the _locked ones and pidfd_of, pidfd_fl)
 int64_t do_pidfd_open(vtask_t *t, int pid, unsigned flags);
+int64_t pidfd_info(vtask_t *t, int fd, unsigned size, uint64_t addr);
 uint64_t x86_oflags(uint64_t f);  // an x86 program's open flags as arm64's (vm/x86.c)
 // process_vm_readv (write 0), process_vm_writev (vm/processvm.c)
 int64_t do_process_vm(vtask_t *t, int write, int pid, uint64_t lva, uint64_t ln, uint64_t rva, uint64_t rn, uint64_t flags);
@@ -670,6 +671,7 @@ int64_t pidfd_wait_pid(vtask_t *t, int fd, int *nonblock);
 int pidfd_of(int h);
 int *pidfd_fl(int h);
 void pidfd_exited_locked(proc_t *p);
+void pidfd_thread_done_locked(vtask_t *t);
 void pidfd_reaped_locked(proc_t *p);
 void pidfd_closed_locked(int h);
 void aio_wake(void);
@@ -712,6 +714,9 @@ int proc_mem_name(const char *name);
 int vm_mem_noted(vtask_t *t, int h, int mode);
 void vm_mem_closed(int h);
 int vm_mem_io(vtask_t *t, int nr, const uint64_t *a, int64_t *r);
+int64_t vm_maps_query(vtask_t *t, int fd, uint64_t addr);
+int64_t proc_maps_query(mm_t *m, mm_t *of, uint64_t addr);
+unsigned elf_build_id(int fd, int x86, uint8_t id[20]);
 int mm_force(mm_t *m, uint64_t va, void *buf, size_t n, int write);  // vm/mm.c
 void mm_pagemap(mm_t *m, uint64_t va, uint64_t n, uint64_t *out);
 // the guest's ptys (vm/tty.c; proc_lock held but for vm_pty_moved)

@@ -251,19 +251,100 @@ static void fdinfo_lines(FILE *f, proc_t *p, int g, int h) {
   pthread_mutex_unlock(&v->lock);
 }
 
+// Linux's procmap_query. The text and ioctl views describe the same guest
+// areas, including an object's offset in a shared file and the guest path.
+struct maps_query {
+  uint64_t size, flags, addr, start, end, prot, page, off, ino;
+  uint32_t major, minor, namesz, idsz;
+  uint64_t name, id;
+};
+_Static_assert(sizeof(struct maps_query) == 104, "Linux procmap_query");
+static unsigned maps_prot(const vma_t *v) { return (v->prot & 7) | (v->flags & MAP_SHARED ? 8 : 0); }
+static void maps_entry(mm_t *m, vma_t *v, struct maps_query *q, char *path, uint8_t *id) {
+  q->start = v->start;
+  q->end = v->end - v->pad;
+  q->prot = maps_prot(v);
+  q->page = PG;
+  q->off = q->ino = q->major = q->minor = q->idsz = 0;
+  int shared = v->obj && v->obj->fd >= 0;
+  if (v->file || shared) {
+    uint64_t dev = shared ? v->obj->dev : v->file->dev;
+    int h = shared ? v->obj->fd : v->file->vfd;
+    q->off = shared ? (uint64_t)sobj_base(v->obj) + v->obj_off : v->off;
+    q->ino = shared ? v->obj->ino : v->file->ino;
+    if (h >= VFD_BASE) {  // a layer's device number is already Linux's
+      q->major = (dev >> 8) & 0xfff;
+      q->minor = (dev & 255) | ((dev >> 12) & 0xfff00);
+    } else {
+      q->major = major((dev_t)dev);
+      q->minor = minor((dev_t)dev);
+    }
+    if (path) {
+      if (shared) sys_fd_guest(h, path, 4096);
+      else mapped_file_guest(v->file, path, 4096);
+    }
+    if (id) {
+      int fd = shared ? h : mapped_file_open(v->file);
+      if (fd >= 0) {
+        q->idsz = elf_build_id(fd, m->x86, id);
+        if (!shared) mapped_file_close(v->file, fd);
+      }
+    }
+  } else if (path) {
+    if (v->start < mm_stack_top(m) && v->end >= mm_stack_top(m)) strcpy(path, "[stack]");
+    else if (v->start >= m->brk_base && v->start < PG_ROUND(m->brk_cur) + PG) strcpy(path, "[heap]");
+    else if (v->special == VMA_VVAR) strcpy(path, "[vvar]");
+    else if (v->special && v->special != VMA_TRAMP64) strcpy(path, "[vdso]");
+  }
+}
+
+int64_t proc_maps_query(mm_t *m, mm_t *of, uint64_t addr) {
+  uint64_t size;
+  struct maps_query q = {0};
+  if (user_read(m, addr, &size, sizeof size)) return -EFAULT;
+  if (size > PG) return -E2BIG;
+  if (size < offsetof(struct maps_query, start)) return -EINVAL;
+  size_t len = size < sizeof q ? size : sizeof q;
+  if (user_read(m, addr, &q, len)) return -EFAULT;
+  if (size > sizeof q) {  // an extension we do not know must be zero
+    uint8_t tail[PG - sizeof q];
+    if (user_read(m, addr + sizeof q, tail, size - sizeof q)) return -EFAULT;
+    for (size_t k = 0; k < size - sizeof q; k++) if (tail[k]) return -E2BIG;
+  }
+  if ((q.flags & ~63ull) || !!q.namesz != !!q.name || !!q.idsz != !!q.id) return -EINVAL;
+  char path[4096] = "";
+  uint8_t id[20];
+  uint32_t namesz = q.namesz, idsz = q.idsz;
+  int found = 0;
+  pthread_mutex_lock(&of->lock);
+  for (vma_t *v = vma_from(of, q.addr); v; v = v->next) {
+    if (v->start > q.addr && !(q.flags & 16)) break;  // COVERING_OR_NEXT_VMA
+    if (v->start >= v->end - v->pad || q.addr >= v->end - v->pad) continue;
+    if ((q.flags & 32) && !v->file && !(v->obj && v->obj->fd >= 0)) continue;  // FILE_BACKED_VMA
+    if ((maps_prot(v) & q.flags) != (q.flags & 15)) continue;
+    maps_entry(of, v, &q, namesz ? path : NULL, idsz ? id : NULL);
+    found = 1;
+    break;
+  }
+  pthread_mutex_unlock(&of->lock);
+  if (!found) return -ENOENT;
+  q.namesz = path[0] ? (uint32_t)strlen(path) + 1 : 0;
+  if (q.namesz > namesz || q.idsz > idsz) return -36;  // ENAMETOOLONG
+  if ((q.namesz && user_write(m, q.name, path, q.namesz)) || (q.idsz && user_write(m, q.id, id, q.idsz))) return -EFAULT;
+  return user_write(m, addr, &q, len);
+}
+
 static void maps_lines(FILE *f, proc_t *p, int smaps) {
   mm_t *m = p->mm;
   if (!m) return;
   pthread_mutex_lock(&m->lock);
   for (vma_t *v = m->vmas; v; v = v->next) {
+    if (v->start >= v->end - v->pad) continue;
     char path[4096] = "";
-    if (v->file) mapped_file_guest(v->file, path, sizeof path);  // (a memfd's "/memfd:NAME (deleted)" too)
-    else if (v->start < mm_stack_top(m) && v->end >= mm_stack_top(m)) strcpy(path, "[stack]");
-    else if (v->start >= m->brk_base && v->start < PG_ROUND(m->brk_cur) + PG) strcpy(path, "[heap]");
-    else if (v->special == VMA_VVAR) strcpy(path, "[vvar]");
-    else if (v->special && v->special != VMA_TRAMP64) strcpy(path, "[vdso]");
-    fprintf(f, "%08llx-%08llx %c%c%c%c %08llx 00:00 0 %s%s\n", v->start, v->end, v->prot & PROT_READ ? 'r' : '-', v->prot & PROT_WRITE ? 'w' : '-',
-            v->prot & PROT_EXEC ? 'x' : '-', v->flags & MAP_SHARED ? 's' : 'p', v->file ? v->off : 0, path[0] ? "                          " : "", path);
+    struct maps_query q;
+    maps_entry(m, v, &q, path, NULL);
+    fprintf(f, "%08llx-%08llx %c%c%c%c %08llx %02x:%02x %llu %s%s\n", q.start, q.end, q.prot & 1 ? 'r' : '-', q.prot & 2 ? 'w' : '-',
+            q.prot & 4 ? 'x' : '-', q.prot & 8 ? 's' : 'p', q.off, q.major, q.minor, q.ino, path[0] ? "                          " : "", path);
     if (!smaps) continue;
     uint64_t rss = 0, shared = 0;
     for (uint64_t va = v->start; va < v->end; va += PG) {
@@ -538,7 +619,7 @@ int vm_proc(const char *guest, char *out, int follow, const char *dir) {
     strlcpy(name, shared[k], sizeof name);
     break;
   }
-  if (tune_of(name) >= 0 || proc_mem_name(name)) dump_looked = 1;  // an open of one, by whatever name (a link to it too), is noted
+  if (tune_of(name) >= 0 || proc_mem_name(name) || !strcmp(name, "maps")) dump_looked = 1;  // an open of one, by whatever name (a link to it too), is noted
   int nth = p->ntasks + p->leader_gone, ppid = p->parent ? p->parent->pid : 0;
   vtask_t *lead = NULL;
   for (vtask_t *k = p->tasks; k; k = k->next) if (k->tid == p->pid) lead = k;

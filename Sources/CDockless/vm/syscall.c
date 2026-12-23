@@ -1151,6 +1151,8 @@ int vm_syscall(vtask_t *t) {
     }
     case 29: {  // ioctl: a terminal's (vm/tty.c); FIONREAD on an inotify fd is the size of its queued records
       a[1] = (uint32_t)a[1];  // (Linux's is an unsigned int: musl's int comes with its sign extended)
+      if (a[1] == 0xc0686611) { r = vm_maps_query(t, (int)a[0], a[2]); break; }  // PROCMAP_QUERY
+      if ((a[1] & 0xc000ffff) == 0xc000ff0b) { r = pidfd_info(t, (int)a[0], (a[1] >> 16) & 0x3fff, a[2]); break; }
       if (snd_ioctl(t, (int)a[0], a[1], a[2], &r)) break;
       if (gpu_ioctl(t, (int)a[0], a[1], a[2], &r)) break;  // the GPU's node, a sync file (vm/gpu.c)
       if ((uint32_t)a[1] >= 0xb701 && (uint32_t)a[1] <= 0xb704) {  // a namespace's (vm/procfs.c)

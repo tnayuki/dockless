@@ -5,7 +5,7 @@
 #include "vm.h"
 
 #define MAXPIDFD 256
-static struct pidfd { int used, rfd, wfd, pid, fl; proc_t *p; } pfds[MAXPIDFD];  // fl: O_NONBLOCK, as F_SETFL keeps it
+static struct pidfd { int used, rfd, wfd, pid, fl; proc_t *p; int tid, status; } pfds[MAXPIDFD];  // fl: O_NONBLOCK, as F_SETFL keeps it
 
 static int slot_of(int h) {
   for (int i = 0; i < MAXPIDFD; i++) if (pfds[i].used && pfds[i].rfd == h) return i;
@@ -34,7 +34,7 @@ int64_t do_pidfd_open(vtask_t *t, int pid, unsigned flags) {
   for (i = 0; i < MAXPIDFD && pfds[i].used; i++) {}
   if (i == MAXPIDFD || pipe(pp)) { pthread_mutex_unlock(&proc_lock); return -24; }  // (EMFILE)
   fcntl(pp[0], F_SETFL, O_NONBLOCK); fcntl(pp[1], F_SETFL, O_NONBLOCK);
-  pfds[i] = (struct pidfd){1, pp[0], pp[1], q->pid, (int)(flags & 04000u), q};
+  pfds[i] = (struct pidfd){1, pp[0], pp[1], q->pid, (int)(flags & 04000u), q, pid};
   int64_t r = fd_install(p, pp[0], 0, 1);  // (always close-on-exec)
   if (r < 0) { close(pp[0]); close(pp[1]); pfds[i].used = 0; pthread_mutex_unlock(&proc_lock); return r; }
   hrefs[pp[0]] = 1;
@@ -48,12 +48,79 @@ int64_t do_pidfd_open(vtask_t *t, int pid, unsigned flags) {
 void pidfd_exited_locked(proc_t *p) {
   for (int i = 0; i < MAXPIDFD; i++) if (pfds[i].used && pfds[i].p == p) { char b = 1; if (write(pfds[i].wfd, &b, 1)) {} }
 }
+void pidfd_thread_done_locked(vtask_t *t) {
+  if (t->tid == t->proc->pid) return;
+  for (int i = 0; i < MAXPIDFD; i++) {
+    struct pidfd *f = &pfds[i];
+    if (!f->used || f->p != t->proc || f->tid != t->tid) continue;
+    f->status = f->p->exiting ? f->p->status : t->exit_status;
+    f->p = NULL;  // a non-leader thread is reaped as it exits
+    char b = 1;
+    if (write(f->wfd, &b, 1)) {}
+  }
+}
 void pidfd_reaped_locked(proc_t *p) {
-  for (int i = 0; i < MAXPIDFD; i++) if (pfds[i].used && pfds[i].p == p) pfds[i].p = NULL;
+  for (int i = 0; i < MAXPIDFD; i++) if (pfds[i].used && pfds[i].p == p) {
+    pfds[i].status = p->status;  // PIDFD_INFO_EXIT remains available through the open description
+    pfds[i].p = NULL;
+  }
 }
 void pidfd_closed_locked(int h) {
   int i = slot_of(h);
   if (i >= 0) { close(pfds[i].wfd); pfds[i].used = 0; }
+}
+
+// PIDFD_GET_INFO accepts older layouts down to the end of exit_code. The
+// caller asks for extensions in mask, and gets just the fields we could fill.
+int64_t pidfd_info(vtask_t *t, int fd, unsigned size, uint64_t addr) {
+  enum { PID = 1, CREDS = 2, EXIT = 8, SUPPORTED = 32 };
+  struct {
+    uint64_t mask, cgroup;
+    uint32_t pid, tgid, ppid, ruid, rgid, euid, egid, suid, sgid, fsuid, fsgid;
+    int32_t status;
+    uint32_t core, sig;
+    uint64_t supported;
+  } info = {0};
+  _Static_assert(sizeof info == 80, "Linux pidfd_info");
+  pthread_mutex_lock(&proc_lock);
+  int h = fd_host(t->proc, fd), i = slot_of(h);
+  if (i < 0 || size < 64 || !addr) {
+    int bad = h < 0 || (h < HREF_MAX && hopath[h]);
+    pthread_mutex_unlock(&proc_lock);
+    return bad ? -EBADF : i < 0 || size < 64 ? -ENOTTY : -EINVAL;
+  }
+  struct pidfd *f = &pfds[i];
+  proc_t *p = f->p;
+  int exited = !p;  // a zombie is readable, but pidfs_exit runs only at release_task
+  int status = f->status;
+  if (p) {
+    info.mask = PID | CREDS;
+    info.pid = f->tid;
+    info.tgid = p->pid;
+    info.ppid = p->parent ? p->parent->pid : 0;
+    const struct dkl_ids *id = &p->ids;
+    for (vtask_t *u = p->tasks; u; u = u->next) if (u->tid == f->tid) { id = &u->ids; break; }
+    pthread_mutex_lock(&dkl_ids_mu);
+    info.ruid = id->r_uid; info.rgid = id->r_gid;
+    info.euid = id->e_uid; info.egid = id->e_gid;
+    info.suid = id->s_uid; info.sgid = id->s_gid;
+    info.fsuid = id->fs_uid; info.fsgid = id->fs_gid;
+    pthread_mutex_unlock(&dkl_ids_mu);
+  }
+  pthread_mutex_unlock(&proc_lock);
+  uint64_t mask;
+  if (user_read(t->mm, addr, &mask, sizeof mask)) return -EFAULT;
+  if (!info.pid && !(mask & EXIT)) return -ESRCH;
+  if ((mask & EXIT) && exited) { info.mask |= EXIT; info.status = status; }
+  if ((mask & SUPPORTED) && size >= sizeof info) {
+    info.mask |= SUPPORTED;
+    info.supported = PID | CREDS | EXIT | SUPPORTED;
+  }
+  if (user_write(t->mm, addr, &info, size < sizeof info ? size : sizeof info)) return -EFAULT;
+  static const char zeros[256];
+  for (unsigned n = sizeof info; n < size; n += sizeof zeros)
+    if (user_write(t->mm, addr + n, zeros, size - n < sizeof zeros ? size - n : sizeof zeros)) return -EFAULT;
+  return 0;
 }
 
 // the process a descriptor names, as pidfd_send_signal takes one: a pidfd, or an open /proc/<pid> (its pid; 0
