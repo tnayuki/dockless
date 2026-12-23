@@ -128,7 +128,8 @@ All build release first, the `compat` ones `docker-init` too (`make init`, which
 `make compat` runs docker-library/official-images's tests (`test/run.sh`, as
 Docker Hub's official images are checked; `scripts/fetch-official-images.sh` fetches them at one commit)
 through Docker's own CLI and a `dockless serve` of its own, and the permission probe against Docker's
-answers (`scripts/perms.sh`). `test/run.sh` needs bash 4 and GNU getopt (`brew install bash gnu-getopt`).
+answers (`scripts/perms.sh`). `test/run.sh` needs bash 4 and GNU's tools
+(`brew install bash gnu-getopt coreutils`).
 It writes `.test-data/compat.md`: each image's tests passed and failed, and what its tests' containers
 asked for that dockless lacks (their `Dockless.Unsupported`, which `dockless serve --unsupported-log FILE`
 collects as each container goes): what to work on next.

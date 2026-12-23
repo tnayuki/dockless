@@ -88,15 +88,13 @@ jobs:
         with:
           name: bin
 
-      - name: bash 4 and GNU getopt, for official-images's tests
+      - name: bash 4 and GNU's tools, for official-images's tests
+        env:
+          HOMEBREW_NO_AUTO_UPDATE: '1'
+          HOMEBREW_NO_INSTALL_UPGRADE: '1'
         run: |
-          set -euo pipefail
           tar -xf bin.tar
-          missing=()
-          for formula in bash gnu-getopt; do
-            [ -d "$(brew --prefix "$formula")" ] || missing+=("$formula")
-          done
-          if [ "${#missing[@]}" -gt 0 ]; then brew install "${missing[@]}"; fi
+          brew install bash gnu-getopt coreutils
 
       - name: Run
         env:

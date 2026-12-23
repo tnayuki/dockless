@@ -21,8 +21,8 @@
 # dockless's (dockless service install's would be checked in its place); a run of another checkout on
 # the store is waited for (WAIT seconds, 7200). Official images come from ECR
 # Public's mirror of Docker Hub's library, which allows far more anonymous pulls than Docker Hub does.
-# test/run.sh is bash 4's and GNU getopt's (brew install bash gnu-getopt). This script exits with
-# 1 when an image failed or nothing ran.
+# The tests need bash 4 and GNU's getopt and coreutils (brew install bash gnu-getopt coreutils). This script
+# exits with 1 when an image failed or nothing ran.
 #
 # Not run: images official-images has no tests of their own for (none but the three every image has: utc,
 # no-hard-coded-passwords, override-cmd): alpine, busybox, nginx, httpd, caddy, traefik, nats, wordpress,
@@ -59,16 +59,12 @@ sh scripts/fetch-official-images.sh $OI || exit 1
 # (haproxy-basics connects as soon as docker run returns, its wait commented out: haproxy takes longer to
 # listen on FEX and under the translator, half a second. Its own line for the wait, put back)
 sed -i '' 's|^#\(\. "$dir/../../retry.sh" \)|\1|' $OI/test/tests/haproxy-basics/run.sh
-BASH4=
-for b in /opt/homebrew/bin/bash /usr/local/bin/bash bash; do
-  if command -v $b >/dev/null && $b -c '[ "${BASH_VERSINFO[0]}" -ge 4 ]' 2>/dev/null; then BASH4=$b; break; fi
+# (the tests are written for bash 4 and GNU's tools: Homebrew's come first in PATH, for them and for this script)
+BREW=$(brew --prefix)
+for d in bash/bin gnu-getopt/bin coreutils/libexec/gnubin; do
+  [ -d "$BREW/opt/$d" ] || { echo "compat: brew install bash gnu-getopt coreutils" >&2; exit 1; }
+  PATH=$BREW/opt/$d:$PATH
 done
-GETOPT=
-for g in /opt/homebrew/opt/gnu-getopt/bin /usr/local/opt/gnu-getopt/bin; do [ -x $g/getopt ] && GETOPT=$g && break; done
-if [ -z "$BASH4" ] || [ -z "$GETOPT" ]; then
-  echo "compat: official-images's tests need bash 4 or later and GNU getopt: brew install bash gnu-getopt" >&2
-  exit 1
-fi
 mkdir -p "$DOCKLESS_HOME"
 TMPD=$(mktemp -d)
 sh scripts/fetch-docker-tools.sh .test-data/tools
@@ -95,11 +91,7 @@ export DOCKER_HOST=unix://$TMPD/d.sock
 # retry.sh's tries and sleep for its calls that give none, POSTGRES_TEST_* for
 # postgres's: longer waits than Docker's, on a Mac busy with other things. mysql's and mariadb's 30 tries are
 # their tests' own, their sleep this run's: 5 seconds on amd64, mysql's start on FEX taking past 30 x 2.)
-# (and wc as GNU's counts: macOS's pads them, memcached-basics's expected answer with them)
-mkdir -p $TMPD/gnu
-printf '#!/bin/sh\n/usr/bin/wc "$@" | sed -E "s/^ +//; s/ +/ /g"\n' > $TMPD/gnu/wc
-chmod +x $TMPD/gnu/wc
-export PATH=$PWD/.test-data/tools:$TMPD/gnu:$GETOPT:$PATH DOCKER_BUILDKIT=1
+export PATH=$PWD/.test-data/tools:$PATH DOCKER_BUILDKIT=1
 export tries=$TRIES sleep=$SLEEP POSTGRES_TEST_TRIES=$TRIES POSTGRES_TEST_SLEEP=$SLEEP
 # Use the same platform for pulls, builds and runs.
 if [ $ARCH = amd64 ]; then export DOCKER_DEFAULT_PLATFORM=linux/amd64; fi
@@ -170,7 +162,7 @@ for image in $IMAGES_LIST; do
   if [ $# -gt 0 ]; then hit=0; for w in "$@"; do [[ $name == *$w* ]] && hit=1; done; [ $hit = 1 ] || continue; fi
   # its tests, chosen before the pull: an image that has none of TESTS is not touched, its row and log as they were
   tests= torun=0 nas=
-  for t in $($BASH4 $TMPD/tests.sh -c "$PWD/$OI/test/config.sh" "$image" 2>/dev/null | tail -1); do
+  for t in $(bash $TMPD/tests.sh -c "$PWD/$OI/test/config.sh" "$image" 2>/dev/null | tail -1); do
     if [ -n "${TESTS:-}" ] && [[ " $TESTS " != *" $t "* ]]; then continue; fi
     if [[ " $OUT_OF_SCOPE " == *" $t "* ]]; then nas="$nas${nas:+, }$t (out of scope)"; continue; fi
     tests="$tests $t"; torun=$((torun + 1))
@@ -187,7 +179,7 @@ for image in $IMAGES_LIST; do
   ok=0 ran=0 failed=
   for t in $tests; do
     # (run.sh's line for the test on stdout, the test's own stderr apart: it would come between)
-    timeout "$TIMEOUT" $BASH4 $OI/test/run.sh -t "$t" "$image" > $TMPD/run.log 2> $TMPD/err.log
+    timeout "$TIMEOUT" bash $OI/test/run.sh -t "$t" "$image" > $TMPD/run.log 2> $TMPD/err.log
     r=$(grep -oE "^	'[^']+' \[[0-9]+/[0-9]+\]\.\.\.[a-z]*" $TMPD/run.log | sed -E 's/.*\.\.\.//')
     cat $TMPD/run.log $TMPD/err.log >> .test-data/compat-$name-$ARCH.log
     # (what a test cut short left: its containers, any image's, the server being this run's own)
