@@ -84,6 +84,33 @@ import Testing
     }
 }
 
+@Suite struct RemovalTests {
+    // a tree with directories nobody can write or read, a link out of it, and paths that are no directory
+    @Test func removesAllAndFollowsNoLink() throws {
+        _ = TestEnv.home
+        let d = TestEnv.dir("rmrf")
+        defer { Store.rmrf(d) }
+        let fm = FileManager.default
+        try fm.createDirectory(atPath: "\(d)/kept", withIntermediateDirectories: true)
+        try "x".write(toFile: "\(d)/kept/file", atomically: true, encoding: .utf8)
+        try fm.createDirectory(atPath: "\(d)/tree/closed/below", withIntermediateDirectories: true)
+        try fm.createDirectory(atPath: "\(d)/tree/open/a/b", withIntermediateDirectories: true)
+        try fm.createSymbolicLink(atPath: "\(d)/tree/open/out", withDestinationPath: "\(d)/kept")
+        try "x".write(toFile: "\(d)/tree/closed/below/file", atomically: true, encoding: .utf8)
+        chmod("\(d)/tree/closed/below", 0o555)
+        chmod("\(d)/tree/closed", 0)
+        try fm.createSymbolicLink(atPath: "\(d)/link", withDestinationPath: "\(d)/kept")
+        try fm.createSymbolicLink(atPath: "\(d)/nowhere", withDestinationPath: "\(d)/none")
+        try "x".write(toFile: "\(d)/file", atomically: true, encoding: .utf8)
+        for p in ["tree", "link", "nowhere", "file", "missing"] {
+            Store.rmrf("\(d)/\(p)")
+            #expect(!Store.linkExists("\(d)/\(p)"), "\(p)")
+        }
+        #expect(try fm.contentsOfDirectory(atPath: d) == ["kept"])
+        #expect(try String(contentsOfFile: "\(d)/kept/file", encoding: .utf8) == "x")
+    }
+}
+
 @Suite struct EmptyIndexTests {
     @Test func sharedLower() throws {
         _ = TestEnv.home

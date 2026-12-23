@@ -139,17 +139,23 @@ public enum Store {
     }
 
     // a tree that may hold directories nobody can write (an image's 0555 ones, before a pull made them
-    // usable): what rm leaves is made writable and removed again
+    // usable): what is left is made writable and removed again. Here first, with no program started: a
+    // container's end waits for it (docker run --rm), and Process sees a program's end tens of ms late
     static func rmrf(_ path: String) {
+        if removefile(path, nil, removefile_flags_t(REMOVEFILE_RECURSIVE)) == 0 || errno == ENOENT && !linkExists(path) { return }
         run("/bin/rm", ["-rf", path], quiet: true)
-        var st = stat()
-        if lstat(path, &st) == 0 {
+        if linkExists(path) {
             // directories only, parents before what they hold (a file may live on elsewhere through a hard link)
             run("/usr/bin/find", [path, "-type", "d", "-exec", "/bin/chmod", "u+rwx", "{}", ";"], quiet: true)
             run("/bin/rm", ["-rf", path], quiet: true)
         }
     }
 
+    // something is there, a link that leads nowhere too
+    static func linkExists(_ path: String) -> Bool {
+        var st = stat()
+        return lstat(path, &st) == 0
+    }
     static func exists(_ path: String) -> Bool {
         var st = stat()
         return stat(path, &st) == 0

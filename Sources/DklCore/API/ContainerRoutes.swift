@@ -166,20 +166,21 @@ extension API {
             throw error
         }
         lock.unlock()
+        // (its events wake this: the end its monitor tells, and its removal; looked at every 50 ms too, for what
+        // no event says: a monitor killed, a container no monitor's events are followed of)
         let cond = r.q("condition") ?? "not-running"
         let before = c.ms
         var last = before.exitCode
         conn.startChunked()
+        lock.lock()
         while !conn.closed {
-            lock.lock()
-            let gone = container(c.id) == nil
-            lock.unlock()
-            if gone { break }
+            if container(c.id) == nil { break }
             let m = c.ms
             if MonitorState.read(c.statePath) != nil { last = m.exitCode } else if let e = exitRecord(c.id) ?? c.lastExit { last = e }
             if cond == "next-exit" ? m.finishedAt > before.finishedAt : cond != "removed" && m.state != "running" && m.state != "restarting" { break }
-            usleep(50_000)
+            lock.wait(until: Date().addingTimeInterval(0.05))
         }
+        lock.unlock()
         if MonitorState.read(c.statePath) == nil, let e = exitRecord(c.id) ?? c.lastExit { last = e }  // (removed: what its monitor said)
         conn.chunkJSON(["StatusCode": last, "Error": NSNull()])
         conn.endChunked()

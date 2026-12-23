@@ -443,6 +443,55 @@ import Testing
         #expect(try Self.call("GET", "/containers/norun/json").status == 404)
     }
 
+    // docker run --rm's requests: all the output, the exit code from a wait for the removal, then nothing left
+    // of the container and its name free at once; the same when docker rm -f races the container's own end
+    @Test func autoRemoveOutputExitCodeAndName() throws {
+        let server = try Self.startServer()
+        defer {
+            _ = try? Self.call("DELETE", "/containers/auto?force=1")
+            Self.stopServer(server)
+        }
+        try Self.alpine()
+        let home = try Self.resolvedHome()
+        func round(_ script: String, _ during: (String) throws -> Void) throws -> (code: Int?, output: String) {
+            let body: [String: Any] = ["Image": "alpine:3.22", "Cmd": ["sh", "-c", script], "HostConfig": ["AutoRemove": true]]
+            let made = try Self.json("POST", "/containers/create?name=auto", body)
+            let id = try #require(made["Id"] as? String, "\(made)")
+            nonisolated(unsafe) var output = ""
+            nonisolated(unsafe) var code: Int?
+            let g = DispatchGroup()
+            g.enter()
+            Thread.detachNewThread {
+                output = ((try? Self.hijack("/containers/\(id)/attach?stream=1&stdout=1&stderr=1", [String: Any](), stdin: "")) ?? []).map { $0.1 }.joined()
+                g.leave()
+            }
+            g.enter()
+            Thread.detachNewThread {
+                code = (try? Self.json("POST", "/containers/\(id)/wait?condition=removed"))?["StatusCode"] as? Int
+                g.leave()
+            }
+            usleep(50_000)  // (both there before the start, as the CLI's)
+            #expect(try Self.call("POST", "/containers/\(id)/start").status == 204)
+            try during(id)
+            #expect(g.wait(timeout: .now() + 30) == .success, "the wait or the attach did not end")
+            #expect(try Self.call("GET", "/containers/\(id)/json").status == 404)
+            #expect(!FileManager.default.fileExists(atPath: "\(home)/store.noindex/c/\(id.prefix(12))"))
+            return (code, output)
+        }
+        for k in 1...8 {
+            let r = try round("seq 1 2000; exit \(k)") { _ in }
+            #expect(r.code == k && r.output == (1...2000).map { "\($0)\n" }.joined(), "\(k): \(String(describing: r.code)) \(r.output.count) bytes")
+        }
+        for k in 0..<8 {
+            let r = try round(k < 2 ? "sleep 60" : "exit 5") { id in
+                usleep(UInt32(k) * 15_000)
+                let s = try Self.call("DELETE", "/containers/\(id)?force=1").status
+                #expect([204, 404, 409].contains(s), "\(s)")
+            }
+            #expect(r.code == 137 || (k >= 2 && r.code == 5), "\(k): \(String(describing: r.code))")
+        }
+    }
+
     // logs of output with no newline (one line, tens of MB): in time its size's, not its square's (each
     // 32 KB of it joined to all before it: 64 MB 53 times 8 MB's time)
     @Test func logsOfOneLongLineInLinearTime() throws {
