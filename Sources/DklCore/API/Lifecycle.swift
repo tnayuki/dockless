@@ -12,7 +12,7 @@ extension API {
     }
     // how a monitor starts: `dockless __monitor SPEC`, in a session of its own, outliving the server
     // (unit tests run it in a thread instead)
-    nonisolated(unsafe) static var monitorLauncher: (String) -> Void = { spec in
+    nonisolated(unsafe) static var monitorLauncher: (String) throws -> Void = { spec in
         var fa: posix_spawn_file_actions_t? = nil
         posix_spawn_file_actions_init(&fa)
         defer { posix_spawn_file_actions_destroy(&fa) }
@@ -33,11 +33,11 @@ extension API {
         let argv = [path, "__monitor", spec].map { strdup($0) } + [nil]
         defer { argv.forEach { free($0) } }
         var pid: pid_t = 0
-        if posix_spawn(&pid, path, &fa, &attr, argv, environ) == 0 {
-            let child = pid
-            Thread.detachNewThread {  // the server reaps it if it is still around when the monitor ends
-                do { _ = try Run.waitChild(child) } catch { warn("dockless: \(error)") }
-            }
+        let result = posix_spawn(&pid, path, &fa, &attr, argv, environ)
+        guard result == 0 else { throw APIError(500, "could not start monitor: \(String(cString: strerror(result)))") }
+        let child = pid
+        Thread.detachNewThread {  // the server reaps it if it is still around when the monitor ends
+            do { _ = try Run.waitChild(child) } catch { warn("dockless: \(error)") }
         }
     }
     static func connect(_ path: String) -> Int32? {
@@ -86,6 +86,38 @@ extension API {
         c.starting = false
         lock.broadcast()
     }
+    // The monitor replaces state.json atomically. Watch its directory before spawning so a fast
+    // start between the state check and the wait leaves an event queued for this request.
+    private final class StartWatch {
+        let fd: Int32
+        let queue: Int32
+
+        init?(_ directory: String) {
+            fd = open(directory, O_EVTONLY | O_CLOEXEC)
+            queue = kqueue()
+            guard fd >= 0, queue >= 0 else { return nil }
+            var change = kevent64_s()
+            change.ident = UInt64(fd)
+            change.filter = Int16(EVFILT_VNODE)
+            change.flags = UInt16(EV_ADD | EV_CLEAR)
+            change.fflags = UInt32(NOTE_WRITE | NOTE_DELETE | NOTE_RENAME | NOTE_REVOKE)
+            if kevent64(queue, &change, 1, nil, 0, 0, nil) < 0 { return nil }
+        }
+        deinit {
+            if queue >= 0 { close(queue) }
+            if fd >= 0 { close(fd) }
+        }
+
+        // Fall back to the condition if the directory goes away before the AutoRemove record does.
+        func wait(until deadline: Date) -> Bool {
+            var event = kevent64_s()
+            var timeout = timespec(tv_sec: 0, tv_nsec: Int(max(0, min(0.5, deadline.timeIntervalSinceNow)) * 1e9))
+            let n = kevent64(queue, nil, 0, &event, 1, 0, &timeout)
+            if n < 0 { return errno == EINTR }
+            return event.flags & UInt16(EV_ERROR) == 0 && event.fflags & UInt32(NOTE_DELETE | NOTE_RENAME | NOTE_REVOKE) == 0
+        }
+    }
+
     // lock held
     static func launchMonitor(_ c: Ctr) throws {
         if c.storeWriters == 0, Layers.isStore(c.rootfs) { Layers.gc(c.rootfs) }  // (no engine on it yet, nor docker cp's writes)
@@ -124,19 +156,27 @@ extension API {
         guard let d = try? JSONEncoder().encode(spec), (try? d.write(to: URL(fileURLWithPath: c.specPath), options: .atomic)) != nil else {
             throw APIError(500, "\(c.specPath): cannot write")
         }
-        monitorLauncher(c.specPath)
+        var changes = StartWatch(c.cdir)
+        try monitorLauncher(c.specPath)
         let deadline = Date().addingTimeInterval(l.gpuDirectory == nil ? 15 : 40)
         let record = "\(dir)/containers/\(c.id).json"
         // (an AutoRemove one may be gone already: its monitor takes its directory, the state with it, before its
         // record, so what was seen is kept, not looked at again)
-        func started() -> Bool { (MonitorState.read(c.statePath)?.generation ?? 0) > before || !Store.exists(record) }
-        var ran = started()
-        while !ran && Date() < deadline {
-            lock.wait(until: Date().addingTimeInterval(0.02))
-            ran = started()
+        while true {
+            if let state = MonitorState.read(c.statePath), state.generation > before {
+                if let error = state.startError { throw APIError(500, error) }
+                break
+            }
+            if !Store.exists(record) { break }
+            guard Date() < deadline else { throw APIError(500, "container \(c.id) did not start") }
+            if let watch = changes {
+                lock.unlock()
+                if !watch.wait(until: deadline) { changes = nil }
+                lock.lock()
+            } else {
+                lock.wait(until: Date().addingTimeInterval(0.02))
+            }
         }
-        guard ran else { throw APIError(500, "container \(c.id) did not start") }
-        if let error = MonitorState.read(c.statePath)?.startError { throw APIError(500, error) }
         event("container", "start", id: c.id, attrs: c.attrs)
         watch(c)
         lock.broadcast()

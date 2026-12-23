@@ -50,9 +50,9 @@ extension API {
                 guard let d = try? JSONEncoder().encode(spec), (try? d.write(to: URL(fileURLWithPath: path), options: .atomic)) != nil else {
                     throw APIError(500, "\(path): cannot write")
                 }
+                try monitorLauncher(path)
                 e.started = true
                 e.save("\(c.cdir)/exec-\(e.id).meta")
-                monitorLauncher(path)
                 var a = c.attrs
                 a["execID"] = e.id
                 event("container", "exec_start: \(e.cmd.joined(separator: " "))", id: c.id, attrs: a)

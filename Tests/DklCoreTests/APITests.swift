@@ -662,6 +662,28 @@ enum Wire {
         #expect(end == UInt64(data.count))
     }
 
+    @Test func failedSpawnPublishesStartResult() throws {
+        let dir = TestEnv.dir("failed-spawn")
+        defer { Store.rmrf(dir) }
+        var spec = MonitorSpec(
+            args: [".", "true"], env: [], cwd: "\(dir)/missing", log: "\(dir)/log", state: "\(dir)/state.json", socket: API.socketPath("unit-failed-spawn"),
+            removeOnExit: [dir])
+        var previous = MonitorState()
+        previous.generation = 3
+        previous.restartCount = 1
+        try JSONEncoder().encode(previous).write(to: URL(fileURLWithPath: spec.state))
+        #expect(Monitor(spec).run() == 127)
+        let state = try #require(MonitorState.read(spec.state))
+        #expect(state.generation == 4 && state.state == "exited")
+        #expect(state.startError?.contains(String(cString: strerror(ENOENT))) == true)
+        spec.cwd = dir
+        spec.removeOnExit = [spec.log]
+        #expect(Monitor(spec).run() == 0)
+        let retry = try #require(MonitorState.read(spec.state))
+        #expect(retry.generation == 5 && retry.startError == nil && retry.exitCode == 0)
+        #expect(!Store.exists(spec.log))
+    }
+
     @Test func runsWaitsAndLogs() {
         _ = create(
             "unit-run",

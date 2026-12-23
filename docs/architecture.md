@@ -13,6 +13,12 @@ use files directly on the Mac and release its memory when it exits.
    pulls and [builds](builds.md).
 2. Each container has a monitor in a separate session. It starts the engine,
    records logs and state, applies the restart policy and runs health checks.
+   Before launching it, the server watches the container directory with kqueue.
+   The monitor replaces `state.json` on success or failure. The server checks
+   the generation on each change, releasing its lock while it waits. If the
+   directory goes away, it can still see an auto-removed container's record disappear.
+   On a failed first start, the server removes the container after reading the
+   error. After a successful start, the monitor handles automatic removal.
    The server can exit when idle and reconnect to the monitor later.
 3. The engine runs the first process. It also creates processes for
    [`docker exec` and health checks](exec.md). They share the container's

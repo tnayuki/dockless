@@ -135,6 +135,7 @@ final class Monitor: @unchecked Sendable {
         cond.unlock()
         var code: Int32 = 0
         var ranFor = 0.0
+        var started = false
         while true {
             cond.lock()
             if stopping {
@@ -153,10 +154,8 @@ final class Monitor: @unchecked Sendable {
                     tty: spec.tty, stdin: spec.stdin, size: spec.rows.map { ($0, spec.cols ?? 80) }, control: !spec.exec)
             } catch {
                 appendErr("\(error)")
-                if spec.gpuDirectory != nil {
-                    st.startError = "could not start GPU engine"
-                    st.generation += 1
-                }
+                st.startError = spec.gpuDirectory == nil ? (error as? APIError)?.message ?? "\(error)" : "could not start GPU engine"
+                st.generation += 1
                 st.state = "exited"
                 st.exitCode = 127
                 save()
@@ -193,6 +192,7 @@ final class Monitor: @unchecked Sendable {
             st.generation += 1
             let gen = st.generation
             if st.startError == nil {
+                started = true
                 st.state = "running"
                 st.pid = ch.pid
                 st.probe = 0
@@ -285,7 +285,9 @@ final class Monitor: @unchecked Sendable {
         finished = true
         cond.broadcast()
         cond.unlock()
-        if !spec.removeOnExit.isEmpty && (st.startError == nil || st.restartCount > 0) {
+        // On a failed first start the server reads the error and removes the container.
+        // A restart count from a previous monitor cannot tell us this one started.
+        if !spec.removeOnExit.isEmpty && (st.startError == nil || started) {
             // what its engine left outside its directory too, as Store.removeContainer takes it
             if !spec.rootfs.isEmpty {
                 Store.destroyShared(spec.rootfs)
