@@ -6,15 +6,18 @@ work as usual, with no guest OS to boot and no VM disk to manage.
 
 ![Terminal sessions with dockless: an Alpine container that starts and exits in 0.24 seconds, an x86-64 image, and vkcube drawn by the Mac's GPU](docs/images/demo.gif)
 
-- **Starts fast.** `docker run --rm alpine echo hello` took 0.24 seconds from start
-  to exit on a MacBook Air (M4), with dockless 0.4.0 and the image already pulled.
-- **Leaves nothing running.** The server starts on demand and exits when idle.
+- **Leaves nothing running.** The server starts on demand and exits after 10 idle seconds.
   A container's memory goes back to the Mac when it exits.
+- **Stays small.** `docker compose up -d` started nginx, Redis and Alpine containers in 0.21
+  seconds. Together with the server they used 106 MB of memory.
+- **Has nothing to boot.** `docker run --rm alpine true` took 0.25 seconds from start to exit.
 - **Uses your files directly.** Containers see edits to mounted files as you make them.
 - **Runs x86 images** through [FEXCore](docs/x86.md), and can use the Mac's
   [GPU](docs/gpu.md) (experimental).
 - **Is tested against Linux.** dockless 0.6.0 passes over 95% of the Linux Test Project
   system call tests that pass on Linux. See the [latest report](https://github.com/tnayuki/dockless/issues/14).
+
+Times are medians with dockless 0.6.0 on a MacBook Air (M4), with the images already pulled.
 
 > [!IMPORTANT]
 > Use dockless for local development with trusted images and Dockerfiles.
