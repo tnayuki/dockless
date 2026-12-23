@@ -619,6 +619,12 @@ restart:;
   int df = ov_dev_fd(path, follow, o);  // (a link's target too)
   if (df) return df < 0 ? df : df == 1 ? 0 : 1;
   ov_proc_link(path, follow);
+  if (!strncmp(path, "/proc/", 6)) {  // (a ".." there may lead out of it: to the layers' own)
+    char at[4096];
+    int up = proc_up(path, at);
+    if (up < 0) return up;
+    if (up) { strcpy(path, at); goto restart; }
+  }
   if (ov_special(path)) { strlcpy(o->canon, path, sizeof o->canon); return 1; }
   ov_tidy(path);
   size_t gl = strlen(path);

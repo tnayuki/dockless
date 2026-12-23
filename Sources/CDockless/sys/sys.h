@@ -136,6 +136,7 @@ int resolv_path(char *out);
 int adopt(const int *h, int n, int *g);
 int host_fd(int fd);
 int proc_path(const char *guest, char *out, int follow);
+int proc_up(const char *guest, char *out);
 int read_only(const char *host);
 enum root_shm { ROOT_PATH, ROOT_OVERLAY, ROOT_EVENTS, ROOT_SHM_KINDS };
 int root_shm_open(const char *dir, enum root_shm kind, int flags);

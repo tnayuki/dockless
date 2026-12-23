@@ -1,0 +1,78 @@
+// /proc by its other names (/proc/, /proc/., from a working directory in it), and the order it lists: what is
+// no process first, then the processes by number, as a process's descriptors are
+#include <ctype.h>
+#include <dirent.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <signal.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <sys/syscall.h>
+#include <sys/wait.h>
+#include <unistd.h>
+
+static const char *e(long r) { return r >= 0 ? "ok" : errno == ENOENT ? "ENOENT" : errno == ENOTDIR ? "ENOTDIR" : strerror(errno); }
+// d's numbers: how many (cap: at most), whether they rise, whether a name comes after them, whether mine is there
+static void list(const char *d, int mine) {
+  DIR *p = opendir(d);
+  if (!p) { printf(" %s=%s", d, e(-1)); return; }
+  int n = 0, rise = 1, late = 0, last = -1, found = 0, dots = 0;
+  for (int round = 0; round < 2; round++) {  // (again after a rewind)
+    n = 0; last = -1; dots = 0;
+    for (struct dirent *x; (x = readdir(p));) {
+      if (x->d_name[0] == '.') { dots++; continue; }
+      if (!isdigit((unsigned char)x->d_name[0])) { late |= n > 0; continue; }
+      int v = atoi(x->d_name);
+      rise &= v > last;
+      last = v;
+      found |= v == mine;
+      n++;
+    }
+    rewinddir(p);
+  }
+  closedir(p);
+  printf(" %s=%d%d%d%d%d", d, n > 0, rise, !late, found, dots);
+}
+
+int main(void) {
+  pid_t kids[12];
+  setvbuf(stdout, NULL, _IONBF, 0);
+  for (int k = 0; k < 12; k++) if (!(kids[k] = fork())) { pause(); _exit(0); }
+  int last = kids[11];
+  printf("names"); list("/proc", last); list("/proc/", last); list("/proc/.", last); list("/proc//", last); list("/proc/./", last);
+  char cwd[256], link[256] = "";
+  printf("\nfrom /proc %s", e(chdir("/proc"))); list(".", last); list("./", last); list("./.", last);
+  char dir[64], own[64];
+  snprintf(dir, sizeof dir, "./%d", last);
+  struct stat a, b;
+  printf(" child %s stat %s", e(stat(dir, &a)), e(open("self/./stat", O_RDONLY)));
+  snprintf(own, sizeof own, "/proc/%d/.", last);
+  printf(" same %d", !stat(own, &b) && a.st_ino == b.st_ino);
+  syscall(SYS_getcwd, cwd, sizeof cwd);
+  readlink("/proc/self/cwd", link, sizeof link - 1);
+  printf(" cwd %s %s", cwd, link);
+  printf(" above %s %s", e(access("../proc/uptime", R_OK)), e(access("1/../uptime", R_OK)));
+  struct stat top, up[5];
+  stat("/", &top);
+  const char *const ups[5] = {"..", "../", "1/../..", "/proc/..", "/proc/self/fd/../../.."};
+  printf(" top ");
+  for (int k = 0; k < 5; k++) printf("%d", !stat(ups[k], &up[k]) && up[k].st_ino == top.st_ino && up[k].st_dev == top.st_dev);
+  printf(" %s %s", e(access("../names.db", F_OK)), e(access("../proc/self/../nothing", F_OK)));
+  int d = open(".", O_RDONLY | O_DIRECTORY);
+  printf(" at %s %s", e(openat(d, "self/stat", O_RDONLY)), e(faccessat(d, "./uptime", R_OK, 0)));
+  for (int k = 0; k < 20; k++) dup(0);
+  printf("\nown %s", e(chdir("/proc/self/fd"))); list(".", 20); list("/proc/self/fd/", 20); list("/proc/self/fd/.", 20);
+  printf(" stat %s", e(chdir("/proc/self/.")));
+  printf(" %s %s\n", e(access("stat", R_OK)), e(access("./stat", R_OK)));
+  printf("files %s", e(open("/proc/self/stat/", O_RDONLY)));
+  printf(" %s", e(open("/proc/self/stat/.", O_RDONLY)));
+  printf(" %s", e(open("/proc/uptime/.", O_RDONLY)));
+  printf(" %s", e(open("/proc/999999/.", O_RDONLY)));
+  printf(" %s", e(open("/proc/./uptime", O_RDONLY)));
+  printf(" %s", e(open("/proc//self//stat", O_RDONLY)));
+  printf(" up %s\n", e(access("/proc/../proc/self/../uptime", R_OK)));
+  for (int k = 0; k < 12; k++) { kill(kids[k], 9); waitpid(kids[k], NULL, 0); }
+  return 0;
+}

@@ -32,12 +32,13 @@ int main(void) {
   tok("nowhere", efault);
   char *p = mmap((void *)(3000UL << 30), 4096, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0);
   tok("slots", p != MAP_FAILED && pread(fd, p, 1, 0) == 1);
-  // paths: .. from /proc stays in the root; a file is no base; /proc names are fixed
+  // paths: .. from /proc stays in the root, a file made that way too; a file is no base; /proc names are fixed
   int d = open("/proc/self", O_RDONLY | O_DIRECTORY);
   int e = openat(d, "../../../../../etc/hostname", O_RDONLY);
   tok("procdotdot", e >= 0 && read(e, buf, 1) == 1);
   tok("filebase", openat(fd, "x", O_RDONLY) < 0 && errno == ENOTDIR);
-  tok("procname", open("/proc/1/../../../../tmp/zz", O_RDONLY | O_CREAT, 0600) < 0);
+  tok("procup", open("/proc/1/../../../../tmp/zz", O_RDONLY | O_CREAT, 0600) >= 0 && !unlink("/tmp/zz"));
+  tok("procname", open("/proc/1/zz", O_RDONLY | O_CREAT, 0600) < 0 && open("/proc/zz", O_RDONLY | O_CREAT, 0600) < 0);
   tok("nofollowdir", open("/etc/", O_RDONLY | O_NOFOLLOW | O_DIRECTORY) >= 0);
   tok("mkdirroot", mkdir("/", 0755) < 0 && errno == EEXIST);
   tok("readlinkroot", readlink("/", buf, sizeof buf) < 0 && errno == EINVAL);

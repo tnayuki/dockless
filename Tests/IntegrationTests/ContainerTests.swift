@@ -1170,7 +1170,7 @@ import Testing
         let r = try F.dockless(["/tmp/dockless-tests/boundary"])
         #expect(
             F.words(r.stdout)
-                == "fdhigh dupneg dup3big munmap mmapwrap mprotect affinity nowhere slots procdotdot filebase procname nofollowdir mkdirroot readlinkroot pair rights ppoll pollnval pollnull fifotrunc"
+                == "fdhigh dupneg dup3big munmap mmapwrap mprotect affinity nowhere slots procdotdot filebase procup procname nofollowdir mkdirroot readlinkroot pair rights ppoll pollnval pollnull fifotrunc"
         )
     }
 
@@ -1178,6 +1178,19 @@ import Testing
         #expect(
             try F.dockless(["/tmp/dockless-tests/waitid"]).stdout
                 == "nowait=0 pid_ok=1 code=1 status=7 again=0 pid_ok=1 nohang=0 pid=0 killed=0 code=1 sig=15 group=-1,0 own=1 none=-1 errno_ok=1\n")
+    }
+
+    // /proc by its other names, from a working directory in it, and its order; the answers Linux 6.8's
+    static let procDirectory = """
+        names /proc=11112 /proc/=11112 /proc/.=11112 /proc//=11112 /proc/./=11112
+        from /proc ok .=11112 ./=11112 ./.=11112 child ok stat ok same 1 cwd /proc /proc above ok ok top 11111 ENOENT ENOENT at ok ok
+        own ok .=11112 /proc/self/fd/=11112 /proc/self/fd/.=11112 stat ok ok ok
+        files ENOTDIR ENOTDIR ENOTDIR ENOENT ok ok up ok
+
+        """
+    @Test(arguments: ["procdir", "procdir-amd64", "procdir-i386"]) func procDirectoryAsLinux(_ guest: String) throws {
+        let r = try F.dockless(["/tmp/dockless-tests/\(guest)"], timeout: 60)
+        #expect(r.status == 0 && r.stdout == Self.procDirectory, "\(r.stdout) \(r.stderr)")
     }
 
     // a process's signal goes to another thread when the one told of it blocks it or ends
