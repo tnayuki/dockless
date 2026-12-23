@@ -272,6 +272,7 @@ int resolve_at(const char *base_host, const char *guest, char *out, int follow, 
   int start_in = ra_enter_in;
   ra_enter_in = ra_entered = -1;
   if (depth > 40) return -40;
+  int dir_asked = follow >= 0 && guest[0] && guest[strlen(guest) - 1] == '/';  // (a link's target too; an entry made or removed: its call's)
   if (follow < 0) follow = 0;  // (OV_ENTRY: the last link not followed, as here a trailing slash never follows one)
   if (!guest[0]) return -2;  // ENOENT: an empty path names nothing (AT_EMPTY_PATH is the caller's to handle)
   char buf[4096], cur[4096];
@@ -390,6 +391,8 @@ int resolve_at(const char *base_host, const char *guest, char *out, int follow, 
     }
     p = next;
   }
+  struct stat ls;
+  if (dir_asked && !gone && !lstat(cur, &ls) && !S_ISDIR(ls.st_mode) && !S_ISLNK(ls.st_mode)) return -20;
   strlcpy(out, cur, 4096);
   ra_entered = entered;  // (the mount the walk ended in, for sys_resolved_place)
   lk_kind = 1;
