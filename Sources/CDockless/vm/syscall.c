@@ -2077,6 +2077,7 @@ int vm_syscall(vtask_t *t) {
       // SO_PEERCRED's notes: a unix socket end made, connected or listening is this process's (r and hfd0: host fds)
       if (nr == 198 && r >= 0) peercred_made((int)r, p, 0);
       if (nr == 203 && (r == 0 || r == -115)) peercred_connected(hfd0, p);
+      if (nr == 203 && !r && saved[2] >= 2 && !*(const uint16_t *)args.addr) fasync_rearm(hfd0);
       if (nr == 200 && r == 0) peercred_bound(hfd0, p);
       if ((nr == 202 || nr == 242) && r >= 0) peercred_accepted(hfd0, (int)r);
       if (nr == 201) peercred_listened(hfd0, r == 0);  // its peer its own once listening; not a listener after all if it failed

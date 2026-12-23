@@ -463,6 +463,32 @@ void epoll_fd_closed(int fd) {
   if (fd >= 0 && fd < KQ_SERIALS) kq_ser[fd] = 0;
   pthread_mutex_unlock(&regs_lock);
 }
+
+// Replacing the host socket on disconnect removes its knotes.
+// The guest socket stays open, including its registrations and one-shot state.
+int epoll_replace_socket(int fd, int replacement) {
+  struct stat st;
+  if (fstat(replacement, &st)) return (int)R(-1);
+  pthread_mutex_lock(&regs_lock);
+  int r = (int)R(dup2(replacement, fd));
+  for (int i = 0; r >= 0 && i < nregs; i++) {
+    struct epreg *g = &regs[i];
+    if (g->fd != fd || g->ser != ser_of(g->ep)) continue;
+    g->dev = st.st_dev;
+    g->ino = st.st_ino;
+    if (g->fired) continue;
+    uint32_t e = g->events;
+    g->tag = event_tag(g->ud, e & EPOLLONESHOT);
+    unsigned short f = EV_ADD | EV_ENABLE | (e & EPOLLET ? EV_CLEAR : 0) | (e & EPOLLONESHOT ? EV_DISPATCH : 0);
+    struct kevent k[2];
+    int n = 0;
+    if (e & (EPOLLIN | EPOLLPRI | EPOLLRDHUP)) EV_SET(&k[n++], fd, EVFILT_READ, f, 0, 0, g->tag);
+    if (e & EPOLLOUT) EV_SET(&k[n++], fd, EVFILT_WRITE, f, 0, 0, g->tag);
+    if (n) kevent(g->ep, k, n, NULL, 0, NULL);
+  }
+  pthread_mutex_unlock(&regs_lock);
+  return r < 0 ? r : 0;
+}
 int is_kqueue(int fd) {
   return proc_pidfdinfo(getpid(), fd, PROC_PIDFDKQUEUEINFO, &(struct kqueue_fdinfo){0}, sizeof(struct kqueue_fdinfo)) > 0;
 }

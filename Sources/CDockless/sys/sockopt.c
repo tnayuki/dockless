@@ -39,6 +39,8 @@ struct sox {
   uint8_t ts;                // the timestamps asked for: SO_TIMESTAMP{,NS}{,_NEW}'s number, 0 none
   uint8_t icmp6f_set;
   uint8_t listening;         // listen took it (SO_ACCEPTCONN: Darwin's answers no getsockopt)
+  uint8_t mapped;            // IPV6_ADDRFORM: guest AF_INET, live host connection still AF_INET6
+  struct sockaddr_in bound4; // the guest's explicit bind, before net_bind chose its host port
   uint64_t cookie, pacing;
   char cong[16], dev[16];
   uint32_t icmp6f[8];
@@ -618,10 +620,117 @@ static int64_t sol_ip(int set, int fd, struct sk *k, int o, void *v, uint32_t le
   return kept_set(fd, ix, x);
 }
 
+static int have_addrform;
+int so_addrform(int fd) {
+  if (!__atomic_load_n(&have_addrform, __ATOMIC_RELAXED)) return 0;
+  pthread_mutex_lock(&sox_mu);
+  struct sox *s = sx(fd, 0);
+  int mapped = s && s->mapped ? s->type : 0;
+  pthread_mutex_unlock(&sox_mu);
+  return mapped;
+}
+
+void so_addr4(int fd, struct sockaddr_storage *ss, socklen_t *len) {
+  if (*len < sizeof(struct sockaddr_in6) || ss->ss_family != AF_INET6 || !so_addrform(fd)) return;
+  struct sockaddr_in6 *a = (void *)ss;
+  struct sockaddr_in b = {.sin_len = sizeof b, .sin_family = AF_INET, .sin_port = a->sin6_port};
+  memcpy(&b.sin_addr, &a->sin6_addr.s6_addr[12], 4);
+  memcpy(ss, &b, sizeof b);
+  *len = sizeof b;
+}
+
+void so_mapped(int fd, struct sockaddr_storage *ss, socklen_t *len) {
+  if (*len < sizeof(struct sockaddr_in) || ss->ss_family != AF_INET || !so_addrform(fd)) return;
+  struct sockaddr_in *a = (void *)ss;
+  struct sockaddr_in6 b = {.sin6_len = sizeof b, .sin6_family = AF_INET6, .sin6_port = a->sin_port};
+  b.sin6_addr.s6_addr[10] = b.sin6_addr.s6_addr[11] = 0xff;
+  memcpy(&b.sin6_addr.s6_addr[12], &a->sin_addr, 4);
+  memcpy(ss, &b, sizeof b);
+  *len = sizeof b;
+}
+
+void so_bound6(int fd, const struct sockaddr_in6 *a) {
+  struct sockaddr_in local = {.sin_len = sizeof local, .sin_family = AF_INET, .sin_port = a->sin6_port};
+  if (IN6_IS_ADDR_V4MAPPED(&a->sin6_addr)) memcpy(&local.sin_addr, a->sin6_addr.s6_addr + 12, 4);
+  else if (IN6_IS_ADDR_LOOPBACK(&a->sin6_addr)) local.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+  pthread_mutex_lock(&sox_mu);
+  struct sox *s = sx(fd, 0);
+  if (s) s->bound4 = local;
+  pthread_mutex_unlock(&sox_mu);
+}
+
+// At disconnect the guest can bind or connect again, this time as IPv4.
+// Keep the guest description (dup and fork share it) at its fd.
+int so_disconnect4(int fd) {
+  pthread_mutex_lock(&sox_mu);
+  struct sox *s = sx(fd, 0);
+  int type = s && s->mapped ? s->type : 0;
+  struct sockaddr_in local = s ? s->bound4 : (struct sockaddr_in){0};
+  pthread_mutex_unlock(&sox_mu);
+  if (!type) return -107;
+  int fresh = socket(AF_INET, type, 0);
+  if (fresh < 0) return (int)R(-1);
+  int flags = fcntl(fd, F_GETFD), status = fcntl(fd, F_GETFL);
+  static const struct { int level, opt; } options[] = {
+    {SOL_SOCKET, SO_REUSEADDR}, {SOL_SOCKET, SO_REUSEPORT}, {SOL_SOCKET, SO_KEEPALIVE}, {SOL_SOCKET, SO_NOSIGPIPE},
+    {SOL_SOCKET, SO_LINGER}, {SOL_SOCKET, SO_RCVTIMEO}, {SOL_SOCKET, SO_SNDTIMEO}, {SOL_SOCKET, SO_RCVBUF},
+    {SOL_SOCKET, SO_SNDBUF}, {SOL_SOCKET, SO_OOBINLINE}, {SOL_SOCKET, SO_DONTROUTE}, {SOL_SOCKET, SO_BROADCAST},
+    {SOL_SOCKET, SO_RCVLOWAT}, {IPPROTO_IP, IP_TTL}, {IPPROTO_IP, IP_TOS}, {IPPROTO_TCP, TCP_NODELAY},
+    {IPPROTO_TCP, TCP_KEEPALIVE}, {IPPROTO_TCP, TCP_KEEPINTVL}, {IPPROTO_TCP, TCP_KEEPCNT}, {IPPROTO_TCP, TCP_NOTSENT_LOWAT}
+  };
+  for (unsigned i = 0; i < sizeof options / sizeof *options; i++) {
+    int level = options[i].level, opt = options[i].opt;
+    if (level == IPPROTO_TCP && type != SOCK_STREAM) continue;
+    _Alignas(8) char buf[32];
+    socklen_t n = sizeof buf;
+    if (!getsockopt(fd, level, opt, buf, &n)) setsockopt(fresh, level, opt, buf, n);
+  }
+  if (status >= 0) fcntl(fresh, F_SETFL, status & O_NONBLOCK);
+  // tcp_disconnect resets an established connection. Do not linger under the epoll lock.
+  struct linger old, reset = {1, 0};
+  socklen_t n = sizeof old;
+  int changed = type == SOCK_STREAM && !getsockopt(fd, SOL_SOCKET, SO_LINGER, &old, &n)
+                && !setsockopt(fd, SOL_SOCKET, SO_LINGER, &reset, sizeof reset);
+  int r = epoll_replace_socket(fd, fresh);
+  close(fresh);
+  if (r) {
+    if (changed) setsockopt(fd, SOL_SOCKET, SO_LINGER, &old, n);
+    return r;
+  }
+  if (flags >= 0) fcntl(fd, F_SETFD, flags);
+  pthread_mutex_lock(&sox_mu);
+  s = sx(fd, 0);
+  if (s) s->mapped = s->listening = 0;
+  pthread_mutex_unlock(&sox_mu);
+  net_asked(fd, 0);
+  if (local.sin_port) {
+    struct sockaddr_storage ss = {0};
+    memcpy(&ss, &local, sizeof local);
+    return (int)net_bind(fd, &ss, sizeof local);
+  }
+  return 0;
+}
+
 static int64_t sol_ipv6(int set, int fd, struct sk *k, int o, void *v, uint32_t len, uint32_t *lenp) {
   int x = set ? ival(v, len) : 0;
   if (set && len < 4 && o != 20 && o != 21) return -22;
   switch (o) {
+    case 1: {  // IPV6_ADDRFORM
+      if (set && x != AF_INET) return -EINVAL;
+      if (k->kind != 'T' && k->kind != 'U') return -92;
+      struct sockaddr_storage peer;
+      socklen_t n = sizeof peer;
+      if (getpeername(fd, (void *)&peer, &n)) return -107;  // ENOTCONN
+      if (!set) return put_int(v, lenp, 10, 0);
+      net_view(fd, &peer, 0);
+      if (peer.ss_family != AF_INET6 || !IN6_IS_ADDR_V4MAPPED(&((struct sockaddr_in6 *)&peer)->sin6_addr)) return -99;
+      pthread_mutex_lock(&sox_mu);
+      struct sox *s = sx(fd, 1);
+      if (s) { s->fam = AF_INET; s->type = k->type; s->proto = k->proto; s->mapped = 1; }
+      __atomic_store_n(&have_addrform, 1, __ATOMIC_RELAXED);
+      pthread_mutex_unlock(&sox_mu);
+      return s ? 0 : -ENOMEM;
+    }
     case 16: case 18: case 67: case 26: case 49: case 51: case 66: case 62: case 19: {  // Darwin's own
       int d = o == 16 ? IPV6_UNICAST_HOPS : o == 18 ? IPV6_MULTICAST_HOPS : o == 67 ? IPV6_TCLASS : o == 26 ? IPV6_V6ONLY
             : o == 49 ? D_IPV6_RECVPKTINFO : o == 51 ? D_IPV6_RECVHOPLIMIT : o == 66 ? D_IPV6_RECVTCLASS : o == 62 ? D_IPV6_DONTFRAG

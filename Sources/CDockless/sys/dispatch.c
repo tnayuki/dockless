@@ -620,14 +620,6 @@ static int fsize_ok(int fd, uint64_t end) {
   return -27;
 }
 
-// a destination of 0.0.0.0 or :: is this host, as Linux's inet stack takes it (the Mac's reaches no listener on
-// the loopback a wildcard bind is moved to)
-static void any_to_loopback(struct sockaddr_storage *ss) {
-  if (ss->ss_family == AF_INET && ((struct sockaddr_in *)ss)->sin_addr.s_addr == htonl(INADDR_ANY))
-    ((struct sockaddr_in *)ss)->sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-  if (ss->ss_family == AF_INET6 && IN6_IS_ADDR_UNSPECIFIED(&((struct sockaddr_in6 *)ss)->sin6_addr))
-    ((struct sockaddr_in6 *)ss)->sin6_addr = in6addr_loopback;
-}
 
 int sys_prepare_args(sys_args_t *args, int nr, const uint64_t *x) {
   int first, second = -1;
@@ -1827,6 +1819,12 @@ void sys_dispatch(ctx_t *c) {
         if (!getsockname((int)A0, (void *)&me, &ml) && (me.ss_family == AF_INET || me.ss_family == AF_INET6)) { r = -97; break; }
       }
       struct sockaddr_storage ss; socklen_t dl; if ((r = sockaddr_l2d(la, ln, &ss, &dl))) break;
+      if (nr == 203) any_to_loopback(&ss);
+      if (so_addrform((int)A0)) {
+        if (nr == 203 && ss.ss_family == AF_UNSPEC && ln >= 2) { r = so_disconnect4((int)A0); break; }
+        if (ss.ss_family != AF_INET) { r = -97; break; }
+        so_mapped((int)A0, &ss, &dl);
+      }
       {  // an address of another family than an internet socket's: EAFNOSUPPORT (inet_bind's, inet6_bind's)
         struct sockaddr_storage me; socklen_t ml = sizeof me;
         if (nr == 200 && ln >= 2 && *(const uint16_t *)la && !getsockname((int)A0, (void *)&me, &ml) &&
@@ -1837,13 +1835,12 @@ void sys_dispatch(ctx_t *c) {
             (me.ss_family == AF_INET || me.ss_family == AF_INET6) && ss.ss_family != me.ss_family &&
             !(me.ss_family == AF_INET6 && ss.ss_family == AF_INET)) { r = -97; break; }
       }
-      if (nr == 200 && net_dir[0] && (ss.ss_family == AF_INET || ss.ss_family == AF_INET6)) { r = net_bind((int)A0, &ss, dl); break; }
-      int wild = 0;  // (no virtual network: a wildcard moved to loopback, for /proc/net/tcp)
-      if (nr == 200 && !net_dir[0]) {  // no virtual network: listening stays on loopback, never on the Mac's interfaces
-        if (ss.ss_family == AF_INET) { struct sockaddr_in *s4 = (void *)&ss; if (s4->sin_addr.s_addr == htonl(INADDR_ANY) && s4->sin_port) { s4->sin_addr.s_addr = htonl(INADDR_LOOPBACK); wild = 1; } }
-        if (ss.ss_family == AF_INET6) { struct sockaddr_in6 *s6 = (void *)&ss; if (IN6_IS_ADDR_UNSPECIFIED(&s6->sin6_addr) && s6->sin6_port) { s6->sin6_addr = in6addr_loopback; wild = 1; } }
+      if (nr == 200 && (ss.ss_family == AF_INET || ss.ss_family == AF_INET6)) {
+        struct sockaddr_storage requested = ss;
+        r = net_bind((int)A0, &ss, dl);
+        if (!r && requested.ss_family == AF_INET6) so_bound6((int)A0, (void *)&requested);
+        break;
       }
-      if (nr == 203) any_to_loopback(&ss);
       struct sockaddr_storage asked_to = ss;  // (the guest's, for its peer's address: net_connected)
       if (nr == 203 && (r = net_dest((int)A0, &ss))) break;
       int un = ss.ss_family == AF_UNIX && ((struct sockaddr_un *)&ss)->sun_path[0];  // a socket's file: SEQPACKET or not (seqpacket.c)
@@ -1863,7 +1860,6 @@ void sys_dispatch(ctx_t *c) {
       if (nr == 200 && !r && un) sp_bound((int)A0, sun);
       if (nr == 200 && !r && un && sys_ns_on() && ov_ns_sock_bound()) {}  // (named in the name store, the binder's)
       else if (nr == 200 && !r && un && sun[0] == '/') { guest_made_mode(sun, -1, 0777); owned_by_creator(sun, -1); hostev_event(0x100, sun, -1, NULL, 0, 0); }  // (its file the binder's; IN_CREATE)
-      if (nr == 200 && !r && !net_dir[0] && (ss.ss_family == AF_INET || ss.ss_family == AF_INET6)) net_asked((int)A0, wild);
       // a TCP connection under way has its own address, peer or not yet (or no more), as an accepted one does
       int st = 0; socklen_t sl = sizeof st;
       if (nr == 203 && (!r || r == -115) && !net_dir[0] && (ss.ss_family == AF_INET || ss.ss_family == AF_INET6) && !getsockopt((int)A0, SOL_SOCKET, SO_TYPE, &st, &sl) && st == SOCK_STREAM) net_asked((int)A0, 0);
@@ -1886,13 +1882,17 @@ void sys_dispatch(ctx_t *c) {
       if (nnl && nl_index((int)A0) >= 0) { r = socket_name(A1, A2, NULL, 0, nr == 204 ? getpid() : 0); break; }
       struct sockaddr_storage ss = {0}; socklen_t dl = sizeof ss;
       r = R(nr == 204 ? getsockname((int)A0, (void *)&ss, &dl) : getpeername((int)A0, (void *)&ss, &dl));
-      if (!r) { net_view((int)A0, &ss, nr == 204); r = socket_name(A1, A2, &ss, dl, 0); } break; }
+      if (!r) { net_view((int)A0, &ss, nr == 204); so_addr4((int)A0, &ss, &dl); r = socket_name(A1, A2, &ss, dl, 0); } break; }
     case 206: { int nli = nnl ? nl_index((int)A0) : -1; if (nli >= 0) { nl_request(nli, c->io); r = c->io->size; break; }
       { struct stat st; if (!fstat((int)A0, &st) && !S_ISSOCK(st.st_mode)) { r = -88; break; } }  // (ENOTSOCK)
       int fo; if ((r = fastopen(c, (int)A0, (int)A3, A4, A5, &fo))) break;
       uint64_t to = fo ? 0 : A4;  // (connected now: sent without the address)
       if (to && tcp_unconnected((int)A0, -107) == -32) to = 0;  // (TCP's sendmsg never looks at an address)
       struct sockaddr_storage ss; socklen_t dl = 0; if (to) { if ((r = guest_sockaddr_in(to, (socklen_t)A5, &ss, &dl))) break; any_to_loopback(&ss); if (net_dest((int)A0, &ss)) { r = A2; break; } }
+      if (to) {
+        if (ss.ss_family == AF_INET6 && so_addrform((int)A0)) { r = -97; break; }
+        so_mapped((int)A0, &ss, &dl);
+      }
       struct msghdr mh = {.msg_name = to ? (void *)&ss : NULL, .msg_namelen = to ? dl : 0, .msg_iov = io_vec(c->io), .msg_iovlen = io_count(c->io)};
       r = tcp_unconnected((int)A0, cork_sendmsg((int)A0, &mh, (int)A3));
       if (r == -2 && to && ss.ss_family == AF_UNIX && sockaddr_abs_is((struct sockaddr_un *)&ss)) r = -111;  // an abstract name nothing has: ECONNREFUSED
@@ -1902,6 +1902,7 @@ void sys_dispatch(ctx_t *c) {
       r = recv_plain((int)A0, io_vec(c->io), io_count(c->io), msgf_l2d((int)A3), A4 ? &ss : NULL, &dl);
       if (r >= 0 && A4) {
         uint32_t len = c->args->namelen;
+        so_addr4((int)A0, &ss, &dl);
         int nl = nnl && nl_index((int)A0) >= 0;
         if (!nl && sockaddr_unnamed(&ss, dl)) len = 0;
         else if (guest_sockaddr_out(A4, &len, nl ? NULL : &ss, dl, 0)) r = -14;

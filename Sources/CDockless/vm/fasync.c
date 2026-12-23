@@ -49,6 +49,17 @@ static void kq_start(void) {
   if (kq >= 0) pthread_detach(th);
 }
 
+static void watch(int h, int on) {
+  struct kevent ev;
+  EV_SET(&ev, h, EVFILT_READ, on ? EV_ADD | EV_CLEAR : EV_DELETE, 0, 0, NULL);
+  kevent(kq, &ev, 1, NULL, 0, NULL);  // (a file with no input to watch, a directory's: nothing comes, as Linux's)
+}
+
+// Replacing a socket at disconnect loses the old host descriptor's knote.
+void fasync_rearm(int h) {
+  if (h >= 0 && h < HREF_MAX && __atomic_load_n(&fasync_on[h], __ATOMIC_ACQUIRE)) watch(h, 1);
+}
+
 // F_SETFL's O_ASYNC (FIOASYNC's too) on host fd h, guest fd fd: watched for input while on
 void fasync_set(int h, int fd, int on) {
   if (h < 0 || h >= HREF_MAX || !!on == fasync_on[h]) return;
@@ -56,9 +67,7 @@ void fasync_set(int h, int fd, int on) {
   if (kq < 0) return;
   fasync_fd[h] = fd;
   __atomic_store_n(&fasync_on[h], (uint8_t)!!on, __ATOMIC_RELEASE);
-  struct kevent ev;
-  EV_SET(&ev, h, EVFILT_READ, on ? EV_ADD | EV_CLEAR : EV_DELETE, 0, 0, NULL);
-  kevent(kq, &ev, 1, NULL, 0, NULL);  // (a file with no input to watch, a directory's: nothing comes, as Linux's)
+  watch(h, on);
 }
 int fasync_is(int h) { return h >= 0 && h < HREF_MAX && fasync_on[h]; }
 // host fd h's last descriptor closed (href_put): its owner and O_ASYNC gone (the kqueue forgets it with the fd)

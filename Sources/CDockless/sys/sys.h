@@ -124,6 +124,7 @@ extern pthread_mutex_t nl_lock;
 int lerr(int e);
 int net_dest(int fd, struct sockaddr_storage *ss);
 int64_t net_bind(int fd, struct sockaddr_storage *ss, socklen_t dl);
+void any_to_loopback(struct sockaddr_storage *ss);
 void net_view(int fd, struct sockaddr_storage *ss, int local);
 void net_listening(int fd);
 void net_asked(int fd, int on);
@@ -217,6 +218,7 @@ int64_t do_getdents64(int fd, char *buf, size_t n);
 int64_t do_splice(int in, int64_t *oi, int out, int64_t *oo, size_t len, unsigned flags);
 int64_t sys_lease(int fd, int set, int type);
 void epoll_fd_closed(int fd);
+int epoll_replace_socket(int fd, int replacement);
 void epoll_pipe_read(int fd, size_t n);
 void epoll_created(int ep);  // (sys/event.c: a new epoll instance's serial)
 int efd_flags(int fd, int set, int nonblock);  // (sys/event.c: an eventfd's or timerfd's F_GETFL, F_SETFL; -1: none)  // (sys/event.c: an fd gone from the epoll instances' interest lists)  // F_SETLEASE (set) and F_GETLEASE
@@ -272,6 +274,11 @@ int sockaddr_abs_is(const struct sockaddr_un *u);
 void sockaddr_d2l(struct sockaddr_storage *ss, socklen_t dl, void *la, uint32_t *llen);
 int64_t so_opt(int set, int fd, int lv, int o, void *v, uint32_t len, uint32_t *lenp);
 void so_new(int fd, int fam, int type, int proto);
+int so_addrform(int fd);  // converted host socket's type, zero otherwise
+void so_bound6(int fd, const struct sockaddr_in6 *a);
+int so_disconnect4(int fd);
+void so_addr4(int fd, struct sockaddr_storage *ss, socklen_t *len);
+void so_mapped(int fd, struct sockaddr_storage *ss, socklen_t *len);
 void so_unix_room(int fd, int fam, int type);
 void so_accepted(int listener, int fd);
 void so_listening(int fd);

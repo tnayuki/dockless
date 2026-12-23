@@ -207,6 +207,17 @@ import Testing
         #expect(r.status == 0 && r.stdout == "events C:ready CW:ready C:sock C:mac M:mac CW:mac MF:mac MT:mac2 D:mac2 C:done\n", "\(r.stdout) \(r.stderr)")
     }
 
+    @Test(arguments: ["addrform", "addrform-amd64", "addrform-i386"]) func ipv6AddressForm(_ guest: String) throws {
+        let net = "\(F.data)/net-\(guest)-\(UUID().uuidString)"
+        try FileManager.default.createDirectory(atPath: net, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(atPath: net) }
+        try "127.0.0.1 localhost\n10.89.0.9 a\n".write(toFile: "\(net)/hosts", atomically: true, encoding: .utf8)
+        for options in [[], ["--net", net, "--ip", "10.89.0.9"]] {
+            let r = try F.dockless(["/tmp/dockless-tests/\(guest)"], options: options, timeout: 30)
+            #expect(r.status == 0 && r.stdout == "addrform ok\n", "\(options) \(r.stdout) \(r.stderr)")
+        }
+    }
+
     // memfd seals (Guest/memseals.c), as Linux's
     @Test func memfdSealsAsLinux() throws {
         let r = try F.dockless(["/tmp/dockless-tests/memseals"])

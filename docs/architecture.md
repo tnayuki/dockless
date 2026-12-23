@@ -85,6 +85,13 @@ registrations have a new kqueue token each time they are armed, even when
 their user data stays the same. A one-shot event consumes the read and write
 filters together.
 
+For `IPV6_ADDRFORM` on a connected IPv4-mapped socket, the engine retains the
+host connection and translates the addresses and socket family seen by the guest.
+Disconnecting with `AF_UNSPEC` replaces the TCP or UDP socket with an IPv4
+socket at the same host descriptor. The engine resets the old TCP connection,
+restores socket options and an explicitly bound port, and reinstalls the
+epoll and signal-driven I/O filters.
+
 ## Files and images
 
 The [image store](storage.md) reads each layer's tar stream on pull. It stores file

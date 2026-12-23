@@ -464,6 +464,7 @@ void dn_flush(void);
 void ino_drain(void);
 int file_shared_writable(int h);  // (vm/mm.c)
 void fasync_set(int h, int fd, int on);  // (vm/fasync.c)
+void fasync_rearm(int h);
 int fasync_is(int h);
 void fasync_close(int h);
 int64_t fown_set(int h, int type, int pid);

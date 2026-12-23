@@ -489,6 +489,17 @@ void cork_closed(int fd) {
 }
 
 int64_t cork_sendmsg(int fd, struct msghdr *m, int lflags) {
+  // Darwin refuses even the current peer as an explicit destination on a
+  // connected UDP socket. Compare the translated address before omitting it.
+  if (m->msg_name && m->msg_namelen >= sizeof(struct sockaddr_in6) && so_addrform(fd) == SOCK_DGRAM) {
+    struct sockaddr_in6 *to = m->msg_name, peer;
+    socklen_t n = sizeof peer;
+    if (to->sin6_family == AF_INET6 && !getpeername(fd, (void *)&peer, &n) && n == sizeof peer &&
+        peer.sin6_family == AF_INET6 && peer.sin6_port == to->sin6_port && IN6_ARE_ADDR_EQUAL(&peer.sin6_addr, &to->sin6_addr)) {
+      m->msg_name = NULL;
+      m->msg_namelen = 0;
+    }
+  }
   int more = (lflags & 0x8000) != 0;
   if (!more && !__atomic_load_n(&ncork, __ATOMIC_RELAXED)) return R(sendmsg(fd, m, msgf_l2d(lflags)));
   struct stat st;
@@ -677,10 +688,13 @@ static int64_t message(int fd, struct lmsghdr *lm, int flags, int send, guest_io
     lm->controllen = 0; lm->flags = 0;
     return n;
   }
-  if (send && lm->name) {
+  if (send && lm->name && so_addrform(fd) != SOCK_STREAM) {
     int64_t e = guest_sockaddr_in(lm->name, lm->namelen, &ss, &dl);
     if (e) return e;
+    if (ss.ss_family == AF_INET6 && so_addrform(fd)) return -97;
+    any_to_loopback(&ss);
     if (net_dest(fd, &ss)) return io->size;
+    so_mapped(fd, &ss, &dl);
     m.msg_name = &ss; m.msg_namelen = dl;
   }
   if (!send && lm->name) { m.msg_name = &ss; m.msg_namelen = sizeof ss; }
@@ -728,6 +742,7 @@ static int64_t message(int fd, struct lmsghdr *lm, int flags, int send, guest_io
     return n;
   }
   if (!send) {
+    if (lm->name) so_addr4(fd, &ss, &m.msg_namelen);
     if (lm->name && sockaddr_unnamed(&ss, m.msg_namelen)) lm->namelen = 0;
     else if (lm->name && guest_sockaddr_out(lm->name, &lm->namelen, &ss, m.msg_namelen, 0)) {
       rights_dropped(fd, &m, flags & MSG_PEEK);

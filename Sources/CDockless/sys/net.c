@@ -100,6 +100,15 @@ static int reg_rev(const char *proto, int hport, uint32_t *addr, int *vport, uin
   if (!reg_live(pid, rec)) { unlink(p); return -1; }
   *addr = a; *vport = vp; if (vip) *vip = ip; return 0;
 }
+// Linux routes a destination of 0.0.0.0 or :: to this host. Do this before
+// an IPv4 destination is mapped for a converted host socket.
+void any_to_loopback(struct sockaddr_storage *ss) {
+  if (ss->ss_family == AF_INET && ((struct sockaddr_in *)ss)->sin_addr.s_addr == htonl(INADDR_ANY))
+    ((struct sockaddr_in *)ss)->sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+  if (ss->ss_family == AF_INET6 && IN6_IS_ADDR_UNSPECIFIED(&((struct sockaddr_in6 *)ss)->sin6_addr))
+    ((struct sockaddr_in6 *)ss)->sin6_addr = in6addr_loopback;
+}
+
 // rewrite an outgoing destination; returns 0, or -errno (Linux) when nothing listens there
 int net_dest(int fd, struct sockaddr_storage *ss) {
   if (!net_dir[0]) return 0;
@@ -148,6 +157,19 @@ static int asked(int fd) {
   return !getsockopt(fd, SOL_SOCKET, SO_USELOOPBACK, &on, &l) && on;
 }
 int64_t net_bind(int fd, struct sockaddr_storage *ss, socklen_t dl) {
+  if (!net_dir[0]) {  // a wildcard listener stays on loopback, never on the Mac's interfaces
+    int wild = 0;
+    if (ss->ss_family == AF_INET) {
+      struct sockaddr_in *a = (void *)ss;
+      if (a->sin_addr.s_addr == htonl(INADDR_ANY) && a->sin_port) { a->sin_addr.s_addr = htonl(INADDR_LOOPBACK); wild = 1; }
+    } else if (ss->ss_family == AF_INET6) {
+      struct sockaddr_in6 *a = (void *)ss;
+      if (IN6_IS_ADDR_UNSPECIFIED(&a->sin6_addr) && a->sin6_port) { a->sin6_addr = in6addr_loopback; wild = 1; }
+    }
+    if (bind(fd, (void *)ss, dl)) return R(-1);
+    net_asked(fd, wild);
+    return 0;
+  }
   // port 0 on the wildcard is a client's socket (musl binds one before each DNS query): it must be
   // able to reach the outside, so it stays as asked; the sandbox keeps anything but loopback from
   // connecting in
@@ -155,7 +177,13 @@ int64_t net_bind(int fd, struct sockaddr_storage *ss, socklen_t dl) {
   if (ss->ss_family == AF_INET6 && !((struct sockaddr_in6 *)ss)->sin6_port && IN6_IS_ADDR_UNSPECIFIED(&((struct sockaddr_in6 *)ss)->sin6_addr)) return R(bind(fd, (void *)ss, dl));
   if (ss->ss_family == AF_INET6) {  // "::" or "::1": listen on v4-mapped loopback so IPv4 peers reach it too
     struct sockaddr_in6 *s6 = (void *)ss;
-    if (!(IN6_IS_ADDR_UNSPECIFIED(&s6->sin6_addr) || IN6_IS_ADDR_LOOPBACK(&s6->sin6_addr))) return -99;
+    uint32_t a = 0;
+    int mapped = IN6_IS_ADDR_V4MAPPED(&s6->sin6_addr);
+    if (mapped) {
+      memcpy(&a, s6->sin6_addr.s6_addr + 12, 4);
+      a = ntohl(a);
+      if (!(a == 0 || (a >> 24) == 127 || a == my_ip)) return -99;
+    } else if (!(IN6_IS_ADDR_UNSPECIFIED(&s6->sin6_addr) || IN6_IS_ADDR_LOOPBACK(&s6->sin6_addr))) return -99;
     int vp = ntohs(s6->sin6_port), hp = 0, ss_lo6 = IN6_IS_ADDR_LOOPBACK(&s6->sin6_addr);
     for (int i = 0; i < npub; i++) if (pubs[i].vport == vp && vp) hp = pubs[i].hport;
     // IPV6_V6ONLY asked (epmd's, beside an IPv4 socket on the same port): IPv6 alone, as on Linux, so
@@ -163,6 +191,7 @@ int64_t net_bind(int fd, struct sockaddr_storage *ss, socklen_t dl) {
     int v6only = 0;
     socklen_t vl = sizeof v6only;
     if (!getsockopt(fd, IPPROTO_IPV6, IPV6_V6ONLY, &v6only, &vl) && v6only) {
+      if (mapped) return -EINVAL;
       s6->sin6_addr = in6addr_loopback; s6->sin6_port = htons(hp);
       if (bind(fd, (void *)s6, sizeof *s6) < 0) {
         if (!(hp && errno == EADDRINUSE)) return R(-1);
@@ -189,7 +218,7 @@ int64_t net_bind(int fd, struct sockaddr_storage *ss, socklen_t dl) {
     struct sockaddr_in6 got; socklen_t gl = sizeof got;
     getsockname(fd, (void *)&got, &gl);
     int actual = ntohs(got.sin6_port);
-    reg_put(sock_proto(fd), my_ip, 0, vp ? vp : actual, actual);
+    reg_put(sock_proto(fd), my_ip, a, vp ? vp : actual, actual);
     net_asked(fd, ss_lo6);
     return 0;
   }
@@ -350,7 +379,11 @@ void net_view(int fd, struct sockaddr_storage *ss, int local) {
     if (reg_rev(sock_proto(fd), ntohs(s6->sin6_port), &a, &vp, &vip)) return;
     if (!local) peer_fam = peer_asked(fd, ntohs(s6->sin6_port), peer);
     memset(&s6->sin6_addr, 0, 16); s6->sin6_port = htons(vp);
-    if (local) { if (asked(fd)) s6->sin6_addr.s6_addr[15] = 1; }  // bound to "::1" (net_asked)
+    if (local && a) {
+      s6->sin6_addr.s6_addr[10] = s6->sin6_addr.s6_addr[11] = 0xff;
+      uint32_t n = htonl(a);
+      memcpy(s6->sin6_addr.s6_addr + 12, &n, 4);
+    } else if (local) { if (asked(fd)) s6->sin6_addr.s6_addr[15] = 1; }  // bound to "::1" (net_asked)
     else if (peer_fam == AF_INET6) memcpy(&s6->sin6_addr, peer, 16);
     else if (vip) { s6->sin6_addr.s6_addr[10] = s6->sin6_addr.s6_addr[11] = 0xff; uint32_t n = htonl(vip); memcpy(&s6->sin6_addr.s6_addr[12], &n, 4); }
     return;
