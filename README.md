@@ -1,12 +1,39 @@
 # dockless
 
-**Run Linux containers on your Apple Silicon Mac with the Docker CLI and Compose.**
-dockless starts on demand. There's no Linux kernel to boot or VM disk to manage.
-Your containers see edits to mounted files as you make them on the Mac.
+**Run Linux containers on your Apple Silicon Mac without a Linux kernel.**
+dockless answers Linux system calls itself, using macOS. The Docker CLI and Compose
+work as usual, with no guest OS to boot and no VM disk to manage.
+
+![Terminal sessions with dockless: an Alpine container that starts and exits in 0.24 seconds, an x86-64 image, and vkcube drawn by the Mac's GPU](docs/images/demo.gif)
+
+- **Starts fast.** `docker run --rm alpine echo hello` took 0.24 seconds from start
+  to exit on a MacBook Air (M4), with dockless 0.4.0 and the image already pulled.
+- **Leaves nothing running.** The server starts on demand and exits when idle.
+  A container's memory goes back to the Mac when it exits.
+- **Uses your files directly.** Containers see edits to mounted files as you make them.
+- **Runs x86 images** through [FEXCore](docs/x86.md), and can use the Mac's
+  [GPU](docs/gpu.md) (experimental).
+- **Is tested against Linux.** dockless 0.6.0 passes over 95% of the Linux Test Project
+  system call tests that pass on Linux. See the [latest report](https://github.com/tnayuki/dockless/issues/14).
 
 > [!IMPORTANT]
 > Use dockless for local development with trusted images and Dockerfiles.
 > It runs with your macOS account's permissions. [Security details](docs/architecture.md#security)
+
+## How it differs
+
+| | What runs your containers |
+|---|---|
+| Docker Desktop, OrbStack, Colima | A Linux kernel in a VM that containers share |
+| Apple's `container` | A Linux kernel in a small VM for each container |
+| dockless | No Linux kernel. Each container's VM holds only its programs, and a macOS process handles their system calls |
+
+The idea isn't new. [Noah](https://github.com/linux-noah/noah) ran Linux programs on Intel
+Macs this way, in a VM without a Linux kernel. WSL 1 and gVisor also implement Linux system
+calls themselves, on Windows and Linux. See [related work](docs/architecture.md#related-work).
+
+Choose one of the others if you need Kubernetes, full privileged mode, iptables or FUSE,
+or if you run images you don't trust.
 
 ## Install
 
