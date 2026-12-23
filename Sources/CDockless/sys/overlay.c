@@ -427,7 +427,7 @@ void dkl_test_overlay_close(void) {
 }
 
 static int ov_dev(const char *d) {  // the devices the engine gives itself (sys/path.c's resolve_at); the rest of /dev is the image's
-  static const char *own[] = {"tty", "ptmx", "pts/ptmx", "console", "null", "zero", "full", "random", "urandom", "stdin", "stdout", "stderr", "fd", NULL};
+  static const char *own[] = {"tty", "ptmx", "pts", "pts/", "pts/ptmx", "console", "null", "zero", "full", "random", "urandom", "stdin", "stdout", "stderr", "fd", NULL};
   for (int k = 0; own[k]; k++) if (!strcmp(d, own[k])) return 1;
   if (!strncmp(d, "pts/", 4) && d[4] && strspn(d + 4, "0123456789") == strlen(d + 4)) return 1;  // (the container's terminals)
   return !strncmp(d, "fd/", 3) && d[3] && strspn(d + 3, "0123456789") == strlen(d + 3);

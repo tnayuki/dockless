@@ -60,6 +60,31 @@ static int fg_locked(struct term *tm) {
   return tm->fg;
 }
 
+// /proc/<pid>/stat's tty_nr and tpgid (proc_lock held). The same devpts
+// number that stat reports on the slave, independent of stdin redirection.
+int vm_tty_stat_locked(int sid, int *fg) {
+  *fg = -1;
+  for (int i = 0; i < MAXTERM; i++) {
+    struct term *tm = &terms[i];
+    if (!tm->used || tm->hung) continue;
+    int group = fg_locked(tm);
+    if (sid && tm->sid == sid) {
+      *fg = group;
+      return (136 << 8) | tm->index;
+    }
+  }
+  return 0;
+}
+
+int dkl_tty_list(int *indices, int cap) {
+  int n = 0;
+  pthread_mutex_lock(&term_mu);
+  for (int i = 0; i < MAXTERM && n < cap; i++)
+    if (terms[i].used && !terms[i].hung) indices[n++] = terms[i].index;
+  pthread_mutex_unlock(&term_mu);
+  return n;
+}
+
 // proc_lock held
 static void signal_group_locked(int g, int sig) {
   struct sinfo si = {0x80, 0, 0, 0, 0};  // SI_KERNEL: the terminal's
@@ -671,23 +696,21 @@ int vm_tty_ioctl(vtask_t *t, int h, unsigned long req, uint64_t arg, int64_t *r)
   return 1;
 }
 
-// a read of the terminal by a process outside the foreground group: SIGTTIN to its group, as Linux's
-// line discipline does (EIO when that signal is blocked or ignored, or the group is orphaned)
-int64_t vm_tty_read_check(vtask_t *t, int g) {
+// Background reads stop the process group with SIGTTIN. With TOSTOP set,
+// writes do too (SIGTTOU), unless the writer blocks or ignores it. proc_lock held.
+int vm_tty_io_locked(vtask_t *t, int h, int writing) {
   proc_t *p = t->proc;
-  int h = fd_host(p, g);
-  if (h < 0 || h >= MAXHOSTFD || !isatty(h)) return 0;
-  pthread_mutex_lock(&proc_lock);
+  if ((!npty && !terms[0].used) || h < 0 || h >= MAXHOSTFD || hkind[h] == 1) return 0;
   struct term *tm = term_fd(h);
   int fg = tm ? fg_locked(tm) : 0;
-  int64_t r = 0;
-  if (tm && p->sid == tm->sid && p->pgid != fg) {
-    if ((t->blocked & SIGBIT(21)) || dropped(p, 21) || pgrp_orphaned(p->pgid)) r = -5;
-    else {
-      for (int i = 0; i < MAXPROC; i++) if (procs[i] && !procs[i]->zombie && procs[i]->pgid == p->pgid) signal_proc_locked(procs[i], 21);
-      r = -4;
-    }
+  if (!tm || p->sid != tm->sid || p->pgid == fg) return 0;
+  if (writing) {
+    struct termios d;
+    if (tcgetattr(h, &d) || !(d.c_lflag & TOSTOP)) return 0;
   }
-  pthread_mutex_unlock(&proc_lock);
-  return r;
+  int sig = writing ? 22 : 21;
+  if ((t->blocked & SIGBIT(sig)) || dropped(p, sig)) return writing ? 0 : -5;
+  if (pgrp_orphaned(p->pgid)) return -5;
+  signal_group_locked(p->pgid, sig);
+  return -4;
 }

@@ -36,7 +36,35 @@ static void list(const char *d, int mine) {
   printf(" %s=%d%d%d%d%d", d, n > 0, rise, !late, found, dots);
 }
 
+static int virtual_names(void) {
+  DIR *p = opendir("/proc");
+  if (!p) return 1;
+  int seen = 0;
+  for (struct dirent *x; (x = readdir(p));) {
+    if (!strcmp(x->d_name, "cpuinfo") && x->d_type == DT_REG) seen |= 1;
+    if (!strcmp(x->d_name, "self") && x->d_type == DT_LNK) seen |= 2;
+    if (!strcmp(x->d_name, "thread-self") && x->d_type == DT_LNK) seen |= 4;
+    if (!strcmp(x->d_name, "sys") && x->d_type == DT_DIR) seen |= 8;
+  }
+  closedir(p);
+  if (seen != 15) return 2;
+  char want[64], link[64], cwd[4096];
+  int len = snprintf(want, sizeof want, "%d", getpid());
+  if (readlink("/proc/self", link, sizeof link) != len || memcmp(want, link, len)) return 3;
+  len = snprintf(want, sizeof want, "%d/task/%ld", getpid(), syscall(SYS_gettid));
+  if (readlink("/proc/thread-self", link, sizeof link) != len || memcmp(want, link, len)) return 4;
+  struct stat root, st;
+  if (!getcwd(cwd, sizeof cwd) || stat("/", &root) || chdir("/tmp")) return 5;
+  for (int k = 0; k < 3; k++) {
+    snprintf(want, sizeof want, "/proc/%d/%s/..", getpid(), k == 2 ? "././/cwd" : k ? "cwd" : "root");
+    if (stat(want, &st) || root.st_dev != st.st_dev || root.st_ino != st.st_ino) return 6 + k;
+  }
+  return chdir(cwd) ? 9 : 0;
+}
+
 int main(void) {
+  int failure = virtual_names();
+  if (failure) { fprintf(stderr, "virtual names failed at %d\n", failure); return 1; }
   pid_t kids[12];
   setvbuf(stdout, NULL, _IONBF, 0);
   for (int k = 0; k < 12; k++) if (!(kids[k] = fork())) { pause(); _exit(0); }

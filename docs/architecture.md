@@ -57,7 +57,10 @@ use files directly on the Mac and release its memory when it exits.
   A [terminal](../Sources/CDockless/vm/tty.c) uses the Mac's line discipline
   and guest process groups and sessions. So do the pseudo-terminals programs
   open with `/dev/ptmx`: each is one of the Mac's, whose signals, hangups and
-  `/dev/pts` name, owner and mode are the engine's. The sandbox lets the engine
+  `/dev/pts` name, owner and mode are the engine's. That same table supplies the
+  live names in `/dev/pts` and the controlling terminal and foreground process
+  group in `/proc/<pid>/stat`. The engine checks the caller's group on a read
+  and, with `TOSTOP`, on a write. The sandbox lets the engine
   use the ones it made, not the Mac's other terminals. A [vDSO](vdso.md) answers the time
   calls of arm64 and x86 programs from a data page, without a system call.
 - **System calls.** The [system call layer](../Sources/CDockless/sys) converts

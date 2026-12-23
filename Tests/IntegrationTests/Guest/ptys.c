@@ -1,6 +1,7 @@
 // the program's own pseudo-terminals (/dev/ptmx), as Linux's devpts and tty layer have them: names, numbers and
 // modes, the lock, settings, end of file, signals from the line discipline, hangups, poll, epoll, packet mode
 #define _GNU_SOURCE
+#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <poll.h>
@@ -13,6 +14,7 @@
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/sysmacros.h>
+#include <sys/uio.h>
 #include <sys/wait.h>
 #include <termios.h>
 #include <unistd.h>
@@ -49,9 +51,77 @@ static int open_pair(int *m, int *s) {
   return *s < 0 ? -1 : n;
 }
 
+// A session with a controlling terminal and a second, background process group.
+static int background_write(void) {
+  int m, s, index;
+  if (setsid() < 0 || (index = open_pair(&m, &s)) < 0) return 1;
+  signal(SIGHUP, SIG_IGN);
+  DIR *dir = opendir("/dev/pts");
+  if (!dir) return 2;
+  int seen = 0;
+  char name[32];
+  snprintf(name, sizeof name, "%d", index);
+  for (struct dirent *x; (x = readdir(dir));) {
+    if (x->d_type != DT_CHR) continue;
+    if (!strcmp(x->d_name, "ptmx")) seen |= 1;
+    if (!strcmp(x->d_name, name)) seen |= 2;
+  }
+  int slave = openat(dirfd(dir), name, O_RDWR);
+  closedir(dir);
+  if (seen != 3 || slave < 0 || tcgetsid(slave) != getpid()) return 3;
+  struct stat st;
+  int fd = open("/proc/self/stat", O_RDONLY), tty, fg;
+  if (fd < 0 || fstat(s, &st)) return 4;
+  ssize_t len = read(fd, buf, sizeof buf - 1);
+  close(fd);
+  if (len <= 0) return 5;
+  buf[len] = 0;
+  char *end = strrchr(buf, ')');
+  if (!end || sscanf(end + 1, " %*c %*d %*d %*d %d %d", &tty, &fg) != 2 ||
+      tty != (int)st.st_rdev || fg != getpgrp()) return 6;
+  struct termios t;
+  if (tcgetattr(s, &t)) return 7;
+  t.c_lflag |= TOSTOP;
+  if (tcsetattr(s, TCSANOW, &t)) return 8;
+  pid_t child = fork();
+  if (!child) {
+    struct sigaction sa = {.sa_handler = on};
+    if (setpgid(0, 0) || sigaction(SIGTTOU, &sa, NULL)) _exit(10);
+    if (write(s, "x", 1) != -1 || errno != EINTR || !got[SIGTTOU]) _exit(11);
+    signal(SIGTTOU, SIG_IGN);
+    _exit(write(s, "y", 1) == 1 ? 0 : 12);
+  }
+  int status;
+  if (child < 0 || waitpid(child, &status, 0) != child || !WIFEXITED(status)) return 9;
+  if (WEXITSTATUS(status)) return WEXITSTATUS(status);
+  if (read(m, buf, 1) != 1 || buf[0] != 'y') return 13;
+  // With the default action the write stops, then completes in the foreground.
+  child = fork();
+  if (!child) {
+    if (setpgid(0, 0) || signal(SIGTTOU, SIG_DFL) == SIG_ERR) _exit(14);
+    struct iovec iov[] = {{"z", 1}, {"!", 1}};
+    _exit(writev(s, iov, 2) == 2 ? 0 : 15);
+  }
+  if (child < 0 || waitpid(child, &status, WUNTRACED) != child || !WIFSTOPPED(status) || WSTOPSIG(status) != SIGTTOU) return 16;
+  if (tcsetpgrp(s, child)) return 17;
+  // The session leader is now in an orphaned background group.
+  if (write(s, "x", 1) != -1 || errno != EIO) return 20;
+  if (kill(child, SIGCONT)) return 21;
+  if (waitpid(child, &status, 0) != child || status) return 18;
+  if (read(m, buf, 2) != 2 || memcmp(buf, "z!", 2)) return 19;
+  return 0;
+}
+
 int main(void) {
   setvbuf(stdout, NULL, _IONBF, 0);
   alarm(40);
+  pid_t leader = fork();
+  if (!leader) _exit(background_write());
+  int status = 0;
+  if (leader < 0 || waitpid(leader, &status, 0) != leader || status) {
+    fprintf(stderr, "background write failed with status %#x\n", status);
+    return 1;
+  }
   struct stat st;
   struct termios t;
   int m = open("/dev/ptmx", O_RDWR | O_NOCTTY), n = -1, zero = 0, one = 1;

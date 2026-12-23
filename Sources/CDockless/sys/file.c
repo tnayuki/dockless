@@ -383,7 +383,7 @@ struct listed { uint64_t ino; long num; int type, as_read; char *name; };
 typedef struct {
   DIR *dp;
   struct listed *ent;
-  int n, at;
+  int n, at, proc_root, pts;
   dev_t dev;
   ino_t ino;
   int refs;
@@ -402,21 +402,44 @@ static int listed_order(const void *a, const void *b) {
   const struct listed *x = a, *y = b;
   return x->num != y->num ? (x->num < y->num ? -1 : 1) : x->as_read - y->as_read;
 }
+static int listed_add(dirstream_t *ds, const char *s, uint64_t ino, int type) {
+  if (!(ds->n % 64)) {
+    struct listed *g = realloc(ds->ent, (size_t)(ds->n + 64) * sizeof *g);
+    if (!g) return 0;
+    ds->ent = g;
+  }
+  int number = s[0] && strlen(s) < 11 && strspn(s, "0123456789") == strlen(s);
+  char *name = strdup(s);
+  if (!name) return 0;
+  ds->ent[ds->n] = (struct listed){ino, number ? atol(s) : -1, type, ds->n, name};
+  ds->n++;
+  return 1;
+}
 static void listed_read(dirstream_t *ds) {
   listed_free(ds);
-  int room = 0;
   for (struct dirent *e; (e = readdir(ds->dp));) {
-    if (ds->n == room) {
-      struct listed *g = realloc(ds->ent, (size_t)(room += 64) * sizeof *g);
-      if (!g) break;
-      ds->ent = g;
-    }
     const char *s = e->d_name;
-    int number = s[0] && strlen(s) < 11 && strspn(s, "0123456789") == strlen(s);
-    char *name = strdup(s);
-    if (!name) break;
-    ds->ent[ds->n] = (struct listed){e->d_ino, number ? atol(s) : -1, e->d_type, ds->n, name};
-    ds->n++;
+    if (ds->pts && s[0] != '.') continue;
+    if (ds->proc_root && s[0] != '.' && (s[0] < '0' || s[0] > '9')) continue;
+    if (!listed_add(ds, s, e->d_ino, e->d_type)) break;
+  }
+  if (ds->proc_root) {  // the files exist before the first lookup generates their contents
+    static const char *names[] = {"cpuinfo", "filesystems", "loadavg", "meminfo", "mounts", "stat", "uptime", "version"};
+    for (unsigned k = 0; k < sizeof names / sizeof *names; k++) listed_add(ds, names[k], 100 + k, DT_REG);
+    listed_add(ds, "sys", 110, DT_DIR);
+    listed_add(ds, "net", 111, DT_DIR);
+    listed_add(ds, "sysvipc", 112, DT_DIR);
+    listed_add(ds, "self", 113, DT_LNK);
+    listed_add(ds, "thread-self", 114, DT_LNK);
+  }
+  if (ds->pts) {
+    int indices[256], n = dkl_tty_list(indices, 256);
+    listed_add(ds, "ptmx", 2, DT_CHR);
+    for (int k = 0; k < n; k++) {
+      char name[16];
+      snprintf(name, sizeof name, "%d", indices[k]);
+      listed_add(ds, name, 3 + indices[k], DT_CHR);
+    }
   }
   if (ds->n) qsort(ds->ent, (size_t)ds->n, sizeof *ds->ent, listed_order);
 }
@@ -462,7 +485,11 @@ static dirstream_t *dir_take(int fd, int open, int64_t *err) {
     ds->refs = 1;  // (the table's)
     char at[PATH_MAX];
     size_t l = strlen(proc_dir);
-    if (l && fcntl(fd, F_GETPATH, at) >= 0 && !strncmp(at, proc_dir, l) && (!at[l] || at[l] == '/')) listed_read(ds);
+    if (l && fcntl(fd, F_GETPATH, at) >= 0 && !strncmp(at, proc_dir, l)) {
+      ds->proc_root = !at[l];
+      ds->pts = !strcmp(at + l, "-pts");
+      if (ds->proc_root || ds->pts || at[l] == '/') listed_read(ds);
+    }
     dirs[fd] = ds;
   }
   if (ds) ds->refs++;

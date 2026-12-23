@@ -54,6 +54,8 @@ void proc_cleanup(void) {
   remove_tree(threads);
   snprintf(threads, sizeof threads, "%s-mm", proc_dir);
   remove_tree(threads);
+  snprintf(threads, sizeof threads, "%s-pts", proc_dir);
+  remove_tree(threads);
   remove_tree(proc_dir);
 }
 
@@ -324,7 +326,7 @@ static int populate_proc(const char *guest, char *out, int follow) {
 
 // a path below /proc without its doubled slashes and its "." names, one at the end left as a slash (a directory
 // asked for), and /proc/ itself as /proc: 0, or -1 for one too long
-static int proc_plain(const char *guest, char out[4096]) {
+int proc_plain(const char *guest, char out[4096]) {
   size_t o = 0;
   for (const char *g = guest; *g;) {
     while (g[0] == '/' && (g[1] == '/' || (g[1] == '.' && (g[2] == '/' || !g[2])))) g += g[1] == '/' ? 1 : 2;

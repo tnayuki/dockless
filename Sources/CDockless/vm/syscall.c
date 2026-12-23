@@ -1638,9 +1638,7 @@ int vm_syscall(vtask_t *t) {
       pthread_mutex_unlock(&proc_lock);
       r = 0; break;
     }
-    case 65: if ((r = vm_tty_read_check(t, (int)a[0]))) break; goto dumpio;  // readv
     case 63: {  // read: a signalfd's records come from the pending signals; the terminal's stop a background group
-      if ((r = vm_tty_read_check(t, (int)a[0]))) break;
       pthread_mutex_lock(&proc_lock);
       int ino = vino_of(fd_host(p, (int)a[0]));
       if (ino >= 0) {
@@ -1858,7 +1856,7 @@ int vm_syscall(vtask_t *t) {
       goto through;  // (not into getsockopt's case below)
     // reads and writes on a coredump_filter: its process's filter as it is now read, and set by each write, as
     // Linux's are (read, write, readv, writev, pread64, pwrite64, preadv, pwritev, preadv2, pwritev2)
-    case 64: case 66: case 67: case 68: case 69: case 70: case 286: case 287:  // (read and readv come here from theirs)
+    case 64: case 65: case 66: case 67: case 68: case 69: case 70: case 286: case 287:  // (read comes here from its own)
     dumpio:
       if (vm_mem_io(t, nr, a, &r)) break;
       if (__atomic_load_n(&proc_dump_fds, __ATOMIC_RELAXED)) {
@@ -1915,9 +1913,10 @@ int vm_syscall(vtask_t *t) {
           if (h >= 0 && h < HREF_MAX && hfull[h] && (k == 0 ? nr == 64 || nr == 66 || nr == 68 || nr == 70 || nr == 287 || nr == 71 : k == 2 && nr == 76)) full = h + 1;
           a[k] = (uint64_t)(int64_t)h;
         }
-        if (bad) { while (npin) href_put(pinned[--npin]); }
+        int tty = !bad && nr >= 63 && nr <= 66 ? vm_tty_io_locked(t, (int)a[0], nr == 64 || nr == 66) : 0;
+        if (bad || tty) { while (npin) href_put(pinned[--npin]); }
         pthread_mutex_unlock(&proc_lock);
-        if (bad) { r = -9; break; }
+        if (bad || tty) { r = bad ? -9 : tty; break; }
       }
       // ppoll: the pollfd array carries fds
       // poll gets dockless's own copy with host fds (pinned): nothing another thread writes to guest

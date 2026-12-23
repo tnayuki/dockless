@@ -275,6 +275,22 @@ static int base_mount(const char *base, const char *gb) {
 // a path of /proc's; and a name relative to the directory rel below it
 static __attribute__((noinline)) int resolve_proc(const char *guest, char *out, int follow, int depth) {
   char at[4096];
+  // On a plain root the overlay's link walk has not run. Continue below a
+  // process's cwd or root in the guest tree, including a ".." immediately
+  // after the link and names supplied relative to a /proc/<pid> fd.
+  if (strstr(guest, "/cwd/") || strstr(guest, "/root/")) {
+    if (proc_plain(guest, at)) return -36;
+    char *link = strchr(at + 6, '/');
+    if (link && (!strncmp(link, "/cwd/", 5) || !strncmp(link, "/root/", 6))) {
+      char *tail = strchr(link + 1, '/');
+      *tail++ = 0;
+      char base[4096];
+      int r = proc_path(at, base, 1);
+      if (r) return r;
+      if (!*tail) { strlcpy(out, base, 4096); return 0; }
+      return resolve_at(base, tail, out, follow, depth + 1);
+    }
+  }
   int up = proc_up(guest, at);
   return up < 0 ? up : up ? resolve_at(root, at, out, follow, depth + 1) : proc_path(guest, out, follow);
 }
@@ -294,8 +310,8 @@ int resolve_at(const char *base_host, const char *guest, char *out, int follow, 
   if (pl && !strncmp(base_host, proc_dir, pl)) {
     const char *rel = base_host + pl;
     if (!*rel || *rel == '/') return resolve_from_proc(rel, guest, out, follow, depth);
-    if (!strcmp(rel, "-mm") || !strcmp(rel, "-mm/hugepages")) {
-      const char *dir = rel[3] ? "/sys/kernel/mm/hugepages" : "/sys/kernel/mm";
+    if (!strcmp(rel, "-pts") || !strcmp(rel, "-mm") || !strcmp(rel, "-mm/hugepages")) {
+      const char *dir = rel[1] == 'p' ? "/dev/pts" : rel[3] ? "/sys/kernel/mm/hugepages" : "/sys/kernel/mm";
       if (snprintf(cur, sizeof cur, "%s/%s", dir, guest) >= (int)sizeof cur) return -36;
       return resolve_at(root, cur, out, follow, depth + 1);
     }
@@ -331,6 +347,12 @@ int resolve_at(const char *base_host, const char *guest, char *out, int follow, 
     // (/dev/full, which the Mac lacks: its /dev/zero, reads its zeros; a write ENOSPC, vm/syscall.c hfull)
     if (!strcmp(d, "full")) { strlcpy(out, "/dev/zero", 4096); return 0; }
     if (!strcmp(d, "ptmx") || !strcmp(d, "pts/ptmx")) { strlcpy(out, "/dev/ptmx", 4096); return 0; }  // (vm/tty.c)
+    if (!strcmp(d, "pts") || !strcmp(d, "pts/") || !strcmp(d, "pts/.")) {
+      if (!proc_dir_ready()) return -2;
+      snprintf(out, 4096, "%s-pts", proc_dir);
+      if (mkdir(out, 0755) && errno != EEXIST) return -lerr(errno);
+      return 0;
+    }
     // the terminal (-t), by its own names. Without one, /dev/tty is still there (the Mac's, which
     // openat refuses with ENXIO, as for a process with no controlling terminal); /dev/console, ENXIO
     // An exec's (-t) is /dev/pts/1 on, as devpts numbers them; /dev/tty the caller's own; /dev/console the container's
@@ -1287,6 +1309,7 @@ void host_to_guest(const char *host, char *out, size_t n) {
   if (!device) device = snd_guest(host);
   if (device) { strlcpy(out, device, n); return; }
   size_t pl = strlen(proc_dir);
+  if (pl && !strncmp(host, proc_dir, pl) && !strcmp(host + pl, "-pts")) { strlcpy(out, "/dev/pts", n); return; }
   if (pl && !strncmp(host, proc_dir, pl) && !strncmp(host + pl, "-mm", 3) && (!host[pl + 3] || host[pl + 3] == '/')) {
     snprintf(out, n, "/sys/kernel/mm%s", host + pl + 3);
     return;

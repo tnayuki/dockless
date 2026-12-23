@@ -707,7 +707,8 @@ void control_signal(int sig);
 int deliver(vtask_t *t);
 int stop_wait(vtask_t *t);
 int vm_tty_ioctl(vtask_t *t, int h, unsigned long req, uint64_t arg, int64_t *r);
-int64_t vm_tty_read_check(vtask_t *t, int g);
+int vm_tty_io_locked(vtask_t *t, int h, int writing);
+int vm_tty_stat_locked(int sid, int *fg);
 int vm_ptrace_may(vtask_t *t, proc_t *q);  // vm/processvm.c: whether t has ptrace's access to q (proc_lock held)
 // /proc/<pid>/mem and pagemap (vm/procmem.c)
 int proc_mem_name(const char *name);

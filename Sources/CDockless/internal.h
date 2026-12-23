@@ -109,6 +109,7 @@ int dkl_pty_locked(const char *path);             // whether the slave at this h
 int dkl_pty_attr(dev_t rdev, int64_t *uid, int64_t *gid, int64_t *mode, int set);  // a slave's owner and mode in /dev/pts
 extern __thread int dkl_open_tty;                 // set by an open: a terminal's end, or a descriptor opened again
 int dkl_tty_index(const char *path, dev_t rdev);  // a terminal's n in /dev/pts/n, by host path (rdev: path NULL); -1 none
+int dkl_tty_list(int *indices, int cap);
 
 int sys_guest_executable(const char *guest);  // sys/dispatch.c: a regular file the guest's mode lets someone run (a name store's host objects are 0600 on the Mac)
 extern const char *dkl_workdir;  // vm/task.c: the first process's working directory as a guest path (--workdir: a name store's root has no host directory for it), or NULL

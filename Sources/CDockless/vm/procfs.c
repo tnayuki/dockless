@@ -401,8 +401,9 @@ static void auxv_words(FILE *f, const mm_t *m) {
 static char task_state(const proc_t *p, const vtask_t *t) { return t && t->pt.stopped ? 't' : p->stopped ? 'T' : run_state(t); }
 static void stat_line(FILE *f, int pid, const char *comm, char state, int ppid, int pgid, int sid, int nth, uint64_t start_ns, uint64_t vsize, uint64_t rss, const uint64_t cpu[4]) {
   // (cpu: its user and system time and its children's, ns, in clock ticks here)
-  fprintf(f, "%d (%.15s) %c %d %d %d 0 -1 4194304 0 0 0 0 %llu %llu %llu %llu 20 0 %d 0 %llu %llu %llu 18446744073709551615 0 0 0 0 0 0 0 0 0 0 0 0 17 0 0 0 0 0 0 0 0 0 0 0 0 0 0\n",
-          pid, comm, state, ppid, pgid, sid, cpu[0] / 10000000, cpu[1] / 10000000, cpu[2] / 10000000, cpu[3] / 10000000, nth, start_ns / 10000000, vsize, rss);
+  int fg, tty = vm_tty_stat_locked(sid, &fg);
+  fprintf(f, "%d (%.15s) %c %d %d %d %d %d 4194304 0 0 0 0 %llu %llu %llu %llu 20 0 %d 0 %llu %llu %llu 18446744073709551615 0 0 0 0 0 0 0 0 0 0 0 0 17 0 0 0 0 0 0 0 0 0 0 0 0 0 0\n",
+          pid, comm, state, ppid, pgid, sid, tty, fg, cpu[0] / 10000000, cpu[1] / 10000000, cpu[2] / 10000000, cpu[3] / 10000000, nth, start_ns / 10000000, vsize, rss);
 }
 // (groups: the supplementary ones, as Linux lists them after Gid, each followed by a space; NULL: no line)
 static void status_lines(FILE *f, int pid, int tid, const char *comm, char state, int ppid, const vtask_t *t, const uint32_t *u, const uint32_t *g, const struct dkl_ids *groups, uint64_t lck_kb, uint64_t rss_kb, int nth) {
@@ -604,6 +605,20 @@ int vm_proc(const char *guest, char *out, int follow, const char *dir) {
     pthread_mutex_unlock(&proc_lock);
     return -2;
   }
+  if (!follow && !name[0] && self && (!strcmp(guest, "/proc/self") || !strcmp(guest, "/proc/thread-self"))) {
+    // A per-thread name keeps a concurrent readlink in another process
+    // from changing the answer between lookup and the host readlinkat.
+    char target[64];
+    if (thread) snprintf(target, sizeof target, "%d/task/%d", pid, thread->tid);
+    else snprintf(target, sizeof target, "%d", pid);
+    snprintf(out, 4096, "%s-threads", dir);
+    mkdir(out, 0700);
+    snprintf(out, 4096, "%s-threads/%d-%s", dir, self->tid, guest + 6);
+    unlink(out);
+    int result = symlink(target, out) ? -2 : 0;
+    pthread_mutex_unlock(&proc_lock);
+    return result;
+  }
   int r = 0;
   FILE *f = NULL;
   const char *comm = p->name;
@@ -717,8 +732,13 @@ int vm_proc(const char *guest, char *out, int follow, const char *dir) {
     else if (name[0] == 'c' && p->gcwd[0] == '/') strlcpy(target, p->gcwd, sizeof target);
     else if (name[0] == 'c') sys_host_to_guest(p->cwd, target, sizeof target);
     else strlcpy(target, p->root[0] ? p->root : "/", sizeof target);
-    if (follow) { pthread_mutex_unlock(&proc_lock); return name[0] == 'c' ? (strlcpy(out, p->cwd, 4096), 0) : sys_resolve(target, out, 1); }
-    proc_file(dir, pid, "x", out); unlink(out);
+    if (follow) {
+      if (name[0] == 'c') strlcpy(out, p->cwd, 4096);
+      pthread_mutex_unlock(&proc_lock);
+      return name[0] == 'c' ? 0 : sys_resolve(target, out, 1);
+    }
+    snprintf(out, 4096, "%s/%d", dir, pid);
+    mkdir(out, 0700);
     snprintf(out, 4096, "%s/%d/%s", dir, pid, name);
     unlink(out);
     if (symlink(target, out)) r = -2;
