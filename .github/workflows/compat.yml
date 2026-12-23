@@ -1,9 +1,9 @@
 name: Compatibility
 
-# Widely used arm64 images on dockless, each with Docker Hub's own tests for it (scripts/compat.sh), started
-# by hand before a release: it pulls images and packages, so a registry's bad day must hold up nothing. A
-# hosted runner has no Hypervisor.framework, so this is the translator; make compat on a Mac checks the
-# other, and make compat-amd64 the amd64 images.
+# Widely used images on dockless, their linux/arm64 and linux/amd64 ones, each with Docker Hub's own tests for
+# it (scripts/compat.sh), started by hand before a release: it pulls images and packages, so a registry's bad
+# day must hold up nothing. A hosted runner has no Hypervisor.framework, so this is the translator, FEX's code
+# for amd64 included; make compat and make compat-amd64 on a Mac check the other.
 on:
   workflow_dispatch:
     inputs:
@@ -11,12 +11,17 @@ on:
         description: Only the images whose name matches one of these words (space-separated; empty for all)
         type: string
         default: ''
+      arch:
+        description: The images' architecture
+        type: choice
+        options: [both, arm64, amd64]
+        default: both
 
 permissions:
   contents: read
 
 concurrency:
-  group: compat-${{ github.ref }}-${{ inputs.images && github.run_id || 'all' }}
+  group: compat-${{ github.ref }}-${{ inputs.arch }}-${{ inputs.images && github.run_id || 'all' }}
   cancel-in-progress: true
 
 jobs:
@@ -64,11 +69,12 @@ jobs:
           path: bin.tar
 
   images:
-    name: Images ${{ matrix.shard }}
+    name: Images ${{ matrix.arch }} ${{ matrix.shard }}
     needs: build
     strategy:
       fail-fast: false
       matrix:
+        arch: ${{ fromJSON(inputs.arch == 'both' && '["arm64", "amd64"]' || format('["{0}"]', inputs.arch)) }}
         # SHARDS of them, one when only some images run
         shard: ${{ fromJSON(inputs.images && '[0]' || '[0, 1, 2, 3, 4]') }}
     runs-on: xcode-27
@@ -98,19 +104,20 @@ jobs:
           DOCKLESS_TRANSLATE: '1'
           SHARD: ${{ matrix.shard }}/${{ env.SHARDS }}
           IMAGES: ${{ inputs.images }}
+          ARCH_OPTION: ${{ matrix.arch == 'amd64' && '--amd64' || '' }}
           # the translator is several times slower than a VM: compat-amd64's waits, and more between tries
           # (mysql's and mariadb's tests give up after 30); one image on disk at a time
           TIMEOUT: '1800'
           TRIES: '90'
           SLEEP: '10'
           COMPAT_RM: '1'
-        # (IMAGES unquoted: a word an image)
+        # (IMAGES unquoted: a word an image; the option too: none for arm64)
         run: |
           set -f
           for word in $IMAGES; do
             case "$word" in -*) echo "images: names, not options: $word" >&2; exit 1 ;; esac
           done
-          scripts/compat.sh $IMAGES
+          scripts/compat.sh $ARCH_OPTION $IMAGES
 
       - name: The table
         if: always()
@@ -119,7 +126,7 @@ jobs:
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: results-${{ matrix.shard }}
+          name: results-${{ matrix.arch }}-${{ matrix.shard }}
           include-hidden-files: true  # (.test-data's dot)
           path: |
             .test-data/compat.md

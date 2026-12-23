@@ -140,11 +140,12 @@ FEXCore, with longer waits. The table shows both runs side by side. Either fails
 calls Ruby's require makes) in a container, and `fsbench.c` natively on the same files.
 
 Run `make compat` and `make compat-amd64` before a release: CI has no Hypervisor.framework, so only a run
-on a Mac checks these programs under it. `.github/workflows/compat.yml`, started by hand, runs the arm64
-images under the translator:
+on a Mac checks these programs under it. `.github/workflows/compat.yml`, started by hand, runs both
+architectures' images under the translator:
 
 ```sh
-gh workflow run compat.yml --ref BRANCH                          # all of them, in five jobs
+gh workflow run compat.yml --ref BRANCH                          # all of them, in five jobs an architecture
+gh workflow run compat.yml --ref BRANCH -f arch=amd64            # the amd64 ones alone
 gh workflow run compat.yml --ref BRANCH -f images='redis php'    # the ones whose name matches
 ```
 
