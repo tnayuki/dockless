@@ -22,6 +22,10 @@ int vm_mem_noted(vtask_t *t, int h, int mode) {
   proc_t *q = proc_by_pid(pid);
   int may = q && !q->zombie && q->mm && t && vm_ptrace_may(t, q);
   if (!may && mode >= 0) return q && !q->zombie ? -EACCES : -ESRCH;
+  // (one not dumpable has them root's, 0600 and 0400: not even its own to open, once its ids are not root's)
+  if (mode >= 0 && __atomic_load_n(&q->pflags.undumpable, __ATOMIC_RELAXED) && t->ids.fs_uid && !dkl_cap(&t->caps, 1) &&
+      !(mode == O_RDONLY && dkl_cap(&t->caps, 2)))
+    return -EACCES;
   hmem[h] = (struct memfd_of){(uint8_t)proc_mem_name(name), (uint8_t)(mode >= 0 ? mode : fcntl(h, F_GETFL) & O_ACCMODE), may ? pid : 0, may ? q->start_ns : 0, may ? q->mm->serial : 0};
   __atomic_add_fetch(&nmem, 1, __ATOMIC_RELAXED);
   return 0;

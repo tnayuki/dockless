@@ -50,7 +50,7 @@ import Testing
             readonly 3 MEMf file ffff shared EIO none 7 hidden cut 4096 hole EIO
             code 2 2
             pagemap 1 0 1 odd EINVAL EINVAL end 0
-            child 6 child own 0 child sees poked after exec 0 other EACCES self ok
+            child 6 child own 0 child sees poked after exec 0 other EACCES self EACCES
 
             """
         let r = try F.dockless(["/tmp/dockless-tests/\(guest)"], timeout: 60, env: translated ? ["DOCKLESS_TRANSLATE": "1"] : [:])
