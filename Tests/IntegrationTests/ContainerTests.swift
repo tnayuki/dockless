@@ -2437,4 +2437,26 @@ import Testing
             #expect(r.status == 0 && r.stdout == want, "translate=\(mode): \(r.stdout) \(r.stderr)")
         }
     }
+
+    // the debug registers: watchpoints before (arm64) or after (x86) an access, one thread's breakpoints
+    @Test(arguments: ["ptracedebug", "ptracedebug-amd64", "ptracedebug-i386"]) func ptraceDebugRegisters(_ guest: String) throws {
+        let arm = guest == "ptracedebug"
+        let i386 = guest == "ptracedebug-i386"
+        let refused =
+            arm
+            ? "info 6 4 size 264 kernel EINVAL none EINVAL holes EINVAL many ENOSPC back 1000 115"
+            : "six ffff0ff0 odd EINVAL dr0 ok ok 2 dr4 EIO io EINVAL 0 long EINVAL kernel \(i386 ? "-" : "EINVAL") at 2"
+        let hits =
+            arm
+            ? "ok ok watch 1 3 4 6 7 8 9 10 12 13 14"
+            : i386
+                ? "ok ok ok watch 1 3 4(4) 6 7 8 9(2) 10(2) 12(2) 13 14(4)"
+                : "ok ok watch 1 3 4 6 7 8 9(2) 10(2) 12(2) 13 14"
+        let more = arm ? "" : "copy 2 wrong 0 x5 segment 4 4 128 at 0 2 step 1 4000 2 step 2 4001 2\n"
+        let want = "\(refused)\nset \(hits) x3\nset ok break at at at x6\nexec x4\n\(more)"
+        for mode in ["0", "1"] {
+            let r = try F.dockless(["/tmp/dockless-tests/\(guest)"], timeout: 60, env: ["DOCKLESS_TRANSLATE": mode])
+            #expect(r.status == 0 && r.stdout == want, "translate=\(mode): \(r.stdout) \(r.stderr)")
+        }
+    }
 }

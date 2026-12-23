@@ -46,10 +46,18 @@ FEX_API void fex_moved(fex_context *c, uint64_t begin, uint64_t end);
 // Tests: called by a miss while it compiles with the mm lock released
 FEX_API extern void (*fex_test_compiling)(mm_t *m);
 FEX_API void fex_poll(fex_thread *t);
-// Run one instruction at a time (on), set before each fex_enter: after each, a system call apart, fex_svc
-// gives its address the next one's and fex_stepped is 1, once
+// Run one instruction at a time (on), set before each fex_enter; fex_once: the next one alone, breakpoint or not
 FEX_API void fex_step(fex_thread *t, int on, pthread_mutex_t *lock);
-FEX_API int fex_stepped(fex_thread *t);
+FEX_API void fex_once(fex_thread *t, int on);
+// Where the context's tasks have execution breakpoints
+FEX_API void fex_breaks(fex_context *c, const uint64_t *pc, int n, pthread_mutex_t *lock);
+// After fex_svc, once, with the address it gave: an instruction so run has ended, a system call apart (the next one's
+// address), or the task has come to a breakpoint, its own or another's (its address)
+enum { FEX_RAN = 1, FEX_BREAK };
+FEX_API int fex_event(fex_thread *t);
+// In a block at a MOVS repeated, of size bytes: its source and destination overlap
+FEX_API int fex_overlaps(fex_thread *t, const regs_t *r, int size);
+FEX_API uint64_t fex_rip(fex_thread *t, uint64_t arm);  // the x86 instruction of an Arm address in a block (mm lock)
 FEX_API uint64_t fex_site(fex_context *c, uint64_t from, uint64_t to);
 FEX_API uint64_t fex_target(fex_thread *t, uint64_t pc);
 FEX_API void fex_test_far(fex_context *c);  // every later link through the exit's literal

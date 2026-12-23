@@ -80,6 +80,9 @@ typedef struct bt_cpu {
   int kicked;  // (these three: __atomic builtins)
   int in_code;  // in translated code, or reading guest memory for it: a flush waits for it
   int in_step;  // between the run loop's gate and the end of that pass: an arena flush waits for it
+  vcpu_debug_t dbg;  // bt_debug's
+  int nbreak, nwatch;  // of them in use
+  int once;  // the next pass runs one instruction, its breakpoint and its accesses to watched pages checked already
   struct bt_cpu *next;  // every vCPU (bt_lock)
 } bt_cpu_t;
 
@@ -114,6 +117,8 @@ typedef struct bt_mm {
   struct { uint64_t gen, lo, hi; } dropped[16];  // (lock) the pages each generation took, by gen % 16
   struct bt_page { uint64_t page; bt_block_t *blocks; } *pages;  // sorted: guest pages holding translated code
   size_t npages, cappages;
+  uint64_t *breaks;  // where a task of it has a breakpoint: no block goes past one or, but for one of BT_ONE, starts at one
+  int nbreaks;
   // those pages by the physical page their code came from: an ic ivau through another mapping of it (a JIT's
   // writable alias) drops them too, as the hardware's physically indexed instruction cache would
   struct bt_alias { uint64_t pa, page; struct bt_alias *next; } *alias[1024];
@@ -126,6 +131,7 @@ uint64_t bt_ctr_el0(void);
 
 // vcpu_bt.c
 void *bt_code_alloc(size_t n, bt_block_t *b);  // arena space for b's code, b recorded for host faults
+int bt_break_at(const bt_mm_t *b, uint64_t pc);  // (b->lock)
 uint64_t bt_walk(mm_t *m, uint64_t va);  // the leaf entry for EL0, 0 none
 extern void bt_dispatch(void);
 extern void bt_exit(void);

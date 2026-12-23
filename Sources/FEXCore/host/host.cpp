@@ -231,6 +231,7 @@ struct fex_context {
   std::unordered_map<U, std::vector<Site>> incoming; // target RIP -> exits, including unresolved ones
   std::vector<FaultPC> fault_pc; // appended in Arm PC order
   std::vector<CacheRange> patches;
+  std::vector<U> breaks;           // where a task has an execution breakpoint: no block starts at or goes past one
   std::vector<Pending *> pending;  // compilations running without the mm lock
   std::shared_mutex compiling;     // shared to compile, exclusive to rewind FEX's staging buffer
   pthread_cond_t ready = PTHREAD_COND_INITIALIZER;
@@ -248,6 +249,11 @@ struct fex_context {
   // The stack, an i386 task's GDT and a chunk for the instruction it steps.
   U task_size() const { return stride + (compat ? sizeof gdt : 0) + chunk; }
   U step_code(fex_thread *t) const { return t->base + task_size() - chunk; }
+  // The first breakpoint inside the code [pc, end), or 0. At pc itself a task never looks for a block.
+  U cut(U pc, U end) const {
+    auto at = std::upper_bound(breaks.begin(), breaks.end(), pc);
+    return at != breaks.end() && *at < end ? *at : 0;
+  }
   Impl *core() { return static_cast<Impl *>(ctx.get()); }
   // Add a block to or remove it from the pages its source spans. Even an
   // empty block is on its first page, so a range around it still finds it.
@@ -554,10 +560,10 @@ static bool step_ran(fex_thread *t) { return t->step && t->cpu().L1Pointer == t-
 // Inside a block (its tracer gone meanwhile) the change waits for the next dispatch: the block's first
 // instructions may not have run yet.
 void fex_step(fex_thread *t, int on, pthread_mutex_t *lock) {
+  on = on || t->once;
   if (t->step == !!on || t->active) return;
   pthread_mutex_lock(lock);
   t->step = on;
-  t->stepped = false;
   if (on) {
     step_reset(t);
   } else {
@@ -566,7 +572,16 @@ void fex_step(fex_thread *t, int on, pthread_mutex_t *lock) {
   }
   pthread_mutex_unlock(lock);
 }
-int fex_stepped(fex_thread *t) { return std::exchange(t->stepped, false); }
+void fex_once(fex_thread *t, int on) { t->once = on; }
+int fex_event(fex_thread *t) { return std::exchange(t->event, 0); }
+void fex_breaks(fex_context *c, const U *pc, int n, pthread_mutex_t *lock) {
+  pthread_mutex_lock(lock);
+  c->breaks.assign(pc, pc + n);
+  std::sort(c->breaks.begin(), c->breaks.end());
+  for (auto p : c->pending) p->stale = true;
+  for (U at : c->breaks) fex_invalidate(c, at, at + 1);
+  pthread_mutex_unlock(lock);
+}
 
 static void resume(fex_thread *t, regs_t *r) {
   t->owner->leave(t);
@@ -947,6 +962,7 @@ static int lookup(fex_thread *t, regs_t *r, pthread_mutex_t *lock) {
     if (reuse) hit = saved->view();
     bool on_disk = !reuse && !decoding.writable && disk::find(c->compat, pc, decoding.bytes, hit) &&
                    exits_valid(hit.arm, hit.exits);
+    if ((reuse || on_disk) && c->cut(pc, hit.end)) reuse = on_disk = false;
     if (reuse || (on_disk && disk::mode() != disk::verify)) {
       (reuse ? reused : loaded).add(start);
       if (on_disk && !saved) slot.save(hit);
@@ -954,6 +970,24 @@ static int lookup(fex_thread *t, regs_t *r, pthread_mutex_t *lock) {
       publish(hit.end, hit.entry, arm.data(), arm.size(), hit.exits, hit.ops);
     } else {
       auto out = compile_unlocked(c, t, pc, 0, lock);
+      bool whole = true;
+      // One that goes past a breakpoint again, with the instructions before it, or with one if that jumps past it too.
+      while (U at = out.error || out.stale || c->draining ? 0 : c->cut(pc, out.end)) {
+        U most = 1;
+        if (whole) {
+          std::vector<U> before;
+          for (auto &op : out.debug->GuestOpcodes)
+            if (U(op.GuestEntryOffset) < at - pc) before.push_back(op.GuestEntryOffset);
+          std::sort(before.begin(), before.end());
+          most = std::max<U>(1, std::unique(before.begin(), before.end()) - before.begin());
+        }
+        whole = false;
+        decoding = {};
+        int again = open_source(c, t, pc);
+        if (again <= 0) return again ? 11 : 0;
+        out = compile_unlocked(c, t, pc, most, lock);
+        if (most == 1) break; // (a breakpoint in the middle of the instruction)
+      }
       compiles.add(start);
       if (out.error) {
         decoding = {};
@@ -970,7 +1004,7 @@ static int lookup(fex_thread *t, regs_t *r, pthread_mutex_t *lock) {
         if (vm_stats && c->compiled.insert(pc).second) __atomic_fetch_add(&distinct, 1, __ATOMIC_RELAXED);
         auto &debug = *out.debug;
         // Not stale, so a non-writable page still holds the bytes decoded.
-        if (stable_source(out.end)) {
+        if (whole && stable_source(out.end)) {
           auto &d = decoding;
           disk::Entry made{pc, out.end, out.offset, d.low, c->compat, {d.bytes + d.low, d.high - d.low},
                            {out.arm.data(), out.arm.size()}, {debug.DirectExits.data(), debug.DirectExits.size()},
@@ -1024,18 +1058,26 @@ int fex_svc(fex_thread *t, int op, regs_t *r, U *addr, pthread_mutex_t *lock) {
   switch (op) {
     case 0x501: {
       U start = start_time();
-      t->stepped = step_ran(t);
+      if (step_ran(t)) {
+        t->event = FEX_RAN;
+        t->once = false;
+      }
       resume(t, r);
       if (__atomic_exchange_n(t->poll(), 0, __ATOMIC_ACQ_REL)) {
         polls.add(start);
         return 0;
       }
-      if (t->stepped) return 0;
+      if (t->event) return 0;
+      if (!t->once && std::binary_search(t->owner->breaks.begin(), t->owner->breaks.end(), s.rip)) {
+        t->event = FEX_BREAK;
+        return 0;
+      }
       int sig = t->step ? step(t, r, lock) : lookup(t, r, lock);
       misses.add(start);
       return sig;
     }
     case 0x502:
+      t->once = false;
       resume(t, r);
       return 0;
     case 0x503: {
@@ -1046,13 +1088,15 @@ int fex_svc(fex_thread *t, int op, regs_t *r, U *addr, pthread_mutex_t *lock) {
       s.gregs[REG_RDX] = v.edx;
       s.rip += r->x[0];
       *addr = s.rip;
-      t->stepped = t->step;
+      if (t->step) t->event = FEX_RAN;
+      t->once = false;
       resume(t, r);
       return 0;
     }
     case 0x504: {
       auto &info = t->frame->SynchronousFaultData;
       *addr = info.FaultAddress;
+      t->once = false;
       resume(t, r);
       return info.Signal > 0 && info.Signal <= 64 ? info.Signal | info.si_code << 8 : 4;
     }
@@ -1093,13 +1137,26 @@ void fex_restart(fex_thread *t) {
   fex_result(t, t->number);
 }
 
+U fex_rip(fex_thread *t, U arm) {
+  auto &pc = t->owner->fault_pc;
+  auto it = std::upper_bound(pc.begin(), pc.end(), arm, [](U key, FaultPC op) { return key < op.arm; });
+  if (arm - t->owner->step_code(t) < chunk) return t->step_rip;
+  return it != pc.begin() && arm < t->owner->next_code ? std::prev(it)->rip : t->cpu().rip;
+}
+
+int fex_overlaps(fex_thread *t, const regs_t *r, int size) {
+  auto &c = t->owner->signals.GetConfig();
+  U mask = t->compat() ? UINT32_MAX : UINT64_MAX;
+  auto reg = [&](int i) { return r->x[c.SRAGPRMapping[i]] & mask; };
+  U a = reg(REG_RSI), b = reg(REG_RDI);
+  return (a > b ? a - b : b - a) / size < reg(REG_RCX);
+}
+
 void fex_spill(fex_thread *t, regs_t *r) {
   auto &s = t->cpu();
   auto &c = t->owner->signals.GetConfig();
-  auto &pc = t->owner->fault_pc;
-  auto it = std::upper_bound(pc.begin(), pc.end(), r->pc, [](U key, FaultPC op) { return key < op.arm; });
-  if (r->pc - t->owner->step_code(t) < chunk) s.rip = t->step_rip;
-  else if (it != pc.begin() && r->pc < t->owner->next_code) s.rip = std::prev(it)->rip;
+  s.rip = fex_rip(t, r->pc);
+  t->once = false;
   for (int i = 0; i < c.SRAGPRCount; i++) s.gregs[i] = r->x[c.SRAGPRMapping[i]];
   for (int i = 0; i < c.SRAFPRCount; i++) memcpy(s.xmm.sse.data[i], r->q[c.SRAFPRMapping[i]], 16);
   memcpy(s.flags + RFLAG_NZCV_LOC, &r->pstate, 4);

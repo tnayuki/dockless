@@ -41,7 +41,7 @@ int insn_at(mm_t *m, uint64_t pc, uint32_t *insn) {
 
 // 0: done, PC advanced; -ENOSYS: not an instruction handled here; -EFAULT: a byte not accessible as the
 // instruction needs, *addr where (the page that failed) and *code SEGV_MAPERR (1) or SEGV_ACCERR (2); -EINVAL:
-// a fault of x86's own, CMPXCHG16B on an operand not 16-byte aligned (#GP)
+// a fault of x86's own, CMPXCHG16B on an operand not 16-byte aligned (#GP); -EINTR: a watchpoint is on it
 int align_emulate(vtask_t *t, uint64_t pc, uint64_t *addr, int *code) {
   uint32_t insn;
   if (insn_at(t->mm, pc, &insn)) return -ENOSYS;
@@ -74,6 +74,7 @@ int align_emulate(vtask_t *t, uint64_t pc, uint64_t *addr, int *code) {
   // to the end: no half-done write, none landing in a page mapped there meanwhile. A compare-and-swap needs
   // its operand writable whatever the comparison (x86's CMPXCHG).
   int write = kind == STORE || kind == RMW || kind == CAS || kind == CASP;
+  if (pt_watched(t, va, len, write)) { *addr = va; return -EINTR; }
   uint64_t last = va + len - 1;
   uint8_t b[16], *h0, *h1 = NULL;
   mm_t *m = t->mm;

@@ -5,6 +5,7 @@
 //   - before a signal is taken (deliver): the tracer sees it, changes it or drops it, ignored or not;
 //   - at a system call's entry and exit, when let go on by PTRACE_SYSCALL (task_run);
 //   - at an event asked for by an option: a fork, an exec, an exit, a seccomp filter's RET_TRACE;
+//   - at a breakpoint or a watchpoint of the debug registers: SIGTRAP's, with TRAP_HWBKPT;
 //   - after an instruction, let go on by PTRACE_SINGLESTEP (arm64: vcpu_step; x86: fex_step), a system call or a signal's frame made;
 //   - while its process is stopped by a signal, and, seized, when PTRACE_INTERRUPT asks (stop_wait).
 // A stop is the tracer's to wait for (pt_wait_locked), and so is the end of a tracee: a thread's is kept until
@@ -28,6 +29,8 @@ enum { CLD_TRAPPED_ = 4, CLD_STOPPED_ = 5 };
 #define NT_X86_XSTATE 0x202
 #define NT_ARM_TLS 0x401
 #define NT_ARM_SYSTEM_CALL 0x404
+#define NT_ARM_HW_BREAK 0x402
+#define NT_ARM_HW_WATCH 0x403
 
 // a traced thread's end, its process's first thread's apart (proc_t's ptracer): kept until its tracer waits
 struct ended { struct ended *next; vtask_t *tracer; proc_t *proc; int tid, status; };
@@ -87,6 +90,7 @@ static void apply(vtask_t *t, int at, const uint64_t was[34]) {
       if ((t->restartable = s->nr < 0 ? 0 : again_of(rax))) r[FEX_RAX] = (uint64_t)-4;
       s->in_call = s->nr >= 0;
     }
+    if (r[FEX_RIP] != was[FEX_RIP]) s->rf = 0;
     fex_set_user_regs(t->fex, r);
     return;
   }
@@ -120,6 +124,7 @@ static void tell_tracer(vtask_t *t, int why) {
 static int stop_as(vtask_t *t, int code, const uint8_t si[128], int why, int at, uint64_t msg, uint8_t si_out[128], int *let) {
   struct pt *s = &t->pt;
   uint64_t was[34];
+  if (t->fex && s->over == 1) { s->hits = s->over = 0; fex_once(t->fex, 0); }  // (its tracer may change the instruction)
   park(t);
   publish(t, at);
   memcpy(was, s->regs, sizeof was);
@@ -189,12 +194,232 @@ void pt_step(vtask_t *t, int code, uint64_t at) {
   }
   pthread_mutex_lock(&proc_lock);
   if (t->pt.tracer && t->pt.step && !t->fault_sig) {
+    if (t->fex && code == 2) t->pt.dr6 = 0x4000;
     if (t->proc->act[5].handler == 1 || (t->blocked & SIGBIT(5))) t->proc->act[5].handler = 0;
     t->blocked &= ~SIGBIT(5);
     t->fault_sig = 5; t->fault_code = code; t->fault_addr = at;
     t->pending |= SIGBIT(5);
   }
   pthread_mutex_unlock(&proc_lock);
+}
+
+// ---- debug registers
+// The tracer's writes are in bp, checked; pack_debug makes the vCPU's of them. x86's watchpoints are the vCPU's too (FEX's
+// code reaches the program's memory at its own addresses), its breakpoints FEX's to stop at.
+static uint32_t arm_ctrl(const struct hwbp *b) {
+  static const uint8_t lsc[8] = {0, 1, 2, 3};
+  uint32_t off = b->addr & (b->type == 4 ? 3 : 7), len = b->type == 4 ? 4 : b->len;
+  return b->used ? ((((1u << len) - 1) << off) & 0xFF) << 5 | (uint32_t)lsc[b->type & 7] << 3 | 2u << 1 | b->on : 0;
+}
+static void pack_debug(vtask_t *o) {
+  struct pt *s = &o->pt;
+  vcpu_debug_t *d = &s->dbg;
+  memset(d, 0, sizeof *d);
+  s->dbg_on = 0;
+  for (int k = 0; k < (o->fex ? 4 : VCPU_BPS + VCPU_WPS); k++) {
+    const struct hwbp *b = &s->bp[k];
+    if (!b->used || !b->on) continue;
+    s->dbg_on = 1;
+    if (o->fex && b->type == 4) continue;
+    if (b->type == 4) { d->bvr[k] = b->addr & ~3ull; d->bcr[k] = 0xF << 5 | 2 << 1 | 1; continue; }
+    int w = o->fex ? k : k - VCPU_BPS;
+    d->wvr[w] = b->addr & ~7ull;
+    d->wcr[w] = arm_ctrl(b);
+  }
+  if (!++s->dbg_gen) s->dbg_gen = 1;
+}
+
+// every breakpoint of m's tasks where the code is translated: told again as one changes
+static void tell_breaks(vtask_t *t) {
+  static pthread_mutex_t order = PTHREAD_MUTEX_INITIALIZER;
+  uint64_t at[256];
+  int n = 0;
+  pthread_mutex_lock(&order);
+  pthread_mutex_lock(&proc_lock);
+  for (int i = 0; i < MAXPROC; i++)
+    for (vtask_t *o = procs[i] ? procs[i]->tasks : NULL; o; o = o->next)
+      for (int k = 0; o->mm == t->mm && o->pt.dbg_on && k < VCPU_BPS; k++) {
+        const struct hwbp *b = &o->pt.bp[k];
+        int have = !b->used || !b->on || b->type != 4;
+        for (int j = 0; j < n && !have; j++) have = at[j] == b->addr;
+        if (!have && n < 256) at[n++] = b->addr;
+      }
+  pthread_mutex_unlock(&proc_lock);
+  if (t->fex) fex_breaks(t->mm->fex, at, n, &t->mm->lock);
+  else vcpu_breaks(t->mm, at, n);
+  pthread_mutex_unlock(&order);
+}
+void pt_debug(vtask_t *t) {
+  struct pt *s = &t->pt;
+  if (s->dbg_seen != s->dbg_gen) { s->dbg_seen = s->dbg_gen; tell_breaks(t); }
+  uint32_t want = s->dbg_on && s->over != 1 && !s->in_place ? s->dbg_gen : 0;
+  if (t->vcpu.debug != want) vcpu_debug(&t->vcpu, &s->dbg, want);
+}
+
+static int hw_trap(vtask_t *t, uint64_t dr6, uint64_t rip) {
+  t->pt.dr6 = dr6;
+  t->fault_sig = 5; t->fault_code = dr6 & 0x4000 ? 2 : 4; t->fault_addr = rip;
+  return 5;
+}
+int pt_break(vtask_t *t, uint64_t rip) {
+  uint64_t hits = 0;
+  for (int k = 0; k < 4; k++) {
+    const struct hwbp *b = &t->pt.bp[k];
+    if (b->used && b->on && b->type == 4 && b->addr == rip) hits |= 1u << k;
+  }
+  if (!hits || t->pt.rf) { t->pt.rf = 0; return 0; }
+  t->pt.rf = 1;
+  return hw_trap(t, hits, rip);
+}
+int pt_watched(vtask_t *t, uint64_t va, int size, int write) {
+  if (!t->pt.dbg_on || t->pt.over == 1 || t->pt.in_place) return 0;
+  int hit = 0;
+  for (int k = 0; k < 4; k++) {
+    const struct hwbp *b = &t->pt.bp[k];
+    if (b->used && b->on && b->type != 4 && (b->type & (write ? 2 : 1)) && b->addr < va + size && va < b->addr + b->len)
+      t->pt.hits |= 1 << k, hit = 1;
+  }
+  return hit;
+}
+// the size of what the instruction at rip copies, if it is a repeated MOVS; else 0
+static int copies(vtask_t *t, uint64_t rip) {
+  uint8_t c;
+  int rep = 0, size = 4;
+  for (int k = 0; k < 15 && !user_read(t->mm, rip + k, &c, 1); k++) {
+    if (c == 0xF2 || c == 0xF3) rep = 1;
+    else if (c == 0x66) size = 2;
+    else if (t->mm->x86 == X86_64 && (c & 0xF0) == 0x40) size = c & 8 ? 8 : size;
+    else if (c == 0xA4 || c == 0xA5) return !rep ? 0 : c == 0xA4 ? 1 : size;
+    else if (c != 0x67 && (c & 0xE7) != 0x26 && c != 0x64 && c != 0x65) return 0;
+  }
+  return 0;
+}
+// An x86 watchpoint stops after its instruction, the CPU's exception comes before the access: the instruction runs
+// again alone, watchpoints off, and the hit is told after it (pt_ran). A copy between operands that overlap cannot be
+// begun again: it goes on, and the hit is told at the next boundary the task comes to. esr 0: hits set.
+void pt_watch_exit(vtask_t *t, uint64_t pc, uint64_t esr, uint64_t far) {
+  struct pt *s = &t->pt;
+  if (esr) {  // (far may lie outside what is watched, the access's first byte: the nearest)
+    int write = (esr >> 6) & 1;
+    uint64_t best = ~0ull;
+    for (int pass = 0; pass < 2; pass++)
+      for (int k = 0; k < 4; k++) {
+        const struct hwbp *b = &s->bp[k];
+        if (!b->used || !b->on || b->type == 4 || !(b->type & (write ? 2 : 1))) continue;
+        uint64_t away = far < b->addr ? b->addr - far : far >= b->addr + b->len ? far - (b->addr + b->len - 1) : 0;
+        if (!pass && away < best) best = away;
+        if (pass && away == best) s->hits |= 1 << k;
+      }
+  }
+  pthread_mutex_lock(&t->mm->lock);
+  uint64_t rip = fex_rip(t->fex, pc);
+  pthread_mutex_unlock(&t->mm->lock);
+  regs_t r;
+  vcpu_get_regs(&t->vcpu, &r);
+  int size = copies(t, rip);
+  if (size && fex_overlaps(t->fex, &r, size)) { s->over = 2; s->in_place = 1; return; }
+  pthread_mutex_lock(&t->mm->lock);
+  fex_spill(t->fex, &r);
+  pthread_mutex_unlock(&t->mm->lock);
+  vcpu_set_regs(&t->vcpu, &r);
+  s->over = 1;
+  fex_once(t->fex, 1);
+}
+int pt_ran(vtask_t *t, int ran, uint64_t rip) {
+  struct pt *s = &t->pt;
+  s->in_place = 0;
+  if (!s->over || (s->over == 1 && !ran)) {
+    if (ran) { s->rf = 0; pt_step(t, 2, rip); }
+    return 0;
+  }
+  uint64_t dr6 = (uint64_t)s->hits | (ran && __atomic_load_n(&s->step, __ATOMIC_RELAXED) ? 0x4000 : 0);
+  s->hits = s->over = 0;
+  return dr6 ? hw_trap(t, dr6, rip) : 0;
+}
+
+// a register as the tracer asks for it: 0, or -EINVAL for one Linux refuses
+#define ARM_TASK_MAX (1ull << 48)
+#define X86_TASK_MAX ((1ull << 47) - 4096)
+static int64_t put_bp(vtask_t *o, struct hwbp *b, struct hwbp v) {
+  uint64_t max = o->fex ? X86_TASK_MAX : ARM_TASK_MAX, end = v.addr + v.len - 1;
+  if (end < v.addr || v.addr >= max || end >= max) return -EINVAL;
+  if (o->fex && v.type != 4 && (v.addr & (v.len - 1))) return -EINVAL;
+  v.used = 1;
+  *b = v;
+  return 0;
+}
+// user_hwdebug_state: what there is, then each one's address and control
+static void get_hwdebug(const vtask_t *o, int watch, uint8_t buf[264]) {
+  int n = watch ? VCPU_WPS : VCPU_BPS;
+  uint32_t info = 6 << 8 | (uint32_t)n;  // (the architecture's version, 8)
+  memset(buf, 0, 264);
+  memcpy(buf, &info, 4);
+  for (int k = 0; k < n; k++) {
+    const struct hwbp *b = &o->pt.bp[watch ? VCPU_BPS + k : k];
+    uint64_t addr = b->addr & ~(b->type == 4 ? 3ull : 7ull);
+    uint32_t ctrl = arm_ctrl(b);
+    memcpy(buf + 8 + 16 * k, &addr, 8);
+    memcpy(buf + 16 + 16 * k, &ctrl, 4);
+  }
+}
+// (n bytes given: those before one refused stay, as on Linux)
+static int64_t put_hwdebug(vtask_t *o, int watch, const uint8_t *buf, size_t n) {
+  int64_t r = 0;
+  for (size_t at = 8, k = 0; !r && at < n; at += 16, k++) {
+    if (k >= (watch ? VCPU_WPS : VCPU_BPS)) { r = -ENOSPC; break; }
+    if (n - at < 8) { r = -EINVAL; break; }
+    struct hwbp *b = &o->pt.bp[watch ? VCPU_BPS + k : k], v = *b;
+    if (!v.used) v = (struct hwbp){.len = 4, .type = watch ? 3 : 4};
+    memcpy(&v.addr, buf + at, 8);
+    if ((r = put_bp(o, b, v)) || n - at == 8) break;
+    uint32_t c;
+    memcpy(&c, buf + at + 8, 4);
+    v = *b;
+    v.on = c & 1;
+    if (v.on) {
+      uint32_t bas = (c >> 5) & 0xFF, type = (c >> 3) & 3;
+      int off = bas ? __builtin_ctz(bas) : 0;
+      if (!bas || ((bas >> off) & ((bas >> off) + 1)) || (watch ? !type : type)) { r = -EINVAL; break; }
+      v.len = (uint8_t)__builtin_popcount(bas);
+      v.type = watch ? (uint8_t)type : 4;
+      v.addr += (uint64_t)off;
+    }
+    r = put_bp(o, b, v);
+  }
+  pack_debug(o);
+  return r;
+}
+// x86's u_debugreg
+static uint64_t get_dr(const vtask_t *o, int n) {
+  return n < 4 ? o->pt.bp[n].addr : n == 6 ? o->pt.dr6 ^ 0xFFFF0FF0 : n == 7 ? o->pt.dr7 : 0;
+}
+static int64_t put_dr(vtask_t *o, int n, uint64_t v) {
+  struct pt *s = &o->pt;
+  int64_t r = 0;
+  if (n == 4 || n == 5) return -EIO;
+  if (n == 6) { s->dr6 = v ^ 0xFFFF0FF0; return 0; }
+  if (n < 4) {
+    struct hwbp b = s->bp[n];
+    if (!b.used) b = (struct hwbp){.len = 1, .type = 2};
+    b.addr = v;
+    r = put_bp(o, &s->bp[n], b);
+  } else {
+    static const uint8_t lens[4] = {1, 2, 8, 4}, types[4] = {4, 2, 0, 3};
+    struct hwbp was[4];
+    memcpy(was, s->bp, sizeof was);
+    for (int k = 0; k < 4 && !r; k++) {
+      struct hwbp b = s->bp[k];
+      b.on = (v >> (2 * k) & 3) != 0;
+      if (!b.on && !b.used) continue;
+      b.type = types[v >> (16 + 4 * k) & 3];
+      b.len = lens[v >> (18 + 4 * k) & 3];
+      r = !b.type || (b.type == 4 && b.len != 1) ? -EINVAL : put_bp(o, &s->bp[k], b);
+    }
+    if (r) memcpy(s->bp, was, sizeof was);
+    else s->dr7 = v;
+  }
+  if (!r) pack_debug(o);
+  return r;
 }
 
 int pt_event(vtask_t *t, int event, uint64_t msg) {
@@ -207,6 +432,15 @@ int pt_event(vtask_t *t, int event, uint64_t msg) {
 
 // an exec done: its event, or the SIGTRAP a tracer that did not seize it gets for it
 void pt_exec(vtask_t *t, int old_tid) {
+  struct pt *d = &t->pt;
+  if (d->dbg_gen) {  // (its debug registers go with the old program)
+    pthread_mutex_lock(&proc_lock);
+    memset(d->bp, 0, sizeof d->bp);
+    d->dr7 = 0;
+    pack_debug(t);
+    pthread_mutex_unlock(&proc_lock);
+  }
+  d->hits = d->over = d->in_place = d->rf = 0;
   if (!t->pt.tracer || pt_event(t, PT_EXEC, (uint64_t)old_tid)) return;
   pthread_mutex_lock(&proc_lock);
   struct sinfo s = {0, t->proc->pid, (int32_t)t->ids.r_uid, 0, 0};
@@ -513,6 +747,7 @@ static size_t regset(vtask_t *o, int type, uint8_t buf[FEX_XSTATE], size_t *unit
     }
     case NT_ARM_TLS: memcpy(buf, &o->parked.tpidr, 8); return 8;
     case NT_ARM_SYSTEM_CALL: memcpy(buf, &s->nr, 4); *unit = 4; return 4;
+    case NT_ARM_HW_BREAK: case NT_ARM_HW_WATCH: get_hwdebug(o, type == NT_ARM_HW_WATCH, buf); *unit = 4; return 264;
   }
   return 0;
 }
@@ -576,6 +811,7 @@ static int64_t put_regset(vtask_t *o, int type, const uint8_t buf[FEX_XSTATE], s
     }
     case NT_ARM_TLS: memcpy(&o->parked.tpidr, buf, 8); break;
     case NT_ARM_SYSTEM_CALL: memcpy(&s->nr, buf, 4); s->dirty = 1; break;
+    case NT_ARM_HW_BREAK: case NT_ARM_HW_WATCH: return put_hwdebug(o, type == NT_ARM_HW_WATCH, buf, n);
   }
   return 0;
 }
@@ -648,17 +884,19 @@ int64_t do_ptrace(vtask_t *t, uint64_t req, int pid, uint64_t addr, uint64_t dat
       mm_put(om);
       return r || write ? r : user_write(m, data, buf, word) ? -EFAULT : 0;
     }
-    case PEEKUSER: {  // struct user's words: the registers, the rest 0
+    case PEEKUSER: {  // struct user's words: the registers, the debug registers, the rest 0
       if (!m->x86 || (addr & (word - 1)) || addr >= (compat ? 284 : 928)) { r = -EIO; break; }
       uint32_t w[17];
       pt_regs32(s->regs, w);
       memset(buf, 0, 8);
       if (compat && addr < sizeof w) memcpy(buf, (uint8_t *)w + addr, 4);
       else if (!compat && addr < FEX_USER_REGS * 8) memcpy(buf, (uint8_t *)s->regs + addr, 8);
+      size_t dr = compat ? 252 : 848;
+      if (addr >= dr && addr < dr + 8 * word) { uint64_t v = get_dr(o, (int)((addr - dr) / word)); memcpy(buf, &v, 8); }
       n = word;
       break;
     }
-    case POKEUSER: {  // the registers; the debug registers, none of them in use, stay 0
+    case POKEUSER: {
       size_t regs = compat ? 17 * 4 : FEX_USER_REGS * 8, dr = compat ? 252 : 848;
       if (compat) data = (uint32_t)data;
       if (!m->x86 || !o->fex || (addr & (word - 1))) r = -EIO;
@@ -668,7 +906,7 @@ int64_t do_ptrace(vtask_t *t, uint64_t req, int pid, uint64_t addr, uint64_t dat
         if (compat) v[of32[addr / 4]] = addr / 4 == 11 ? (uint64_t)(int32_t)data : data;
         else v[addr / 8] = data;
         r = put_user_regs(o, v);
-      } else if (addr < dr || addr >= dr + 8 * word || data || (addr - dr) / word == 4 || (addr - dr) / word == 5) r = -EIO;
+      } else r = addr < dr || addr >= dr + 8 * word ? -EIO : put_dr(o, (int)((addr - dr) / word), data);
       break;
     }
     case SETREGS: case SETFPREGS: case SETFPXREGS: {

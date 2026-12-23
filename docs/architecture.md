@@ -43,7 +43,11 @@ use files directly on the Mac and release its memory when it exits.
   tracee takes over itself as it goes on, a system call's number, arguments and
   result included. An arm64 single step is the CPU's own (`MDSCR_EL1.SS`), and
   in the translator a block of one instruction; an x86 one is
-  [FEX's block of one](x86.md#calls-into-the-engine).
+  [FEX's block of one](x86.md#calls-into-the-engine). Debug registers are the
+  CPU's too (`MDSCR_EL1.MDE`). The translator ends its blocks before a breakpoint
+  and keeps pages with a watched byte out of its TLB, so that every access to
+  them reaches the host, which checks it; x86 programs are
+  [in between](x86.md#calls-into-the-engine).
   A [terminal](../Sources/CDockless/vm/tty.c) uses the Mac's line discipline
   and guest process groups and sessions. So do the pseudo-terminals programs
   open with `/dev/ptmx`: each is one of the Mac's, whose signals, hangups and

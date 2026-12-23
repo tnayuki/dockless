@@ -23,7 +23,8 @@ struct fex_thread {
   U watch_seq = 0;
   bool active = false;
   // Single step: this task looks up in a set of its own, holding one block of one instruction (host.cpp, step).
-  bool step = false, stepped = false;
+  bool step = false, once = false; // once: for the one instruction, whatever fex_step asks
+  int event = 0;                   // fex_event's
   U step_rip = 0, step_end = 0;
   U *poll() { return reinterpret_cast<U *>(reinterpret_cast<uint8_t *>(frame) + FEXCore::Core::GuestPollOffset); }
   CPU &cpu() { return frame->State; }

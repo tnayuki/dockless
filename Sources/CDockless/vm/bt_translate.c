@@ -1042,7 +1042,7 @@ bt_block_t *bt_translate(mm_t *m, uint64_t pc, uint64_t *esr, uint64_t *far) {
   int k = 0;
   for (;; k++) {
     uint64_t at = pc + 4 * (uint64_t)k;
-    if (k == (one ? 1 : 64) || (at & ~(PG - 1)) != (pc & ~(PG - 1)) || e->nslow >= 60 || e->n > MAXW - 2048) {
+    if (k == (one ? 1 : 64) || (k && bt_break_at(m->bt, at)) || (at & ~(PG - 1)) != (pc & ~(PG - 1)) || e->nslow >= 60 || e->n > MAXW - 2048) {
       run_close(e);
       goto_direct(e, at, 1);
       break;
