@@ -807,6 +807,24 @@ import Testing
         }
     }
 
+    // names relative to a directory in /proc, and ".." out of it, where the container's names are the store's
+    @Test func procDirectoryInNameStore() throws {
+        let server = try Self.startServer()
+        defer {
+            _ = try? Self.call("DELETE", "/containers/procdir?force=1")
+            Self.stopServer(server)
+        }
+        try Self.alpine()
+        let bind = "\(Fixture.root)/tmp/dockless-tests/procdir:/procdir:ro"
+        let script = "/procdir; cd /proc; ls -d ../etc ../../bin 1/../../usr; cd /proc/1; ls ../.. | grep -c -e names.db -e data; pwd -P; cat /proc/1/../../etc/alpine-release"
+        let body: [String: Any] = ["Image": "alpine:3.22", "Cmd": ["sh", "-c", script], "HostConfig": ["Binds": [bind]]]
+        try #require(try Self.call("POST", "/containers/create?name=procdir", body).status == 201)
+        try #require(try Self.call("POST", "/containers/procdir/start").status == 204)
+        _ = try Self.call("POST", "/containers/procdir/wait")
+        let log = Self.text(try Self.call("GET", "/containers/procdir/logs?stdout=1&stderr=1").body)
+        #expect(log.hasPrefix(ContainerTests2.procDirectory + "../../bin\n../etc\n1/../../usr\n0\n/proc/1\n3.22"), "\(log)")
+    }
+
     @Test func gnuTarExtractsNestedDirectoriesInNameStore() throws {
         let server = try Self.startServer()
         defer {

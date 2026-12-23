@@ -268,6 +268,16 @@ static int base_mount(const char *base, const char *gb) {
   return b < 0 && gb && !inroot ? base_mount(base, NULL) : b;
 }
 
+// a path of /proc's; and a name relative to the directory rel below it
+static __attribute__((noinline)) int resolve_proc(const char *guest, char *out, int follow, int depth) {
+  char at[4096];
+  int up = proc_up(guest, at);
+  return up < 0 ? up : up ? resolve_at(root, at, out, follow, depth + 1) : proc_path(guest, out, follow);
+}
+static __attribute__((noinline)) int resolve_from_proc(const char *rel, const char *name, char *out, int follow, int depth) {
+  char at[4096];
+  return snprintf(at, sizeof at, "/proc%s/%s", rel, name) >= (int)sizeof at ? -36 : resolve_at(root, at, out, follow, depth + 1);
+}
 int resolve_at(const char *base_host, const char *guest, char *out, int follow, int depth) {
   int start_in = ra_enter_in;
   ra_enter_in = ra_entered = -1;
@@ -275,6 +285,8 @@ int resolve_at(const char *base_host, const char *guest, char *out, int follow, 
   int dir_asked = follow >= 0 && guest[0] && guest[strlen(guest) - 1] == '/';  // (a link's target too; an entry made or removed: its call's)
   if (follow < 0) follow = 0;  // (OV_ENTRY: the last link not followed, as here a trailing slash never follows one)
   if (!guest[0]) return -2;  // ENOENT: an empty path names nothing (AT_EMPTY_PATH is the caller's to handle)
+  size_t pl = guest[0] == '/' ? 0 : strlen(proc_dir);
+  if (pl && !strncmp(base_host, proc_dir, pl) && (!base_host[pl] || base_host[pl] == '/')) return resolve_from_proc(base_host + pl, guest, out, follow, depth);
   char buf[4096], cur[4096];
   const char *device = guest[0] == '/' ? NULL : gpu_guest(base_host);
   if (!device && guest[0] != '/') device = snd_guest(base_host);
@@ -296,7 +308,7 @@ int resolve_at(const char *base_host, const char *guest, char *out, int follow, 
   if (net_dir[0] && !strcmp(guest, "/etc/hosts") && !sys_net_file_mounted(guest)) { snprintf(out, 4096, "%s/%s", net_dir, net_hosts); return 0; }
   if (!strcmp(guest, "/etc/resolv.conf") && !sys_net_file_mounted(guest)) return resolv_path(out);
   if (snd_path(guest, out)) return 0;
-  if (guest[0] == '/' && (!strncmp(guest, "/proc/", 6) || !strcmp(guest, "/proc"))) return proc_path(guest, out, follow);
+  if (guest[0] == '/' && (!strncmp(guest, "/proc/", 6) || !strcmp(guest, "/proc"))) return resolve_proc(guest, out, follow, depth);
   if (!strncmp(guest, "/sys/devices/system/cpu/", 24)) return sys_cpu_path(guest + 24, out);
   if (gpu_path(guest, out)) return 0;
   if (guest[0] == '/' && !strncmp(guest, "/dev/", 5)) {  // a fixed set of host devices; the rest of /dev is the image's
@@ -1260,6 +1272,8 @@ void host_to_guest(const char *host, char *out, size_t n) {
   const char *device = gpu_guest(host);
   if (!device) device = snd_guest(host);
   if (device) { strlcpy(out, device, n); return; }
+  size_t pl = strlen(proc_dir);
+  if (pl && !strncmp(host, proc_dir, pl) && (!host[pl] || host[pl] == '/')) { snprintf(out, n, "/proc%s", host + pl); return; }
   int t = sys_ns_on() && ov_ntrees ? ov_tree_of_host(host, NULL) : 0;
   size_t hl = t ? strlen(ov_tree_host(t, NULL)) : rootlen;
   if (sys_ns_on() && (t || !strncmp(host, root, rootlen)) && !strncmp(host + hl, "/data/", 6)) {

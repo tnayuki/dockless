@@ -301,9 +301,49 @@ static int populate_proc(const char *guest, char *out, int follow) {
   return 0;
 }
 
+// a path below /proc without its doubled slashes and its "." names, one at the end left as a slash (a directory
+// asked for), and /proc/ itself as /proc: 0, or -1 for one too long
+static int proc_plain(const char *guest, char out[4096]) {
+  size_t o = 0;
+  for (const char *g = guest; *g;) {
+    while (g[0] == '/' && (g[1] == '/' || (g[1] == '.' && (g[2] == '/' || !g[2])))) g += g[1] == '/' ? 1 : 2;
+    if (o + 2 > 4096) return -1;
+    out[o++] = *g ? *g++ : '/';
+  }
+  out[o] = 0;
+  return 0;
+}
+
 int proc_path(const char *guest, char *out, int follow) {
+  char plain[4096];
+  struct stat st;
+  if (proc_plain(guest, plain)) return -36;
+  size_t l = strlen(plain);
+  int slash = l > 1 && plain[l - 1] == '/';  // (a directory asked for: what a link names, and no file)
+  if (slash) plain[l - 1] = 0;
   if (!proc_begin(1)) return -2;
-  return proc_end(populate_proc(guest, out, follow));
+  int r = proc_end(populate_proc(plain, out, follow || slash));
+  return !r && slash && !stat(out, &st) && S_ISREG(st.st_mode) ? -20 : r;
+}
+// a path of /proc's up to its first "..", gone up from there: out the path that is left to look up, 1; 0 with no ".."
+// or one after a link out of /proc (cwd, root, a descriptor), where the names do not say what is above; or -errno
+int proc_up(const char *guest, char *out) {
+  const char *up = guest;
+  while ((up = strstr(up, "/..")) && up[3] && up[3] != '/') up += 3;
+  if (!up) return 0;
+  char host[4096];
+  struct stat st;
+  snprintf(host, sizeof host, "%.*s", (int)(up - guest), guest);
+  if (proc_plain(host, out)) return -36;
+  size_t l = strlen(out);
+  while (l > 1 && out[l - 1] == '/') out[--l] = 0;
+  char *last = strrchr(out, '/');
+  if (!strcmp(last, "/cwd") || !strcmp(last, "/root") || (last - out > 3 && !strncmp(last - 3, "/fd", 3))) return 0;
+  int r = proc_path(out, host, 1);
+  if (r) return r;
+  if (stat(host, &st) || !S_ISDIR(st.st_mode)) return -20;
+  l = (size_t)(last - out);
+  return snprintf(last, 4096 - l, "%s", up[3] ? up + 3 : "/") >= (int)(4096 - l) ? -36 : 1;
 }
 
 // A bind mount or volume: the guest path G is the host path S (a directory or a single file). Paths
