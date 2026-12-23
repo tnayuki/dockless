@@ -1597,6 +1597,7 @@ void sys_dispatch(ctx_t *c) {
     }
     case 279: {  // memfd_create: a file in dockless's private directory (memfd.<pid>.XXXXXX: memfd_sweep), unlinked as
       // its last reference goes (till then at a path, so /proc/self/fd/N opens it anew, as Linux's does: sys/path.c memfd_made)
+      if (A1 & 4) { r = -19; break; }  // MFD_HUGETLB: no huge page sizes (ENODEV)
       char path[1100];
       snprintf(path, sizeof path, "%s/memfd.%d.XXXXXX", sys_private_dir(), getpid());
       int fd = mkstemp(path);

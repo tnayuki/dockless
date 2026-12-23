@@ -52,6 +52,8 @@ void proc_cleanup(void) {
   char threads[512];
   snprintf(threads, sizeof threads, "%s-threads", proc_dir);  // vm/procfs.c's thread-self/status files
   remove_tree(threads);
+  snprintf(threads, sizeof threads, "%s-mm", proc_dir);
+  remove_tree(threads);
   remove_tree(proc_dir);
 }
 
@@ -104,6 +106,25 @@ static int proc_end(int result) {
   if (!--active && closing) pthread_cond_signal(&idle);
   pthread_mutex_unlock(&proc_mu);
   return result;
+}
+
+// /sys/kernel/mm/hugepages lists one directory per supported huge page size. There are none.
+int sys_mm_path(const char *path, char *out) {
+  static const char base[] = "/sys/kernel/mm";
+  if (strncmp(path, base, sizeof base - 1)) return 0;
+  const char *tail = path + sizeof base - 1;
+  if (*tail && *tail != '/') return 0;
+  if (!out) return 1;
+  if (!proc_begin(1)) return -2;
+  snprintf(out, 4096, "%s-mm", proc_dir);
+  if (!mkdir(out, 0755)) chmod(out, 0755);
+  size_t n = strlen(out);
+  strlcat(out, "/hugepages", 4096);
+  if (!mkdir(out, 0755)) chmod(out, 0755);
+  while (*tail == '/') tail++;
+  if (!*tail) out[n] = 0;
+  else if (strncmp(tail, "hugepages", 9) || tail[9 + strspn(tail + 9, "/")]) return proc_end(-2);
+  return proc_end(1);
 }
 
 // /sys/devices/system/cpu/{online,possible,present}: what glibc's get_nprocs reads first

@@ -82,6 +82,12 @@ An invalid entry with `PTE_SWF` retains a frame, for example during `PROT_NONE`.
 remain available for an internal `mremap` or fork. A user access still requires permission.
 `mincore` inspects VMAs and PTEs without faulting in the queried pages and returns one byte per
 4 KiB guest page. Walks of sparse ranges skip missing subtrees with `pte_skip`.
+Shared anonymous memory takes backing a chunk at a time, but only the touched
+4 KiB page becomes resident. `mlock2(MLOCK_ONFAULT)` charges the range without
+touching it. Ordinary locking and `MAP_LOCKED` populate accessible pages.
+`MAP_POPULATE` without `MAP_NONBLOCK` makes a best-effort pass over up to
+64 MiB of an unlocked mapping. The engine offers no huge page sizes, so
+`/sys/kernel/mm/hugepages` is empty and a huge-page memfd returns `ENODEV`.
 
 A host write, including a file read into guest memory, asks for write access **before** it gets
 a pointer. `PTE_COW` or read-only permission sends it through the fault path. A writable private

@@ -433,7 +433,8 @@ static int ov_dev(const char *d) {  // the devices the engine gives itself (sys/
   return !strncmp(d, "fd/", 3) && d[3] && strspn(d + 3, "0123456789") == strlen(d + 3);
 }
 static int ov_special(const char *g) {  // (as sys/path.c's resolve_at sees them)
-  return !strcmp(g, "/proc") || !strncmp(g, "/proc/", 6) || (!strncmp(g, "/dev/", 5) && ov_dev(g + 5)) || !strncmp(g, "/sys/devices/system/cpu/", 24) || snd_path(g, NULL) || gpu_path(g, NULL) ||
+  return !strcmp(g, "/proc") || !strncmp(g, "/proc/", 6) || (!strncmp(g, "/dev/", 5) && ov_dev(g + 5)) ||
+         !strncmp(g, "/sys/devices/system/cpu/", 24) || sys_mm_path(g, NULL) || snd_path(g, NULL) || gpu_path(g, NULL) ||
          (((net_dir[0] && !strcmp(g, "/etc/hosts")) || !strcmp(g, "/etc/resolv.conf")) && !sys_net_file_mounted(g));
 }
 // "." components and repeated slashes out (a trailing slash kept: it asks for a directory)

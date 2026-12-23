@@ -797,9 +797,13 @@ int fault_in_locked(mm_t *m, uint64_t va, int write) {
       if (v->obj_off + (PG_TRUNC(va) - v->start) >= lim) { r = FAULT_SIGBUS; goto out; }
       uint64_t pa16 = sobj_chunk(v->obj, o16 / CH);
       if (!chunk_of(m, va16, NULL)) __atomic_add_fetch(refs(pa16), 1, __ATOMIC_SEQ_CST);
-      uint64_t *ce = pte_walk(m, m->root, va16, 1);
-      for (int k = 0; k < 4; k++)  // (the chunk's pages of this area, those before the object's end)
-        if (!has_frame(ce[k]) && vma_find(m, va16 + k * PG) == v && o16 + k * PG < lim) ce[k] = (pa16 + k * PG) | PTE_SWF;
+      if (v->obj->fd < 0 && !v->obj->fixed) {  // shmem: each guest page becomes resident on its own first touch
+        *e = (pa16 + (PG_TRUNC(va) - va16)) | PTE_SWF;
+      } else {
+        uint64_t *ce = pte_walk(m, m->root, va16, 1);
+        for (int k = 0; k < 4; k++)  // (the chunk's pages of this area, those before the object's end)
+          if (!has_frame(ce[k]) && vma_find(m, va16 + k * PG) == v && o16 + k * PG < lim) ce[k] = (pa16 + k * PG) | PTE_SWF;
+      }
     }
     if (!(*e & PTE_VALID)) *e = (*e & PTE_ADDR) | program_pte(m, v->prot, 0);
     chunk_validate(m, va16);

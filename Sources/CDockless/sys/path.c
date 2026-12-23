@@ -47,7 +47,11 @@ static int under(const char *path, const char *dir) {
 int read_only(const char *host) {
   for (int i = 0; i < nmnt; i++) if (mnts[i].ro && under(host, mnts[i].host)) return 1;
   char sys[300];
-  return proc_dir[0] && snprintf(sys, sizeof sys, "%s/sys", proc_dir) < (int)sizeof sys && under(host, sys);
+  if (!proc_dir[0]) return 0;
+  snprintf(sys, sizeof sys, "%s-mm", proc_dir);
+  if (under(host, sys)) return 1;
+  snprintf(sys, sizeof sys, "%s/sys", proc_dir);
+  return under(host, sys);
 }
 
 // The innermost mount canonical guest path g is in, across the bind mounts and the mounted name stores
@@ -285,9 +289,17 @@ int resolve_at(const char *base_host, const char *guest, char *out, int follow, 
   int dir_asked = follow >= 0 && guest[0] && guest[strlen(guest) - 1] == '/';  // (a link's target too; an entry made or removed: its call's)
   if (follow < 0) follow = 0;  // (OV_ENTRY: the last link not followed, as here a trailing slash never follows one)
   if (!guest[0]) return -2;  // ENOENT: an empty path names nothing (AT_EMPTY_PATH is the caller's to handle)
-  size_t pl = guest[0] == '/' ? 0 : strlen(proc_dir);
-  if (pl && !strncmp(base_host, proc_dir, pl) && (!base_host[pl] || base_host[pl] == '/')) return resolve_from_proc(base_host + pl, guest, out, follow, depth);
   char buf[4096], cur[4096];
+  size_t pl = guest[0] == '/' ? 0 : strlen(proc_dir);
+  if (pl && !strncmp(base_host, proc_dir, pl)) {
+    const char *rel = base_host + pl;
+    if (!*rel || *rel == '/') return resolve_from_proc(rel, guest, out, follow, depth);
+    if (!strcmp(rel, "-mm") || !strcmp(rel, "-mm/hugepages")) {
+      const char *dir = rel[3] ? "/sys/kernel/mm/hugepages" : "/sys/kernel/mm";
+      if (snprintf(cur, sizeof cur, "%s/%s", dir, guest) >= (int)sizeof cur) return -36;
+      return resolve_at(root, cur, out, follow, depth + 1);
+    }
+  }
   const char *device = guest[0] == '/' ? NULL : gpu_guest(base_host);
   if (!device && guest[0] != '/') device = snd_guest(base_host);
   if (device) {
@@ -310,6 +322,8 @@ int resolve_at(const char *base_host, const char *guest, char *out, int follow, 
   if (snd_path(guest, out)) return 0;
   if (guest[0] == '/' && (!strncmp(guest, "/proc/", 6) || !strcmp(guest, "/proc"))) return resolve_proc(guest, out, follow, depth);
   if (!strncmp(guest, "/sys/devices/system/cpu/", 24)) return sys_cpu_path(guest + 24, out);
+  int mm = sys_mm_path(guest, out);
+  if (mm) return mm < 0 ? mm : 0;
   if (gpu_path(guest, out)) return 0;
   if (guest[0] == '/' && !strncmp(guest, "/dev/", 5)) {  // a fixed set of host devices; the rest of /dev is the image's
     static const char *pass[] = {"null", "zero", "random", "urandom", NULL};
@@ -1273,6 +1287,10 @@ void host_to_guest(const char *host, char *out, size_t n) {
   if (!device) device = snd_guest(host);
   if (device) { strlcpy(out, device, n); return; }
   size_t pl = strlen(proc_dir);
+  if (pl && !strncmp(host, proc_dir, pl) && !strncmp(host + pl, "-mm", 3) && (!host[pl + 3] || host[pl + 3] == '/')) {
+    snprintf(out, n, "/sys/kernel/mm%s", host + pl + 3);
+    return;
+  }
   if (pl && !strncmp(host, proc_dir, pl) && (!host[pl] || host[pl] == '/')) { snprintf(out, n, "/proc%s", host + pl); return; }
   int t = sys_ns_on() && ov_ntrees ? ov_tree_of_host(host, NULL) : 0;
   size_t hl = t ? strlen(ov_tree_host(t, NULL)) : rootlen;

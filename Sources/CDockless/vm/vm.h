@@ -149,6 +149,7 @@ struct mm {
   int users;
   int tlb_dirty;         // changes by a non-task thread or an exiting task: the next to go in flushes
   int lock_future;       // mlockall's MCL_FUTURE: its new areas locked (none after a fork or an exec)
+  int lock_onfault;      // MCL_ONFAULT with MCL_FUTURE: charge them but let the program fault them in
   int membarrier;        // membarrier's registrations: PRIVATE_EXPEDITED 1, its SYNC_CORE 2 (none after an exec)
   int blobs;             // a device object has been mapped here
   uint64_t vdso;         // the vDSO's ELF header (arm64 and x86-64; 0 for i386)
@@ -451,7 +452,7 @@ extern uint64_t hwino[HREF_MAX];
 extern uint64_t hnino[HREF_MAX];
 extern uint8_t hndir[HREF_MAX];
 extern uint8_t hkind[HREF_MAX];
-extern uint8_t hopath[HREF_MAX];
+extern uint32_t hopath[HREF_MAX];
 extern uint8_t htmp[HREF_MAX];
 extern uint8_t hmade[HREF_MAX];
 extern uint8_t hsig[HREF_MAX];
@@ -868,6 +869,7 @@ int64_t do_rlimit(vtask_t *t, int nr, const uint64_t *a);  // getrlimit, setrlim
 int64_t do_mlock(vtask_t *t, int nr, const uint64_t *a);   // mlock, munlock, mlockall, munlockall, mlock2
 int64_t vm_mlock(mm_t *m, uint64_t addr, uint64_t end, int lock);  // the areas of [addr, end) locked or not (m->lock held; -ENOMEM: a hole)
 void vm_mlock_all(mm_t *m, int lock);  // every area of m
+void vm_populate(mm_t *m, uint64_t start, uint64_t end, int locked_only);
 uint64_t mm_locked(mm_t *m);  // bytes locked (VmLck)
 // memory locked as it is mapped (MCL_FUTURE, MAP_LOCKED, a locked area grown), as Linux's mlock_future_ok: lock_limit
 // the bytes t may lock (RLIMIT_MEMLOCK's soft one, ~0: CAP_IPC_LOCK's no limit; proc_lock not held), lock_room whether

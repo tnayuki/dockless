@@ -137,6 +137,7 @@ void dkl_test_proc_reset(void);
 int proc_dir_ready(void);
 void proc_cleanup(void);
 int sys_cpu_path(const char *name, char *out);
+int sys_mm_path(const char *path, char *out);
 int resolv_path(char *out);
 int adopt(const int *h, int n, int *g);
 int host_fd(int fd);

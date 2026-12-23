@@ -218,6 +218,11 @@ import Testing
         }
     }
 
+    @Test(arguments: ["residency", "residency-amd64", "residency-i386"]) func pageResidency(_ guest: String) throws {
+        let r = try F.dockless(["/tmp/dockless-tests/\(guest)"], timeout: 30)
+        #expect(r.status == 0 && r.stdout == "page residency ok\n", "\(r.stdout) \(r.stderr)")
+    }
+
     // memfd seals (Guest/memseals.c), as Linux's
     @Test func memfdSealsAsLinux() throws {
         let r = try F.dockless(["/tmp/dockless-tests/memseals"])

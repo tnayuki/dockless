@@ -863,6 +863,14 @@ int vm_syscall(vtask_t *t) {
       else {
         r = vm_mmap(m, a[0], a[1], (int)a[2], (int)a[3], fd, a[5]);
         if (lockit && r >= 0) vm_mlock(m, (uint64_t)r, (uint64_t)r + PG_ROUND(a[1]), 1);
+        int locked = lockit || m->lock_future;
+        if (r >= 0 && !m->lock_onfault && (locked || (a[3] & 0x18000) == 0x8000)) {  // MAP_POPULATE without MAP_NONBLOCK
+          // Bound speculative work for a large reservation. Locked mappings
+          // have already been charged in full against the lock limit.
+          uint64_t n = PG_ROUND(a[1]);
+          if (!locked && n > (64u << 20)) n = 64u << 20;
+          vm_populate(m, r, r + n, 0);
+        }
         DBG("  mmap fd %d (host %d) off %llx -> %llx\n", (int)a[4], fd, (unsigned long long)a[5], (unsigned long long)r);
       }
       pthread_mutex_unlock(&m->lock);
@@ -1831,6 +1839,11 @@ int vm_syscall(vtask_t *t) {
       if (a[1] == 3 || a[1] == 4) {
         pthread_mutex_lock(&proc_lock);
         int h = fd_host(p, (int)a[0]), ino = h >= 0 ? vino_of(h) : -1, sfd = h >= 0 && ino < 0 ? vsfd_of(h) : -1;
+        if (a[1] == 3 && h >= 0 && h < HREF_MAX && hopath[h]) {
+          r = hopath[h];
+          pthread_mutex_unlock(&proc_lock);
+          break;
+        }
         int *fl = ino >= 0 ? &vinos[ino].fl : sfd >= 0 ? &vsfds[sfd].fl : NULL, *pfl = !fl && h >= 0 ? pidfd_fl(h) : NULL;
         if (pfl) { fl = pfl; sfd = 0; }  // (a pidfd's: O_RDWR, as a signalfd's)
         if (fl && a[1] == 3) r = __atomic_load_n(fl, __ATOMIC_RELAXED) | (sfd >= 0 ? 02 : 0);
@@ -2210,7 +2223,8 @@ int vm_syscall(vtask_t *t) {
         pthread_mutex_lock(&proc_lock);
         r = fd_adopt(p, hr, 0);
         // (marked once it is the table's: one refused, EMFILE, is closed as it is, and its number another's next)
-        if (r >= 0 && hr < HREF_MAX && nr == 56 && (saved[2] & 010000000)) hopath[hr] = 1;  // (a record lock's close: none dropped)
+        if (r >= 0 && hr < HREF_MAX && nr == 56 && (saved[2] & 010000000))
+          hopath[hr] = saved[2] & (010000000 | 040000 | 0100000);  // O_PATH keeps O_DIRECTORY and O_NOFOLLOW
         if (r >= 0 && hr < HREF_MAX && nr == 56 && args.path[1] && !strcmp(args.path[1], "/dev/full")) hfull[hr] = 1;
         if (r >= 0 && nr == 56 && (dump_open || dkl_open_tty)) {  // (/proc/<pid>/mem, by a descriptor's link too)
           int e = saved[2] & 010000000 ? 0 : vm_mem_noted(t, hr, (int)(saved[2] & 3));  // (O_PATH: a place, nothing read)
