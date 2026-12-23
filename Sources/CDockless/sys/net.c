@@ -1,6 +1,7 @@
 // The virtual network: each container's address in 10.89.0.0/16 on loopback ports, published
 // ports, and the netlink answers (interfaces, addresses) programs ask for.
 #include "sys.h"
+#include "../egress.h"
 #include <dockless_testing.h>
 #include <libproc.h>
 #include <sys/file.h>
@@ -13,7 +14,7 @@ static int reg_read(const char *path, char *buf, size_t n);
 static void reg_put(const char *proto, uint32_t vip, uint32_t baddr, int vport, int hport);
 static int reg_get(const char *proto, uint32_t vip, int vport);
 static int reg_rev(const char *proto, int hport, uint32_t *addr, int *vport, uint32_t *vip);
-static int peer_asked(int fd, int tport, uint8_t out[16]);
+static int peer_asked(int fd, int tport, uint8_t out[16], int *aport);
 static int asked_of_me(int fd, uint32_t *out);
 static void nl_put(char *buf, size_t *off, uint16_t type, uint16_t flags, uint32_t seq, const void *body, size_t blen);
 static size_t rta(unsigned char *b, size_t off, uint16_t type, const void *data, size_t n);
@@ -153,6 +154,59 @@ static int kept_in(int fd) {
 // where a datagram for nobody goes in a container kept in: the discard port, not the port asked for, which
 // on the Mac's loopback may be a program of the Mac's (its resolver)
 #define NOBODY 9
+// a container kept in, to an address outside or the Mac's: on loopback to the helper that decides (egress.c),
+// which is told where this socket is to go by its port; its name server's datagrams; else not reached
+static int outside(int fd, struct sockaddr_storage *ss, uint32_t a, int port) {
+  if (!closed || !egress_on()) return -ENETUNREACH_L;
+  int to;
+  if (!strcmp(sock_proto(fd), "udp")) {
+    if (a != EGRESS_NAMESERVER || port != 53) return -ENETUNREACH_L;
+    to = egress_dns_port();
+  } else {
+    struct sockaddr_storage me;
+    socklen_t l = sizeof me;
+    if (getsockname(fd, (void *)&me, &l)) return (int)R(-1);
+    int v6 = me.ss_family == AF_INET6, from = ntohs(v6 ? ((struct sockaddr_in6 *)&me)->sin6_port : ((struct sockaddr_in *)&me)->sin_port);
+    if (!from) {
+      struct sockaddr_in m4 = {.sin_len = sizeof m4, .sin_family = AF_INET, .sin_addr.s_addr = htonl(INADDR_LOOPBACK)};
+      struct sockaddr_in6 m6 = {.sin6_len = sizeof m6, .sin6_family = AF_INET6};
+      m6.sin6_addr.s6_addr[10] = m6.sin6_addr.s6_addr[11] = 0xff; m6.sin6_addr.s6_addr[12] = 127; m6.sin6_addr.s6_addr[15] = 1;
+      int off = 0;
+      if (v6) setsockopt(fd, IPPROTO_IPV6, IPV6_V6ONLY, &off, sizeof off);
+      if (bind(fd, v6 ? (void *)&m6 : (void *)&m4, v6 ? sizeof m6 : sizeof m4)) return (int)R(-1);
+      l = sizeof me;
+      if (getsockname(fd, (void *)&me, &l)) return (int)R(-1);
+      from = ntohs(v6 ? ((struct sockaddr_in6 *)&me)->sin6_port : ((struct sockaddr_in *)&me)->sin_port);
+    }
+    if (egress_ask(a, port, from)) return -ENETUNREACH_L;
+    to = egress_proxy_port();
+  }
+  if (ss->ss_family == AF_INET6) {
+    struct sockaddr_in6 *s6 = (void *)ss;
+    memset(&s6->sin6_addr, 0, 16); s6->sin6_addr.s6_addr[10] = s6->sin6_addr.s6_addr[11] = 0xff;
+    s6->sin6_addr.s6_addr[12] = 127; s6->sin6_addr.s6_addr[15] = 1; s6->sin6_port = htons(to);
+  } else { ((struct sockaddr_in *)ss)->sin_addr.s_addr = htonl(INADDR_LOOPBACK); ((struct sockaddr_in *)ss)->sin_port = htons(to); }
+  return 0;
+}
+// the loopback address (v4-mapped too) and port of a socket name: the port, 0 for another address
+static int on_loopback(const struct sockaddr_storage *ss) {
+  if (ss->ss_family == AF_INET) return ((const struct sockaddr_in *)ss)->sin_addr.s_addr == htonl(INADDR_LOOPBACK) ? ntohs(((const struct sockaddr_in *)ss)->sin_port) : 0;
+  const struct sockaddr_in6 *s6 = (const void *)ss;
+  if (ss->ss_family != AF_INET6 || !IN6_IS_ADDR_V4MAPPED(&s6->sin6_addr) || s6->sin6_addr.s6_addr[12] != 127) return 0;
+  return ntohs(s6->sin6_port);
+}
+static void set_v4(struct sockaddr_storage *ss, uint32_t a, int port) {  // (v4-mapped in an IPv6 name)
+  uint32_t n = htonl(a);
+  if (ss->ss_family == AF_INET) { ((struct sockaddr_in *)ss)->sin_addr.s_addr = n; ((struct sockaddr_in *)ss)->sin_port = htons(port); return; }
+  struct sockaddr_in6 *s6 = (void *)ss;
+  memset(&s6->sin6_addr, 0, 10); s6->sin6_addr.s6_addr[10] = s6->sin6_addr.s6_addr[11] = 0xff;
+  memcpy(s6->sin6_addr.s6_addr + 12, &n, 4);
+  s6->sin6_port = htons(port);
+}
+// where a datagram came from: the helper's name server by the address the guest sent to
+void net_from(int fd, struct sockaddr_storage *ss) {
+  if (egress_on() && on_loopback(ss) == egress_dns_port() && !strcmp(sock_proto(fd), "udp")) set_v4(ss, EGRESS_NAMESERVER, 53);
+}
 
 // rewrite an outgoing destination; returns 0, or -errno (Linux) when nothing listens there or it is not to be reached
 int net_dest(int fd, struct sockaddr_storage *ss) {
@@ -163,8 +217,9 @@ int net_dest(int fd, struct sockaddr_storage *ss) {
     if (IN6_IS_ADDR_LOOPBACK(&s6->sin6_addr) || IN6_IS_ADDR_UNSPECIFIED(&s6->sin6_addr)) a = my_ip;
     else if (IN6_IS_ADDR_V4MAPPED(&s6->sin6_addr)) { memcpy(&a, &s6->sin6_addr.s6_addr[12], 4); a = ntohl(a); if (a == 0 || (a >> 24) == 127) a = my_ip; }
     else return kept_in(fd) ? -ENETUNREACH_L : 0;
-    if (a == HOST_GATEWAY) { if (kept_in(fd)) return -ENETUNREACH_L; memset(&s6->sin6_addr, 0, 16); s6->sin6_addr.s6_addr[10] = s6->sin6_addr.s6_addr[11] = 0xff; s6->sin6_addr.s6_addr[12] = 127; s6->sin6_addr.s6_addr[15] = 1; return 0; }
-    if (!(a == my_ip || is_vnet(a))) return kept_in(fd) ? -ENETUNREACH_L : 0;
+    if (a == EGRESS_NAMESERVER && egress_on()) return outside(fd, ss, a, ntohs(s6->sin6_port));
+    if (a == HOST_GATEWAY) { if (kept_in(fd)) return outside(fd, ss, a, ntohs(s6->sin6_port)); memset(&s6->sin6_addr, 0, 16); s6->sin6_addr.s6_addr[10] = s6->sin6_addr.s6_addr[11] = 0xff; s6->sin6_addr.s6_addr[12] = 127; s6->sin6_addr.s6_addr[15] = 1; return 0; }
+    if (!(a == my_ip || is_vnet(a))) return kept_in(fd) ? outside(fd, ss, a, ntohs(s6->sin6_port)) : 0;
     if (!reach_ok(a)) return -ENETUNREACH_L;
     // "::1" or "::": a socket of IPv6 alone listening there first (as Linux has it, one IPv4 cannot
     // reach), on ::1 itself
@@ -187,10 +242,11 @@ int net_dest(int fd, struct sockaddr_storage *ss) {
   struct sockaddr_in *s = (void *)ss;
   uint32_t a = ntohl(s->sin_addr.s_addr); int vp = ntohs(s->sin_port);
   uint32_t target;
-  if (a == HOST_GATEWAY) { if (kept_in(fd)) return -ENETUNREACH_L; s->sin_addr.s_addr = htonl(0x7f000001); return 0; }
+  if (a == EGRESS_NAMESERVER && egress_on()) return outside(fd, ss, a, vp);
+  if (a == HOST_GATEWAY) { if (kept_in(fd)) return outside(fd, ss, a, vp); s->sin_addr.s_addr = htonl(0x7f000001); return 0; }
   if (a == 0 || (a >> 24) == 127) target = my_ip;
   else if (is_vnet(a)) target = a;
-  else return kept_in(fd) ? -ENETUNREACH_L : 0;  // the outside world
+  else return kept_in(fd) ? outside(fd, ss, a, vp) : 0;  // the outside world
   if (!reach_ok(target)) return -ENETUNREACH_L;
   int hp = reg_get(sock_proto(fd), target, vp);
   if (hp < 0 && strcmp(sock_proto(fd), "udp")) return -111;
@@ -409,6 +465,20 @@ void net_view(int fd, struct sockaddr_storage *ss, int local) {
     if (ss->ss_family == AF_INET6 && IN6_IS_ADDR_LOOPBACK(&((struct sockaddr_in6 *)ss)->sin6_addr)) ((struct sockaddr_in6 *)ss)->sin6_addr = in6addr_any;
     return;
   }
+  if (egress_on()) {  // a connection the helper makes (or its name server's): where it was asked to go, from this container
+    struct sockaddr_storage peer = *ss;
+    socklen_t pl = sizeof peer;
+    int helper = strcmp(sock_proto(fd), "udp") ? egress_proxy_port() : egress_dns_port(), aport = 0;
+    uint8_t to[16] = {0};
+    if ((!local || !getpeername(fd, (void *)&peer, &pl)) && on_loopback(&peer) == helper) {
+      if (local) { set_v4(ss, my_ip, on_loopback(ss)); return; }
+      int fam = peer_asked(fd, helper, to, &aport);
+      uint32_t a;
+      memcpy(&a, to + (fam == AF_INET6 ? 12 : 0), 4);
+      if (fam) set_v4(ss, ntohl(a), aport);
+      return;
+    }
+  }
   // a peer, as Linux has it: the address the connect asked for (net_connected); else the container
   // listening there (its address in the record; an older one's: where the socket listening there is bound)
   int peer_fam = 0;
@@ -430,7 +500,7 @@ void net_view(int fd, struct sockaddr_storage *ss, int local) {
     if (!IN6_IS_ADDR_V4MAPPED(&s6->sin6_addr) || s6->sin6_addr.s6_addr[12] != 127) return;
     uint32_t a, vip; int vp;
     if (reg_rev(sock_proto(fd), ntohs(s6->sin6_port), &a, &vp, &vip)) return;
-    if (!local) peer_fam = peer_asked(fd, ntohs(s6->sin6_port), peer);
+    if (!local) peer_fam = peer_asked(fd, ntohs(s6->sin6_port), peer, NULL);
     memset(&s6->sin6_addr, 0, 16); s6->sin6_port = htons(vp);
     if (local && a) {
       s6->sin6_addr.s6_addr[10] = s6->sin6_addr.s6_addr[11] = 0xff;
@@ -446,7 +516,7 @@ void net_view(int fd, struct sockaddr_storage *ss, int local) {
   if (ntohl(s->sin_addr.s_addr) != 0x7f000001) return;
   uint32_t a, vip; int vp;
   if (reg_rev(sock_proto(fd), ntohs(s->sin_port), &a, &vp, &vip)) return;
-  if (!local) peer_fam = peer_asked(fd, ntohs(s->sin_port), peer);
+  if (!local) peer_fam = peer_asked(fd, ntohs(s->sin_port), peer, NULL);
   s->sin_port = htons(vp);
   uint32_t to;
   if (!local && peer_fam == AF_INET) memcpy(&s->sin_addr, peer, 4);
@@ -488,7 +558,7 @@ static void peer_path(char *p, size_t n, int fd, const struct sockaddr_storage *
 }
 void net_connected(int fd, const struct sockaddr_storage *asked_to, const struct sockaddr_storage *to) {
   char addr[INET6_ADDRSTRLEN] = "";
-  // only where net_dest puts a connection on loopback: loopback, the unspecified address, the virtual
+  // only where net_dest puts a connection on loopback: the helper's (egress.c), loopback, the unspecified address, the virtual
   // network (v4-mapped too) but the Mac
   uint32_t v4 = 0x7f000001;  // ("::1", "::")
   if (asked_to->ss_family == AF_INET) v4 = ntohl(((const struct sockaddr_in *)asked_to)->sin_addr.s_addr);
@@ -497,7 +567,8 @@ void net_connected(int fd, const struct sockaddr_storage *asked_to, const struct
     if (IN6_IS_ADDR_V4MAPPED(a6)) { memcpy(&v4, &a6->s6_addr[12], 4); v4 = ntohl(v4); }
     else if (!IN6_IS_ADDR_LOOPBACK(a6) && !IN6_IS_ADDR_UNSPECIFIED(a6)) return;
   }
-  if (v4 == HOST_GATEWAY || !(v4 == 0 || (v4 >> 24) == 127 || is_vnet(v4))) return;
+  int to_port = on_loopback(to), helped = egress_on() && (to_port == egress_proxy_port() || to_port == egress_dns_port());
+  if (!helped && (v4 == HOST_GATEWAY || !(v4 == 0 || (v4 >> 24) == 127 || is_vnet(v4)))) return;
   if (asked_to->ss_family == AF_INET) {
     struct in_addr a = ((const struct sockaddr_in *)asked_to)->sin_addr;
     if (!a.s_addr) a.s_addr = htonl(INADDR_LOOPBACK);
@@ -516,7 +587,10 @@ void net_connected(int fd, const struct sockaddr_storage *asked_to, const struct
   peer_path(p, sizeof p, fd, &me);
   int lk = peer_lock();
   // this one first, then the others' (another port's) as they were, newest first
-  int o = snprintf(out, sizeof out, "%d %d %s\n", tport, asked_to->ss_family == AF_INET6 ? 6 : 4, addr), kept = 1;
+  int o = snprintf(out, sizeof out, "%d %d %s", tport, asked_to->ss_family == AF_INET6 ? 6 : 4, addr), kept = 1;
+  // (to the helper, the port asked for too: its own is every connection's it makes)
+  if (helped) o += snprintf(out + o, sizeof out - o, " %d", ntohs(asked_to->ss_family == AF_INET6 ? ((const struct sockaddr_in6 *)asked_to)->sin6_port : ((const struct sockaddr_in *)asked_to)->sin_port));
+  o += snprintf(out + o, sizeof out - o, "\n");
   if (!reg_read(p, old, sizeof old))
     for (char *save, *line = strtok_r(old, "\n", &save); line && kept < PEER_LINES; line = strtok_r(NULL, "\n", &save)) {
       if (atoi(line) == tport || o + strlen(line) + 2 > sizeof out) continue;
@@ -545,7 +619,7 @@ static int asked_of_me(int fd, uint32_t *out) {
   }
   return -1;
 }
-static int peer_asked(int fd, int tport, uint8_t out[16]) {
+static int peer_asked(int fd, int tport, uint8_t out[16], int *aport) {
   struct sockaddr_storage me;
   socklen_t ml = sizeof me;
   if (getsockname(fd, (void *)&me, &ml) || (me.ss_family != AF_INET && me.ss_family != AF_INET6)) return 0;
@@ -553,8 +627,9 @@ static int peer_asked(int fd, int tport, uint8_t out[16]) {
   peer_path(p, sizeof p, fd, &me);
   if (reg_read(p, v, sizeof v)) return 0;
   for (char *save, *line = strtok_r(v, "\n", &save); line; line = strtok_r(NULL, "\n", &save)) {
-    int tp, f;
-    if (sscanf(line, "%d %d %45s", &tp, &f, addr) != 3 || tp != tport) continue;
+    int tp, f, ap = 0;
+    if (sscanf(line, "%d %d %45s %d", &tp, &f, addr, &ap) < 3 || tp != tport) continue;
+    if (aport) *aport = ap;
     if (f == 4 && me.ss_family == AF_INET && inet_pton(AF_INET, addr, out) == 1) return AF_INET;
     if (f == 6 && me.ss_family == AF_INET6 && inet_pton(AF_INET6, addr, out) == 1) return AF_INET6;
     return 0;

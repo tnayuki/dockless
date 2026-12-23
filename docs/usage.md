@@ -84,6 +84,52 @@ an ordinary network keeps that network's access.
 - `docker network disconnect` stops new connections at once. Existing ones stay open, and
   the ports published at the start stay published until the container stops.
 
+### Allowing only some hosts
+
+Give a network a list of what its containers may reach outside. Everything else is refused.
+
+```sh
+docker network create \
+  -o dockless.egress.allow='api.github.com,*.npmjs.org,db.example.com:5432' agent
+docker run --rm -it --network agent IMAGE
+```
+
+In Compose, set it as a driver option.
+
+```yaml
+networks:
+  agent:
+    driver_opts:
+      dockless.egress.allow: "api.github.com, *.npmjs.org"
+```
+
+Separate entries with commas or spaces.
+
+| Entry | Allows |
+|---|---|
+| `example.com` | That name on ports 80 and 443 |
+| `example.com:5432`, `example.com:*` | One port, or every port |
+| `*.example.com` | The names below it, not `example.com` itself |
+| `*` | Every name |
+| `192.168.1.9:22`, `10.0.0.0/8:*` | IPv4 addresses, for programs that connect to an address and for names that resolve to a private one |
+| `host.docker.internal:3000` | A service on the Mac |
+
+Programs need no proxy settings. An allowed name resolves to an address in `198.18.0.0/15`
+that stands for it. Containers on the network reach each other, and published ports work as usual.
+A container on several such networks may use all their lists. Joining an ordinary network
+too gives it full access.
+
+- An allowed host can still receive anything the container sends it. Servers behind the
+  same CDN may answer for other sites over a connection to an allowed name.
+- Only TCP is supported. UDP, including QUIC, and `ping` are refused.
+- The name server answers A queries. Programs that need SRV, TXT or MX records will not find them.
+- dockless connects to the host after the program's own connect has succeeded. If the host
+  cannot be reached, the program sees a connection reset.
+- A list is fixed when the network is created. `docker network connect` to a second network
+  with a list takes effect at once if the container already started with one. Otherwise
+  stop it first.
+- The lists do not apply to `docker build`.
+
 ### Platforms
 
 dockless pulls OCI images with gzip or zstd layers. One tag can refer to several
@@ -171,7 +217,8 @@ epoll, are omitted. Builds print warnings after the affected `RUN` step.
   about a hundred simultaneous containers at most.
 - Docker networks control which names and aliases appear in each container's
   `/etc/hosts`. All containers share the `10.89.0.0/16` network and can reach
-  each other by address, except those [without outside access](#containers-without-outside-access). The resolver uses the Mac's IPv4 name servers or public
+  each other by address, except those [without outside access](#containers-without-outside-access) or with
+  [a list of allowed hosts](#allowing-only-some-hosts). The resolver uses the Mac's IPv4 name servers or public
   fallbacks. A file bind-mounted on `/etc/resolv.conf` or `/etc/hosts` replaces
   the generated one, as in Docker. Published ports listen on loopback.
 - Stats omit network and block I/O. Events cover only the lifetime of the API server.

@@ -743,6 +743,7 @@ static int64_t message(int fd, struct lmsghdr *lm, int flags, int send, guest_io
     return n;
   }
   if (!send) {
+    if (lm->name) net_from(fd, &ss);
     if (lm->name) so_addr4(fd, &ss, &m.msg_namelen);
     if (lm->name && sockaddr_unnamed(&ss, m.msg_namelen)) lm->namelen = 0;
     else if (lm->name && guest_sockaddr_out(lm->name, &lm->namelen, &ss, m.msg_namelen, 0)) {

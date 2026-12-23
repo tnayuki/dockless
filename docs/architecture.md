@@ -165,6 +165,23 @@ mounted read-only still accepts connections.
   the profile or the file, as root or with `--privileged`. A guest that took over
   its engine could still reach the Mac's loopback, but not the outside.
   A Unix socket mounted into the container, such as the Docker socket, is a way out.
+- A container whose networks all [list what they allow](usage.md#allowing-only-some-hosts)
+  is kept in the same way. Its engine starts a [helper](../Sources/CDockless/egress.c)
+  before entering the sandbox, and the helper decides and makes the outside connections. The rules are in
+  `api/egress/CONTAINER`, which the engine's profile does not open, and the helper
+  reads them again when they change.
+  - The helper's name server, `10.89.255.253` to the guest, gives each allowed name an
+    address of its own in `198.18.0.0/15`. The address a program connects to
+    tells which name it meant, without reading TLS or HTTP. Other names do not exist,
+    and nothing is looked up outside until a program connects, so queries carry no data out.
+  - On `connect`, the engine tells the helper the socket's local port and destination,
+    then connects the socket to the helper on loopback. The helper checks the rules, resolves the name
+    and relays the data. It takes no connection the engine did not announce.
+  - A name that resolves to a private, link-local or loopback address, or to one of the Mac's own,
+    is not followed unless a rule allows that address.
+  - The helper parses the guest's DNS queries, so it runs in a Seatbelt profile that allows
+    IP connections, the system resolver and reading the rules. If the helper
+    ends, the container reaches nothing outside.
 - **No seccomp profile is applied by default.** Use
   `docker run --security-opt seccomp=FILE` to apply a Docker profile to a
   container and its execs. Programs can install their own filters through

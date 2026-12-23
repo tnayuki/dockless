@@ -146,7 +146,8 @@ extension API {
                 startInterval: secs("StartInterval", 5), retries: max(1, (h["Retries"] as? Int) ?? 3))
         }
         if c.hostConfig["AutoRemove"] as? Bool == true {
-            spec.removeOnExit = [Store.storeRoot(c.short), c.cdir, "\(dir)/containers/\(c.id).json", "\(netDir)/hosts.\(c.short)"]  // (its store first: the record last)
+            // (its store first: the record last)
+            spec.removeOnExit = [Store.storeRoot(c.short), c.cdir, "\(dir)/containers/\(c.id).json", "\(netDir)/hosts.\(c.short)", egressFile(c)]
             spec.unsupported = [Unsupported.file(c.cdir), c.image, c.name]
         }
         spec.waitAttach = c.pendingAttach

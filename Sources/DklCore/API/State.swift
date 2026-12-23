@@ -397,20 +397,33 @@ extension API {
         let ref = String(mode.dropFirst(10))
         return containers[ref] ?? containers.values.first { $0.name == ref || $0.id.hasPrefix(ref) } ?? c
     }
-    static func leadsOutside(_ n: Network) -> Bool { !n.internal && n.name != "none" }
-    // lock held: on no network that leads outside (--network none, --internal ones alone, or none left)
+    static func leadsOutside(_ n: Network) -> Bool { publishes(n) && n.options[Egress.option] == nil }
+    static func publishes(_ n: Network) -> Bool { !n.internal && n.name != "none" }
+    // lock held: what a container kept in may reach outside, its networks' lists together; nil: nothing
+    static func egress(_ c: Ctr) -> [String]? {
+        guard keptIn(c) else { return nil }
+        let lists = networkOwner(c).networks.keys.compactMap { network($0)?.options[Egress.option] }
+        return lists.isEmpty ? nil : Set(lists.flatMap { (try? Egress.rules($0)) ?? [] }).sorted()
+    }
+    // its file, where its engine cannot write (the engine's sandbox opens netDir, not this)
+    static func egressFile(_ c: Ctr) -> String { "\(dir)/egress/\(c.short)" }
+    // lock held: on no network that leads outside freely (--network none, --internal ones or ones with a list
+    // of what they allow alone, or none left)
     static func keptIn(_ c: Ctr) -> Bool { !networkOwner(c).networks.keys.contains { network($0).map(leadsOutside) ?? false } }
     // lock held: its engine started, or being started (again): with what its last launch gave it
     static func launched(_ c: Ctr) -> Bool { c.starting || ["running", "restarting"].contains(c.state) }
     // lock held: the ports to publish at a start, none where Docker publishes none; and those published: a running
     // container's are the ones it started with, whatever networks it joined or left since
-    static func portsToPublish(_ c: Ctr) -> [(guest: Int, proto: String, host: Int)] { keptIn(c) ? [] : c.ports }
+    static func portsToPublish(_ c: Ctr) -> [(guest: Int, proto: String, host: Int)] {
+        networkOwner(c).networks.keys.contains { network($0).map(publishes) ?? false } ? c.ports : []
+    }
     static func published(_ c: Ctr) -> [(guest: Int, proto: String, host: Int)] {
         launched(c) ? (c.publishing ? c.ports : []) : portsToPublish(c)
     }
     // lock held: reach/ADDRESS for each container kept in, the addresses of those it shares a network with
     // (sys/net.c reads it at each connect, so a network connect or disconnect is seen at once)
-    // A file not written or not removed is an error, for a change of networks not to be taken for one applied
+    // A file not written or not removed is an error, for a change of networks not to be taken for one applied. Rules not
+    // written are taken away: their helper lets nothing through then
     static func writeReach() throws {
         var failure: Error?
         func clear(_ dir: String, but kept: Set<String>) {
@@ -434,6 +447,22 @@ extension API {
             }
         }
         clear(d, but: files)
+        // (each container's own, one that shares another's network too: its engine has a helper of its own)
+        let e = "\(dir)/egress"
+        Store.mkdirs(e)
+        var listed = Set<String>()
+        for c in containers.values {
+            guard let rules = egress(c) else { continue }
+            listed.insert(c.short)
+            let text = Data(rules.map { $0 + "\n" }.joined().utf8)
+            if FileManager.default.contents(atPath: egressFile(c)) != text {
+                do { try text.write(to: URL(fileURLWithPath: egressFile(c)), options: .atomic) } catch {
+                    unlink(egressFile(c))
+                    failure = error
+                }
+            }
+        }
+        clear(e, but: listed)
         if let failure { throw APIError(500, "the containers' network rules cannot be written: \(failure.localizedDescription)") }
     }
     // lock held: the hosts files of c, of whoever shares a network with it and of whoever links to it
