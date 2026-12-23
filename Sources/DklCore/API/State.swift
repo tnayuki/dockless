@@ -143,7 +143,7 @@ final class Network: @unchecked Sendable {
         r["IPAM"] = ["Driver": "default", "Options": [:] as [String: String], "Config": [["Subnet": "10.89.0.0/16", "Gateway": API.gateway]]]
         var cs: [String: Any] = [:]
         for c in API.containers.values where c.networks[name] != nil {
-            cs[c.id] = ["Name": c.name, "EndpointID": c.networks[name]!.endpoint, "MacAddress": "", "IPv4Address": "\(c.ip)/16", "IPv6Address": ""]
+            cs[c.id] = ["Name": c.name, "EndpointID": c.networks[name]!.endpoint, "MacAddress": "", "IPv4Address": name == "none" ? "" : "\(c.ip)/16", "IPv6Address": ""]
         }
         r["Containers"] = cs
         return r
@@ -193,6 +193,7 @@ final class Ctr: @unchecked Sendable {
     var networks: [String: Endpoint] = [:]
     var ip = ""
     var ports: [(guest: Int, proto: String, host: Int)] = []
+    var publishing = true  // its last start gave its engine its ports to publish
     var removing = false
     var pendingAttach = 0  // clients attached before the start: its monitor waits for them
     var watching = false  // the server follows its monitor's events
@@ -262,7 +263,7 @@ final class Ctr: @unchecked Sendable {
     var record: [String: Any] {
         [
             "Id": id, "Name": name, "Created": created, "Image": image, "ImageID": imageID, "Config": config, "HostConfig": hostConfig,
-            "Networks": networks.mapValues { ["Aliases": $0.aliases, "EndpointID": $0.endpoint] }, "IP": ip,
+            "Networks": networks.mapValues { ["Aliases": $0.aliases, "EndpointID": $0.endpoint] }, "IP": ip, "NoneKept": true, "Publishing": publishing,
             "Ports": ports.map { ["guest": $0.guest, "proto": $0.proto, "host": $0.host] },
         ]
     }
@@ -275,8 +276,11 @@ final class Ctr: @unchecked Sendable {
         for (n, e) in r["Networks"] as? [String: [String: Any]] ?? [:] {
             c.networks[n] = Endpoint(aliases: e["Aliases"] as? [String] ?? [], endpoint: e["EndpointID"] as? String ?? API.newID())
         }
+        // (an older dockless, whose records lack NoneKept, put one of --network none on the default bridge)
+        if r["NoneKept"] == nil, c.hostConfig["NetworkMode"] as? String == "none", c.networks["bridge"] != nil { c.networks = ["none": Endpoint()] }
         c.created = r["Created"] as? String ?? c.created
         c.ip = r["IP"] as? String ?? ""
+        c.publishing = r["Publishing"] as? Bool ?? true
         c.ports = (r["Ports"] as? [[String: Any]] ?? []).compactMap { p in
             guard let g = p["guest"] as? Int, let h = p["host"] as? Int else { return nil }
             return (g, p["proto"] as? String ?? "tcp", h)
@@ -368,7 +372,7 @@ extension API {
                 let names = [alias] + [o.name, o.short].filter { free($0, o) }
                 lines.append("\(o.ip)\t" + Array(NSOrderedSet(array: names)).map { "\($0)" }.joined(separator: " "))
             }
-            for (n, _) in c.networks where n != "bridge" {
+            for (n, _) in c.networks where n != "bridge" && n != "none" {
                 for o in containers.values where o.id != c.id && o.networks[n] != nil && !o.ip.isEmpty {
                     let names = ([o.name] + (o.networks[n]?.aliases ?? []) + [o.short]).filter { free($0, o) }
                     if names.isEmpty { continue }
@@ -385,6 +389,52 @@ extension API {
             }
             try? (lines.joined(separator: "\n") + "\n").write(toFile: "\(netDir)/hosts.\(c.short)", atomically: true, encoding: .utf8)
         }
+        do { try writeReach() } catch { warn("dockless: \((error as? APIError)?.message ?? "\(error)")") }
+    }
+    // lock held: the container whose network c has: its own, or the one --network container:NAME names
+    static func networkOwner(_ c: Ctr) -> Ctr {
+        guard let mode = c.hostConfig["NetworkMode"] as? String, mode.hasPrefix("container:") else { return c }
+        let ref = String(mode.dropFirst(10))
+        return containers[ref] ?? containers.values.first { $0.name == ref || $0.id.hasPrefix(ref) } ?? c
+    }
+    static func leadsOutside(_ n: Network) -> Bool { !n.internal && n.name != "none" }
+    // lock held: on no network that leads outside (--network none, --internal ones alone, or none left)
+    static func keptIn(_ c: Ctr) -> Bool { !networkOwner(c).networks.keys.contains { network($0).map(leadsOutside) ?? false } }
+    // lock held: its engine started, or being started (again): with what its last launch gave it
+    static func launched(_ c: Ctr) -> Bool { c.starting || ["running", "restarting"].contains(c.state) }
+    // lock held: the ports to publish at a start, none where Docker publishes none; and those published: a running
+    // container's are the ones it started with, whatever networks it joined or left since
+    static func portsToPublish(_ c: Ctr) -> [(guest: Int, proto: String, host: Int)] { keptIn(c) ? [] : c.ports }
+    static func published(_ c: Ctr) -> [(guest: Int, proto: String, host: Int)] {
+        launched(c) ? (c.publishing ? c.ports : []) : portsToPublish(c)
+    }
+    // lock held: reach/ADDRESS for each container kept in, the addresses of those it shares a network with
+    // (sys/net.c reads it at each connect, so a network connect or disconnect is seen at once)
+    // A file not written or not removed is an error, for a change of networks not to be taken for one applied
+    static func writeReach() throws {
+        var failure: Error?
+        func clear(_ dir: String, but kept: Set<String>) {
+            do {
+                for f in try FileManager.default.contentsOfDirectory(atPath: dir) where !kept.contains(f) {
+                    if unlink("\(dir)/\(f)") != 0, errno != ENOENT { failure = POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
+                }
+            } catch { failure = error }
+        }
+        let d = "\(netDir)/reach"
+        Store.mkdirs(d)
+        let owners = containers.values.filter { !$0.ip.isEmpty && networkOwner($0) === $0 }
+        var files = Set<String>()
+        for c in owners where keptIn(c) {
+            let nets = Set(c.networks.keys).subtracting(["none"])
+            let peers = owners.filter { $0 !== c && !nets.isDisjoint(with: $0.networks.keys) }.map { $0.ip }.sorted()
+            files.insert(c.ip)
+            let text = Data(peers.map { $0 + "\n" }.joined().utf8)
+            if FileManager.default.contents(atPath: "\(d)/\(c.ip)") != text {
+                do { try text.write(to: URL(fileURLWithPath: "\(d)/\(c.ip)"), options: .atomic) } catch { failure = error }
+            }
+        }
+        clear(d, but: files)
+        if let failure { throw APIError(500, "the containers' network rules cannot be written: \(failure.localizedDescription)") }
     }
     // lock held: the hosts files of c, of whoever shares a network with it and of whoever links to it
     static func rewriteHostsAround(_ c: Ctr) {

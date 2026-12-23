@@ -1891,7 +1891,7 @@ void sys_dispatch(ctx_t *c) {
       int fo; if ((r = fastopen(c, (int)A0, (int)A3, A4, A5, &fo))) break;
       uint64_t to = fo ? 0 : A4;  // (connected now: sent without the address)
       if (to && tcp_unconnected((int)A0, -107) == -32) to = 0;  // (TCP's sendmsg never looks at an address)
-      struct sockaddr_storage ss; socklen_t dl = 0; if (to) { if ((r = guest_sockaddr_in(to, (socklen_t)A5, &ss, &dl))) break; any_to_loopback(&ss); if (net_dest((int)A0, &ss)) { r = A2; break; } }
+      struct sockaddr_storage ss; socklen_t dl = 0; if (to) { if ((r = guest_sockaddr_in(to, (socklen_t)A5, &ss, &dl))) break; any_to_loopback(&ss); int e = net_dest((int)A0, &ss); if (e) { r = e == -ENETUNREACH_L ? e : A2; break; } }
       if (to) {
         if (ss.ss_family == AF_INET6 && so_addrform((int)A0)) { r = -97; break; }
         so_mapped((int)A0, &ss, &dl);

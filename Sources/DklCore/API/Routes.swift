@@ -54,7 +54,16 @@ extension API {
             guard let n = network(ref) else { throw APIError(404, "network \(ref) not found") }
             let b = r.json
             let c = try mustContainer(b["Container"] as? String ?? "")
+            let (networksBefore, configBefore) = (c.networks, c.hostConfig)
             if p[2] == "connect" {
+                if n.name == "none" ? !c.networks.isEmpty : c.networks["none"] != nil { throw APIError(403, noneAlone) }
+                // (its engine's sandbox was closed to the outside as it started, and does not open again)
+                if leadsOutside(n), keptIn(c), launched(c),
+                    let spec = (try? Data(contentsOf: URL(fileURLWithPath: c.specPath))).flatMap({ try? JSONDecoder().decode(MonitorSpec.self, from: $0) }),
+                    spec.args.prefix(while: { $0 != c.rootfs }).contains("--no-outbound")
+                {
+                    throw APIError(409, "Container \(c.id) was started with no network that leads outside: stop it, connect it to \(n.name) and start it again")
+                }
                 let ep = b["EndpointConfig"] as? [String: Any] ?? [:]
                 var ls = c.hostConfig["DklLinks"] as? [[String: String]] ?? []
                 // a connect again without links keeps the endpoint's (one with them replaces them)
@@ -70,6 +79,11 @@ extension API {
                 // the links asked on that endpoint went with it (a later connect does not bring them back)
                 if let ls = c.hostConfig["DklLinks"] as? [[String: String]] { c.hostConfig["DklLinks"] = ls.filter { $0["Network"] != n.name } }
             }
+            do { try writeReach() } catch {
+                (c.networks, c.hostConfig) = (networksBefore, configBefore)
+                try? writeReach()
+                throw error
+            }
             c.save()
             writeHosts()
             event("network", p[2], id: n.id, attrs: ["name": n.name, "container": c.id, "type": n.driver])
@@ -78,6 +92,8 @@ extension API {
         }
         return true
     }
+
+    static let noneAlone = "container cannot be connected to multiple networks with one of the networks in private (none) mode"
 
     // ---- volumes
     static func volumeRoute(_ r: Request, _ conn: Conn, _ p: [String]) throws -> Bool {

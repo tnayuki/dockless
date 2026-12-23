@@ -720,6 +720,22 @@ import Testing
         #expect(F.words(own.stdout) == "refused")
     }
 
+    // --no-outbound: the engine's own profile closed to the outside (host code asks, past the guest's checks)
+    @Test func noOutboundClosesTheSandbox() throws {
+        let net = "\(F.data)/net-closed"
+        try? FileManager.default.removeItem(atPath: net)
+        try FileManager.default.createDirectory(atPath: net, withIntermediateDirectories: true)
+        try "127.0.0.1 localhost\n".write(toFile: "\(net)/hosts", atomically: true, encoding: .utf8)
+        let env = ["DOCKLESS_SANDBOX_SELFTEST": "1"]
+        let options = ["--net", net, "--ip", "10.89.0.9"]
+        let open = try F.dockless(["/bin/true"], options: options, env: env)
+        #expect(!open.stderr.contains("connect 192.0.2.1 from host code: Operation not permitted"), "\(open.stderr)")
+        let closed = try F.dockless(["/bin/cat", "/etc/resolv.conf"], options: options + ["--no-outbound"], env: env)
+        #expect(closed.stderr.contains("connect 192.0.2.1 from host code: Operation not permitted"), "\(closed.stderr)")
+        #expect(closed.status == 0 && closed.stdout == "nameserver 127.0.0.1\noptions timeout:1 attempts:1\n", "\(closed.stdout)")
+        #expect(try F.dockless(["/bin/true"], options: ["--no-outbound"]).status != 0)  // (its loopback would be the Mac's)
+    }
+
     // Erlang's epmd on the virtual network: an IPv4 socket on 0.0.0.0 and an IPv6 one (IPV6_V6ONLY) on ::
     // of one port. A client by 127.0.0.1 is the IPv4 one's, by ::1 the IPv6 one's, each seeing a loopback
     // peer, as on Linux (checked on 6.8); the IPv6 one took both before, its IPv4 peer the container's

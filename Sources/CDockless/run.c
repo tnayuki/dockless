@@ -225,6 +225,10 @@ int dkl_exec(const dkl_options *o, const char *path, char *const argv[]) {
     } else sys_mount(host, g, ro | caller << 1);
   }
   if (o->uid || o->gid) { char ids[96]; snprintf(ids, sizeof ids, "%d:%d:%d:%d:%d:%d", o->uid, o->uid, o->uid, o->gid, o->gid, o->gid); sys_set_ids(ids); }
+  if (o->no_outbound) {
+    if (!o->net_dir || !o->ip) { fprintf(stderr, "dockless: --no-outbound needs --net and --ip\n"); return -22; }
+    sys_net_close();
+  }
   if (o->net_dir && o->ip) sys_net_config(o->net_dir, o->ip, (char **)o->publish, o->npublish);
   // keep the host cwd inside root when the caller's cwd is outside it
   char cwd[4096];
@@ -293,6 +297,7 @@ int dkl_main(int argc, char **argv) {
     if (!strcmp(a, "--caps")) { sys_set_caps(strtoull(v, NULL, 16)); i += 2; continue; }  // the bounding set, in hex
     if (!strcmp(a, "--groups")) { sys_set_groups(groups = v); i += 2; continue; }  // the supplementary ones, "g1,g2,..."
     if (!strcmp(a, "--accept-execs")) { dkl_accept_execs = 1; i++; continue; }  // docker exec's processes made in this engine (vm/exec.c)
+    if (!strcmp(a, "--no-outbound")) { o.no_outbound = 1; i++; continue; }  // nothing outside, nor the Mac (sys/net.c)
     if (!strcmp(a, "--engine-pid")) { engine = atoi(v); i += 2; continue; }
     if (!strcmp(a, "--exec")) { exec_client = 1; i++; continue; }  // a process in ROOT's engine (--accept-execs) instead (client.c)
     if (!strcmp(a, "--hostname")) { sys_set_hostname(v); i += 2; continue; }
@@ -335,7 +340,7 @@ int dkl_main(int argc, char **argv) {
     i += 2;
   }
   if (argc - i < 2) {
-    fprintf(stderr, "usage: %s run [-t] [--device /dev/snd] [--net DIR --ip IP [--hosts FILE]] [-p GUEST:HOST]... [-e K=V]... ROOT PATH [ARGS...]\n", argv[0]);
+    fprintf(stderr, "usage: %s run [-t] [--device /dev/snd] [--net DIR --ip IP [--hosts FILE] [--no-outbound]] [-p GUEST:HOST]... [-e K=V]... ROOT PATH [ARGS...]\n", argv[0]);
     return 2;
   }
   o.root = argv[i];

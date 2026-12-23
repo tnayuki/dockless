@@ -29,7 +29,8 @@ final class DockerfileFrontend: @unchecked Sendable {
         BuildSources.caps + [
             "source.ocilayout", "source.http", "source.http.checksum", "source.http.perm", "soruce.http.uidgid",
             "source.image", "source.local", "source.local.unique", "source.local.sessionid", "source.local.followpaths", "source.local.includepatterns",
-            "source.local.excludepatterns", "source.local.sharedkeyhint", "exec.meta.base", "exec.meta.ulimit", "exec.mount.bind", "file.base", "constraints", "platform",
+            "source.local.excludepatterns", "source.local.sharedkeyhint", "exec.meta.base", "exec.meta.ulimit", "exec.meta.network", "exec.mount.bind", "file.base", "constraints",
+            "platform",
             "exec.mount.selector", "exec.meta.proxyenv", "meta.description",
             "meta.ignorecache", "exec.mount.cache", "exec.mount.cache.sharing", "exec.mount.tmpfs", "exec.mount.tmpfs.size", "exec.mount.ssh", "exec.mount.secret",
             "exec.secretenv", "file.copy.includeexcludepatterns", "file.copy.requiredpaths", "file.copy.modestring",

@@ -69,8 +69,9 @@ void enter_sandbox(const char *rootdir, const char *self) {
            "(allow pseudo-tty)(allow file-read* file-write* file-ioctl (literal \"/dev/ptmx\"))"
            "(allow file-read* file-write* file-ioctl (require-all (regex #\"^/dev/ttys[0-9]+$\") (extension \"com.apple.sandbox.pty\")))"
            // IP only: an unfiltered network-outbound also connects to every unix socket on the Mac
-           // (dockless serve's docker.sock, ssh-agent)
-           "(allow network-outbound (remote ip \"*:*\"))"
+           // (dockless serve's docker.sock, ssh-agent). --no-outbound: loopback, where the other containers
+           // are (a rule names no other address: which of them, and not the Mac, is net_dest's, sys/net.c)
+           "(allow network-outbound (remote ip \"%s:*\"))"
            "(allow network-bind (local ip \"localhost:*\"))(allow network-inbound (local ip \"localhost:*\"))"
            "(allow network* (local unix-socket (subpath %s)) (remote unix-socket (subpath %s)))"
            // abstract unix sockets: files a.<hash> in the private directory (sys/socket.c)
@@ -79,7 +80,7 @@ void enter_sandbox(const char *rootdir, const char *self) {
            // code made at run time only for the translator's arena: under Hypervisor.framework all of it,
            // FEX's included, is guest code in guest memory
            vcpu_translate ? "(allow dynamic-code-generation)" : "",
-           qself, qself2, qroot, qroot2, qpriv, qnet, qroot, qroot, qabs, qabs);
+           qself, qself2, qroot, qroot2, qpriv, qnet, sys_net_closed() ? "localhost" : "*", qroot, qroot, qabs, qabs);
   if (pn < 0 || pn >= (int)sizeof prof) sandbox_fail("profile too long");
   // the files dockless's own stdin, stdout and stderr were opened on (a shell's redirections, often outside
   // the container): already open, but fstat on them still asks the sandbox
@@ -181,6 +182,11 @@ void enter_sandbox(const char *rootdir, const char *self) {
     fprintf(stderr, "[dockless] selftest: bind 0.0.0.0 from host code: %s\n", bind(s, (void *)&a, sizeof a) ? strerror(errno) : "ALLOWED");
     a.sin_addr.s_addr = htonl(INADDR_LOOPBACK); close(s); s = socket(AF_INET, SOCK_STREAM, 0);
     fprintf(stderr, "[dockless] selftest: bind 127.0.0.1 from host code: %s\n", bind(s, (void *)&a, sizeof a) ? strerror(errno) : "allowed");
+    close(s);
+    // an address outside (one for documentation; a datagram socket's connect sends nothing)
+    s = socket(AF_INET, SOCK_DGRAM, 0);
+    struct sockaddr_in out = {.sin_len = sizeof out, .sin_family = AF_INET, .sin_port = htons(9), .sin_addr.s_addr = htonl(0xC0000201)};
+    fprintf(stderr, "[dockless] selftest: connect 192.0.2.1 from host code: %s\n", connect(s, (void *)&out, sizeof out) ? strerror(errno) : "allowed");
     close(s);
     // a unix socket nobody passed in: dockless serve's (or the one DOCKLESS_SANDBOX_SELFTEST names)
     struct sockaddr_un u = {.sun_len = sizeof u, .sun_family = AF_UNIX};

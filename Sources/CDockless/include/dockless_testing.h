@@ -137,6 +137,7 @@ void sys_hostname(char *out, size_t n);
 void sys_net_config(const char *dir, const char *ip, char **publish, int n);
 int sys_net_hosts(const char *name);
 const char *sys_net_dir(void);
+void sys_net_close(void);
 int net_dest(int fd, struct sockaddr_storage *ss);
 int64_t net_bind(int fd, struct sockaddr_storage *ss, socklen_t dl);
 void net_view(int fd, struct sockaddr_storage *ss, int local);

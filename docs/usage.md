@@ -67,6 +67,23 @@ for services on the Mac.
   capture with macOS permission. Both helpers run outside the engine sandbox.
   Use them only with trusted images.
 
+### Containers without outside access
+
+```sh
+docker run --network none IMAGE              # its own loopback only
+docker network create --internal backend     # the containers on it, and nothing else
+```
+
+Such a container cannot reach the internet, your LAN, the Mac (`host.docker.internal`)
+or containers on other networks, and its ports are not published. `docker build --network none`
+and `RUN --network=none` do the same for build steps. A container that is also on
+an ordinary network keeps that network's access.
+
+- To give a running container outside access, stop it, `docker network connect` it and start
+  it again. dockless refuses the connect while it runs.
+- `docker network disconnect` stops new connections at once. Existing ones stay open, and
+  the ports published at the start stay published until the container stops.
+
 ### Platforms
 
 dockless pulls OCI images with gzip or zstd layers. One tag can refer to several
@@ -154,7 +171,7 @@ epoll, are omitted. Builds print warnings after the affected `RUN` step.
   about a hundred simultaneous containers at most.
 - Docker networks control which names and aliases appear in each container's
   `/etc/hosts`. All containers share the `10.89.0.0/16` network and can reach
-  each other by address. The resolver uses the Mac's IPv4 name servers or public
+  each other by address, except those [without outside access](#containers-without-outside-access). The resolver uses the Mac's IPv4 name servers or public
   fallbacks. A file bind-mounted on `/etc/resolv.conf` or `/etc/hosts` replaces
   the generated one, as in Docker. Published ports listen on loopback.
 - Stats omit network and block I/O. Events cover only the lifetime of the API server.

@@ -42,6 +42,7 @@
 #include <dispatch/dispatch.h>
 #include <mach/mach_vm.h>
 #define R(x) ({ int64_t _v = (int64_t)(x); _v < 0 ? -(int64_t)lerr(errno) : _v; })
+#define ENETUNREACH_L 101  // Linux's number
 #define HOST_GATEWAY 0x0A59FFFEu  // 10.89.255.254: the Mac itself
 #define IDS (dkl_ids_cur ? dkl_ids_cur : &ids_global)
 // Linux's securebits (a thread's, struct dkl_caps's): the bits, and their locks one above each

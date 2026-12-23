@@ -693,7 +693,8 @@ static int64_t message(int fd, struct lmsghdr *lm, int flags, int send, guest_io
     if (e) return e;
     if (ss.ss_family == AF_INET6 && so_addrform(fd)) return -97;
     any_to_loopback(&ss);
-    if (net_dest(fd, &ss)) return io->size;
+    int unreached = net_dest(fd, &ss);
+    if (unreached) return unreached == -ENETUNREACH_L ? unreached : io->size;
     so_mapped(fd, &ss, &dl);
     m.msg_name = &ss; m.msg_namelen = dl;
   }

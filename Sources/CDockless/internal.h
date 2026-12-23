@@ -189,6 +189,8 @@ int gpu_open(int flags);
 const char *sys_root_path(void);  // the container's root (host path), once sys_init has it
 void sys_set_private_dir(const char *d);  // per-user scratch directory, made before sandboxing
 const char *sys_net_dir(void);
+void sys_net_close(void);  // --no-outbound: only the containers it shares a network with
+int sys_net_closed(void);
 int sys_net_hosts(const char *name);  // --hosts: which file of the network directory is /etc/hosts
 void sys_prepare_resolv(void);  // "ruid:euid:suid:rgid:egid:sgid"
 void sys_dispatch(ctx_t *c);

@@ -162,7 +162,7 @@ extension Build.Builder {
                     let root = try LLBMessage(first)
                     try root.check([2, 3], [1, 4, 5, 6])
                     guard try root.text(3) == "/", root.all(2).isEmpty, root.int(4) == 0, root.int(5) == 0, root.int(6) == 0,
-                        payload.int(3) == 0, payload.int(4) == 0
+                        [0, 2].contains(payload.int(3)), payload.int(4) == 0  // (NetMode UNSET, NONE)
                     else { throw Failure("LLB: unsupported mount, network or security mode") }
                     base = root.int(1)
                 } else {
@@ -237,7 +237,7 @@ extension Build.Builder {
                         var env = try meta.all(2).map(LLBMessage.string) + extra
                         let explicit = Set(env.map { $0.prefix { $0 != "=" } })
                         env += proxy.filter { !explicit.contains($0.prefix { $0 != "=" }) }
-                        try run(exec, argv, volumes: volumes, hosts: hosts, limits: limits, env: env, step: done)
+                        try run(exec, argv, volumes: volumes, hosts: hosts, limits: limits, env: env, offline: payload.int(3) == 2, step: done)
                         if try Self.removeStubs(exec, stubs) { Layers.touch(exec.root) }
                     } else {
                         try applyFiles(payload.all(2), inputs: inputs, to: st)

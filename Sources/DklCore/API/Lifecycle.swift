@@ -122,6 +122,8 @@ extension API {
     static func launchMonitor(_ c: Ctr) throws {
         if c.storeWriters == 0, Layers.isStore(c.rootfs) { Layers.gc(c.rootfs) }  // (no engine on it yet, nor docker cp's writes)
         let l = try launch(c)
+        c.publishing = !portsToPublish(c).isEmpty
+        c.save()
         rewriteHostsAround(c)
         var spec = MonitorSpec(args: l.args, env: l.env, cwd: l.cwd, log: c.log, state: c.statePath, socket: c.socket)
         spec.rootfs = c.rootfs
