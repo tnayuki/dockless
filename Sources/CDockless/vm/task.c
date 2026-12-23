@@ -33,11 +33,18 @@ int call_dup_locked(int h) {
   if (d >= 0) call_fds[ncall_fds++] = d;
   if (d >= 0 && h < VFD_BASE) {
     memfd_copy(h, d);
+    tee_copy(h, d);
     sys_fd_place_copy(d, h);  // (the place it was opened through, for the call's lookups)
   }
   return d;
 }
-void call_fds_close(void) { while (ncall_fds) sys_fd_close(call_fds[--ncall_fds]); }
+void call_fds_close(void) {
+  while (ncall_fds) {
+    int fd = call_fds[--ncall_fds];
+    if (fd < VFD_BASE) tee_closing(fd);
+    sys_fd_close(fd);
+  }
+}
 int vm_log = 0;  // DOCKLESS_VMLOG: the few lines worth having without the full trace
 
 // DOCKLESS_STATS=1: where a container's time went, printed when it ends (host nanoseconds, summed over threads)

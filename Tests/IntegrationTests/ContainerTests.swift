@@ -1586,15 +1586,15 @@ import Testing
             "\(r.stdout) \(r.stderr)")
     }
 
-    // F_GETPIPE_SZ and F_SETPIPE_SZ (Guest/pipesz.c): a pipe says it holds 64 KiB and does, a size up to it
-    // taken and held to, a larger one EPERM (pipe-max-size 65536), FIONREAD what is in it at either end, a file, an
+    // F_GETPIPE_SZ and F_SETPIPE_SZ (Guest/pipesz.c): a pipe says it holds 64 KiB and does, can grow to 1 MiB,
+    // a larger size EPERM, FIONREAD what is in it at either end, a file, an
     // eventfd and a signalfd EBADF
-    @Test func pipeSizes() throws {
-        let r = try F.dockless(["/tmp/dockless-tests/pipesz"], timeout: 30)
+    @Test(arguments: ["pipesz", "pipesz-amd64", "pipesz-i386"]) func pipeSizes(_ guest: String) throws {
+        let r = try F.dockless(["/tmp/dockless-tests/\(guest)"], timeout: 30)
         #expect(
             r.status == 0
                 && r.stdout
-                    == "get 65536 set 4096 big -1 EPERM\nholds 4096 EAGAIN\nfionread 4096 4096\nmax 65536\nfile EBADF\neventfd EBADF\nsignalfd EBADF\n",
+                    == "get 65536 set 4096 big -1 EPERM\nholds 4096 EAGAIN\nfionread 4096 4096\nmax 1048576\nfile EBADF\neventfd EBADF\nsignalfd EBADF\n",
             "\(r.stdout) \(r.stderr)")
     }
 
@@ -1831,6 +1831,11 @@ import Testing
         #expect(r.status == 0 && r.stdout == want, "\(r.stdout) \(r.stderr)")
     }
 
+    @Test(arguments: ["epollpipe", "epollpipe-amd64", "epollpipe-i386"]) func epollPipeEdges(_ guest: String) throws {
+        let r = try F.dockless(["/tmp/dockless-tests/\(guest)"], timeout: 30)
+        #expect(r.status == 0 && r.stdout == "pipe edges and exclusive wakeups ok\n", "\(r.stdout) \(r.stderr)")
+    }
+
     // epoll's interest list: EEXIST, ENOENT, EPOLLONESHOT armed again, nesting and loops, epoll_create1's close-on-exec
     @Test func epollInterestListAsLinux() throws {
         let r = try F.dockless(["/tmp/dockless-tests/epollctl"], timeout: 30)
@@ -1892,7 +1897,7 @@ import Testing
         let r = try F.dockless(["/tmp/dockless-tests/leases"], timeout: 30)
         let want = """
             rdwr EAGAIN rd ok get 0 unlock ok get 2 bad EINVAL
-            pipe 65536 half EBUSY same ok over EPERM
+            pipe 65536 half EBUSY same ok over ok
 
             """
         #expect(r.status == 0 && r.stdout == want, "\(r.stdout) \(r.stderr)")

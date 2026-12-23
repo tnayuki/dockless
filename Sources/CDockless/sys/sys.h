@@ -84,6 +84,8 @@ struct lmsghdr { uint64_t name; uint32_t namelen, pad; uint64_t iov, iovlen, con
 #define EPOLLERR 8u
 #define EPOLLHUP 0x10u
 #define EPOLLRDHUP 0x2000u
+#define EPOLLEXCLUSIVE (1u << 28)
+#define EPOLLWAKEUP (1u << 29)
 #define EPOLLONESHOT (1u << 30)
 #define EPOLLET (1u << 31)
 struct lepoll_event { uint32_t events; uint32_t pad; uint64_t data; };
@@ -215,6 +217,7 @@ int64_t do_getdents64(int fd, char *buf, size_t n);
 int64_t do_splice(int in, int64_t *oi, int out, int64_t *oo, size_t len, unsigned flags);
 int64_t sys_lease(int fd, int set, int type);
 void epoll_fd_closed(int fd);
+void epoll_pipe_read(int fd, size_t n);
 void epoll_created(int ep);  // (sys/event.c: a new epoll instance's serial)
 int efd_flags(int fd, int set, int nonblock);  // (sys/event.c: an eventfd's or timerfd's F_GETFL, F_SETFL; -1: none)  // (sys/event.c: an fd gone from the epoll instances' interest lists)  // F_SETLEASE (set) and F_GETLEASE
 int device_pipe(int fd);
@@ -228,9 +231,19 @@ int tee_held(int fd);             // -1: none was used on fd's pipe
 int64_t tee_read(int fd, const struct iovec *v, int n, int nonblock);  // -1000: likewise, read as any other
 int tee_poll(struct pollfd *pf, unsigned n, int *any);
 void tee_forget(int fd);
-void tee_closing(int fd);
 void epoll_tee_held(int fd);      // (sys/event.c)
-void pipe_cap_set(int fd, uint32_t cap);
+int pipe_cap_set(int fd, uint32_t cap);
+extern void (*dkl_tee_hook)(void);
+void tee_created(int r, int w);
+void tee_sending(int fd, int sent);
+void tee_received(int fd, int peek);
+int tee_resize(int fd, uint32_t cap);
+int64_t tee_reserve(int fd, size_t len, int nonblock);
+int64_t tee_finish(int fd, size_t reserved, char *buf, ssize_t n);
+int pipe_bytes(int fd, int reserved);  // readable (or occupied) bytes at either end, -1 for other fds
+uint64_t pipe_reader_key(int fd);
+int64_t tee_write(int fd, const struct iovec *v, int n, size_t len, int nonblock, int all);
+void epoll_pipe_space(int fd);
 void pipe_cap_forget(int fd);
 int64_t pipe_room(int fd, uint32_t cap, int nonblock, size_t len);
 int64_t pipe_write_whole(int fd, const struct iovec *pv, int n, size_t len);

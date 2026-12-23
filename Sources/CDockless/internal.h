@@ -143,6 +143,8 @@ void sys_set_caps(uint64_t bnd);  // the bounding set (Docker's default, CapAdd'
 const char *sys_private_dir(void);
 void memfd_cleanup(void);
 void memfd_copy(int from, int to);
+void tee_copy(int from, int to);
+void tee_closing(int fd);
 int memfd_unnamed(int fd);
 #define GPU_NODE_MAJOR 226
 #define GPU_NODE_MINOR 128
@@ -363,7 +365,8 @@ extern __thread int dkl_open_created;  // whether this call's open made its file
 extern __thread char dkl_open_host[4096];  // the host path this call's open opens, resolved already by vm/ (sys/dispatch.c)  // a /proc path's file, written fresh (sys/procfs.c)  // as Linux's d_path has it: links followed, no . or ..
 uint32_t net_my_ip(void);  // the container's address (host byte order), 0 without one (sys/net.c)
 int sys_tmpfs_add(const char *host, const char *guest, const char *size);
-extern int npcaps;  // pipes F_SETPIPE_SZ made smaller (sys/file.c)
+extern int npcaps;  // pipes resized by F_SETPIPE_SZ (sys/file.c)
+int pipe_resized(int fd);
 uint32_t pipe_cap(int fd);
 void sys_mounts_print(FILE *f, int info);
 int sys_mount(const char *host, const char *guest, int flags);  // before sys_init's root is used: bind mounts

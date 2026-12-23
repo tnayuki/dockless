@@ -250,7 +250,9 @@ int sockaddr_abs_is(const struct sockaddr_un *u) {
 static int received_file(int h, char *base, size_t bn, int peek) {
   struct stat st;
   char p[PATH_MAX];
-  if (fstat(h, &st) || !S_ISREG(st.st_mode) || fcntl(h, F_GETPATH, p)) return 0;
+  if (fstat(h, &st)) return 0;
+  if (S_ISFIFO(st.st_mode)) tee_received(h, peek);
+  if (!S_ISREG(st.st_mode) || fcntl(h, F_GETPATH, p)) return 0;
   const char *priv = sys_private_dir();  // (real already, as F_GETPATH says a path)
   if (!priv) return 0;
   size_t dn = strlen(priv), n = strlen(p);
@@ -644,7 +646,10 @@ static void rights_sending(int fd, const char *to, struct msghdr *m, int sent) {
   for (struct cmsghdr *h = CMSG_FIRSTHDR(m); h; h = CMSG_NXTHDR(m, h)) {
     if (h->cmsg_level != SOL_SOCKET || h->cmsg_type != SCM_RIGHTS) continue;
     int *fds = (int *)CMSG_DATA(h), nf = (int)((h->cmsg_len - CMSG_LEN(0)) / 4);
-    for (int i = 0; i < nf; i++) memfd_sending(fds[i], sent);
+    for (int i = 0; i < nf; i++) {
+      memfd_sending(fds[i], sent);
+      tee_sending(fds[i], sent);
+    }
     if (dkl_rights_hook) dkl_rights_hook(fd, to, fds, nf, sent);
   }
 }

@@ -68,6 +68,23 @@ use files directly on the Mac and release its memory when it exits.
   [watches](../Sources/CDockless/vm/fasync.c) its descriptors with one kqueue and
   signals the owner `F_SETOWN` gave, kept as guest ids, whoever wrote the input.
 
+An anonymous pipe starts with 64 KiB. `F_SETPIPE_SZ` can grow one made by
+the guest up to the 1 MiB in `/proc/sys/fs/pipe-max-size`. The [queue used
+by tee](../Sources/CDockless/sys/tee.c) holds the extra bytes, leaving a byte
+in an empty host pipe to wake readers. A read merges any bytes already in the
+host pipe in order. A guest pipe's readers wait outside the queue lock,
+then check and take bytes under that lock, including during a resize. For
+pipe and socket input, `splice` waits for data before reserving space and
+returns any unused space after a nonblocking read. The engine tracks
+the pipe across descriptor passing and the close of either end. Pipes to host
+processes keep their host capacity. For an edge-triggered pipe
+read, [epoll](../Sources/CDockless/sys/event.c) tracks how many announced bytes
+are still unread. Reading only part of them leaves the edge consumed. Exclusive
+registrations for that pipe share the announcement. Pipe edges and one-shot
+registrations have a new kqueue token each time they are armed, even when
+their user data stays the same. A one-shot event consumes the read and write
+filters together.
+
 ## Files and images
 
 The [image store](storage.md) reads each layer's tar stream on pull. It stores file

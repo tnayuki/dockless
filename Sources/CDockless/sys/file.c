@@ -10,13 +10,13 @@ int one_pipe(int a, int b) {
   return x.pipeinfo.pipe_handle == y.pipeinfo.pipe_peerhandle || x.pipeinfo.pipe_handle == y.pipeinfo.pipe_handle;
 }
 
-// Pipe sizes F_SETPIPE_SZ made smaller than a Mac pipe's 64 KiB, each by the pipe's two kernel handles (either
+// Pipe sizes F_SETPIPE_SZ changed from a Mac pipe's 64 KiB, each by the pipe's two kernel handles (either
 // end's, whichever is still open). A write meets the size: no more than it has room for, nothing (EAGAIN, or a
 // wait) while a write of up to PIPE_BUF would not fit whole; poll's POLLOUT, as Linux's pipe_writable, while a
 // buffer of a page is free (a page partly read still holds its buffer). A new pipe takes off an old one's
 // size its handle had
 static pthread_mutex_t pcap_lock = PTHREAD_MUTEX_INITIALIZER;
-static struct { uint64_t h1, h2; uint32_t cap; } pcaps[64];
+static struct { uint64_t h1, h2; uint32_t cap; } pcaps[256];
 int npcaps;
 static int pipe_handles(int fd, uint64_t *h, uint64_t *peer) {
   struct pipe_fdinfo x;
@@ -37,15 +37,52 @@ uint32_t pipe_cap(int fd) {
   pthread_mutex_unlock(&pcap_lock);
   return cap;
 }
-void pipe_cap_set(int fd, uint32_t cap) {
+// Handles can outlive the last reference we see (e.g. in SCM_RIGHTS).
+// Reclaim closed entries when the table fills.
+static void pcap_sweep(void) {
+  int size = proc_pidinfo(getpid(), PROC_PIDLISTFDS, 0, NULL, 0);
+  struct proc_fdinfo *fds = size > 0 ? malloc((size_t)size) : NULL;
+  if (!fds) return;
+  int bytes = proc_pidinfo(getpid(), PROC_PIDLISTFDS, 0, fds, size);
+  if (bytes > 0 && bytes < size) {
+    int live[256] = {0};
+    for (int j = 0; j < bytes / (int)sizeof *fds; j++) {
+      uint64_t h, peer;
+      if (fds[j].proc_fdtype != PROX_FDTYPE_PIPE || pipe_handles(fds[j].proc_fd, &h, &peer)) continue;
+      int k = pcap_find(h);
+      if (k >= 0) live[k] = 1;
+    }
+    for (int k = npcaps; k-- > 0;) if (!live[k]) pcaps[k] = pcaps[--npcaps];
+  }
+  free(fds);
+}
+int pipe_cap_set(int fd, uint32_t cap) {
   uint64_t h, peer;
-  if (pipe_handles(fd, &h, &peer)) return;
+  if (pipe_handles(fd, &h, &peer)) return cap > 65536 ? -1 : 0;
   pthread_mutex_lock(&pcap_lock);
+  if (npcaps == 256) pcap_sweep();
   int k = pcap_find(h);
-  if (k < 0 && cap < 65536 && npcaps < (int)(sizeof pcaps / sizeof *pcaps)) k = npcaps++;
-  if (k >= 0 && cap >= 65536) pcaps[k] = pcaps[--npcaps];
-  else if (k >= 0) { pcaps[k].h1 = h; pcaps[k].h2 = peer; pcaps[k].cap = cap; }
+  // Even a return to the native size can keep a queue. Check for a slot
+  // before resizing, since a failed request must leave the pipe intact.
+  int buffered = k < 0 && npcaps == 256 ? (cap == 65536 ? 0 : -12) : tee_resize(fd, cap);
+  if (buffered >= 0) {
+    int keep = buffered || cap != 65536;
+    if (k < 0 && keep) k = npcaps++;
+    if (k >= 0 && !keep) pcaps[k] = pcaps[--npcaps];
+    else if (k >= 0) { pcaps[k].h1 = h; pcaps[k].h2 = peer; pcaps[k].cap = cap; }
+  }
   pthread_mutex_unlock(&pcap_lock);
+  if (buffered == 2 && dkl_tee_hook) dkl_tee_hook();
+  if (buffered > 0) epoll_pipe_space(fd);
+  return buffered < 0 ? buffered : 0;
+}
+int pipe_resized(int fd) {
+  uint64_t h, peer;
+  if (pipe_handles(fd, &h, &peer)) return 0;
+  pthread_mutex_lock(&pcap_lock);
+  int found = pcap_find(h) >= 0;
+  pthread_mutex_unlock(&pcap_lock);
+  return found;
 }
 void pipe_cap_forget(int fd) {  // (a new pipe: no size an old one's handles had)
   uint64_t h, peer;
@@ -58,9 +95,9 @@ void pipe_cap_forget(int fd) {  // (a new pipe: no size an old one's handles had
 // what a write of len may put in a pipe of size cap: 1 or more bytes, -EAGAIN, or -EINTR from a wait
 int64_t pipe_room(int fd, uint32_t cap, int nonblock, size_t len) {
   for (;;) {
-    struct stat st;
-    if (fstat(fd, &st)) return len;  // (the write's own error)
-    size_t room = (uint64_t)st.st_size < cap ? cap - (size_t)st.st_size : 0;
+    int used = pipe_bytes(fd, 1);
+    if (used < 0) return len;  // (the write's own error)
+    size_t room = (uint32_t)used < cap ? cap - used : 0;
     if (room && (len > 4096 || room >= len)) return room < len ? room : len;
     if (nonblock) return -11;
     struct pollfd p = {fd, POLLOUT, 0};
@@ -100,9 +137,8 @@ int64_t pipe_write_whole(int fd, const struct iovec *pv, int n, size_t len) {
 }
 int pipe_writable(int fd) {
   uint32_t cap = pipe_cap(fd);
-  struct stat st;
-  if (cap >= 65536 || fstat(fd, &st)) return 1;
-  return ((uint64_t)st.st_size + 4095) / 4096 < cap / 4096;
+  int used = pipe_bytes(fd, 1);
+  return used < 0 || (uint32_t)used + 4096 <= cap;
 }
 
 // Some devices use a pipe for readiness. Its bytes belong to the device.
@@ -146,17 +182,23 @@ int64_t do_splice(int in, int64_t *oi, int out, int64_t *oo, size_t len, unsigne
   if (end >= 0 && len > (uint64_t)(INT64_MAX - end)) return -22;
   int nb = (flags & 2) != 0, nbout = pout && (nb || (fo & O_NONBLOCK));
   int waitout = pin && (pout || (S_ISCHR(so.st_mode) && isatty(out)));
+  int nowait = nb || (fi & O_NONBLOCK);
+  int held;
+wait_input:
   // A pipe has no seek position to restore. Wait for input first (EOF must
   // not block on a full destination), then for room before taking any bytes.
-  int held = pin ? tee_held(in) : -1;  // (what a tee took of the pipe comes first: sys/tee.c)
+  held = pin ? tee_held(in) : -1;  // (what a tee took of the pipe comes first: sys/tee.c)
   if (held > 0) { if (len > (size_t)held) len = (size_t)held; }
   else if (pin && (nb || waitout || S_ISREG(so.st_mode))) {
     struct pollfd p = {in, POLLIN, 0};
-    int rc = poll(&p, 1, nb || (fi & O_NONBLOCK) ? 0 : -1);
+    int rc = poll(&p, 1, nowait ? 0 : held < 0 ? -1 : 5);
+    if (!rc && !nowait) goto wait_input;  // a reader may have moved the bytes into the queue
     if (rc <= 0) return rc ? R(-1) : -11;
-    int ready;
-    if (!ioctl(in, FIONREAD, &ready)) {
+    int ready = pipe_bytes(in, 0);
+    if (ready >= 0) {
       if (!ready && (p.revents & POLLHUP)) return 0;
+      if (!ready && !nowait) goto wait_input;
+      if (!ready) return -11;
       if (ready > 0 && len > (size_t)ready) len = (size_t)ready;
     }
   }
@@ -201,9 +243,34 @@ int64_t do_splice(int in, int64_t *oi, int out, int64_t *oo, size_t len, unsigne
     int64_t at = oo ? to : lseek(out, 0, SEEK_CUR);
     if (memfd_seal_check(out, 1, at < 0 ? -1 : at + (int64_t)len)) return -1;
   }
-  int64_t teed = pin ? tee_read(in, &(struct iovec){buf, len}, 1, nb || (fi & O_NONBLOCK)) : -1000;
+  // Another reader may take the input while we wait for output. Try the
+  // pipe or socket without blocking and release the reservation before retry.
+  int socket_in = pout && ntees && S_ISSOCK(si.st_mode) && pipe_resized(out);
+  if (socket_in || (pout && ntees && S_ISCHR(si.st_mode) && isatty(in))) {
+    struct pollfd p = {in, POLLIN, 0};
+    int rc = poll(&p, 1, nowait ? 0 : -1);
+    if (rc <= 0) return rc ? R(-1) : -11;
+  }
+  int64_t reserved = pout && ntees ? tee_reserve(out, len, nbout) : -1000;
+  if (reserved != -1000) {
+    if (reserved <= 0) return reserved;
+    len = (size_t)reserved;
+  }
+  int64_t teed = pin ? tee_read(in, &(struct iovec){buf, len}, 1, nowait || reserved > 0) : -1000;
+  ssize_t got = teed != -1000 ? (ssize_t)teed : oi ? sys_fd_pread(in, buf, len, from)
+              : socket_in && reserved > 0 ? recv(in, buf, len, MSG_DONTWAIT) : read(in, buf, len);
+  if (reserved > 0) {
+    int e = errno;
+    int64_t sent = tee_finish(out, (size_t)reserved, buf, got);
+    errno = e;
+    if (!nowait && (teed == -11 || (socket_in && got < 0 && e == EAGAIN))) goto wait_input;
+    if (got > 0) {
+      if (sent > 0 && oi) { from += sent; memcpy(oi, &from, sizeof from); }
+      if (sent < 0 && !oi && S_ISREG(si.st_mode)) lseek(in, -got, SEEK_CUR);
+      return sent;
+    }
+  }
   if (teed != -1000 && teed <= 0) return teed;
-  ssize_t got = teed != -1000 ? (ssize_t)teed : oi ? sys_fd_pread(in, buf, len, from) : read(in, buf, len);
   if (got < 0 && errno == ENOTCONN && unix_stream(in)) return -22;  // (Linux's for a unix stream with no peer, as its recv's)
   if (got <= 0) return got < 0 ? R(-1) : 0;
   ssize_t put = 0;
@@ -497,12 +564,8 @@ int64_t do_ioctl(int fd, unsigned long req, uint64_t arg) {
     case 0x8910: case 0x8913: case 0x8915: case 0x8919: case 0x891b: case 0x8921: case 0x8927: case 0x8933: case 0x8942:
       return if_ioctl(fd, req, arg);
     case 0x541B: {  // FIONREAD; a pipe's at either end, as Linux's (a Mac pipe's write end says 0, its size what is in it)
-      int v;
-      struct stat st;
-      if (!fstat(fd, &st) && S_ISFIFO(st.st_mode) && !sys_fd_anon(fd)) v = (int)st.st_size;
-      else if (ioctl(fd, FIONREAD, &v) < 0) return R(-1);
-      int held = tee_held(fd);
-      if (held > 0) v += held;
+      int v = sys_fd_anon(fd) ? -1 : pipe_bytes(fd, 0);
+      if (v < 0 && ioctl(fd, FIONREAD, &v) < 0) return R(-1);
       return copy_to_guest(arg, &v, 4);
     }
     case 0x5421: case 0x5452: case 0x8901: case 0x8902: {

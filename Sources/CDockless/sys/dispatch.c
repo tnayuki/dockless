@@ -292,7 +292,7 @@ static int poll_own(struct pollfd *pf, unsigned int n, int now, const int64_t *t
     if (hup && S_ISFIFO(st.st_mode)) {
       if ((fcntl(pf[k].fd, F_GETFL) & O_ACCMODE) == O_WRONLY)
         pf[k].revents = (short)(POLLERR | (pf[k].events & (POLLOUT | 0x100)));  // (0x100: Linux's POLLWRNORM)
-      else if (!ioctl(pf[k].fd, FIONREAD, &left) && !left) pf[k].revents &= ~(POLLIN | POLLRDNORM);
+      else if (pipe_bytes(pf[k].fd, 0) == 0) pf[k].revents &= ~(POLLIN | POLLRDNORM);
     }
     // a pseudo-terminal's master likewise, its terminal closed and all of it read (a terminal whose master is gone: both)
     char tty[128];
@@ -766,7 +766,7 @@ void sys_dispatch(ctx_t *c) {
     }
   }
   switch (nr) {
-    case 59: { int fds[2]; r = R(pipe(fds)); if (!r) { pipe_cap_forget(fds[0]); tee_forget(fds[0]); if (A1 & 02000000) { fcntl(fds[0], F_SETFD, FD_CLOEXEC); fcntl(fds[1], F_SETFD, FD_CLOEXEC); }
+    case 59: { int fds[2]; r = R(pipe(fds)); if (!r) { pipe_cap_forget(fds[0]); tee_forget(fds[0]); tee_created(fds[0], fds[1]); if (A1 & 02000000) { fcntl(fds[0], F_SETFD, FD_CLOEXEC); fcntl(fds[1], F_SETFD, FD_CLOEXEC); }
         if (A1 & 04000) { fcntl(fds[0], F_SETFL, O_NONBLOCK); fcntl(fds[1], F_SETFL, O_NONBLOCK); }
         int g[2];
         if ((r = adopt(fds, 2, g))) break;  // (adopt closes both on failure)
@@ -788,7 +788,7 @@ void sys_dispatch(ctx_t *c) {
       switch (cmd) {
         case 0: case 1030:
           r = R(fcntl(fd, cmd ? F_DUPFD_CLOEXEC : F_DUPFD, (int)A2));
-          if (r >= 0) { so_copy(fd, (int)r); memfd_copy(fd, (int)r); }
+          if (r >= 0) { so_copy(fd, (int)r); memfd_copy(fd, (int)r); tee_copy(fd, (int)r); }
           break;
         case 1: r = R(fcntl(fd, F_GETFD)); break;
         case 8: r = R(fcntl(fd, F_SETOWN, (int)A2)); break;   // F_SETOWN
@@ -818,19 +818,17 @@ void sys_dispatch(ctx_t *c) {
           }
           break;
         }
-        case 1031: case 1032: {  // F_SETPIPE_SZ, F_GETPIPE_SZ: a Mac pipe holds 64 KiB, Linux's default, and the most
-          // here: a size up to it is taken, as Linux rounds it (a power of two of pages), and met by writes and poll
-          // (pipe_cap); a larger one EPERM (pipe-max-size, /proc/sys)
+        case 1031: case 1032: {  // F_SETPIPE_SZ, F_GETPIPE_SZ: round up to a power of two of pages
           struct stat st;
           if (fstat(fd, &st) || !S_ISFIFO(st.st_mode) || sys_fd_anon(fd) || device_stat(&st)) { r = -9; break; }  // EBADF: no pipe
           if (cmd == 1032) { r = pipe_cap(fd); break; }
           if ((uint32_t)A2 > 0x80000000u) { r = -22; break; }  // (no page-sized power of two holds it)
-          if ((uint32_t)A2 > 65536) { r = -1; break; }
+          if ((uint32_t)A2 > (1u << 20)) { r = -1; break; }
           uint64_t want = 4096;
           while (want < (uint32_t)A2) want <<= 1;
           if ((int64_t)want < st.st_size) { r = -16; break; }  // EBUSY: smaller than what it holds (the Mac's fstat: its count, either end)
-          pipe_cap_set(fd, (uint32_t)want);
-          r = (int64_t)want;
+          r = pipe_cap_set(fd, (uint32_t)want);
+          if (!r) r = (int64_t)want;
           break;
         }
         case 1024: case 1025: r = sys_lease(fd, cmd == 1024, (int)A2); break;  // F_SETLEASE, F_GETLEASE
@@ -1229,7 +1227,7 @@ void sys_dispatch(ctx_t *c) {
       if (r >= 0) {
         fd_closed((int)r);
         dkl_open_created = created || ns_new;
-        if (hn >= 0) { memfd_copy(hn, (int)r); node_fd_copy((int)r, hn); }
+        if (hn >= 0) { memfd_copy(hn, (int)r); tee_copy(hn, (int)r); node_fd_copy((int)r, hn); }
         if (dev) node_fd_note((int)r, &node_l, node_g);
         if (place[0]) sys_fd_place_note((int)r, p1, place);
         if (created) { guest_made_mode(NULL, (int)r, (mode_t)A3); created_set_id((int)r, (mode_t)A3); owned_by_creator_asked(NULL, (int)r, (int)(A3 & 07777)); }
@@ -1265,6 +1263,10 @@ void sys_dispatch(ctx_t *c) {
         }
       } else if (nli >= 0) { nl_request(nli, c->io); r = c->io->size; }
       else if (!rd) {
+        if (ntees && !at && c->io->size) {
+          r = tee_write(fd, pv, n, c->io->size, 0, 1);
+          if (r != -1000) break;
+        }
         if (npcaps && c->io->size) {  // (a pipe F_SETPIPE_SZ made smaller: what it has room for)
           uint32_t cap = pipe_cap(fd);
           if (cap < 65536) {
@@ -1293,7 +1295,7 @@ void sys_dispatch(ctx_t *c) {
       else if (at) r = R(preadv(fd, pv, n, (off_t)A3));
       else if (so_unix(fd)) r = c->io->size ? recv_plain(fd, pv, n, 0, NULL, NULL) : 0;
       else {
-        r = ntees ? tee_read(fd, pv, n, (sys_fd_getfl(fd) & O_NONBLOCK) != 0) : -1000;
+        r = tee_read(fd, pv, n, -1);
         if (r == -1000) r = R(readv(fd, pv, n));
       }
       break;
@@ -1340,16 +1342,17 @@ void sys_dispatch(ctx_t *c) {
       int err = 0;
       while (left) {
         ssize_t n = pread((int)A1, buf, left < sizeof buf ? left : sizeof buf, pos);
-        if (n < 0) { err = errno; break; }
+        if (n < 0) { err = lerr(errno); break; }
         if (n == 0) break;
-        ssize_t w = tmpfs_write((int)A0, buf, n, NULL, 0, 0, 0);
-        if (w < 0) { err = errno; break; }
+        int64_t w = ntees ? tee_write((int)A0, &(struct iovec){buf, (size_t)n}, 1, n, 0, 0) : -1000;
+        if (w == -1000) w = R(tmpfs_write((int)A0, buf, n, NULL, 0, 0, 0));
+        if (w < 0) { err = (int)-w; break; }
         pos += w; total += w; left -= w;
         if (w < n) break;
       }
       if (!A2) lseek((int)A1, pos, SEEK_SET);
       else if (copy_to_guest(A2, &pos, 8)) { r = -14; break; }
-      r = total ? total : err ? -lerr(err) : 0; break;
+      r = total ? total : -err; break;
     }
     case 76: {
       int64_t in = A1 ? c->args->in : 0, out = A3 ? c->args->out : 0;
@@ -1392,7 +1395,8 @@ void sys_dispatch(ctx_t *c) {
           if (take && copy_from_guest(iov[2 * k], buf + got, take)) { if (!got) { r = -14; goto vms_done; } break; }
           got += take;
         }
-        r = R(write((int)A0, buf, got));
+        r = tee_write((int)A0, &(struct iovec){buf, got}, 1, got, nb, 0);
+        if (r == -1000) r = R(write((int)A0, buf, got));
       } else {
         if (nb && tee_held((int)A0) < 0) { struct pollfd p = {(int)A0, POLLIN, 0}; if (poll(&p, 1, 0) == 0) { r = -11; break; } }
         // as much as the vectors can take, they looked at first: what is read from the pipe is gone from it
@@ -2054,6 +2058,8 @@ void sys_dispatch(ctx_t *c) {
       r = -38;
     }
   }
+  if (r > 0 && (nr == 63 || nr == 65 || nr == 76 || nr == 286 ||
+                (nr == 75 && (sys_fd_getfl((int)A0) & O_ACCMODE) == O_RDONLY))) epoll_pipe_read((int)A0, (size_t)r);
   // what changed a file's contents: a non-root guest's write takes its set-ID bits away (identity.c)
   if (r > 0 ? nr == 64 || nr == 66 || nr == 68 || nr == 70 || nr == 287 || nr == 71 || nr == 76 || nr == 285 : r == 0 && (nr == 46 || nr == 47))
     setid_written((int)(nr == 76 || nr == 285 ? A2 : A0));
