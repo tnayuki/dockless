@@ -70,3 +70,24 @@ struct WindowsLayerTests {
         #expect(!Store.exists(w + "/bad"))
     }
 }
+
+struct WindowsMountTests {
+    // a Windows container's bind: its destination's drive kept with it, its mode after
+    @Test func bindsWithADrive() {
+        let ms = ContainerMount.parse(["Binds": ["/Users/me/src:C:\\app", "/Users/me/ro:c:/data:ro", "vol:C:\\vol"]])
+        #expect(ms.map(\.target) == ["C:\\app", "c:/data", "C:\\vol"])
+        #expect(ms.map(\.readOnly) == [false, true, false])
+        #expect(ms[2].volumeName == "vol")
+        #expect(ContainerMount.parse(["Binds": ["/a:/b:ro"]]).map(\.target) == ["/b"])  // (a Linux one as before)
+    }
+
+    // a destination on C: as the overlay has it, lowercased as Windows Server makes it; another drive or C:\ refused
+    @Test func destinations() throws {
+        #expect(try API.windowsGuest("C:\\Data\\Sub") == "/data/sub")
+        #expect(try API.windowsGuest("c:/app/") == "/app")
+        #expect(try API.windowsGuest("\\logs") == "/logs")
+        for bad in ["D:\\data", "C:\\", "C:", "data", "C:\\a\\..\\b"] {
+            #expect(throws: APIError.self) { try API.windowsGuest(bad) }
+        }
+    }
+}

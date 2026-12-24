@@ -48,11 +48,13 @@ With the Docker CLI connected to dockless:
   image's automatic services the SCM starts in their svchosts (RPCSS and DCOM's launcher among
   them, which COM needs).
 - It also runs without Hypervisor.framework, with `DOCKLESS_TRANSLATE=1`.
+- Bind mounts and volumes on C: (`-v /Users/me/src:C:\app`, `-v name:C:\data`, `:ro`, `--mount`), and
+  `docker exec` (below).
 
-What does not, yet: `docker exec`, `docker cp`, mounts and volumes, a terminal (`-t`), GUI programs,
-services that need drivers or the network beyond the loopback (some fail to start, which the SCM
-logs and goes past), and DiagTrack (telemetry), which fails fast as it starts (a `Windows hard error
-0xd0000409` on stderr).
+What does not, yet: `docker cp`, tmpfs mounts, a terminal (`-t`), GUI programs, services that need
+drivers or the network beyond the loopback (some fail to start, which the SCM logs and goes past),
+and DiagTrack (telemetry), which fails fast as it starts (a `Windows hard error 0xd0000409` on
+stderr).
 
 Creating, starting and removing containers refuses what a Windows container does not have
 rather than ignoring it.
@@ -316,3 +318,20 @@ the engine puts in the Winsock catalog in place of the DNS one; it asks the engi
 Nothing here sandboxes untrusted code: a Windows container's processes run with the engine's
 access to the Mac, as dockless's do. `NtQueryLicenseValue` answers that no value is there.
 
+### Mounts and exec
+
+A Windows container's mounts are given to the engine as a Linux container's are (`-v HOST:GUEST`, the overlay's
+bind mounts and mounted name stores, [storage.md](storage.md)), GUEST the destination's path on C: as the overlay
+has it: `C:\App` is `/app`, lowercased as Windows Server makes a destination. A destination off C:, or C:\
+itself, is refused. `nt/fs.c` acts on a path in a bind mount at its host path (the Mac's file), so its names
+are as case-insensitive as the Mac's volume; a read-only mount's file is not written, made or deleted
+(`STATUS_ACCESS_DENIED`), a rename out of a mount or into one is another volume's (`STATUS_NOT_SAME_DEVICE`,
+which MoveFile answers by copying), and a mount's place is not deleted.
+
+`docker exec` is a process the container's engine makes (`nt/exec.c`), as a Linux container's (`vm/exec.c`):
+the engine, started with `--accept-execs`, listens on the same socket, and the client (`dockless run --exec`)
+is the same. The process is made as NtCreateUserProcess makes one, from the first process's C:, host name,
+registry deltas and token, with the client's stdin, stdout and stderr, the container's environment with the
+exec's over it (Windows' own under both, as for the first), and its working directory (`-w`, else the
+container's). The client exits with its exit code's low byte (127 for a program not found); a signal it is
+sent ends the process. An exec ends with the container.

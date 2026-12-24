@@ -30,7 +30,8 @@ void nt_lock(void) { pthread_mutex_lock(&nt_big); }
 // say, is looked for again after a second at most.) A vCPU given up meanwhile is taken again only as the thread
 // goes back to its code (nt_go_on): a wake has every waiter look again, and most of them wait on
 void nt_nap(int ms) {
-  nt_poll_own();  // (the process's wait packets and worker factories, while its thread waits)
+  if (self && self->nt) nt_poll_own();  // (the process's wait packets and worker factories, while its thread waits; none
+                                        // for a host thread of the engine's own, nt/exec.c's)
   if (ms < 0 || ms > 1000) ms = 1000;
   struct timespec ts;
   clock_gettime(CLOCK_REALTIME, &ts);

@@ -676,6 +676,11 @@ static void task_run(vtask_t *t) {
 
 // One foreground NT thread. Use the normal task loop and vCPU lifetime,
 // without Linux signal delivery, fd tables or wait status encoding.
+// the container's -v HOST:GUEST[:OPTIONS] (run.c's, GUEST a C: path as the overlay has it: C:\\data is /data)
+extern const char *const *dkl_win_mounts;
+extern int dkl_win_nmounts;
+int dkl_apply_mounts(const char *const *mounts, int n, const char *root);
+
 int dkl_winx64_main(int argc, char **argv) {
   if (argc >= 2 && !strcmp(argv[0], "--lower")) {  // (a process another made: its maker's layers)
     sys_set_lower(argv[1]);
@@ -694,6 +699,10 @@ int dkl_winx64_main(int argc, char **argv) {
     if (!realpath(argv[0], rp)) strlcpy(rp, argv[0], sizeof rp);
     if (_NSGetExecutablePath(exe, &el) || !realpath(exe, er)) strlcpy(er, "dockless", sizeof er);
     sys_init(rp, er);
+    if (dkl_win_nmounts && dkl_apply_mounts(dkl_win_mounts, dkl_win_nmounts, rp)) return 125;  // (the container's -v's)
+  } else if (dkl_win_nmounts) {
+    fprintf(stderr, "dockless: -v: a C: with no layers has no mounts\n");
+    return 125;
   }
   const char *tr = getenv("DOCKLESS_TRANSLATE");
   vcpu_translate = tr && *tr && strcmp(tr, "0");
@@ -715,6 +724,7 @@ int dkl_winx64_main(int argc, char **argv) {
   for (int i = 0; i < 3; i++) t->nt->std_fd[i] = i;
   t->nt->debug = getenv("DOCKLESS_WINDOWS_DEBUG") ? atoi(getenv("DOCKLESS_WINDOWS_DEBUG")) : 0;
   if (nt_load(t, argc - 1, argv + 1, &r)) {
+    nt_exec_start(t->nt);
     nt_watch_start();
     nt_control_start();
     if (!getenv("DOCKLESS_WINDOWS_SERVICES") || strcmp(getenv("DOCKLESS_WINDOWS_SERVICES"), "0")) nt_start_services();

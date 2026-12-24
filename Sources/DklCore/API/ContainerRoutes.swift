@@ -107,7 +107,6 @@ extension API {
             lock.lock()
             defer { lock.unlock() }
             let c = try mustContainer(ref)
-            if c.windows { throw APIError(501, "exec in a Windows container is not supported yet") }
             guard c.state == "running" else { throw APIError(409, "container \(c.id) is not running") }
             if c.paused { throw APIError(409, "Container \(c.id) is paused, unpause the container before exec") }
             let e = Exec(id: newID(), ctr: c.id, body: r.json)
