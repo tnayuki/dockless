@@ -677,9 +677,9 @@ static void task_run(vtask_t *t) {
 // One foreground NT thread. Use the normal task loop and vCPU lifetime,
 // without Linux signal delivery, fd tables or wait status encoding.
 // the container's -v HOST:GUEST[:OPTIONS] (run.c's, GUEST a C: path as the overlay has it: C:\\data is /data)
-extern const char *const *dkl_win_mounts;
-extern int dkl_win_nmounts;
 int dkl_apply_mounts(const char *const *mounts, int n, const char *root);
+extern const dkl_options *dkl_win_options;  // (run.c's, NULL without its command line)
+int dkl_win_enter(const char *root, const char *self, int argc, char **argv);
 
 void raise_nofile(void);  // run.c
 int dkl_winx64_main(int argc, char **argv) {
@@ -695,20 +695,22 @@ int dkl_winx64_main(int argc, char **argv) {
   }
   int root = open(argv[0], O_DIRECTORY | O_RDONLY | O_CLOEXEC);
   if (root < 0) { perror(argv[0]); return 1; }
+  const dkl_options *o = dkl_win_options;
+  char rp[1024], exe[1024], er[1024];
+  uint32_t el = sizeof exe;
+  if (!realpath(argv[0], rp)) strlcpy(rp, argv[0], sizeof rp);
+  if (_NSGetExecutablePath(exe, &el) || !realpath(exe, er)) strlcpy(er, "dockless", sizeof er);
   if (sys_lower_path()) {  // C: the image's layers with the container's name store over them (nt/fs.c)
-    char rp[1024], exe[1024], er[1024];
-    uint32_t el = sizeof exe;
-    if (!realpath(argv[0], rp)) strlcpy(rp, argv[0], sizeof rp);
-    if (_NSGetExecutablePath(exe, &el) || !realpath(exe, er)) strlcpy(er, "dockless", sizeof er);
     sys_init(rp, er);
-    if (dkl_win_nmounts && dkl_apply_mounts(dkl_win_mounts, dkl_win_nmounts, rp)) return 125;  // (the container's -v's)
-  } else if (dkl_win_nmounts) {
+    if (o && o->nmounts && dkl_apply_mounts(o->mounts, o->nmounts, rp)) return 125;  // (the container's -v's)
+  } else if (o && o->nmounts) {
     fprintf(stderr, "dockless: -v: a C: with no layers has no mounts\n");
     return 125;
   }
   const char *tr = getenv("DOCKLESS_TRANSLATE");
   vcpu_translate = tr && *tr && strcmp(tr, "0");
   if (getenv("DOCKLESS_STATS")) vm_stats = 1;
+  if (dkl_win_enter(rp, er, argc - 1, argv + 1)) return 125;
   vm_init();
   proc_t *p = calloc(1, sizeof *p);
   p->pid = 0x1000;

@@ -35,6 +35,14 @@ static void nofirmlink(const char *path, char *out, size_t n) {
   if (fd >= 0) close(fd);
 }
 
+static const char *reads[24];
+static int nreads, resolver;
+void sandbox_read(const char *path) {
+  if (nreads == sizeof reads / sizeof *reads) sandbox_fail("too many paths to read");
+  reads[nreads++] = path;
+}
+void sandbox_resolver(void) { resolver = 1; }
+
 void enter_sandbox(const char *rootdir, const char *self) {
   if (getenv("DOCKLESS_NO_SANDBOX")) return;
   if (sandbox_check(getpid(), NULL, 0) == 1) return;  // a re-executed dockless keeps its parent's
@@ -142,6 +150,19 @@ void enter_sandbox(const char *rootdir, const char *self) {
       if (strlcat(prof, rule, sizeof prof) >= sizeof prof) sandbox_fail("profile too long");
     }
   }
+  for (int k = 0; k < nreads; k++) {
+    char real[PATH_MAX], q[2100], q2[2100], alt2[PATH_MAX], rule[4400];
+    if (!realpath(reads[k], real)) continue;  // (not there: nothing to read)
+    sbpl_quote(q, sizeof q, real);
+    nofirmlink(real, alt2, sizeof alt2); sbpl_quote(q2, sizeof q2, alt2);
+    snprintf(rule, sizeof rule, "(allow file-read* (subpath %s) (subpath %s))", q, q2);
+    if (strlcat(prof, rule, sizeof prof) >= sizeof prof) sandbox_fail("profile too long");
+  }
+  if (resolver && strlcat(prof, "(allow network-outbound (literal \"/private/var/run/mDNSResponder\"))"
+                                "(allow file-read* (literal \"/private/etc/hosts\") (literal \"/private/etc/resolv.conf\") (literal \"/private/var/run/resolv.conf\")"
+                                " (literal \"/private/etc/services\"))"
+                                // (/var and /etc are links: followed to the files above)
+                                "(allow file-read-metadata (literal \"/var\") (literal \"/etc\") (literal \"/private/var\") (literal \"/private/var/run\") (literal \"/private/etc\"))", sizeof prof) >= sizeof prof) sandbox_fail("profile too long");
   if (fex_cache_path()) {  // x86 translations kept across runs: this image's directory only (run.c)
     char q[2100], q2[2100], alt2[PATH_MAX], rule[4400];
     sbpl_quote(q, sizeof q, fex_cache_path());
