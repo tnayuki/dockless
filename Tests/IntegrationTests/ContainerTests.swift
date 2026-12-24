@@ -2159,13 +2159,29 @@ import Testing
 
     // unix sockets at guest paths of 34 and 104 bytes, whose host paths are past Darwin's 104 under this
     // store: bind, connect, a datagram sent by its path, and getsockname and getpeername giving back the guest
-    // path (Docker's, the same)
+    // path (Docker's, the same); so for sockets of one name in several directories, and a hundred more
     @Test func longUnixSocketPaths() throws {
         let r = try F.dockless(["/tmp/dockless-tests/longsun"], timeout: 60)
         #expect(
             r.stdout
                 == "bind 34 ok\ngetsockname same\nconnect ok\ngetpeername same\nstream hi\ndgram bind ok\nsendto 2\nrecvfrom yo\nbind 104 ok\ngetsockname same\nconnect ok\ngetpeername same\nstream hi\ndgram bind ok\nsendto 2\nrecvfrom yo\n"
+                + "namesakes own=3 peer=3 accepted=3 from=3 later=103\nlongname own=3\n"
         )
+    }
+    // a socket another container listens on, in a directory both have: its path given back by its peer
+    @Test func longSharedSocketPaths() throws {
+        try F.ready.get()
+        let dir = "\(F.data)/shared-\(UUID().uuidString)-" + String(repeating: "s", count: 60)
+        try FileManager.default.createDirectory(atPath: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(atPath: dir) }
+        let server = Process()
+        server.executableURL = URL(fileURLWithPath: F.binary)
+        server.arguments = ["run", "-v", "\(dir):/s", F.root, "/tmp/dockless-tests/longsun", "serve"]
+        try server.run()
+        let r = try F.dockless(["/tmp/dockless-tests/longsun", "call"], options: ["-v", "\(dir):/s"], timeout: 60)
+        #expect(r.stdout == "shared peer=1\n", "\(r.stderr)")
+        server.waitUntilExit()
+        #expect(server.terminationStatus == 0)
     }
 
     // /proc/self/fd/N opened, as Linux opens it: a file anew (its own offset), a memfd too, a directory anew

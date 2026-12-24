@@ -8,12 +8,15 @@ static int msgf_d2l(int d);
 // A unix socket's host path longer than Darwin's sun_path (104 bytes, where Linux's guest path has 108: a
 // long DOCKLESS_HOME makes every one so): its directory made this thread's working directory (Darwin's
 // per-thread one) for the call, the address its name alone. sun_done puts the thread back after the call;
-// what such a name was is remembered, to give the guest its path back (getsockname, accept, recvfrom).
+// what such a name was is remembered, to give the guest its path back (getsockname, accept, recvfrom). The
+// host gives an address back as it was spelled: the name is spelled in one of many ways ("./name", ".//name",
+// "././name" ...), so that sockets of one name in several directories are told apart.
 extern int __pthread_fchdir(int fd);
 static __thread int sun_dirfd = -1;
 static __thread char sun_full[4096];
-static struct { char name[104], host[1024]; } sun_names[64];
-static int sun_next;
+#define NSUN 4096  // (past them the oldest go)
+static struct sun_name { char name[104], *host; } *sun_names;
+static int nsun, sun_next;
 static pthread_mutex_t sun_mu = PTHREAD_MUTEX_INITIALIZER;
 void sun_done(void) {
   if (sun_dirfd < 0) return;
@@ -25,6 +28,53 @@ void sun_done(void) {
 // the host path of a unix address sockaddr_l2d made (its whole path, for a long one made short)
 const char *sun_host(const struct sockaddr_storage *ss) {
   return sun_dirfd >= 0 && sun_full[0] ? sun_full : ((const struct sockaddr_un *)ss)->sun_path;
+}
+// base spelled the v-th way in out (104 bytes): as it is for 0, else after "./" and a "./" or a "/" for each of
+// v's bits below its highest; -1 when that is too long
+static int sun_spell(const char *base, unsigned v, char *out) {
+  char pre[2 * 32 + 1];
+  size_t n = 0;
+  if (v) {
+    pre[n++] = '.'; pre[n++] = '/';
+    for (int b = 30 - __builtin_clz(v); b >= 0; b--) { if (!(v >> b & 1)) pre[n++] = '.'; pre[n++] = '/'; }
+  }
+  pre[n] = 0;
+  return snprintf(out, 104, "%s%s", pre, base) < 104 ? 0 : -1;
+}
+// the entry with a spelling, -1 (sun_mu held)
+static int sun_find(const char *name) {
+  for (int i = 0; i < nsun; i++) if (!strcmp(sun_names[i].name, name)) return i;
+  return -1;
+}
+// host's spelling (its last component base), remembered: chosen by the path's hash, so that another container's
+// engine sharing the directory spells it the same, whatever each has seen; the first free when that is another path's
+static void sun_name(const char *host, const char *base, char *out) {
+  uint64_t h = 1469598103934665603ull;
+  for (const char *c = host; *c; c++) h = (h ^ (uint8_t)*c) * 1099511628211ull;
+  unsigned first = (unsigned)(h >> 48) | 1u << 16;
+  while (sun_spell(base, first, out)) first >>= 1;  // (0 fits: sun_short's to see)
+  pthread_mutex_lock(&sun_mu);
+  for (int i = 0; i < nsun; i++) if (!strcmp(sun_names[i].host, host)) { strlcpy(out, sun_names[i].name, 104); goto out; }
+  int k = sun_find(out);
+  if (k >= 0) {
+    char other[104];
+    int room = 103 - (int)strlen(base);  // (what is put before it: two bytes, and one at least for each bit)
+    unsigned v = 0, end = room < 2 ? 1 : 1u << (room < 18 ? room - 1 : 17);
+    while (v < end && (sun_spell(base, v, other) || sun_find(other) >= 0)) v++;
+    if (v < end) { strlcpy(out, other, 104); k = -1; }  // (else no room for another: the name's last path has it)
+  }
+  char *own = strdup(host);
+  if (k < 0 && own) {
+    if (!sun_names) sun_names = calloc(NSUN, sizeof *sun_names);
+    if (sun_names) k = nsun < NSUN ? nsun++ : sun_next++ % NSUN;
+  }
+  if (k >= 0 && own) {
+    free(sun_names[k].host);
+    strlcpy(sun_names[k].name, out, sizeof sun_names[k].name);
+    sun_names[k].host = own;
+  } else free(own);
+out:
+  pthread_mutex_unlock(&sun_mu);
 }
 static int sun_short(const char *host, struct sockaddr_un *u) {
   const char *slash = strrchr(host, '/');
@@ -38,13 +88,7 @@ static int sun_short(const char *host, struct sockaddr_un *u) {
   if (__pthread_fchdir(fd)) { close(fd); return -36; }
   sun_dirfd = fd;
   strlcpy(sun_full, host, sizeof sun_full);
-  strlcpy(u->sun_path, slash + 1, sizeof u->sun_path);
-  pthread_mutex_lock(&sun_mu);
-  int k = sun_next++ % 64;
-  for (int i = 0; i < 64; i++) if (!strcmp(sun_names[i].name, u->sun_path)) { k = i; break; }
-  strlcpy(sun_names[k].name, u->sun_path, sizeof sun_names[k].name);
-  strlcpy(sun_names[k].host, host, sizeof sun_names[k].host);
-  pthread_mutex_unlock(&sun_mu);
+  sun_name(host, slash + 1, u->sun_path);
   return 0;
 }
 
@@ -418,7 +462,10 @@ void sockaddr_d2l(struct sockaddr_storage *ss, socklen_t dl, void *la, uint32_t 
     host[pl] = 0;
     if (host[0] != '/') {  // (one made short: sun_short's)
       pthread_mutex_lock(&sun_mu);
-      for (int i = 0; i < 64; i++) if (sun_names[i].name[0] && !strcmp(sun_names[i].name, host)) { strlcpy(host, sun_names[i].host, sizeof host); break; }
+      int k = sun_find(host);
+      const char *base = strrchr(host, '/') ? strrchr(host, '/') + 1 : host;  // (spelled so by another engine alone: the name's last path)
+      for (int i = nsun - 1; k < 0 && i >= 0; i--) if (!strcmp(strrchr(sun_names[i].host, '/') + 1, base)) k = i;
+      if (k >= 0) strlcpy(host, sun_names[k].host, sizeof host);
       pthread_mutex_unlock(&sun_mu);
     }
     if (host[0] == '/') {
