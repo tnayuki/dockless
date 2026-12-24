@@ -28,11 +28,11 @@ private func readAll(_ h: FileHandle) -> String { String(decoding: h.readDataToE
         c.tty = true
         #expect(
             c.engineArguments == [
-                "-t", "--ids", "1000:1000:1000:100:100:100", "--groups", "100,27", "--hostname", "box",
+                "-t", "--accept-execs", "--ids", "1000:1000:1000:100:100:100", "--groups", "100,27", "--hostname", "box",
                 "-v", "/Users/a/p:/project:caller", "-v", "/x:/y:ro,caller", "--lower", "/s/chains/abc", "/r", "/bin/sh", "-c", "true",
             ])
         c.tty = false
-        #expect(c.engineArguments.prefix(1) == ["--ids"])
+        #expect(c.engineArguments.prefix(2) == ["--accept-execs", "--ids"])
         #expect(!c.engineArguments.contains { $0.hasSuffix("-pids") })
         #expect(!c.engineArguments.contains("--amd64"))
     }
@@ -66,7 +66,7 @@ private func readAll(_ h: FileHandle) -> String { String(decoding: h.readDataToE
         #expect(ctr.exitStatus == nil)
         #expect(ctr.signal(15))
         let out = readAll(ctr.output)
-        #expect(out.hasPrefix("run --env-fd 3 --control-fd 4 --ids 0:0:0:0:0:0 \(root) /bin/true\n"))
+        #expect(out.hasPrefix("run --env-fd 3 --control-fd 4 --accept-execs --ids 0:0:0:0:0:0 \(root) /bin/true\n"))
         #expect(out.contains("A=1\nB=two words"))
         #expect(readAll(ctr.error!).trimmingCharacters(in: .newlines) == "\(root)/work/here")
         #expect(ctr.waitUntilExit() == 15)
@@ -182,6 +182,8 @@ private func readAll(_ h: FileHandle) -> String { String(decoding: h.readDataToE
         #expect(throws: DocklessError.self) { try Container.start(c) }
         c.extraArguments = ["-t"]
         #expect(throws: DocklessError.self) { try Container.start(c) }
+        c.extraArguments = ["--gpu-dir", "/x"]
+        #expect(throws: DocklessError.self) { try Container.start(c) }
         c.extraArguments = []
         c.workingDirectory = "/work\0/other"
         #expect(throws: DocklessError.self) { try Container.start(c) }
@@ -193,6 +195,86 @@ private func readAll(_ h: FileHandle) -> String { String(decoding: h.readDataToE
             "HOME": "/h", "DOCKLESS_NO_SANDBOX": "1", "DOCKLESS_SANDBOX_EXTRA": "(allow default)", "DOCKLESS_DEBUG": "1",
         ])
         #expect(Set(env) == ["HOME=/h", "DOCKLESS_DEBUG=1"])
+    }
+
+    // an exec: the client's arguments the container's own (its root, engine, user, directory and environment), its
+    // signals through its control fd
+    @Test func execInContainer() throws {
+        let d = tempDir()
+        let root = "\(d)/root"
+        mkdir(root, 0o755)
+        var c = Configuration(root: root, command: ["/bin/true"])
+        c.environment = ["A=1"]
+        c.workingDirectory = "work"
+        (c.uid, c.gid, c.groups) = (1000, 100, [27])
+        c.engine = standIn(d)
+        let ctr = try Container.start(c)
+        var x = ctr.execConfiguration(["ls", "-l"])
+        #expect(x.container == ctr.pid)
+        x.input = true
+        let e = try Exec.start(x)
+        #expect(e.input != nil)
+        #expect(e.signal(34))
+        let out = readAll(e.output)
+        #expect(
+            out.hasPrefix(
+                "run --env-fd 3 --control-fd 4 --engine-pid \(ctr.pid) --exec --ids 1000:1000:1000:100:100:100 --groups 27 --workdir /work \(root) ls -l\n"
+            ))
+        #expect(out.contains("A=1"))
+        #expect(e.waitUntilExit() == 34)
+        #expect(ctr.exitStatus == nil)
+        x.command = []
+        #expect(throws: DocklessError.self) { try Exec.start(x) }
+        x.command = ["ls"]
+        x.workingDirectory = "work"
+        #expect(throws: DocklessError.self) { try Exec.start(x) }
+        ctr.kill()
+        #expect(ctr.waitUntilExit() == 9)
+        #expect(throws: DocklessError.self) { try ctr.exec(["ls"]) }
+    }
+
+    // a GPU engine: start returns once it says its renderer is up, and throws when it ends, or says something else,
+    // before that, the engine then gone
+    @Test func gpuEngine() throws {
+        let d = tempDir()
+        func engine(_ body: String) throws -> String {
+            let path = "\(d)/\(UUID().uuidString)"
+            try "#!/bin/sh\necho $$ >'\(d)/pid'\n\(body)\n".write(toFile: path, atomically: true, encoding: .utf8)
+            chmod(path, 0o755)
+            return path
+        }
+        var c = Configuration(root: d, command: ["/bin/true"])
+        c.gpu = "\(d)/gpu"
+        c.engine = try engine("printf 1 >&4; echo \"$@\"; read sig <&4; exit $sig")
+        let ctr = try Container.start(c)
+        #expect(ctr.signal(5))
+        #expect(readAll(ctr.output).contains("--gpu-dir \(d)/gpu "))
+        #expect(ctr.waitUntilExit() == 5)
+        for body in ["exit 0", "printf 0 >&4; exec sleep 60"] {
+            c.engine = try engine(body)
+            let e = #expect(throws: DocklessError.self) { try Container.start(c) }
+            #expect(e?.message == "GPU renderer failed to start")
+            let pid = try #require(pid_t(try String(contentsOfFile: "\(d)/pid", encoding: .utf8).trimmingCharacters(in: .whitespacesAndNewlines)))
+            #expect(kill(pid, 0) != 0)
+        }
+    }
+    // no word from the renderer within the time given
+    @Test func rendererSilent() throws {
+        var pair: [Int32] = [0, 0]
+        try #require(socketpair(AF_UNIX, SOCK_STREAM, 0, &pair) == 0)
+        defer { pair.forEach { close($0) } }
+        #expect(!Engine.rendererReady(pair[0], milliseconds: 50))
+        try #require(write(pair[1], "1", 1) == 1)
+        #expect(Engine.rendererReady(pair[0], milliseconds: 50))
+    }
+
+    @Test func nameStores() {
+        let d = tempDir()
+        #expect(!Layers.isStore(d))
+        #expect(Layers.createStore("\(d)/volume", dev: false) && Layers.isStore("\(d)/volume"))
+        #expect(Layers.createStore("\(d)/root") && Layers.isStore("\(d)/root"))
+        #expect(!Layers.createStore("\(d)/none/below"))
+        #expect(!Layers.isStore("\(d)/none"))
     }
 
     @Test func noEngine() {

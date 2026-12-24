@@ -6,6 +6,28 @@ import CDockless
 import Foundation
 
 public enum Layers {
+    // whether dir is a name store: a directory that keeps Linux's names, owners and modes in its names.db
+    // (docs/storage.md), as a container's root over an image or as a mount in one
+    public static func isStore(_ dir: String) -> Bool { ns_is_store(dir) == 1 }
+    // a new store at dir (made if it is not there; its parent has to be): dev for a container's root, with /dev and
+    // its directories in it; without, empty (a volume), its top directory root's with mode 755. False when it cannot
+    // be made (with dev, when dir is a store already, too).
+    public static func createStore(_ dir: String, dev: Bool = true) -> Bool {
+        if dev { return dkl_store_create(dir) == 0 }
+        var s: OpaquePointer?
+        guard ns_open(dir, 1, &s) == 0 else { return false }
+        ns_close(s)
+        return true
+    }
+    // the store's top directory given a mode and an owner, no container on it: a volume for a user other than root,
+    // who could write nothing in it otherwise (unlike a directory of the Mac's, whoever asks owns it)
+    public static func setRoot(_ dir: String, mode: mode_t = 0o755, uid: Int, gid: Int) -> Bool {
+        var s: OpaquePointer?
+        guard let uid = UInt32(exactly: uid), let gid = UInt32(exactly: gid), ns_open(dir, 0, &s) == 0 else { return false }
+        defer { ns_close(s) }
+        return ns_chmod(s, UInt64(NS_ROOT), UInt32(mode)) == 0 && ns_chown(s, UInt64(NS_ROOT), uid, gid) == 0
+    }
+
     static func errorText(_ e: [CChar]) -> String { String(decoding: e.prefix { $0 != 0 }.map { UInt8(bitPattern: $0) }, as: UTF8.self) }
 
     // a layer's tar (gzip, zstd or plain) on parent's chain: its data and the chain's table at out

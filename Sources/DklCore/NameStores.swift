@@ -7,15 +7,6 @@ import Foundation
 extension Layers {
     static func storeError(_ e: [CChar]) -> String { String(decoding: e.prefix { $0 != 0 }.map { UInt8(bitPattern: $0) }, as: UTF8.self) }
 
-    static func isStore(_ root: String) -> Bool { ns_is_store(root) == 1 }
-    // a new store at dir: a container's (/dev and its directories in it) or a build stage's (empty)
-    static func createStore(_ dir: String, dev: Bool = true) -> Bool {
-        if dev { return dkl_store_create(dir) == 0 }
-        var s: OpaquePointer?
-        guard ns_open(dir, 1, &s) == 0 else { return false }
-        ns_close(s)
-        return true
-    }
     // a new store at dst (a volume): a copy of the container's directory at path (lower nil, or nothing there: empty)
     static func volume(lower: String?, upper: String?, _ path: String, at dst: String) throws {
         var err = [CChar](repeating: 0, count: 1024)
@@ -27,13 +18,6 @@ extension Layers {
         guard ns_open(dir, 0, &s) == 0 else { return }
         _ = ns_gc(s)
         ns_close(s)
-    }
-    // a store's root directory given a mode and an owner (a build cache's)
-    static func setRoot(_ dir: String, mode: mode_t, uid: Int, gid: Int) -> Bool {
-        var s: OpaquePointer?
-        guard let uid = UInt32(exactly: uid), let gid = UInt32(exactly: gid), ns_open(dir, 0, &s) == 0 else { return false }
-        defer { ns_close(s) }
-        return ns_chmod(s, UInt64(NS_ROOT), UInt32(mode)) == 0 && ns_chown(s, UInt64(NS_ROOT), uid, gid) == 0
     }
     // an archive extracted into the directory at path, as docker cp's daemon does
     static func put(lower: String, upper: String, _ path: String, tar: String, owner: (uid: Int, gid: Int)? = nil, keepDirModes: Bool = false) throws {

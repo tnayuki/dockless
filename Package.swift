@@ -70,7 +70,7 @@ let package = Package(
         // the engine without a VM (include/dockless_testing.h): system calls, paths, conversions, memory
         .testTarget(name: "CDocklessTests", dependencies: ["CDockless"]),
         // dockless itself, on Linux programs: needs bin/dockless (make) and zig; make integration
-        .testTarget(name: "IntegrationTests", dependencies: ["CDockless"], exclude: ["Guest"]),
+        .testTarget(name: "IntegrationTests", dependencies: ["CDockless", "DocklessKit"], exclude: ["Guest"]),
     ],
     cLanguageStandard: .gnu11,
     cxxLanguageStandard: .gnucxx20

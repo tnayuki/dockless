@@ -27,6 +27,34 @@ static void relay(int sig) {
   }
 }
 
+// --control-fd: a Linux signal number per line, as an engine's (vm/signal.c), here for the exec's process. It
+// carries any signal, which the Mac's to this process could not. Its end (the caller gone) changes nothing.
+static void control(int fd, dispatch_queue_t q) {
+  fcntl(fd, F_SETFL, fcntl(fd, F_GETFL) | O_NONBLOCK);
+  fcntl(fd, F_SETFD, FD_CLOEXEC);
+  static char line[32];
+  static size_t n;
+  dispatch_source_t src = dispatch_source_create(DISPATCH_SOURCE_TYPE_READ, (uintptr_t)fd, 0, q);
+  dispatch_source_set_event_handler(src, ^{
+    char b[256];
+    ssize_t k = read(fd, b, sizeof b);
+    if (k <= 0) {
+      if (k == 0 || (errno != EAGAIN && errno != EINTR)) dispatch_source_cancel(src);
+      return;
+    }
+    for (ssize_t i = 0; i < k; i++) {
+      if (b[i] == '\n') {
+        line[n] = 0;
+        n = 0;
+        int sig = atoi(line);
+        if (sig >= 1 && sig <= 64) exec_send_record(xfd, 's', sig);
+      } else if (n + 1 < sizeof line) line[n++] = b[i];
+    }
+  });
+  dispatch_source_set_cancel_handler(src, ^{ close(fd); });
+  dispatch_resume(src);
+}
+
 int dkl_exec_client(pid_t engine, const char *root, const char *ids, const char *groups, int tty, char **envp, char *const argv[]) {
   char rootbuf[PATH_MAX], path[1100], cwd[PATH_MAX];
   if (!realpath(root, rootbuf)) { fprintf(stderr, "dockless: exec: %s: %s\n", root, strerror(errno)); return 125; }
@@ -91,6 +119,7 @@ int dkl_exec_client(pid_t engine, const char *root, const char *ids, const char 
     dispatch_resume(ds);
   }
   tty_mode = tty;
+  if (dkl_control_fd >= 0) control(dkl_control_fd, rq);
 
   const int fds[3] = {0, 1, 2};
   if (exec_send_request(xfd, fds, tty, ids, groups, cwd, argv, envp)) {

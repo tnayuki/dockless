@@ -116,7 +116,7 @@ public enum Engine {
     // The engine (`executable run [--env-fd 3] [--control-fd 4] ARGS`) in a session of its own, in the host
     // directory cwd (workingDirectory's); its stdio a terminal (tty, of size rows by columns) or pipes,
     // stdin a pipe only when it is to be given input (/dev/null otherwise: read and write with control,
-    // as for a container's first process, read only without). The environment goes through fd 3, never
+    // as for a container's first process, read only without, or with exec, an exec's client). The environment goes through fd 3, never
     // on a command line, where every process listing would show it for the container's whole life.
     // The pipes this side writes give EPIPE, never SIGPIPE, once the engine has gone: an app need not
     // ignore SIGPIPE. Each descriptor is made close-on-exec just after it is made (Darwin has no pipe2):
@@ -124,7 +124,7 @@ public enum Engine {
     // with Foundation's Process.
     public static func spawn(
         _ arguments: [String], environment: [String], directory cwd: String, tty: Bool, stdin: Bool,
-        size: (rows: Int, columns: Int)? = nil, control: Bool = false, executable path: String = executablePath,
+        size: (rows: Int, columns: Int)? = nil, control: Bool = false, exec: Bool = false, executable path: String = executablePath,
         hostEnvironment: [String]? = nil, gpuDirectory: String? = nil
     ) throws -> Process {
         var fa: posix_spawn_file_actions_t? = nil
@@ -179,7 +179,7 @@ public enum Engine {
                 close_after.append(p[0])
                 ch.stdin = p[1]
             } else {  // /dev/null: read and write for a container's first process, read for an exec's (as Docker's)
-                posix_spawn_file_actions_addopen(&fa, 0, "/dev/null", control ? O_RDWR : O_RDONLY, 0)
+                posix_spawn_file_actions_addopen(&fa, 0, "/dev/null", control && !exec ? O_RDWR : O_RDONLY, 0)
             }
             for (fd, stream) in [(Int32(1), UInt8(1)), (2, 2)] {
                 var p: [Int32] = [0, 0]
@@ -240,6 +240,20 @@ public enum Engine {
         let w = ep[1]
         Thread.detachNewThread { sendEnvironment(environment, to: w) }
         return ch
+    }
+
+    // Whether a GPU engine (spawn's gpuDirectory, with control) said that its renderer is up. Its end before that,
+    // or 25 s without a word, is a failed start: the caller's to kill.
+    package static func rendererReady(_ control: Int32, milliseconds: Int32 = 25000) -> Bool {
+        var fd = pollfd(fd: control, events: Int16(POLLIN), revents: 0)
+        var byte: UInt8 = 0
+        var result: Int32
+        let until = DispatchTime.now().uptimeNanoseconds + UInt64(milliseconds) * 1_000_000
+        repeat {
+            let now = DispatchTime.now().uptimeNanoseconds
+            result = poll(&fd, 1, now < until ? Int32((until - now + 999_999) / 1_000_000) : 0)
+        } while result < 0 && errno == EINTR
+        return result > 0 && read(control, &byte, 1) == 1 && byte == UInt8(ascii: "1")
     }
 
     package static func sendEnvironment(_ environment: [String], to w: Int32) {

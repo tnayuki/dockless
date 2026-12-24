@@ -178,11 +178,7 @@ final class Monitor: @unchecked Sendable {
             // Drain stderr during renderer initialization. EOF before the acknowledgement is a failed start.
             if spec.gpuDirectory != nil {
                 cond.unlock()
-                var fd = pollfd(fd: ch.control, events: Int16(POLLIN), revents: 0)
-                var byte: UInt8 = 0
-                var result: Int32
-                repeat { result = poll(&fd, 1, 25000) } while result < 0 && errno == EINTR
-                let ready = result > 0 && read(ch.control, &byte, 1) == 1 && byte == UInt8(ascii: "1")
+                let ready = Engine.rendererReady(ch.control)
                 cond.lock()
                 if !ready {
                     st.startError = "GPU renderer failed to start"

@@ -191,6 +191,14 @@ failed (-1).
   inside it too.
 - **Implemented** Stats use only the engine's pid, which includes execs.
 
+## DocklessKit
+
+- **Implemented** `Container.start` gives the engine `--accept-execs`.
+  [`Exec`](../Sources/DocklessKit/Container.swift) spawns the client with no monitor and passes
+  the working directory with `--workdir` for every kind of root.
+- **Implemented** The client accepts `--control-fd` as an engine does: a Linux signal number per
+  line, sent on as `'s'`. Any of Linux's 64 signals can reach the process this way.
+
 ## Containers running under older engines
 
 Engines from 0.3.x and earlier do not recognize `--accept-execs`. Their containers take no
