@@ -411,7 +411,6 @@ static int program(const char *name, const char *cwd, char **env, char *out, siz
 }
 
 // [--cmdline LINE] [--cwd DIR] [--env NAME=VALUE]... [--setenv NAME=VALUE]... [--hostname NAME] [--hives DIR]... [--pid N]
-// [--publish GUEST:HOST]...
 // [--status-fd FD] PROGRAM [ARGS...]: the program as a C: path (C:\Windows\System32\cmd.exe), its arguments (quoted into its
 // command line), or the command line itself, its directory, its environment (--env: the whole of it, as a
 // process another made is given its maker's; --setenv: over the system's defaults, a container's); a process
@@ -435,7 +434,6 @@ int nt_load(vtask_t *t, int argc, char **argv, regs_t *start) {
     else if (!strcmp(argv[0], "--hostname")) strlcpy(nt->hostname, argv[1], sizeof nt->hostname);
     else if (!strcmp(argv[0], "--hives") && nt->ndeltas < 16) strlcpy(nt->deltas[nt->ndeltas++], argv[1], sizeof nt->deltas[0]);
     else if (!strcmp(argv[0], "--status-fd")) nt->status_fd = atoi(argv[1]);
-    else if (!strcmp(argv[0], "--publish")) nt_afd_publish(argv[1]);
     else break;
     argc -= 2;
     argv += 2;

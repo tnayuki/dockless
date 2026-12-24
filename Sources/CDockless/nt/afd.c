@@ -6,10 +6,11 @@
 // meanwhile, and only a nonblocking socket's connect is left pending, for a select, an event or the completion
 // port to find done.
 //
-// A socket the container binds is bound on the Mac's loopback only (nothing of a container is reachable from
-// the network), at the port asked for when the host allows it, else at one of the host's choosing: the
-// container's ports are kept in a table (in this process), and a connection to one goes where it is.
+// The container's network is a Linux container's (sys/net.c): a socket it binds is on the Mac's loopback only, at the
+// published port or one of the host's choosing, recorded for the containers that may reach it; and where a
+// connection or a datagram goes, or that it may not, is net_dest's to say.
 #include "nt.h"
+#include "../sys/sys.h"
 #include <arpa/inet.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
@@ -22,8 +23,10 @@ typedef struct afd {
   uint32_t family, type, protocol, flags;
   uint8_t *context;  // what mswsock keeps with the socket (IOCTL_AFD_SET_CONTEXT), as given
   uint32_t ncontext;
-  int wildcard, outbound, listening, connecting, connected, nonblocking;
-  uint16_t guest_port;  // bound: the port the container asked for (the host's may be another)
+  int bound, claimed;  // claimed: its port is in the table below
+  uint16_t port;
+  int placed;  // placed: at an address or a port of the program's choosing, so on the Mac's loopback
+  int listening, connecting, connected, nonblocking;
   uint32_t connect_error;
   struct { int fd; uint32_t seq; } waiting[16];  // a listener's connections accepted, for IOCTL_AFD_ACCEPT
   int nwaiting;
@@ -33,6 +36,7 @@ typedef struct afd {
   struct { int fd; uint64_t iosb, event, apc, key; void *port; } req;  // a connect left pending (fd -1: none)
 } afd_t;
 
+static uint32_t sock_status(int e);
 static afd_t *going[64];  // the sockets whose connects are pending
 static int ngoing;
 
@@ -45,33 +49,56 @@ enum { EV_READ = 1, EV_WRITE = 4, EV_CLOSE = 8, EV_RESET = 16, EV_CONNECT = 64, 
 #define NOT_READY 0xc00000a3u  // STATUS_DEVICE_NOT_READY: would block
 #define TOO_SMALL 0xc0000023u
 
-static struct { uint16_t guest, host; int family; } ports[256];
-static int nports;
-static void port_map(int family, uint16_t guest, uint16_t host) {
+// the ports the container's sockets and http.sys hold, one owner each: on the host each is at a port of its own, so the
+// host does not refuse a second one (nt_lock held)
+static struct { int family, type; uint16_t port; } claims[1024];
+static int nclaims;
+static int claimed_at(int family, int type, uint16_t port) {
   int k = 0;
-  while (k < nports && !(ports[k].family == family && ports[k].guest == guest)) k++;
-  if (k == nports && nports < 256) nports++;
-  if (k < 256) ports[k] = (typeof(ports[0])){guest, host, family};
+  while (k < nclaims && !(claims[k].family == family && claims[k].type == type && claims[k].port == port)) k++;
+  return k < nclaims ? k : -1;
 }
-void nt_afd_port_map(int family, uint16_t guest, uint16_t host) { port_map(family, guest, host); }
-// the container's published ports (-p, the engine's --publish GUEST:HOST): a socket bound at the guest port is
-// bound at the host's, on the Mac's loopback, as a Linux container's is
-static struct { uint16_t guest, host; } published[32];
-static int npublished;
-void nt_afd_publish(const char *spec) {
-  const char *c = strchr(spec, ':');
-  if (npublished < 32 && atoi(spec) > 0) published[npublished].guest = (uint16_t)atoi(spec), published[npublished++].host = (uint16_t)atoi(c ? c + 1 : spec);
-}
-uint16_t nt_afd_published(uint16_t guest) {
-  for (int k = 0; k < npublished; k++) if (guest && published[k].guest == guest) return published[k].host;
+int nt_afd_claim(int family, int type, uint16_t port) {
+  if (claimed_at(family, type, port) >= 0) { errno = EADDRINUSE; return -1; }
+  if (nclaims == 1024) { errno = ENOBUFS; return -1; }
+  claims[nclaims].family = family;
+  claims[nclaims].type = type;
+  claims[nclaims++].port = port;
   return 0;
 }
-static void port_unmap(int family, uint16_t guest) {
-  for (int k = 0; k < nports; k++) if (ports[k].family == family && ports[k].guest == guest) { ports[k] = ports[--nports]; break; }
+void nt_afd_unclaim(int family, int type, uint16_t port) {
+  int k = claimed_at(family, type, port);
+  if (k >= 0) claims[k] = claims[--nclaims];
 }
-static uint16_t port_host(int family, uint16_t guest) {
-  for (int k = 0; k < nports; k++) if (ports[k].family == family && ports[k].guest == guest) return ports[k].host;
-  return guest;
+static uint16_t *port_of(struct sockaddr_storage *h);
+// a socket bound at a port of Windows's dynamic range no other holds, claimed (*port): net_bind's result. A client's
+// is bound on the host at that very port, its address left the any-address as net_bind leaves port 0's
+static int64_t bind_dynamic(int fd, int type, int client, struct sockaddr_storage *h, socklen_t hl, uint16_t *port) {
+  uint32_t first = arc4random_uniform(16384);
+  for (uint32_t k = 0; k < 16384; k++) {
+    uint16_t p = (uint16_t)(49152 + (first + k) % 16384);
+    if (nt_afd_claim(h->ss_family, type, p)) { if (errno == EADDRINUSE) continue; return -1; }
+    struct sockaddr_storage at = *h;
+    *port_of(&at) = htons(p);
+    int64_t r = client ? bind(fd, (struct sockaddr *)&at, hl) : net_bind(fd, &at, hl);
+    if (!r) { *port = p; return 0; }
+    int e = errno;
+    nt_afd_unclaim(h->ss_family, type, p);
+    errno = e;
+    if (r == -99 || e != EADDRINUSE) return r;
+  }
+  errno = EADDRINUSE;
+  return -1;
+}
+// NTSTATUS for net_dest's refusals (sys/net.c), a Linux errno: nothing listens there, or it is not to be reached
+static uint32_t dest_status(int e) { return sock_status(e == -ENETUNREACH_L ? ENETUNREACH : ECONNREFUSED); }
+// a socket's address (local) or its peer's, as the container has it: where a socket of the container's is on the
+// Mac's loopback, the port and address it was bound or connected at. The container's own is told as the loopback,
+// as it has no other interface (nt/net.c)
+static void view(int fd, struct sockaddr_storage *h, int local) {
+  net_view(fd, h, local);
+  if (h->ss_family == AF_INET && net_my_ip() && ((struct sockaddr_in *)h)->sin_addr.s_addr == htonl(net_my_ip()) && !local)
+    ((struct sockaddr_in *)h)->sin_addr.s_addr = htonl(INADDR_LOOPBACK);
 }
 
 // ---- addresses: Windows' SOCKADDRs (a 16-bit family, AF_INET6 23, then as BSD's) and the host's
@@ -125,15 +152,10 @@ static uint32_t addr_out(const struct sockaddr *h, uint64_t g, uint32_t room) {
 static uint16_t *port_of(struct sockaddr_storage *h) {
   return h->ss_family == AF_INET ? &((struct sockaddr_in *)h)->sin_port : &((struct sockaddr_in6 *)h)->sin6_port;
 }
-// the any-address, as the container bound it (the host's socket is on the loopback)
-static void unbound(struct sockaddr_storage *h) {
-  if (h->ss_family == AF_INET) ((struct sockaddr_in *)h)->sin_addr.s_addr = 0;
-  else ((struct sockaddr_in6 *)h)->sin6_addr = in6addr_any;
-}
 static uint32_t sock_status(int e) {
   switch (e) {
-    case EADDRINUSE: return 0xc0000a00u;  // STATUS_ADDRESS_ALREADY_EXISTS
-    case EADDRNOTAVAIL: return 0xc0000a02u;
+    case EADDRINUSE: return 0xc000020au;  // STATUS_ADDRESS_ALREADY_EXISTS
+    case EADDRNOTAVAIL: return 0xc0000207u;  // STATUS_INVALID_ADDRESS_COMPONENT
     case ECONNREFUSED: return 0xc0000236u;
     case ECONNRESET: return 0xc000020du;
     case ENETUNREACH: return 0xc000023cu;
@@ -156,7 +178,7 @@ void nt_afd_release(nt_handle *o) { put(afd_of(o)); }
 static void put(afd_t *a) {
   if (!a || --a->refs > 0) return;
   for (int k = 0; k < a->nwaiting; k++) close(a->waiting[k].fd);
-  if (a->guest_port) port_unmap(a->family == 23 ? AF_INET6 : AF_INET, a->guest_port);
+  if (a->claimed) nt_afd_unclaim(a->family == 23 ? AF_INET6 : AF_INET, (int)a->type, a->port);
   for (int k = 0; k < ngoing; k++) if (going[k] == a) going[k--] = going[--ngoing];
   free(a->context);
   free(a);
@@ -380,28 +402,26 @@ static uint32_t ioctl_on(nt_handle *o, afd_t *s, uint64_t *a) {
       struct sockaddr_storage h;
       socklen_t hl = addr_in(in + 4, inlen - 4, &h);
       if (!hl) return NT_INVALID;
-      uint16_t want = ntohs(*port_of(&h));
-      s->wildcard = h.ss_family == AF_INET ? !((struct sockaddr_in *)&h)->sin_addr.s_addr : IN6_IS_ADDR_UNSPECIFIED(&((struct sockaddr_in6 *)&h)->sin6_addr);
-      // (the Mac's loopback for the any-address and the container's own: bound there only)
-      if (h.ss_family == AF_INET) ((struct sockaddr_in *)&h)->sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-      else ((struct sockaddr_in6 *)&h)->sin6_addr = in6addr_loopback;
-      int one = 1;
+      int one = 1, any = h.ss_family == AF_INET ? !((struct sockaddr_in *)&h)->sin_addr.s_addr : IN6_IS_ADDR_UNSPECIFIED(&((struct sockaddr_in6 *)&h)->sin6_addr);
+      int client = any && !*port_of(&h);  // (Winsock's bind before a connect: net_bind leaves it on the any-address)
       if (nt_u32(in) == 1) setsockopt(o->fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one);  // AFD_SHARE_REUSE
-      if (nt_afd_published(want)) *port_of(&h) = htons(nt_afd_published(want));
-      int r = bind(o->fd, (struct sockaddr *)&h, hl);
-      if (r && want && (errno == EACCES || errno == EADDRINUSE) && port_host(h.ss_family, want) == want) {
-        *port_of(&h) = 0;  // (the host's choice, the container's port mapped to it)
-        r = bind(o->fd, (struct sockaddr *)&h, hl);
-      }
-      if (r) return sock_status(errno);
+      // (IPv6's port and IPv4's are bound apart, as Windows has them)
+      if (h.ss_family == AF_INET6 && !client && !IN6_IS_ADDR_V4MAPPED(&((struct sockaddr_in6 *)&h)->sin6_addr)) setsockopt(o->fd, IPPROTO_IPV6, IPV6_V6ONLY, &one, sizeof one);
+      uint16_t port = ntohs(*port_of(&h));
+      if (s->bound) return NT_INVALID;
+      if (port && !nt_afd_claim(h.ss_family, (int)s->type, port)) s->claimed = 1, s->port = port;
+      else if (port && nt_u32(in) != 1) return sock_status(errno);
+      int64_t r = port ? net_bind(o->fd, &h, hl) : bind_dynamic(o->fd, (int)s->type, client, &h, hl, &s->port);
+      if (!r && !port) s->claimed = 1;
+      if (r && s->claimed) nt_afd_unclaim(h.ss_family, (int)s->type, port), s->claimed = 0;
+      if (r) return sock_status(r == -99 ? EADDRNOTAVAIL : errno);
+      if (client && s->type == 2) net_listening(o->fd);  // (its port known, for answers to be sent to)
+      s->bound = 1;
+      s->placed = !client;
       struct sockaddr_storage got;
       socklen_t gl = sizeof got;
       getsockname(o->fd, (struct sockaddr *)&got, &gl);
-      uint16_t hostport = ntohs(*port_of(&got));
-      s->guest_port = want ? want : hostport;
-      if (s->guest_port != hostport) port_map(got.ss_family, s->guest_port, hostport);
-      *port_of(&got) = htons(s->guest_port);
-      if (s->wildcard) unbound(&got);
+      view(o->fd, &got, 1);
       return done(a, 0, out ? addr_out((struct sockaddr *)&got, out, outlen) : 0);
     }
     case AFD_GET_SOCK_NAME:
@@ -409,18 +429,16 @@ static uint32_t ioctl_on(nt_handle *o, afd_t *s, uint64_t *a) {
       struct sockaddr_storage h;
       socklen_t hl = sizeof h;
       if ((fn == AFD_GET_SOCK_NAME ? getsockname : getpeername)(o->fd, (struct sockaddr *)&h, &hl)) return sock_status(errno);
-      if (fn == AFD_GET_SOCK_NAME && s->guest_port && !s->outbound) {
-        *port_of(&h) = htons(s->guest_port);
-        if (s->wildcard) unbound(&h);
-      }
+      view(o->fd, &h, fn == AFD_GET_SOCK_NAME);
       uint32_t n = addr_out((struct sockaddr *)&h, out, outlen);
       return n ? done(a, 0, n) : TOO_SMALL;
     }
     case AFD_START_LISTEN: {  // {use SAN, backlog, delayed acceptance}
-      if (s->outbound || s->connecting || !s->guest_port) return NT_INVALID;
+      if (s->connected || s->connecting || !s->bound) return NT_INVALID;
       int backlog = inlen >= 8 ? (int)nt_u32(in + 4) : 16;
       if (listen(o->fd, backlog > 0 ? backlog : 16)) return sock_status(errno);
       s->listening = 1;
+      net_listening(o->fd);
       return done(a, 0, 0);
     }
     case AFD_CONNECT:
@@ -439,15 +457,20 @@ static uint32_t ioctl_on(nt_handle *o, afd_t *s, uint64_t *a) {
       struct sockaddr_storage h;
       socklen_t hl = addr_in(in + offset, length, &h);
       if (!hl) return NT_INVALID;
-      // (to the loopback, or to any: a port of the container's goes where it was bound)
-      int local = h.ss_family == AF_INET ? (ntohl(((struct sockaddr_in *)&h)->sin_addr.s_addr) >> 24 == 127 || !((struct sockaddr_in *)&h)->sin_addr.s_addr)
-                                         : IN6_IS_ADDR_LOOPBACK(&((struct sockaddr_in6 *)&h)->sin6_addr);
-      if (local) *port_of(&h) = htons(port_host(h.ss_family, ntohs(*port_of(&h))));
-      if (h.ss_family == AF_INET && !((struct sockaddr_in *)&h)->sin_addr.s_addr) ((struct sockaddr_in *)&h)->sin_addr.s_addr = htonl(INADDR_LOOPBACK);
       if (ea->listening || ea->connecting) return NT_INVALID;
-      // Winsock binds to the any-address before it connects: what goes out, on a socket of its own the host
-      // routes (the loopback one kept for a listener)
-      if (!local && ea->wildcard && !ea->outbound && ea->type == 1 && !ea->connected) {
+      struct sockaddr_storage asked = h;
+      any_to_loopback(&h);
+      int refused = net_dest(e->fd, &h);
+      if (refused) {
+        ea->connect_error = dest_status(refused);
+        return done(a, ea->connect_error, 0);
+      }
+      int local = h.ss_family == AF_INET ? ntohl(((struct sockaddr_in *)&h)->sin_addr.s_addr) >> 24 == 127
+                                         : IN6_IS_ADDR_LOOPBACK(&((struct sockaddr_in6 *)&h)->sin6_addr);
+      int mapped = h.ss_family == AF_INET6 && IN6_IS_ADDR_V4MAPPED(&((struct sockaddr_in6 *)&h)->sin6_addr) && ((struct sockaddr_in6 *)&h)->sin6_addr.s6_addr[12] == 127;
+      // bound at a port of its own, so on the loopback (IPv6's alone): what goes elsewhere goes on a socket the
+      // host routes
+      if (ea->placed && ea->type == 1 && !ea->connected && !local) {
         int fd = socket(h.ss_family, SOCK_STREAM, ea->protocol);
         if (fd < 0) return sock_status(errno);
         fcntl(fd, F_SETFD, FD_CLOEXEC);
@@ -456,9 +479,10 @@ static uint32_t ioctl_on(nt_handle *o, afd_t *s, uint64_t *a) {
         setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof one);
         close(e->fd);
         e->fd = fd;
-        ea->outbound = 1;
+        ea->placed = 0;
       }
       int r = connect(e->fd, (struct sockaddr *)&h, hl), err = r ? errno : 0;
+      if (!r || err == EINPROGRESS) { if (net_dir[0]) net_connected(e->fd, &asked, &h); else net_asked(e->fd, 0); }
       if (err == EINPROGRESS && !ea->nonblocking) {  // a blocking socket's: waited for here
         if (nt_wait_fd(e->fd, POLLOUT, -1) < 0) err = errno;
         else {
@@ -469,7 +493,7 @@ static uint32_t ioctl_on(nt_handle *o, afd_t *s, uint64_t *a) {
       // a loopback connect refused is known at once (the host answers it in its kernel): failed here, as on
       // Linux, and not later, where a refusal that comes as the program's select starts is taken for a connection
       // (curl then gives up instead of trying the next address)
-      if (err == EINPROGRESS && local && nt_wait_fd(e->fd, POLLOUT, 5) > 0) {
+      if (err == EINPROGRESS && (local || mapped) && nt_wait_fd(e->fd, POLLOUT, 5) > 0) {
         int se = 0;
         socklen_t el = sizeof se;
         if (!getsockopt(e->fd, SOL_SOCKET, SO_ERROR, &se, &el) && se) err = se;
@@ -506,6 +530,7 @@ static uint32_t ioctl_on(nt_handle *o, afd_t *s, uint64_t *a) {
       s->waiting[s->nwaiting].fd = fd;
       s->waiting[s->nwaiting++].seq = seq;
       uint32_t n = 0;
+      view(fd, &peer, 0);
       if (out && outlen >= 4) { nt_put32(out, seq); n = 4 + addr_out((struct sockaddr *)&peer, out + 4, outlen - 4); }
       return done(a, 0, n);
     }
@@ -534,7 +559,8 @@ static uint32_t ioctl_on(nt_handle *o, afd_t *s, uint64_t *a) {
       take(b, fd);
       socklen_t ml = sizeof me;
       getsockname(fd, (struct sockaddr *)&me, &ml);
-      if (s->guest_port) *port_of(&me) = htons(s->guest_port);
+      view(fd, &me, 1);
+      view(fd, &peer, 0);
       uint64_t got = 0;
       if (recvlen && out) {  // (the first data, waited for)
         wsabuf w = {out, recvlen};
@@ -567,14 +593,18 @@ static uint32_t ioctl_on(nt_handle *o, afd_t *s, uint64_t *a) {
         struct sockaddr_storage to;
         socklen_t tl = 0;
         if (fn == AFD_SEND_DATAGRAM) {
-          // TDI_CONNECTION_INFORMATION's RemoteAddress: a TRANSPORT_ADDRESS (count, then TA_ADDRESS: length,
-          // type, the address), its type and address a SOCKADDR's family and the rest
+          // TDI_CONNECTION_INFORMATION's RemoteAddressLength and RemoteAddress: a SOCKADDR by its length (seen from
+          // ltsc2025's mswsock), else a TRANSPORT_ADDRESS (count, then TA_ADDRESS: length, type, the address), its
+          // type and address a SOCKADDR's family and the rest
           uint64_t ta = inlen >= 104 ? nt_u64(in + 96) : 0;
-          if (!ta || nt_u32(ta) < 1) return NT_INVALID;
-          tl = addr_in(ta + 6, 2u + (nt_u32(ta + 4) & 0xffff), &to);
+          uint32_t tn = ta ? nt_u32(in + 88) : 0;
+          if (!ta) return NT_INVALID;
+          if (tn == 16 || tn == 28) tl = addr_in(ta, tn, &to);
+          else if (nt_u32(ta) >= 1) tl = addr_in(ta + 6, 2u + (nt_u32(ta + 4) & 0xffff), &to);
           if (!tl) return NT_INVALID;
-          struct sockaddr_in *t4 = (struct sockaddr_in *)&to;
-          if (to.ss_family == AF_INET && ntohl(t4->sin_addr.s_addr) >> 24 == 127) t4->sin_port = htons(port_host(AF_INET, ntohs(t4->sin_port)));
+          any_to_loopback(&to);
+          int e = net_dest(o->fd, &to);
+          if (e == -ENETUNREACH_L) return done(a, dest_status(e), 0);
         }
         ssize_t n = send_bufs(o->fd, b, count, tl ? (struct sockaddr *)&to : NULL, tl, block);
         if (n < 0) return errno == EAGAIN ? NOT_READY : done(a, sock_status(errno), 0);
@@ -600,6 +630,7 @@ static uint32_t ioctl_on(nt_handle *o, afd_t *s, uint64_t *a) {
           continue;
         }
         if (n < 0) return errno == EAGAIN ? NOT_READY : done(a, sock_status(errno), 0);
+        if (from) view(o->fd, &peer, 0);
         if (from) nt_put32(fromlen, addr_out((struct sockaddr *)&peer, from, room));
         return done(a, trunc ? 0x80000005u : 0, (uint64_t)n);
       }

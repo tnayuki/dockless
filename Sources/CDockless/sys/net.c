@@ -151,9 +151,26 @@ static int kept_in(int fd) {
   kept_asked = now;
   return is;
 }
+// for the Windows engine (nt/net.c), whose lookups and pings are no socket of the guest's: whether the outside is
+// closed to it, and where an echo request goes, the containers and the Mac all answering at the loopback
+int net_kept_in(void) { return closed || (net_dir[0] && kept_in(-1)); }
+static int engine_at(uint32_t a);
+int net_echo_dest(struct sockaddr_storage *ss) {
+  uint32_t a;
+  if (ss->ss_family == AF_INET6) return IN6_IS_ADDR_LOOPBACK(&((struct sockaddr_in6 *)ss)->sin6_addr) || !net_kept_in() ? 0 : -ENETUNREACH_L;
+  a = ntohl(((struct sockaddr_in *)ss)->sin_addr.s_addr);
+  if (a >> 24 == 127) return 0;
+  if (!net_dir[0] || (a != HOST_GATEWAY && !is_vnet(a))) return net_kept_in() ? -ENETUNREACH_L : 0;
+  if (a == HOST_GATEWAY ? net_kept_in() : !reach_ok(a)) return -ENETUNREACH_L;
+  if (a != HOST_GATEWAY && a != my_ip && !engine_at(a)) return -113;  // (EHOSTUNREACH)
+  ((struct sockaddr_in *)ss)->sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+  return 0;
+}
 // where a datagram for nobody goes in a container kept in: the discard port, not the port asked for, which
 // on the Mac's loopback may be a program of the Mac's (its resolver)
 #define NOBODY 9
+// a Windows container's datagrams for nobody go there too, kept in or not (run.c)
+int net_datagrams_kept;
 // a container kept in, to an address outside or the Mac's: on loopback to the helper that decides (egress.c),
 // which is told where this socket is to go by its port; its name server's datagrams; else not reached
 static int outside(int fd, struct sockaddr_storage *ss, uint32_t a, int port) {
@@ -230,7 +247,7 @@ int net_dest(int fd, struct sockaddr_storage *ss) {
     int hp = reg_get(sock_proto(fd), a, ntohs(s6->sin6_port));
     if (hp < 0 && strcmp(sock_proto(fd), "udp")) return -111;
     if (hp < 0) {  // a UDP connect sends nothing (musl probes families this way)
-      if (!kept_in(fd)) return 0;
+      if (!net_datagrams_kept && !kept_in(fd)) return 0;
       hp = NOBODY;
       if (IN6_IS_ADDR_LOOPBACK(&s6->sin6_addr)) { s6->sin6_port = htons(hp); return 0; }
     }
@@ -250,7 +267,7 @@ int net_dest(int fd, struct sockaddr_storage *ss) {
   if (!reach_ok(target)) return -ENETUNREACH_L;
   int hp = reg_get(sock_proto(fd), target, vp);
   if (hp < 0 && strcmp(sock_proto(fd), "udp")) return -111;
-  if (hp < 0) { if (!kept_in(fd)) return 0; hp = NOBODY; }  // as above
+  if (hp < 0) { if (!net_datagrams_kept && !kept_in(fd)) return 0; hp = NOBODY; }  // as above
   s->sin_addr.s_addr = htonl(0x7f000001); s->sin_port = htons(hp);
   return 0;
 }
@@ -356,6 +373,23 @@ static uint64_t start_time(pid_t pid) {
   struct proc_bsdinfo bi;
   if (proc_pidinfo(pid, PROC_PIDTBSDINFO, 0, &bi, sizeof bi) != sizeof bi) return 0;
   return bi.pbi_start_tvsec * 1000000 + bi.pbi_start_tvusec;
+}
+// whether a container runs at an address: known once it has listened (net_listening)
+static int engine_at(uint32_t a) {
+  char dir[1100], prefix[40], ip[16];
+  ipstr(a, ip);
+  snprintf(dir, sizeof dir, "%s/engines", net_dir);
+  int pl = snprintf(prefix, sizeof prefix, "%s-", ip), found = 0;
+  DIR *d = opendir(dir);
+  struct dirent *e;
+  while (d && !found && (e = readdir(d))) {
+    int pid;
+    unsigned long long rec;
+    if (strncmp(e->d_name, prefix, (size_t)pl) || strchr(e->d_name + pl, '.')) continue;
+    found = sscanf(e->d_name + pl, "%d-%llu", &pid, &rec) == 2 && pid > 0 && start_time(pid) == rec;
+  }
+  if (d) closedir(d);
+  return found;
 }
 void net_listening(int fd) {
   if (!net_dir[0]) return;

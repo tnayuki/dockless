@@ -168,6 +168,7 @@ extension API {
             }
             c.ip = allocateIP()
         }
+        if windows != nil { try windowsNetworks(networkOwner(c).networks.keys) }
         // ports: the bindings, a free one where no host port is given; every exposed one with -P
         var binds = hc["PortBindings"] as? [String: [[String: Any]]] ?? [:]
         if hc["PublishAllPorts"] as? Bool == true { for k in (cfg["ExposedPorts"] as? [String: Any] ?? [:]).keys where binds[k] == nil { binds[k] = [["HostPort": ""]] } }

@@ -2,8 +2,8 @@
 // Linux container's root (WindowsImage), its processes x64 Windows user mode on the NT engine (`dockless run
 // --windows`, Sources/CDockless/nt), which finds the program on PATH as CreateProcess does. The rest is
 // a Linux container's: the monitor, the log, wait, attach, stop, rm, exec (a process its engine makes:
-// nt/exec.c). What a Windows container does not have yet (docker cp, tmpfs) is refused rather than half done. Its published ports (TCP's) are given to the engine, whose
-// sockets and http.sys listen at them on the Mac's loopback. Its bind mounts and volumes (-v HOST:C:\DIR) go on
+// nt/exec.c). What a Windows container does not have yet (docker cp, tmpfs) is refused rather than half done. Its network is a
+// Linux container's (address, hosts file, published TCP ports, --no-outbound). Its bind mounts and volumes (-v HOST:C:\DIR) go on
 // C: as a Linux container's on its root, at the overlay's path of DIR, lowercased as Windows Server makes it.
 import Darwin
 import Foundation
@@ -26,6 +26,14 @@ extension API {
             _ = try windowsGuest(m.target)
         }
         if given("Devices") || given("DeviceRequests") { throw APIError(400, "a Windows container has no devices") }
+    }
+
+    // lock held: the networks a Windows container is to be on. One that lists what it allows outside is refused, as the
+    // engine has no helper for Windows programs yet and would let nothing out
+    static func windowsNetworks(_ names: some Sequence<String>) throws {
+        for n in names where network(n)?.options[Egress.option] != nil {
+            throw APIError(400, "a Windows container cannot be on network \(n) yet: it has a list of allowed hosts (\(Egress.option))")
+        }
     }
 
     // a mount's destination in a Windows container (C:\DIR, c:/dir) as the engine's overlay has it (/dir): on C:,
@@ -80,8 +88,12 @@ extension API {
         let hives = WindowsImage.deltaDirs(container: c.short).flatMap { ["--hives", $0] }
         let volumes = try mounts(c, guest: windowsGuest).flatMap { ["-v", $0] }
         l.args = (c.tty ? ["-t"] : []) + ["--path-cache", "1", "--lower", lower, "--accept-execs"] + volumes
+        // its network, as a Linux container's (API/Launch.swift)
+        try windowsNetworks(networkOwner(c).networks.keys)
+        l.args += ["--net", netDir, "--ip", c.ip, "--hosts", "hosts.\(c.short)"]
+        if keptIn(c) { l.args.append("--no-outbound") }
+        l.args += portsToPublish(c).filter { $0.proto == "tcp" }.flatMap { ["-p", "\($0.guest):\($0.host)"] }
         l.args += ["--windows", c.rootfs, "--cwd", wd, "--hostname", hostname]
-        l.args += c.ports.filter { $0.proto == "tcp" }.flatMap { ["--publish", "\($0.guest):\($0.host)"] }
         l.args += hives + [first] + argv.dropFirst()
         return l
     }

@@ -5,6 +5,11 @@
 #include "sys/sys.h"
 #include "vm/vcpu.h"
 
+// nt/net.c: the Windows containers' guest programs beside dockless, NULL one not there
+const char *nt_nsp_path(void);
+const char *nt_icmp_path(void);
+const char *nt_tls_path(void);
+
 static void crash(int sig, siginfo_t *si, void *uc);
 static int mkdirs(const char *path);
 
@@ -145,8 +150,6 @@ static char **env_or_default(const dkl_options *o) {
 // The container's -v HOST:GUEST[:OPTIONS] in the table (sys/path.c) and in the overlay's trees, their places made: a
 // Linux container's (dkl_exec) and a Windows one's (vm/task.c, GUEST its C: path as the overlay has it). 0, or
 // the error the start fails with (said on stderr)
-const char *const *dkl_win_mounts;
-int dkl_win_nmounts;
 int dkl_apply_mounts(const char *const *mounts, int n, const char *rootbuf) {
   // bind mounts, parent first whatever the order of the -v's (-v vol:/app/node_modules after -v .:/app): the
   // place in the container made, then the table. /etc/hosts and /etc/resolv.conf mounted are the guest's own
@@ -203,6 +206,29 @@ int dkl_apply_mounts(const char *const *mounts, int n, const char *rootbuf) {
       if (ov_ns_mount(host, g, ro)) { fprintf(stderr, "dockless: -v %s: a volume of names in a container whose root has none (made before dockless 0.4.0)\n", mounts[k]); return -22; }
     } else sys_mount(host, g, ro | caller << 1);
   }
+  return 0;
+}
+
+// A Windows container's engine (vm/task.c) made ready as a Linux one is, before it reads anything of the image's: its
+// network, and the sandbox, with what it reads beside its root: its layers' registry deltas (--hives, among
+// its options), its guest programs (nt/net.c), and the Mac's resolver, which it looks names up with (nt/net.c), unless
+// it is kept in: a query would carry data out. root: C:'s directory, resolved. 0, or the start fails (said on stderr)
+const dkl_options *dkl_win_options;
+int dkl_win_enter(const char *rootbuf, const char *self, int argc, char **argv) {
+  const dkl_options *o = dkl_win_options;
+  if (o && o->egress) { fprintf(stderr, "dockless: --egress: not for a Windows container yet\n"); return -1; }
+  if (o && o->no_outbound) {
+    if (!o->net_dir || !o->ip) { fprintf(stderr, "dockless: --no-outbound needs --net and --ip\n"); return -1; }
+    sys_net_close();
+  }
+  if (o && o->net_dir && o->ip) sys_net_config(o->net_dir, o->ip, (char **)o->publish, o->npublish);
+  net_datagrams_kept = 1;
+  vm_exec_listen();
+  for (int k = 0; k + 1 < argc && !strncmp(argv[k], "--", 2); k += 2) if (!strcmp(argv[k], "--hives")) sandbox_read(argv[k + 1]);
+  const char *beside[] = {nt_nsp_path(), nt_icmp_path(), nt_tls_path()};
+  for (size_t k = 0; k < sizeof beside / sizeof *beside; k++) if (beside[k]) sandbox_read(beside[k]);
+  if (!sys_net_closed()) sandbox_resolver();
+  enter_sandbox(rootbuf, self);
   return 0;
 }
 
@@ -315,8 +341,9 @@ int dkl_main(int argc, char **argv) {
       w[n++] = (char *)v;
       for (int k = 0; k < nenv; k++) { w[n++] = "--setenv"; w[n++] = envs[k]; }
       for (int k = i + 2; k < argc; k++) w[n++] = argv[k];
-      dkl_win_mounts = mnts;  // (the -v's before it: put in place once C: is, vm/task.c)
-      dkl_win_nmounts = o.nmounts;
+      o.publish = pubs;
+      o.mounts = mnts;
+      dkl_win_options = &o;  // (those before it: dkl_win_enter)
       x86_cache_dir();
       return dkl_winx64_main(n, w);
     }

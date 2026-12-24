@@ -76,6 +76,8 @@ extension API {
             let c = try mustContainer(b["Container"] as? String ?? "")
             let (networksBefore, configBefore) = (c.networks, c.hostConfig)
             if p[2] == "connect" {
+                // (one that shares c's network too)
+                if containers.values.contains(where: { $0.windows && networkOwner($0) === c }) { try windowsNetworks([n.name]) }
                 if n.name == "none" ? !c.networks.isEmpty : c.networks["none"] != nil { throw APIError(403, noneAlone) }
                 // (its engine's sandbox was closed to the outside as it started, and does not open again; nor is a helper
                 // started later. One it has takes what the new network allows at once)

@@ -273,10 +273,10 @@ void nt_port_post(void *port, uint64_t key, uint64_t apc, uint32_t st, uint64_t 
 void nt_io_done(nt_handle *o, uint64_t *a, uint32_t st);
 uint32_t nt_afd_open(const char *name, uint64_t hp, uint64_t io, uint64_t ea, uint32_t ealen);
 uint32_t nt_afd_ioctl(nt_handle *o, uint64_t *a);
+// a port of the container's taken for a socket (AF_INET or AF_INET6; 1 a stream, 2 datagrams): 0, or -1 and errno
+int nt_afd_claim(int family, int type, uint16_t port);
+void nt_afd_unclaim(int family, int type, uint16_t port);
 int nt_afd_is(const nt_handle *o);
-void nt_afd_port_map(int family, uint16_t guest, uint16_t host);
-void nt_afd_publish(const char *spec);  // --publish GUEST:HOST
-uint16_t nt_afd_published(uint16_t guest);  // the host's port the guest's is published at, 0 none  // a port of the container's, where it is on the host
 // a request left pending, done later from any thread (nt/pend.c)
 typedef struct nt_op {
   struct nt_op *next, *qnext;  // all pending requests'; a module's own list's

@@ -5,6 +5,7 @@
 // engine this layer learned from) answers them: a machine with no network interface but the loopback, whose
 // names resolve as the Mac resolves them. And DocklessIcmp, the device of the ICMP functions' DLL (windows/guest/icmp.c).
 #include "nt.h"
+#include "../sys/sys.h"
 #include <arpa/inet.h>
 #include <ifaddrs.h>
 #include <limits.h>
@@ -197,6 +198,35 @@ uint32_t nt_nsi_ioctl(uint64_t *a) {
   return 0xc00000bbu;  // STATUS_NOT_SUPPORTED
 }
 
+// host's addresses in the container's hosts file (the server's: localhost, its own name, host.docker.internal, the
+// containers it shares a network with), as SOCKADDRs in b: how many; -1 when the name is not there
+static int hosts_named(const char *host, int family, uint8_t b[][28], unsigned cap) {
+  char path[1300], line[4096];
+  if (!net_dir[0]) return -1;
+  snprintf(path, sizeof path, "%s/%s", net_dir, net_hosts);
+  FILE *f = fopen(path, "r");
+  if (!f) return -1;
+  size_t len = strlen(host);
+  if (len && host[len - 1] == '.') len--;
+  unsigned n = 0;
+  int found = 0;
+  while (fgets(line, sizeof line, f)) {
+    char *save, *ip = strtok_r(line, " \t\n", &save), *name;
+    int is = 0;
+    while (ip && !is && (name = strtok_r(NULL, " \t\n", &save))) is = strlen(name) == len && !strncasecmp(name, host, len);
+    if (!is) continue;
+    found = 1;
+    uint8_t a[16];
+    int v6 = inet_pton(AF_INET6, ip, a) == 1;
+    if ((!v6 && inet_pton(AF_INET, ip, a) != 1) || n == cap || (family && family != (v6 ? AF_INET6 : AF_INET))) continue;
+    memset(b[n], 0, 28);
+    b[n][0] = v6 ? 23 : 2;
+    memcpy(b[n++] + (v6 ? 8 : 4), a, v6 ? 16 : 4);
+  }
+  fclose(f);
+  return found ? (int)n : -1;
+}
+
 // NtDeviceIoControlFile on DocklessDns: IOCTL 0x222000, in a service GUID and a UTF-16 host name (528
 // bytes), out Windows socket addresses, each as large as a SOCKADDR_IN6 (28 bytes)
 uint32_t nt_dns_ioctl(uint64_t *a) {
@@ -218,10 +248,16 @@ uint32_t nt_dns_ioctl(uint64_t *a) {
   struct addrinfo hints = {.ai_socktype = SOCK_STREAM}, *list = NULL;
   if (service == 0x90035 && rr == 1) hints.ai_family = AF_INET;  // (SVCID_DNS of type A, AAAA)
   if (service == 0x90035 && rr == 28) hints.ai_family = AF_INET6;
-  nt_unlock();  // (the other threads go on while the Mac looks it up)
-  int error = getaddrinfo(host, NULL, &hints, &list);
-  nt_lock();
-  unsigned count = 0;
+  uint8_t known[32][28];
+  int here = hosts_named(host, hints.ai_family, known, cap), error = 0;
+  if (here > 0 && user_write(self->mm, out, known, 28 * (size_t)here)) return NT_FAULT;
+  if (here < 0 && net_kept_in()) error = EAI_NONAME;  // (nothing is asked outside: a query's name could carry data out)
+  else if (here < 0) {
+    nt_unlock();  // (the other threads go on while the Mac looks it up)
+    error = getaddrinfo(host, NULL, &hints, &list);
+    nt_lock();
+  }
+  unsigned count = here > 0 ? (unsigned)here : 0;
   for (struct addrinfo *r = list; r && count < cap; r = r->ai_next) {
     if (r->ai_family != AF_INET && r->ai_family != AF_INET6) continue;
     uint8_t b[28] = {0};
@@ -252,7 +288,7 @@ typedef struct {  // (windows/guest/icmp.c's)
 } echo_ask;
 typedef struct {
   uint64_t sent;
-  uint32_t room, v6;
+  uint32_t room, v6, asked;  // asked: the IPv4 address asked for, when another answers for it (0: none does)
   uint16_t id, seq;
 } echo_wait;
 enum {  // IP_STATUS
@@ -369,7 +405,7 @@ static void echo_ready(nt_op *op) {
     if (h > n || !echo_mine(w, b + h, (uint32_t)n - h, &status)) continue;
     uint32_t len = status ? 0 : (uint32_t)n - h - 8;
     if (w->v6) echo_end(op, &from.v6.sin6_addr, from.v6.sin6_scope_id, status, b + 8, len, 0, 0);
-    else echo_end(op, b + 12, 0, status, b + h + 8, len, b[8], b[1]);
+    else echo_end(op, w->asked ? (const void *)&w->asked : b + 12, 0, status, b + h + 8, len, b[8], b[1]);
     return;
   }
   if (nt_now_ms() >= op->until) echo_end(op, NULL, 0, IP_TIMED_OUT, NULL, 0, 0, 0);
@@ -426,7 +462,12 @@ uint32_t nt_icmp_ioctl(nt_handle *o, uint64_t *a) {
     memcpy(&from.v4.sin_addr, q.from, 4);
   }
   static const uint8_t any[16];
-  int err = memcmp(q.from, any, 16) && bind(fd, &from.s, sl) ? errno : 0;
+  struct sockaddr_storage way = {0};
+  memcpy(&way, &to, sl);
+  int no = net_echo_dest(&way), err = !no ? 0 : no == -ENETUNREACH_L ? ENETUNREACH : EHOSTUNREACH;
+  if (!err && !q.v6 && memcmp(&((struct sockaddr_in *)&way)->sin_addr, q.to, 4)) memcpy(&w->asked, q.to, 4);
+  memcpy(&to, &way, sl);
+  if (!err && memcmp(q.from, any, 16) && bind(fd, &from.s, sl)) err = errno;
   // (macOS fragments an ICMP socket's packets whatever IP_DONTFRAG says: one too large is told here)
   int mtu = !err && !q.v6 && q.df ? way_mtu(&to.s, sl) : 0;
   if (mtu && 28 + len > (uint32_t)mtu) err = EMSGSIZE;

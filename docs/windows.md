@@ -40,8 +40,9 @@ With the Docker CLI connected to dockless:
 - Outbound networking: TCP to the Mac's network, and host names resolved as the Mac resolves them
   (`curl http://example.com/`). HTTPS through Schannel (`curl https://...`, PowerShell's
   `Invoke-WebRequest`), roots the image lacks fetched by Windows as it fetches them, also from the
-  container's first program (`docker run ... curl https://...`). UDP sockets are there but not yet
-  tried with a program.
+  container's first program (`docker run ... curl https://...`). UDP, `ping`.
+- Docker networks: other containers by name, `host.docker.internal` for the Mac, `--network none` and
+  `--internal` networks enforced as for [Linux containers](usage.md#containers-without-outside-access).
 - Threads (each NT thread a thread of the engine), so programs that resolve names or wait on
   helper threads run, and the thread pool (worker factories, wait completion packets, timers).
 - lsass and the service control manager, started with the container as Windows starts them, and the
@@ -105,7 +106,7 @@ not found as given is looked up in its directory's listing.
 
 `docker run` starts the engine as for a Linux container, with `--windows`:
 
-    dockless run --lower CHAIN --windows C_DIR --cwd DIR --hostname NAME PROGRAM ARGS...
+    dockless run --lower CHAIN --net DIR --ip IP --hosts FILE --windows C_DIR --cwd DIR --hostname NAME PROGRAM ARGS...
 
 The engine finds the program as CreateProcess finds it (a bare name through the container's PATH,
 `.exe` added). The engine maps the image's ntdll, the program and the API set schema, builds the PEB,
@@ -256,8 +257,7 @@ was learned at this boundary, looking at what it sends: the control channel
 set; HttpServerBindingProperty binds one to a request queue's handle) and adds their URLs, each with
 its context (IIS's site); a request queue is a file `\Device\Http\ReqQueue\<name>`, made by WAS and
 opened by the worker processes by its name. A URL's port is listened on, on the Mac's loopback as a
-socket of the container's is (at the host's port it is published at, else at that port when it is
-free, else at one the host picks, which the container's own connections to the port are sent to). A thread of the engine's accepts the
+socket of the container's is (below). A thread of the engine's accepts the
 connections and reads the requests; each goes to the queue of the group with the longest URL path it
 falls under (404 when none), to a receive pending on the queue, or kept for the next; and a demand
 start pending on the queue (WAS's) is done when a request finds no receiver, so WAS starts a worker
@@ -401,14 +401,26 @@ a completion port, a socket, a child, a read of a pipe) gives it up while it wai
 
 A socket (`\Device\Afd\Endpoint`) is a host socket. Its requests are done when they are made,
 except a nonblocking connect, which a select, an event or the completion port the socket is tied to
-finds done. A socket the container binds is bound on the Mac's loopback, at the host's port its port is
-published at (`-p`, given the engine as `--publish GUEST:HOST`), else at its own when that is free, else
-at one the host picks (the container's connections to its port sent there); one that connects out
-goes through the Mac's routing. `\Device\Nsi` answers as a machine with only a loopback interface.
+finds done. `\Device\Nsi` answers as a machine with only a loopback interface.
+
+The network is a Linux container's (`sys/net.c`, [architecture.md](architecture.md#security)). A container has an address
+in 10.89.0.0/16. A socket it binds is on the Mac's loopback, at the port `-p` publishes or one the host picks, and
+is recorded for the containers that may connect to it. A connection to the container's own loopback finds only the
+container's own ports, not the Mac's: those are at `host.docker.internal`. A datagram to one nothing holds goes nowhere.
+A port Windows is to pick is a free one of the container's from 49152 up. IPv4's port and IPv6's are bound apart.
+
+The engine enters the Linux engine's Seatbelt profile before it reads the image. The profile also lets it read
+the registry deltas (`--hives`) and the guest programs beside `bin/dockless`, and ask the Mac's resolver.
+All of the container's processes, its services and its execs run in that one engine. On `--network none` or `--internal`
+networks alone (`--no-outbound`) the profile allows the loopback only and not the resolver; the engine
+refuses the Mac and other networks' containers, and names it cannot find in the hosts file. Networks with a list of allowed
+hosts (`dockless.egress.allow`) are refused for Windows containers, as there is no helper for them yet.
+
 Names resolve through a Winsock name provider of dockless's own, `dockless-nsp-x86_64.dll`
 (`windows/guest/nsp.c`, built by `make windows` beside `bin/dockless`, with no C runtime), which
 the engine puts in the Winsock catalog in place of the DNS one; it asks the engine
-(`\\.\DocklessDns`), which asks the Mac's resolver.
+(`\\.\DocklessDns`), which looks in the container's hosts file (its own name, the containers it shares a network with,
+`host.docker.internal`) and then asks the Mac's resolver.
 
 `ping`, `tracert`, .NET's `Ping` and WMI's `Win32_PingStatus` (`Test-Connection`) use iphlpapi's ICMP functions
 (`IcmpSendEcho` and its kin), which on Windows are answered by the kernel's network stack through the NSI service's
@@ -418,11 +430,12 @@ Microsoft's, which fail). It asks the engine (`\\.\DocklessIcmp`, `nt/net.c`), w
 IPv6's, on an unprivileged ICMP socket of the Mac's, and fills the caller's reply buffer in when the answer, an error
 about it (unreachable, TTL expired) or the end of the time comes. macOS does not mark such packets not to be
 fragmented: with `ping -f`, one larger than the interface's MTU is told as too big, but a smaller MTU on the way is
-not found. IP options (`ping -r`, `-s`) are refused. The thread pool's workers wait alertably, so an APC queued to
+not found. Another container answers once it has listened on a port; before that it is told as unreachable.
+IP options (`ping -r`, `-s`) are refused. The thread pool's workers wait alertably, so an APC queued to
 one while it did a work item runs, which is how the WMI provider is told of its answer.
 
-Nothing here sandboxes untrusted code: a Windows container's processes run with the engine's
-access to the Mac, as dockless's do. `NtQueryLicenseValue` answers that no value is there.
+A Windows container's processes run with the engine's access to the Mac, which its Seatbelt profile bounds. Nothing
+here is audited against untrusted code: use trusted images only. `NtQueryLicenseValue` answers that no value is there.
 
 ### Mounts and exec
 
