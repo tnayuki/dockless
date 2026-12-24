@@ -346,6 +346,15 @@ uint32_t nt_http_ioctl(nt_handle *o, uint64_t *a);
 int nt_http_is(const nt_handle *o);
 void nt_http_retain(nt_handle *o);
 void nt_http_closed(nt_handle *o);
+uint32_t nt_tls_open(uint64_t hp, uint64_t io);  // the TLS program's device (nt/http.c), and what it asks there
+uint32_t nt_tls_ioctl(uint64_t *a);
+const char *nt_tls_path(void);  // the program (make windows), NULL if it is not there
+int nt_start_own(const char *name);  // a program of System32 (or the engine's own) started as LocalSystem (nt_lock held)
+// its certificate bindings (nt/httpcfg.c)
+typedef struct { uint8_t hash[64]; uint32_t hash_len, flags; uint16_t store[128]; } nt_ssl_bind;
+uint32_t nt_http_config(uint32_t code, uint64_t in, uint32_t inlen, uint64_t out, uint32_t outlen, uint64_t *info);
+struct sockaddr_storage;
+int nt_ssl_binding(const struct sockaddr_storage *local, uint16_t port, const char *sni, nt_ssl_bind *b);
 void nt_afd_poll(void);
 void nt_afd_retain(nt_handle *o);
 void nt_afd_release(nt_handle *o);
@@ -388,6 +397,9 @@ int nt_system_starting(void);  // automatic services still starting (nt/syscall.
 extern uint64_t nt_scm_started, nt_lsass_pid;  // when services.exe started; lsass.exe's id (nt/process.c)
 extern int nt_scm_running;  // services.exe started beside the first process (nt/process.c)
 extern void nt_reg_set_dword(const char *key, const char *name, uint32_t v);
+void nt_reg_set(const char *key, const char *name, uint32_t type, const void *d, uint32_t n);
+void nt_reg_make(const char *key);
+void nt_reg_delete(const char *key);
 int nt_procs_running(void);
 uint64_t nt_committed(struct nt_task *nt);
 uint32_t nt_process_list(uint64_t buf, uint32_t len, uint64_t rl);

@@ -363,13 +363,13 @@ int nt_scm_running;  // services.exe was started (its "started" event is then it
 uint64_t nt_scm_started;  // (nt_now_ms) when
 uint64_t nt_lsass_pid;    // lsass.exe's process id
 
-// one of the system's processes (lsass.exe, services.exe), beside the container's first; none if the image has
-// no such file (nanoserver's own set)
-static void start_service(const char *name) {
+// one of the system's processes (lsass.exe, services.exe) or the engine's own (http.sys's TLS program), beside the
+// container's first: 0, or -1 when it did not start, as when the image has no such file (nanoserver's own set)
+int nt_start_own(const char *name) {
   char rel[300];
   struct stat st;
   snprintf(rel, sizeof rel, "Windows/System32/%s", name);
-  if (nt_fs_find(rel, sizeof rel, &st) || !S_ISREG(st.st_mode)) return;
+  if (nt_fs_find(rel, sizeof rel, &st) || !S_ISREG(st.st_mode)) return -1;
   char **argv = calloc(8, sizeof *argv), num[32];
   uint64_t pid = nt_new_id();
   nt_new_id();
@@ -384,7 +384,6 @@ static void start_service(const char *name) {
   argv[n++] = dupstr(exe);
   int null = open("/dev/null", O_RDWR | O_CLOEXEC), fds[3] = {null, 2, 2};
   uint32_t err = 0;
-  nt_lock();
   if (!strcasecmp(name, "lsass.exe"))  // (its process id, which wininit writes before lsass reads it)
     nt_lsass_pid = pid, nt_reg_set_dword("\\REGISTRY\\MACHINE\\System\\ControlSet001\\Control\\Lsa", "LsaPid", (uint32_t)pid);
   int was = self->nt->system;
@@ -393,9 +392,9 @@ static void start_service(const char *name) {
   self->nt->system = was;
   if (pr) nt_proc_put(pr);
   if (pr && !strcasecmp(name, "services.exe")) nt_scm_running = 1, nt_scm_started = nt_now_ms();
-  nt_unlock();
   close(null);
   NT_LOG("  %s: %s (%#x)\n", name, pr ? "started" : "not started", err);
+  return pr ? 0 : -1;
 }
 
 // the system's processes beside the first, as LocalSystem, as a Windows container starts them: lsass (logons,
@@ -405,7 +404,9 @@ void nt_start_services(void) {
   const char *what = getenv("DOCKLESS_WINDOWS_SERVICES");
   char list[512];
   strlcpy(list, what && strchr(what, '.') ? what : "lsass.exe,services.exe", sizeof list);
-  for (char *save = NULL, *name = strtok_r(list, ",", &save); name; name = strtok_r(NULL, ",", &save)) start_service(name);
+  nt_lock();
+  for (char *save = NULL, *name = strtok_r(list, ",", &save); name; name = strtok_r(NULL, ",", &save)) nt_start_own(name);
+  nt_unlock();
 }
 
 static uint32_t create(uint64_t *a) {

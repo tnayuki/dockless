@@ -136,7 +136,11 @@ static int find(const char *rel, struct ovr *o, char *canon, size_t cn) {
   return 0;
 }
 
+// the engine's own program (nt/http.c's), in System32 as far as it is asked for by its name: its host path
+static const char *own(const char *rel) { return strcasecmp(rel, "Windows/System32/dockless-tls.exe") ? NULL : nt_tls_path(); }
+
 int nt_fs_find(char *rel, size_t n, struct stat *st) {
+  if (own(rel)) return stat(own(rel), st) ? -errno : 0;
   if (!layers()) {
     if (!fstatat(self->nt->root, *rel ? rel : ".", st, 0)) return 0;
     if (errno != ENOENT || !strchr(rel, '/')) return -errno;
@@ -182,6 +186,13 @@ int nt_fs_mkdir(const char *rel) {
 int nt_fs_open(const char *rel, int flags, uint64_t *base, uint64_t *len) {
   *base = 0;
   *len = 0;
+  if (own(rel)) {
+    if ((flags & O_ACCMODE) != O_RDONLY || (flags & O_TRUNC)) return -EROFS;
+    int fd = open(own(rel), O_RDONLY | O_CLOEXEC);
+    struct stat st;
+    if (fd >= 0 && !fstat(fd, &st)) *len = (uint64_t)st.st_size;
+    return fd < 0 ? -errno : fd;
+  }
   if (!layers()) {
     int fd = openat(self->nt->root, *rel ? rel : ".", flags | O_CLOEXEC, 0644);
     struct stat st;

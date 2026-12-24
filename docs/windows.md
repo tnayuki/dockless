@@ -52,20 +52,23 @@ With the Docker CLI connected to dockless:
   `docker exec` (below).
 
 What does not, yet: `docker cp`, tmpfs mounts, a terminal (`-t`), GUI programs, services that need
-drivers or the network beyond the loopback (some fail to start, which the SCM logs and goes past),
-and DiagTrack (telemetry), which fails fast as it starts (a `Windows hard error 0xd0000409` on
-stderr). IIS (`mcr.microsoft.com/windows/servercore/iis`) serves pages through the engine's http.sys
+drivers or the network beyond the loopback (some fail to start, which the SCM logs and goes past), and
+DiagTrack (telemetry), which fails fast as it starts (a `Windows hard error 0xd0000409` on stderr).
+IIS (`mcr.microsoft.com/windows/servercore/iis`) serves pages through the engine's http.sys
 (below): `docker run -d -p 8080:80` with its own entry point (ServiceMonitor), and the default site
 answers at `http://localhost:8080/` (the first request takes some ten seconds, while WAS starts the
 worker process). ASP.NET (`mcr.microsoft.com/dotnet/framework/aspnet`) compiles and runs its pages:
-request bodies are read (with a length or chunked) and responses flushed in parts. A worker process
-of IIS runs one request at a time, and a slow page holds back the others: most likely (seen from
-outside only) as IIS asks for Windows's license policy
-(`NtQuerySystemInformation(SystemPolicyInformation)`) as it sets up its requests, which dockless has
-no answer to and makes none up for. More worker processes run more requests at once, as an
-application pool's `maxProcesses` sets (`appcmd set apppool DefaultAppPool
-/processModel.maxProcesses:4`), each with an application state and in-process sessions of its own.
-Not yet: HTTPS bindings, HTTP/2, and http.sys's logging and response cache.
+request bodies are read (with a length or chunked) and responses flushed in parts. HTTPS bindings
+work (`New-IISSiteBinding`, `netsh http add sslcert`, HttpListener's `https://` prefixes), by address
+or by name (SNI), with a certificate of the container's own LocalMachine store; they need
+`make windows`. A binding IIS is given while it runs is taken up when W3SVC is started again: changes
+to a directory are not told to its watchers yet. A worker process of IIS runs one request at a time, and a
+slow page holds back the others: most likely (seen from outside only) as IIS asks for Windows's license policy
+(`NtQuerySystemInformation(SystemPolicyInformation)`) as it sets up its requests, which dockless has no
+answer to and makes none up for. More worker processes run more requests at once, as an application
+pool's `maxProcesses` sets (`appcmd set apppool DefaultAppPool /processModel.maxProcesses:4`), each with
+an application state and in-process sessions of its own. Not yet: client certificates, HTTP/2, and http.sys's
+logging and response cache.
 
 Creating, starting and removing containers refuses what a Windows container does not have
 rather than ignoring it.
@@ -281,7 +284,28 @@ request's body is read from what the connection has (a chunked one's chunks' dat
 pending till more comes, STATUS_END_OF_FILE at its end; what of it is not read when the request is
 answered is dropped as it comes (a chunked body's connection closed). A wait for a connection's
 end (HttpWaitForDisconnect) is done when it closes. A connection's next request is read once the
-one before is answered.
+one before is answered. What a client is slow to take of a response waits with the connection, the send
+done already (IIS's worker process receives the next request only when it is), but for a response sent in
+parts: with over 4 MiB waiting, a part's send stays pending till most of it has gone.
+
+The certificates bound to ports (HttpSetServiceConfiguration's SSLCertInfo and SslSniCertInfo, their
+query and deletion) are kept where Windows keeps them, under the HTTP service's `Parameters` in the
+registry (`SslBindingInfo\0.0.0.0:443`, `SslSniBindingInfo\name:443`; `nt/httpcfg.c`), so a layer
+carries those made as an image was built. Unlike on Windows, a certificate that is not in the store
+can be bound: its connections are closed.
+
+TLS is Windows' own. The first `https://` URL starts a program of dockless's own in the container as
+LocalSystem, `dockless-tls-x86_64.exe` (`windows/guest/tls.c`, built by `make windows` beside
+`bin/dockless`, with no C runtime; `C:\Windows\System32\dockless-tls.exe` there, by its name only),
+which finds the certificate by its hash and has Schannel do the handshakes and the encryption: the
+private key stays with the container's lsass and KeyIso. The engine accepts a connection and reads
+its ClientHello, for the name in it, by which the binding is chosen: the name's, the wildcard name's,
+the address's, any address's. The program takes the connection at `\\.\DocklessTls` (which opens for it
+only), a thread for each, and asks for what is next on it: ciphertext from the socket, plaintext to
+encrypt, or its end. It gives back what it decrypts, which is read as a plain connection's data is,
+ciphertext to send, and the certificate's details for the requests' HTTP_SSL_INFO. A connection that
+sends no ClientHello, whose port has no binding, or whose handshake takes over 30 seconds is closed.
+If the program ends, its connections are closed, and the next URL starts it again.
 
 ### Console control events
 
@@ -360,7 +384,7 @@ applied in order, the lowest first, at process start (`--hives DIR`, one for eac
 them); the overlay is indexed by key, as a delta can hold tens of thousands of keys, and a key's
 subkey is looked up through its list's hints (an `lh` list's name hashes, an `lf` list's first
 characters), which rule most siblings out unread: a delta's keys look up the hive's below them, and
-read name by name, servercore's took seconds at every container's start. A change a program makes (a key made or deleted, a value set or deleted) is appended to
+read name by name, servercore's took seconds at every container's start. A change a program makes (a key made, with its class name, or deleted, a value set or deleted) is appended to
 `Windows/System32/config/DocklessChanges.journal` on C: and replayed by every process, so it is
 seen by the processes after it and lasts as long as the container; volatile keys are not written
 there. The environment is built as a logon builds it, from `Session Manager\Environment` and the

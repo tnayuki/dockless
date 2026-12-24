@@ -892,6 +892,7 @@ static uint32_t create(uint64_t *a, int open_only) {
     nt_iosb(io, 0, 1);
     return 0;
   }
+  if (!strcasecmp(full, "\\??\\DocklessTls")) return nt_tls_open(hp, io);
   // NUL (\\.\NUL, a name NUL in any directory, \Device\Null): the host's /dev/null
   const char *leaf = strrchr(full, '\\');
   leaf = leaf ? leaf + 1 : full;
@@ -1974,6 +1975,7 @@ uint32_t nt_files(const char *name, uint64_t *a) {
       return 0;
     }
     if (!strcmp(name, "NtDeviceIoControlFile") && !strcmp(o->path, "\\Device\\DocklessDns")) return nt_dns_ioctl(a);
+    if (!strcmp(name, "NtDeviceIoControlFile") && !strcmp(o->path, "\\Device\\DocklessTls")) return nt_tls_ioctl(a);
     if (!strcmp(name, "NtDeviceIoControlFile") && (!strcmp(o->path, "\\Device\\KsecDD") || !strcasecmp(o->path, "\\Device\\CNG"))) {
       // (h, event, apc, context, iosb, code, in, in length, out, out length)
       uint32_t code = (uint32_t)a[5], outlen = (uint32_t)a[9];
