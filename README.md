@@ -66,6 +66,9 @@ docker compose up -d  # in a project with a compose.yaml
   Use `host.docker.internal` to reach the Mac from a container.
 - **Arm64 images** run natively. Use `--platform linux/amd64` or
   `--platform linux/386` for [x86 images](docs/x86.md).
+- **Windows images** (experimental) run with `--platform windows/amd64`, with no
+  Windows installation: their x64 user mode is translated and its NT system calls
+  answered by the engine. See [docs/windows.md](docs/windows.md).
 
 ### Building images
 
@@ -109,10 +112,15 @@ Contact the program's maintainers only if the problem also occurs on Linux witho
 ## Learn more
 
 - [Using dockless](docs/usage.md) · [Building images](docs/builds.md) · [Storage and backups](docs/storage.md#the-home-directory)
-- [Experimental GPU support](docs/gpu.md) · [Experimental audio support](docs/audio.md)
+- [Experimental GPU support](docs/gpu.md) · [Experimental audio support](docs/audio.md) · [Experimental Windows containers](docs/windows.md)
 - [How it works](docs/architecture.md) · [Compatibility tests and benchmarks](BUILDING.md#compatibility-and-benchmarks)
 - [Build from source](BUILDING.md) · [Use DocklessKit in a Swift app](docs/docklesskit.md)
 
 ## License
 
 [MIT](LICENSE). See [NOTICE](NOTICE) and [third-party licenses](LICENSES).
+
+Images keep their own licenses, which dockless does not change. Windows container images are
+Microsoft's: their license terms tie their use to a licensed Windows host, and dockless runs them
+on its own engine without one. dockless includes no Windows files and neither activates nor
+licenses Windows; whether your use of an image is covered by its terms is yours to check.

@@ -211,7 +211,7 @@ final class FakeRegistry: @unchecked Sendable {
         #expect(digest == Store.sha256(doc))
         #expect(WindowsImage.inspect(name)?["Os"] as? String == "windows")
         #expect(Store.imageDir(name) == nil)
-        let chain = try #require(WindowsImage.topChain(name))
+        let chain = try #require(WindowsImage.topChain(["sha256:" + sum.prefix(64)]))
         #expect(Layers.read(lower: chain, upper: TestEnv.dir("wupper"), "/Windows/hello.txt") == "hello")
         #expect(!Layers.has(lower: chain, "/UtilityVM") && !Layers.has(lower: chain, "/Files"))
         let count = reg.hits.filter { $0 == url }.count

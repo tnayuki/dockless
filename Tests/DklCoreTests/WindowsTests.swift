@@ -68,5 +68,19 @@ struct WindowsLayerTests {
             try WindowsImage.importLayer(parent: one, blob: top.blob, diffID: base.diffID, out: w + "/bad", hives: w + "/bad.hives")
         }
         #expect(!Store.exists(w + "/bad"))
+        #expect(try FileManager.default.contentsOfDirectory(atPath: w).filter { $0.hasPrefix("bad.hives") || $0.contains(".tmp.") }.isEmpty)
+        // read in again (its chain was swept): the same, in the place of the one there
+        try WindowsImage.importLayer(parent: one, blob: top.blob, diffID: top.diffID, out: w + "/again", hives: w + "/two.hives")
+        #expect(try FileManager.default.contentsOfDirectory(atPath: w + "/two.hives") == ["Software_Delta"])
+        #expect(!(try FileManager.default.contentsOfDirectory(atPath: w)).contains { $0.contains(".tmp.") })
+    }
+}
+
+struct WindowsHealthTests {
+    // a shell-form check is the image's shell's, not /bin/sh's
+    @Test func shellForm() {
+        let h: [String: Any] = ["Test": ["CMD-SHELL", "exit 0"]]
+        #expect(API.healthTest(h, shell: ["cmd", "/S", "/C"]) == ["cmd", "/S", "/C", "exit 0"])
+        #expect(API.healthTest(h) == ["/bin/sh", "-c", "exit 0"])
     }
 }

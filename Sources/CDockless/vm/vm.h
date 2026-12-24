@@ -218,6 +218,8 @@ typedef struct vtask {
   mm_t *mm;
   vcpu_t vcpu;
   fex_thread *fex;
+  struct nt_task *nt;  // Windows x64 user mode, NULL for Linux
+  struct nt_thread *ntt;  // and the NT thread it is (nt/thread.c)
   ctx_t ctx;           // what sys/ sees of a system call
   uint64_t clear_tid;  // CLONE_CHILD_CLEARTID / set_tid_address
   uint64_t robust;     // set_robust_list's head (0: none; not inherited, gone with an exec)
