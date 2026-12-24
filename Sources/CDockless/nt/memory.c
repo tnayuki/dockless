@@ -61,7 +61,8 @@ nt_region *nt_find(uint64_t addr) {
   return NULL;
 }
 
-static uint64_t reserve(uint64_t addr, uint64_t size, uint32_t prot, uint32_t type, int commit, uint64_t align) {
+// (memory: what a section's view shares with its others, from off; NULL for pages of the region's own)
+static uint64_t reserve(uint64_t addr, uint64_t size, uint32_t prot, uint32_t type, int commit, uint64_t align, sobj_t *memory, uint64_t off) {
   if (!size || size > X86_LIMIT || (addr && (addr < 65536 || (addr & (PG - 1))))) return 0;
   size = PG_ROUND(size);
   uint64_t base = addr ? addr : (0x1000000ull + align - 1) & -align;
@@ -80,14 +81,20 @@ static uint64_t reserve(uint64_t addr, uint64_t size, uint32_t prot, uint32_t ty
   *r = (nt_region){base, size, type, prot, *p};
   *p = r;
   pthread_mutex_lock(&self->mm->lock);
-  vma_add(self->mm, base, base + size, commit ? access_bits(prot) : 0, MAP_PRIVATE, -1, 0, 0);
+  if (memory) {
+    sobj_get(memory);  // (the area's)
+    vma_add_obj(self->mm, base, base + size, access_bits(prot), memory, off, (base | size | off) & (CH - 1) ? 1 : 0);
+  } else vma_add(self->mm, base, base + size, commit ? access_bits(prot) : 0, MAP_PRIVATE, -1, 0, 0);
   pthread_mutex_unlock(&self->mm->lock);
   if (commit && (prot & 0x100)) guard_set(base, size, 1);
   return base;
 }
 
 uint64_t nt_alloc(uint64_t addr, uint64_t size, uint32_t prot, uint32_t type) {
-  return reserve(addr, size, prot, type, 1, 65536);
+  return reserve(addr, size, prot, type, 1, 65536, NULL, 0);
+}
+uint64_t nt_alloc_shared(uint64_t addr, uint64_t size, uint32_t prot, sobj_t *memory, uint64_t off) {
+  return reserve(addr, size, prot, NT_MAPPED, 1, 65536, memory, off);
 }
 
 int nt_protect(uint64_t addr, uint64_t len, uint32_t prot) {
@@ -226,8 +233,14 @@ uint32_t nt_memory(const char *name, uint64_t *a) {
     return 0;
   }
   if (!strcmp(name, "NtUnmapViewOfSection") || !strcmp(name, "NtUnmapViewOfSectionEx")) {
+    vtask_t *me = self, *there = a[0] == NT_PROCESS ? NULL : nt_remote_task(a[0]);  // (another process's view)
+    uint32_t none = there ? 0 : nt_remote_none(a[0]);
+    if (none) return none;
+    if (there) self = there;
     nt_region *r = nt_find(a[1]);
-    return !r || r->type == NT_PRIVATE || nt_release(r->base) ? NT_INVALID : 0;
+    int bad = !r || r->type == NT_PRIVATE || nt_release(r->base);
+    self = me;
+    return bad ? NT_INVALID : 0;
   }
   int ex = !strcmp(name, "NtAllocateVirtualMemoryEx");
   uint64_t pb = a[1], pn = a[ex ? 2 : 3], base = nt_u64(pb), size = nt_u64(pn);
@@ -272,7 +285,7 @@ uint32_t nt_memory(const char *name, uint64_t *a) {
         uint64_t n = nt_u64(nt_u64(p + 8) + 16);
         if (n > align && n < X86_LIMIT && !(n & (n - 1))) align = n;
       }
-      base = reserve(base, size, prot, NT_PRIVATE, flags & 0x1000, align);
+      base = reserve(base, size, prot, NT_PRIVATE, flags & 0x1000, align, NULL, 0);
       if (!base) return 0xc0000018;
     }
     NT_LOG("  allocation %#llx + %#llx flags %#x prot %#x\n", base, size, flags, prot);
@@ -280,4 +293,23 @@ uint32_t nt_memory(const char *name, uint64_t *a) {
   nt_put64(pb, base);
   nt_put64(pn, size);
   return 0;
+}
+
+// (nt_lock held) the private memory a process has committed
+uint64_t nt_committed(struct nt_task *nt) {
+  vtask_t *me = self, *t = NULL;
+  uint64_t n = 0;
+  for (int k = 0; k < nt->nthreads && !t; k++)
+    if (!nt->threads[k]->done) t = nt->threads[k]->t;
+  if (!t) return 0;
+  self = t;  // (its address space's)
+  for (nt_region *r = nt->regions; r; r = r->next) {
+    if (r->type != NT_PRIVATE) continue;
+    for (uint64_t p = r->base, end; p < r->base + r->size; p = end) {
+      end = r->base + r->size;
+      if (page_prot(p, &end)) n += end - p;
+    }
+  }
+  self = me;
+  return n;
 }

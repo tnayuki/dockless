@@ -735,8 +735,10 @@ int dkl_winx64_main(int argc, char **argv) {
     vcpu_give(t);
     x86_stop(t);
   } else fprintf(stderr, "dockless: cannot initialize Windows x64 image %s in %s\n", argv[1], argv[0]);
-  int result = t->nt->status;
+  nt_thread_ended(t);
   nt_lock();
+  nt_await_ender();
+  int result = t->nt->status;
   int others = nt_procs_running();
   nt_unlock();
   if (others) {  // (the container ends with its first process: the others' threads are not waited for)
