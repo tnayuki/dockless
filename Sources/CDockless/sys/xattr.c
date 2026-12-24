@@ -165,11 +165,11 @@ static int tgt_at(const char *gp, int follow, struct ovr *o, struct xtgt *t, str
   }
   if (ir == 1) {
     struct stat st;
-    int tro = 0;
+    int tro = 0, byplace = sys_ov_on() && gp[0] && o->canon[0] == '/';  // (the layers' lookup: where it found it; else the walk's)
     if (stat_host(-1, o->host, &st) < 0) return -lerr(errno);
     stat_d2l(&st, &t->l, o->host, -1);
     t->ino = sys_ns_on() ? ov_ns_inode(o->host, -1) : 0;
-    t->ro = read_only(o->host) || (ov_ntrees && ov_tree_of_host(o->host, &tro) && tro);
+    t->ro = (byplace ? read_only_at(o->host, o->canon) : read_only_found(o->host)) || (ov_ntrees && ov_tree_of_host(o->host, &tro) && tro);
     if (t->ino) t->kind = XT_LAYERS;
     else if (tmpfs_holds(o->host, -1)) { t->kind = XT_TMP; s->hp = t->hp = o->host; }
     else if (in_host_mount(o->host, -1)) { t->kind = XT_HOST; s->nox = 1; }

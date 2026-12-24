@@ -113,7 +113,10 @@ Mac's page cache. ELF files and files of at least 1 MiB get their own 16 KiB pag
 
 Each container has a writable directory over its image. The first write or
 metadata change copies an image entry into that directory. A whiteout hides a
-deleted entry. Bind mounts use the original Mac files. See
+deleted entry. Bind mounts use the original Mac files. A mount's source can hold
+the container's own root, as `-v ~:/home/me` does. A root file then has two guest
+paths: the engine reports the one it was reached by, or the root's when it does
+not know, and the mount's read-only option applies only through the mount. See
 [shared files](usage.md#shared-files) for visibility across mappings and hosts.
 
 Outside the image index, the engine checks path components for symlinks. It caches

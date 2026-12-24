@@ -296,6 +296,7 @@ static int net_tree(const char *name, char *out) {
 }
 
 static int populate_proc(const char *guest, char *out, int follow) {
+  dkl_proc_place[0] = 0;
   // /proc/sys and /proc/net there when /proc is first listed, and below a descriptor of it (the VM's /proc too)
   if (!strcmp(guest, "/proc")) { char t[4096]; sys_tree("sys", t); net_tree("net", t); }
   if (dkl_proc_hook) { int r = dkl_proc_hook(guest, out, follow, proc_dir); if (r != 1) return r; }

@@ -49,7 +49,7 @@ enum Fixture {
             for p in [
                 "signals", "boundary", "waitid", "calls", "vcpus", "wakeups", "mremap", "unixconnect", "sunpath", "truncro", "setuid", "pollfile", "seqpacket", "relpaths",
                 "trailslash", "execat", "nonblock", "dirplace", "eaccess", "sigstatus", "peercred", "ifioctl", "dumpio", "renamedir", "replaced", "procat", "crossfds", "peertids",
-                "keepcaps", "peerstate",
+                "keepcaps", "peerstate", "openatcwd",
                 "pidcalls", "pidperms",
                 "eintr", "nocontrol", "pdeath", "opts", "sockmsg", "rightsdrop", "waitmask", "bigio2", "bigread", "siginfo", "longsun", "fdreopen", "owners", "leader", "xkill",
                 "xefd", "threaduid", "abstract", "seccomp", "secprof", "procowner", "rlimits", "v6only", "devpoll", "polldup", "stdflags",

@@ -74,6 +74,7 @@ static int64_t dump_io(mm_t *m, int h, int nr, const uint64_t *a) {
 // a name relative to a directory of /proc's (dirfd): its file written fresh first, through the /proc path it
 // is, as Linux's are made at each lookup. Use the very name the permission check and open see.
 static void proc_fresh_at(int dirfd, const char *name, int follow) {
+  dkl_open_place[0] = 0;
   char dir[PATH_MAX], out[4096];
   struct stat ds;
   if (!name[0] || name[0] == '/' || fstat(dirfd, &ds) || !S_ISDIR(ds.st_mode) || fcntl(dirfd, F_GETPATH, dir) < 0) return;  // (not a directory: ENOTDIR, the open's)
@@ -117,7 +118,10 @@ static void proc_fresh_at(int dirfd, const char *name, int follow) {
   struct stat fs;
   if (proc_path(cur, out, follow)) return;
   if (dir_asked && (stat(out, &fs) || !S_ISDIR(fs.st_mode))) snprintf(dkl_open_host, sizeof dkl_open_host, "%s/x", out);
-  else strlcpy(dkl_open_host, out, sizeof dkl_open_host);
+  else {
+    strlcpy(dkl_open_host, out, sizeof dkl_open_host);
+    strlcpy(dkl_open_place, dkl_proc_place, sizeof dkl_open_place);
+  }
 }
 
 // openat2's resolve restrictions (RESOLVE_NO_XDEV 1, NO_MAGICLINKS 2, NO_SYMLINKS 4, BENEATH 8, IN_ROOT 16), kept

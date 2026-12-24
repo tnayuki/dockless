@@ -85,7 +85,7 @@ static int64_t tmpfile_open(int dirfd, const char *gp, int64_t flags, int64_t mo
   if (!S_ISDIR(ds.st_mode)) return -20;
   int tm = tmpfs_index(p1, -1);
   if (tm < 0) return -95;
-  if (read_only(p1)) return -30;
+  if (read_only_found(p1)) return -30;
   struct stat ps;
   if (!sys_private_dir() || stat(sys_private_dir(), &ps) || ps.st_dev != ds.st_dev) return -95;  // (a mount on another Mac volume: no rename to it)
   char t[1100], g[4096];
@@ -109,7 +109,9 @@ int (*dkl_proc_hook)(const char *guest, char *out, int follow, const char *dir) 
 int (*dkl_fd_hook)(int fd) = 0;  // vm/: the host fd behind a guest fd number
 __thread int dkl_open_tty;
 __thread int dkl_open_created;  // set by an open: whether it made its file
+__thread char dkl_proc_place[4096];
 __thread char dkl_open_host[4096];  // vm/: the host path the open in this call opens, resolved already (else none)
+__thread char dkl_open_place[4096];  // and the guest path it is at, when a /proc link led there (else "")
 int (*dkl_anon_hook)(int fd) = 0;  // vm/: whether host fd is a signalfd, an inotify instance or a pidfd
 int (*dkl_adopt_hook)(const int *h, int n, int *g) = 0;  // vm/: host fds made inside a call become the process's, all or none
 void (*dkl_rights_hook)(int via, const char *to, const int *h, int n, int sent) = 0;  // vm/: host fds sent in SCM_RIGHTS on via (sent), or received (not)
@@ -1030,7 +1032,7 @@ void sys_dispatch(ctx_t *c) {
       int held = 0, ns_new = 0;  // (ns_new: made in the name store just now, its host file at p1)
       uint64_t held_ino = 0;
       struct stat held_st = {0};
-      if (dkl_open_host[0]) { strlcpy(p1, dkl_open_host, sizeof p1); dkl_open_host[0] = 0; }  // (resolved already: vm/'s /proc)
+      if (dkl_open_host[0]) { strlcpy(p1, dkl_open_host, sizeof p1); dkl_open_host[0] = 0; strlcpy(place, dkl_open_place, sizeof place); }  // (resolved already: vm/'s /proc)
       else if (sys_ov_on()) {  // the layers: what only the image has, and is opened to read, is a vfd
         const char *gp = c->args->path[1];
         int follow = !(A2 & 0100000) && !((A2 & 0300) == 0300), wr = (A2 & 3) || (A2 & 01100);
@@ -1126,13 +1128,14 @@ void sys_dispatch(ctx_t *c) {
         if (have && (S_ISREG(via_st.st_mode) || S_ISDIR(via_st.st_mode)) && fcntl(hn, F_GETPATH, real) >= 0) {
           strlcpy(via_dev, p1, sizeof via_dev);
           strlcpy(p1, real, sizeof p1);
+          if (sys_mount_aliased(real)) sys_fd_place(hn, real, place, sizeof place);  // (the place the descriptor's was opened through)
           via_fd = 1;
         }
       }
       // O_CREAT through it: the file is there already (O_EXCL EEXIST, as on a link), nothing made by its
       // path, which may be gone or renamed meanwhile
       if (via_fd && (A2 & 0300) == 0300) { r = -17; break; }
-      if ((A2 & 3) && read_only(p1)) { r = -30; break; }  // EROFS
+      if ((A2 & 3) && read_only_at(p1, place[0] ? place : NULL)) { r = -30; break; }  // EROFS
       int fl = (oflags_l2d((int)A2) & ~O_NOFOLLOW) | O_NOFOLLOW_ANY | (dkl_open_tty ? O_NOCTTY : 0), created = 0;  // (ANY covers the last too; both together is EINVAL)
       // O_TRUNC with O_RDONLY, or through /dev/fd/N: the file opened first, then what it is decides, as
       // Linux has it (a directory EISDIR, a regular file truncated, EROFS on a read-only mount, a FIFO's
@@ -1142,7 +1145,7 @@ void sys_dispatch(ctx_t *c) {
       if (held) fl = (fl & ~(O_CREAT | O_EXCL)) | O_NONBLOCK;  // (nonblocking: a FIFO put there is not waited on)
       if (via_fd) fl &= ~(O_CREAT | O_EXCL);
       if (ns_new) r = R(open(p1, fl & ~(O_CREAT | O_EXCL | O_TRUNC)));  // (made in the name store, empty, owned already)
-      else if ((A2 & 0100) && !held && !via_fd && read_only(p1)) {  // O_CREAT on a read-only mount: nothing made, as Linux has it
+      else if ((A2 & 0100) && !held && !via_fd && read_only_at(p1, place[0] ? place : NULL)) {  // O_CREAT on a read-only mount: nothing made, as Linux has it
         struct stat es;
         if (fstatat(AT_FDCWD, p1, &es, NFA)) {  // EROFS where it would be made: in a directory there (no parent: ENOENT)
           int e = errno;
@@ -1207,7 +1210,7 @@ void sys_dispatch(ctx_t *c) {
         // (/proc/self/fd/N of a host fd is the host's /dev/fd/N, a duplicate of it, writable only if it is:
         // the file itself by its own path then, as Linux opens the file anew, its mount by that path too)
         const char *tp = got && !strncmp(p1, "/dev/fd/", 8) ? fp : p1;
-        int e = fstat((int)r, &st) ? errno : S_ISDIR(st.st_mode) ? EISDIR : !S_ISREG(st.st_mode) || of_proc ? -1 : read_only(tp) ? EROFS
+        int e = fstat((int)r, &st) ? errno : S_ISDIR(st.st_mode) ? EISDIR : !S_ISREG(st.st_mode) || of_proc ? -1 : read_only_at(tp, place[0] ? place : NULL) ? EROFS
                 : memfd_seal_check((int)r, 0, 0) ? EPERM : 0;  // (a memfd is only opened again through its descriptor)
         if (!e) {  // (a regular file: by a descriptor that may write, checked to be the same file)
           int w = (A2 & 3) ? (int)r : open(tp, O_WRONLY | O_NOFOLLOW_ANY | O_CLOEXEC | O_NONBLOCK);

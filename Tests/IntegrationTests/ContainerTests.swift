@@ -938,6 +938,25 @@ import Testing
         #expect(try String(contentsOfFile: "\(m)/dir/out", encoding: .utf8) == "from-guest\n")
     }
 
+    // a mount whose source holds the container's own root (-v ~:/x with the root under ~), read-only: what the
+    // container runs and opens is still named by its own place, and written; through the mount, by the mount's
+    @Test func aMountThatHoldsTheRoot() throws {
+        let link = "readlink /proc/self"
+        let script = """
+            \(link)/exe; cd /tmp; \(link)/cwd; exec 3</etc/passwd; \(link)/fd/3; grep -q ' /bin/busybox$' /proc/self/maps && echo maps
+            f=/tmp/holds-root.$$; echo a >$f && chmod 600 $f && echo wrote
+            /x/bin/busybox \(link)/exe; cd /x/etc; \(link)/cwd; exec 4<passwd; \(link)/fd/4
+            (echo b >/x$f) 2>/dev/null || echo refused; chmod 640 /x$f 2>/dev/null || echo refused; chmod 640 /proc/self/fd/4 2>/dev/null || echo refused
+            cd /x/tmp; (echo c >/proc/self/cwd/${f##*/}) 2>/dev/null || echo refused; chmod 700 /proc/self/cwd 2>/dev/null || echo refused
+            /tmp/dockless-tests/openatcwd
+            cat $f; rm $f
+            """
+        let r = try F.dockless(["/bin/sh", "-c", script], options: ["-v", "\(F.root):/x:ro"])
+        #expect(
+            F.words(r.stdout) == "/bin/busybox /tmp /etc/passwd maps wrote /x/bin/busybox /x/etc /x/etc/passwd refused refused refused refused refused /x/tmp 30 a",
+            "\(r.stdout)\(r.stderr)")
+    }
+
     // a -v source that is not there is made, its parents too, with a quote in its name taken as a name:
     // no shell sees it (one did once: `'; touch FILE; '` ran)
     @Test func missingMountSourceMade() throws {

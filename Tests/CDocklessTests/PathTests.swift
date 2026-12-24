@@ -193,6 +193,76 @@ extension Engine {
             #expect(fd_read_only(0) == 0)  // no mounts: nothing to look up
         }
 
+        // -v ~:/home/me with the container's root under ~: the root's files are the root's, unless reached through the mount
+        @Test func aMountThatHoldsTheRootLeavesItsFilesTheRoots() {
+            let b = Box()
+            b.dir("/tmp")
+            b.dir("/etc")
+            b.file("/etc/x")
+            let inside = "/m" + b.root.dropFirst(b.base.count)
+            #expect(sys_mount(b.base, "/m", 1) == 0)
+            var out = [CChar](repeating: 0, count: 4096)
+            func guest(_ host: String) -> String {
+                sys_host_to_guest(host, &out, 4096)
+                return str(out)
+            }
+            #expect(guest(b.root) == "/")
+            #expect(guest(b.host("/etc/x")) == "/etc/x")
+            #expect(guest(b.base + "/other") == "/m/other")
+            #expect(sys_mount_aliased(b.host("/etc/x")) == 1)
+            #expect(sys_mount_aliased(b.base + "/other") == 0)
+
+            // the mount's read-only is not the root's
+            #expect(at_path_w(-100, "/etc/x", &out, 1) == 0)
+            #expect(at_path_w(-100, "/tmp/new", &out, 1) == 0)
+            #expect(at_path_w(-100, inside + "/etc/x", &out, 1) == -30)  // EROFS
+            #expect(at_path_w(-100, "/m/other", &out, 1) == -30)
+
+            #expect(read_only_at(b.host("/tmp"), inside + "/tmp") == 1)
+            #expect(read_only_at(b.host("/tmp"), inside + "/tmp/") == 1)
+            #expect(read_only_at(b.host("/tmp"), "/tmp/") == 0)
+
+            // a descriptor is at the place it was opened through
+            for (path, ro) in [("/etc/x", 0), (inside + "/etc/x", 1), ("/tmp", 0), (inside + "/tmp", 1)] {
+                let fd = Int32(b.open(path, 0))
+                #expect(fd >= 0)
+                #expect(fcntl(fd, F_GETPATH, &out) == 0)
+                let host = str(out)
+                sys_fd_place(fd, host, &out, 4096)
+                #expect(str(out) == path)
+                #expect(fd_read_only(fd) == Int32(ro))
+                close(fd)
+            }
+        }
+
+        // opened with O_SYNC (no mark on the open file), then renamed through the root: still the mount's
+        @Test func aRenamedFileStaysInItsMount() {
+            let b = Box()
+            b.file("/a")
+            let inside = "/m" + b.root.dropFirst(b.base.count)
+            #expect(sys_mount(b.base, "/m", 1) == 0)
+            let fd = Int32(b.open(inside + "/a", 0o4010000))
+            #expect(fd >= 0)
+            #expect(rename(b.host("/a"), b.host("/b")) == 0)
+            #expect(fd_read_only(fd) == 1)
+            var out = [CChar](repeating: 0, count: 4096)
+            sys_fd_place(fd, b.host("/b"), &out, 4096)
+            #expect(str(out) == inside + "/b")
+            close(fd)
+        }
+
+        // and a mount of a directory inside the root is that mount's
+        @Test func aMountInsideTheRootIsTheMounts() {
+            let b = Box()
+            b.dir("/data")
+            b.file("/data/x")
+            #expect(sys_mount(b.host("/data"), "/m", 1) == 0)
+            var out = [CChar](repeating: 0, count: 4096)
+            sys_host_to_guest(b.host("/data/x"), &out, 4096)
+            #expect(str(out) == "/m/x")
+            #expect(at_path_w(-100, "/m/x", &out, 1) == -30)  // EROFS
+        }
+
         @Test func devicesAndTheTerminal() {
             let b = Box()
             #expect(b.resolve("/dev/null") == (0, "/dev/null"))

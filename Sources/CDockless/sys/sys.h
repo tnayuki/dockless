@@ -149,6 +149,8 @@ int proc_path(const char *guest, char *out, int follow);
 int proc_plain(const char *guest, char out[4096]);
 int proc_up(const char *guest, char *out);
 int read_only(const char *host);
+int read_only_at(const char *host, const char *g);  // reached at guest path g
+int read_only_found(const char *host);              // where the last walk found it
 enum root_shm { ROOT_PATH, ROOT_OVERLAY, ROOT_EVENTS, ROOT_SHM_KINDS };
 int root_shm_open(const char *dir, enum root_shm kind, int flags);
 void root_shm_name(const char *dir, enum root_shm kind, char name[40]);  // the POSIX shared memory name of dir's kind

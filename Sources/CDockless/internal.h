@@ -365,6 +365,8 @@ int perm_search(const char *dir, int real);  // a directory of a walk of its own
 int perm_link(const char *link, int real);  // its last link, followed as protected_symlinks lets it
 int proc_path(const char *guest, char *out, int follow);
 extern __thread int dkl_open_created;  // whether this call's open made its file
+extern __thread char dkl_proc_place[4096];  // the guest path of what the last /proc lookup followed a process's cwd, root or exe link to ("": none)
+extern __thread char dkl_open_place[4096];  // the guest path of dkl_open_host, when a /proc link led there
 extern __thread char dkl_open_host[4096];  // the host path this call's open opens, resolved already by vm/ (sys/dispatch.c)  // a /proc path's file, written fresh (sys/procfs.c)  // as Linux's d_path has it: links followed, no . or ..
 uint32_t net_my_ip(void);  // the container's address (host byte order), 0 without one (sys/net.c)
 int sys_tmpfs_add(const char *host, const char *guest, const char *size);

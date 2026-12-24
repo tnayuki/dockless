@@ -94,6 +94,9 @@ int sys_mount(const char *host, const char *guest, int flags);
 int sys_mount_count(void);
 const char *sys_mount_host(int i, int *ro);
 int read_only(const char *host);
+int read_only_at(const char *host, const char *g);
+int sys_mount_aliased(const char *host);
+void sys_fd_place(int h, const char *hp, char *out, size_t n);
 int fd_read_only(int fd);
 int in_caller_mount(const char *path, int fd);
 int vm_launch_error(int fd, const char *name, int r, int is_exec);  // negative Linux errno to diagnostic and exit status

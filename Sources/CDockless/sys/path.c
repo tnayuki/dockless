@@ -11,6 +11,8 @@ static uint64_t dc_word(uint64_t h, uint32_t gen);
 static int dc_has(uint64_t h);
 static void dc_put(uint64_t h, uint32_t gen);
 static int in_any_mount(const char *host);
+static int mount_aliased(const char *host);
+static int walk_guest(const char *h, int k, char *g, size_t n);
 
 char root[1024] = {0};
 const char *sys_root_path(void) { return root; }
@@ -31,6 +33,7 @@ int sys_mount(const char *host, const char *guest, int flags) {
   mnts[nmnt].ro = flags & 1;
   mnts[nmnt].caller = (flags >> 1) & 1;
   for (int k = 0; k < nmnt; k++) if (under(mnts[k].host, host) || under(host, mnts[k].host)) mount_alias_any = 1;
+  if (rootlen && (under(root, host) || under(host, root))) mount_alias_any = 1;
   nmnt++;
   return 0;
 }
@@ -42,10 +45,22 @@ static int under(const char *path, const char *dir) {
   size_t n = strlen(dir);
   return !strncmp(path, dir, n) && (path[n] == 0 || path[n] == '/');
 }
+// Whether host path host, in mount k's directory, is the root's own all the same: a mount whose source holds
+// the root (-v ~:/home/me with the root under ~) shows the root's files at its place too, and they are the
+// root's unless they were reached through it
+static int root_within(const char *host, int k) { return rootlen && strlen(mnts[k].host) <= rootlen && under(host, root); }
 // a write to a path inside a read-only mount, or in /proc/sys (read-only, as Docker mounts it: its values
-// are dockless's, not settings a write could change)
-int read_only(const char *host) {
-  for (int i = 0; i < nmnt; i++) if (mnts[i].ro && under(host, mnts[i].host)) return 1;
+// are dockless's, not settings a write could change). g: the guest path it was reached at, when known (NULL:
+// not), by which a file of the root's is in a mount that holds the root
+int read_only_at(const char *host, const char *g) {
+  for (int i = 0; i < nmnt; i++) {
+    if (!mnts[i].ro || !under(host, mnts[i].host)) continue;
+    char at[4096];
+    if (!root_within(host, i)) return 1;
+    if (!g || walk_guest(host, i, at, sizeof at)) continue;
+    size_t n = strlen(at);
+    if (!strncmp(at, g, n) && !g[n + strspn(g + n, "/")]) return 1;  // (as asked for, a directory's trailing slash with it)
+  }
   char sys[300];
   if (!proc_dir[0]) return 0;
   snprintf(sys, sizeof sys, "%s-mm", proc_dir);
@@ -53,6 +68,7 @@ int read_only(const char *host) {
   snprintf(sys, sizeof sys, "%s/sys", proc_dir);
   return under(host, sys);
 }
+int read_only(const char *host) { return read_only_at(host, NULL); }
 
 // The innermost mount canonical guest path g is in, across the bind mounts and the mounted name stores
 // (sys/overlay.c's trees): a bind's index, MNT_TREE + a store's number, -1 for root's own; *ro whether it
@@ -260,11 +276,11 @@ __attribute__((noinline)) static int mount_out(int k, char *cur, size_t n) {
 // (the working directory's, a descriptor's place), when given: the innermost mount that has base at gb, as
 // two mounts may share a host directory (project:/app with project/src:/src). Without it, or when none
 // does, the mount with the longest host path holding base. Root's own directories stay root's when a mount's
-// source holds the whole root (-v ~:/home/me with the root under ~).
+// source holds the whole root (root_within), unless gb is in that mount.
 static int base_mount(const char *base, const char *gb) {
   int b = -1, inroot = under(base, root);
   for (int k = 0; k < nmnt; k++) {
-    if (!under(base, mnts[k].host) || (inroot && strlen(mnts[k].host) <= rootlen)) continue;
+    if (!under(base, mnts[k].host) || (!gb && root_within(base, k))) continue;
     char g[4096];
     if (gb && (walk_guest(base, k, g, sizeof g) || strcmp(g, gb))) continue;
     if (b < 0 || (gb ? strlen(mnts[k].guest) > strlen(mnts[b].guest) : strlen(mnts[k].host) > strlen(mnts[b].host))) b = k;
@@ -272,6 +288,9 @@ static int base_mount(const char *base, const char *gb) {
   return b < 0 && gb && !inroot ? base_mount(base, NULL) : b;
 }
 
+// the mount /proc/<pid>/cwd or root, whose directory is base, is in: by the guest path the link names
+// (dkl_proc_place, the lookup's that found base), as base may have more places than one (-1: root)
+static int proc_link_mount(const char *base) { return base_mount(base, dkl_proc_place[0] == '/' ? dkl_proc_place : NULL); }
 // a path of /proc's; and a name relative to the directory rel below it
 static __attribute__((noinline)) int resolve_proc(const char *guest, char *out, int follow, int depth) {
   char at[4096];
@@ -287,12 +306,17 @@ static __attribute__((noinline)) int resolve_proc(const char *guest, char *out, 
       char base[4096];
       int r = proc_path(at, base, 1);
       if (r) return r;
-      if (!*tail) { strlcpy(out, base, 4096); return 0; }
+      int in = proc_link_mount(base);
+      if (!*tail) { strlcpy(out, base, 4096); ra_entered = in; lk_kind = 1; return 0; }
+      ra_enter_in = in;
       return resolve_at(base, tail, out, follow, depth + 1);
     }
   }
   int up = proc_up(guest, at);
-  return up < 0 ? up : up ? resolve_at(root, at, out, follow, depth + 1) : proc_path(guest, out, follow);
+  if (up) return up < 0 ? up : resolve_at(root, at, out, follow, depth + 1);
+  int r = proc_path(guest, out, follow);
+  if (!r && follow && dkl_proc_place[0]) { ra_entered = proc_link_mount(out); lk_kind = 1; }
+  return r;
 }
 static __attribute__((noinline)) int resolve_from_proc(const char *rel, const char *name, char *out, int follow, int depth) {
   char at[4096];
@@ -457,17 +481,17 @@ static os_unfair_lock fdplace_lock = OS_UNFAIR_LOCK_INIT;
 static int mount_aliased(const char *host) {
   int n = 0;
   for (int k = 0; k < nmnt; k++) n += under(host, mnts[k].host);
-  return n > 1;
+  return n > 1 || (n && rootlen && under(host, root));  // (the root's own place counts too: a mount's source may hold the root)
 }
-int sys_mount_aliased(const char *host) { return nmnt > 1 && mount_aliased(host); }
+int sys_mount_aliased(const char *host) { return nmnt && mount_aliased(host); }
 int sys_mount_alias_any(void) { return mount_alias_any; }
 // Without the layers, the place the path just resolved to host path host is at, in a directory mounted
-// twice: the mount the walk went into, by the walk itself (its links and ".." as they were taken); 0 if
-// it ended in none (or host is not below it)
+// twice: the mount the walk went into (or the root, in none), by the walk itself (its links and ".." as they
+// were taken); 0 if host is not below it
 int sys_resolved_place(const char *host, char *out, size_t n) {
   int k = ra_entered;
-  if (k < 0 || k >= nmnt || !under(host, mnts[k].host)) return 0;
-  return snprintf(out, n, "%s%s", mnts[k].guest, host + strlen(mnts[k].host)) < (int)n;
+  if (k >= nmnt || (k < 0 && !rootlen)) return 0;
+  return !walk_guest(host, k, out, n);
 }
 static void place_set(int h, char *g, char *hp) {
   os_unfair_lock_lock(&fdplace_lock);
@@ -561,7 +585,7 @@ static int markable(int h, int *fl) {
   return *fl >= 0 && !fstat(h, &st) && (S_ISDIR(st.st_mode) || (S_ISREG(st.st_mode) && (*fl & O_ACCMODE) == O_RDONLY));
 }
 // (mount_alias_any: two mounts with one host directory, or one in another's: places to tell apart)
-// which of the mounts host is in, in their order, place g is at (1-based; 0: none)
+// which of the mounts host is in, in their order, then the root, place g is at (1-based; 0: none)
 static int mount_ordinal(const char *host, const char *g) {
   int ord = 0;
   for (int k = 0; k < nmnt; k++) {
@@ -570,7 +594,8 @@ static int mount_ordinal(const char *host, const char *g) {
     char h[4096];
     if (under(g, mnts[k].guest) && snprintf(h, sizeof h, "%s%s", mnts[k].host, g + strlen(mnts[k].guest)) < (int)sizeof h && !strcmp(h, host)) return ord;
   }
-  return 0;
+  char at[4096];
+  return rootlen && !walk_guest(host, -1, at, sizeof at) && !strcmp(at, g) ? ord + 1 : 0;  // (the root's, after the mounts')
 }
 static void place_mark(int h, const char *host, const char *g) {
   int fl, o;
@@ -601,6 +626,11 @@ void sys_fd_place(int h, const char *hp, char *out, size_t n) {
     os_unfair_lock_lock(&fdplace_lock);
     int ok = fdplace[h].g && !strcmp(fdplace[h].h, hp);
     if (ok) strlcpy(out, fdplace[h].g, n);
+    else if (fdplace[h].g) {  // (renamed since: its path now in the mount it was opened through)
+      char g[4096];
+      for (int k = rootlen ? -1 : 0; k < nmnt && !ok; k++)
+        ok = !walk_guest(fdplace[h].h, k, g, sizeof g) && !strcmp(g, fdplace[h].g) && !walk_guest(hp, k, out, n);
+    }
     os_unfair_lock_unlock(&fdplace_lock);
     if (ok) return;
   }
@@ -608,6 +638,7 @@ void sys_fd_place(int h, const char *hp, char *out, size_t n) {
   if (mount_alias_any && mount_aliased(hp) && markable(h, &fl) && (o = ord_of(fl))) {  // the open file's mark (dup'ed, passed by SCM_RIGHTS)
     for (int k = 0; k < nmnt; k++)
       if (under(hp, mnts[k].host) && !--o) { snprintf(out, n, "%s%s", mnts[k].guest, hp + strlen(mnts[k].host)); return; }
+    if (rootlen && o == 1 && !walk_guest(hp, -1, out, n)) return;
   }
   sys_host_to_guest(hp, out, n);  // (the terminal's own name inside too)
 }
@@ -1292,7 +1323,18 @@ int in_host_mount(const char *path, int fd) {
 int fd_read_only(int fd) {
   if (!nmnt) return 0;
   char h[4096];
-  return fcntl(fd, F_GETPATH, h) >= 0 && read_only(h);
+  if (fcntl(fd, F_GETPATH, h) < 0) return 0;
+  if (!mount_aliased(h)) return read_only(h);
+  char g[4096];
+  sys_fd_place(fd, h, g, sizeof g);
+  return read_only_at(h, g);
+}
+// read_only of what this thread's last walk found at host (the place it was reached at the walk's)
+int read_only_found(const char *host) {
+  char g[4096];
+  if (!strncmp(host, "/dev/fd/", 8) && host[8] && strspn(host + 8, "0123456789") == strlen(host + 8)) return fd_read_only(atoi(host + 8));
+  if (lk_kind == 2) return read_only_at(host, lk_guest);
+  return read_only_at(host, lk_kind == 1 && sys_resolved_place(host, g, sizeof g) ? g : NULL);
 }
 // the same, for a call that changes what it names: EROFS inside a read-only mount
 int at_path_w(int dirfd, const char *guest, char *out, int follow) {
@@ -1300,7 +1342,7 @@ int at_path_w(int dirfd, const char *guest, char *out, int follow) {
   int r = sys_ov_on() ? at_path_ov(dirfd, guest, out, follow, 1) : 2;
   if (r == 2) r = at_path(dirfd, guest, out, follow);
   int tro = 0;
-  return r ? r : read_only(out) || (ov_ntrees && ov_tree_of_host(out, &tro) && tro) ? -30 : 0;
+  return r ? r : read_only_found(out) || (ov_ntrees && ov_tree_of_host(out, &tro) && tro) ? -30 : 0;
 }
 
 // guest view of a host path (strip root; a name store's host object: a path its inode has there)
@@ -1325,7 +1367,7 @@ void host_to_guest(const char *host, char *out, size_t n) {
     return;
   }
   for (int i = 0; i < nmnt; i++)
-    if (under(host, mnts[i].host)) { snprintf(out, n, "%s%s", mnts[i].guest, host + strlen(mnts[i].host)); return; }
+    if (under(host, mnts[i].host) && !root_within(host, i)) { snprintf(out, n, "%s%s", mnts[i].guest, host + strlen(mnts[i].host)); return; }
   if (!strncmp(host, root, rootlen) && (host[rootlen] == '/' || host[rootlen] == 0)) strlcpy(out, host[rootlen] ? host + rootlen : "/", n);
   else strlcpy(out, host, n);
 }

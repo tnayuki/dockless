@@ -768,6 +768,29 @@ import Testing
         #expect(frames.filter { $0.0 == 1 }.map { $0.1 }.joined() == "0=0x20000 1=0x1 2=0x1 null-r=0x20000 null-w=0x20001\nfile=0x20000 dir=0x24000 path=0x200000\n", "\(frames)")
     }
 
+    // docker run -v ~:/x:ro, dockless's own data under ~: the image's files and the container's keep their own places,
+    // and the container stays writable
+    @Test func aMountThatHoldsTheStore() throws {
+        let server = try Self.startServer()
+        defer {
+            _ = try? Self.call("DELETE", "/containers/holds?force=1")
+            Self.stopServer(server)
+        }
+        try Self.alpine()
+        let script = """
+            readlink /proc/self/exe; cd /tmp; readlink /proc/self/cwd; exec 3</etc/passwd; readlink /proc/self/fd/3
+            exec 4>/tmp/new; readlink /proc/self/fd/4; echo a >>/etc/passwd && chmod 600 /etc/group && echo wrote
+            test -d /x/store.noindex && echo seen; (echo b >/x/none) 2>/dev/null || echo refused
+            chmod 700 /x/store.noindex/c/$HOSTNAME*/data/ 2>/dev/null || echo refused
+            """
+        let body: [String: Any] = ["Image": "alpine:3.22", "Cmd": ["sh", "-c", script], "HostConfig": ["Binds": ["\(try Self.resolvedHome()):/x:ro"]]]
+        try #require(Self.call("POST", "/containers/create?name=holds", body).status == 201)
+        try #require(Self.call("POST", "/containers/holds/start").status == 204)
+        #expect(try Self.json("POST", "/containers/holds/wait")["StatusCode"] as? Int == 0)
+        let logs = Self.text(try Self.call("GET", "/containers/holds/logs?stdout=1&stderr=1").body)
+        #expect(Fixture.words(logs) == "/bin/busybox /tmp /etc/passwd /tmp/new wrote seen refused refused", "\(logs)")
+    }
+
     @Test func gpuDiscovery() throws {
         let server = try Self.startServer()
         defer { Self.stopServer(server) }

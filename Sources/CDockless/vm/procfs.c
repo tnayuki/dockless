@@ -735,7 +735,9 @@ int vm_proc(const char *guest, char *out, int follow, const char *dir) {
     if (follow) {
       if (name[0] == 'c') strlcpy(out, p->cwd, 4096);
       pthread_mutex_unlock(&proc_lock);
-      return name[0] == 'c' ? 0 : sys_resolve(target, out, 1);
+      int e = name[0] == 'c' ? 0 : sys_resolve(target, out, 1);
+      if (!e) strlcpy(dkl_proc_place, target, sizeof dkl_proc_place);  // (with out, as the process is now)
+      return e;
     }
     snprintf(out, 4096, "%s/%d", dir, pid);
     mkdir(out, 0700);
