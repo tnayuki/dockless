@@ -23,8 +23,8 @@ With the Docker CLI connected to dockless:
 
 `--platform` may be left out when no Linux image has the name. What works:
 
-- servercore's Windows PowerShell 5.1 (`powershell -NoProfile -Command ...`), on .NET Framework's
-  CLR.
+- servercore's Windows PowerShell 5.1 (`powershell -NoProfile -Command ...`), single-threaded
+  apartment (the default) or `-Mta`, on .NET Framework's CLR.
 - `cmd.exe` and the image's console programs (`sort`, `findstr`, `reg`, `xcopy`, `tar`,
   `hostname`, `ipconfig`): `/c` commands, pipes between programs, redirection, files on C:,
   child processes, exit codes. `-i` gives the container's stdin (`cmd.exe` with no arguments reads
@@ -38,13 +38,21 @@ With the Docker CLI connected to dockless:
   registry deltas apply, so an image built on Nano Server (`mcr.microsoft.com/dotnet/runtime`'s,
   whose `Path` is in its delta) runs as built. The environment is a logon's, from the registry.
 - Outbound networking: TCP to the Mac's network, and host names resolved as the Mac resolves them
-  (`curl http://example.com/`). UDP sockets are there but not yet tried with a program.
+  (`curl http://example.com/`). HTTPS through Schannel (`curl https://...`, PowerShell's
+  `Invoke-WebRequest`), roots the image lacks fetched by Windows as it fetches them, also from the
+  container's first program (`docker run ... curl https://...`). UDP sockets are there but not yet
+  tried with a program.
 - Threads (each NT thread a thread of the engine), so programs that resolve names or wait on
   helper threads run, and the thread pool (worker factories, wait completion packets, timers).
+- lsass and the service control manager, started with the container as Windows starts them, and the
+  image's automatic services the SCM starts in their svchosts (RPCSS and DCOM's launcher among
+  them, which COM needs).
 - It also runs without Hypervisor.framework, with `DOCKLESS_TRANSLATE=1`.
 
 What does not, yet: `docker exec`, `docker cp`, mounts and volumes, a terminal (`-t`), GUI programs,
-and services (lsass and the service control manager are not started).
+services that need drivers or the network beyond the loopback (some fail to start, which the SCM
+logs and goes past), and DiagTrack (telemetry), which fails fast as it starts (a `Windows hard error
+0xd0000409` on stderr).
 
 Creating, starting and removing containers refuses what a Windows container does not have
 rather than ignoring it.
@@ -126,7 +134,7 @@ replace the procedure (its old one returned, all 64 bits) and nothing else. Mess
 and the GAC's IL-only PE32 assemblies mapped as images). The CLR's strong-name check opens RSA
 through bcrypt, which asks the kernel's CNG which provider serves it (KsecDD's ioctl 0x390400: a
 packed block, pointers as offsets from its start); the answer, packed the same way, names Microsoft
-Primitive Provider in bcryptprimitives.dll for whatever algorithm is asked. Schannel asks more of
+Primitive Provider in bcryptprimitives.dll for whatever algorithm is asked. Schannel's ask more of
 it, read from the image's registry (`Control\Cryptography\Configuration` and `Providers`): a context's
 functions (its cipher suites), a provider's registration, NCrypt's providers (Microsoft Software Key
 Storage Provider, Microsoft SSL Protocol Provider). bcrypt hands 0x180 bytes for each answer and asks
@@ -144,24 +152,50 @@ and it hands out no more TLS after that). The CLR's thread pool reads the proces
 Every process has a console with no window: `\Device\ConDrv` is answered in `nt/console.c` as
 conhost answers it (the console driver's layouts, as Windows Terminal's MIT sources give them).
 `CONIN$` and `CONOUT$` read and write the host's descriptors 0 and 1; the standard handles stay the
-host's descriptors, which the console says are not its own, so programs see their output redirected,
-as they do under `docker run` without a terminal. The console keeps no screen: cells written to it
-(PowerShell's progress) go nowhere, and cells read from it are blanks. `DOCKLESS_WINDOWS_DEBUG` (in
-the engine's environment) logs to stderr: 1 what the engine does (files, keys and objects looked up,
-long waits, processes and threads started) and the system calls that fail, 2 every system call and
-the return addresses of an exception raised (by the images' unwind data), 3 the loader's messages as
-well (FLG_SHOW_LDR_SNAPS, the debugger said to be there, DbgPrint's `int 2d` printed by the engine).
+host's descriptors, which the console says are not its own, so programs see their output
+redirected, as they do under `docker run` without a terminal. The console keeps no screen: cells
+written to it (PowerShell's progress) go nowhere, and cells read from it are blanks. It keeps the
+cursor (where it is, its size, whether it is seen) and the window, which moves as far as shows the
+cursor. Input is a queue of events (`ReadConsoleInput`): those a program writes, and the terminal's
+characters as key events, its escape sequences for the arrows and the like as those keys. `ReadConsole`
+takes the characters of the queue's events first; at the end of an input that is no terminal's it goes
+on waiting, as with no one at the keyboard. Keys are translated by the US layout (`nt/win32k.c`).
+
+`DOCKLESS_WINDOWS_DEBUG` (in the engine's environment) logs to stderr: 1 what the engine does
+(files, keys and objects looked up, long waits, ALPC messages, processes and threads started) and
+the system calls that fail, 2 every system call and the return
+addresses of an exception raised (by the images' unwind data), 3 the loader's messages as well
+(FLG_SHOW_LDR_SNAPS, the debugger said to be there, DbgPrint's `int 2d` printed by the engine).
 `DOCKLESS_WINDOWS_WATCH=SECONDS` prints each process's threads every so often: whether each is in a
 system call, its last one and from where, and how many it has made.
+`DOCKLESS_WINDOWS_ALPC_DUMP=NAME` prints, in hex, the messages sent to an ALPC port whose name has
+NAME in it and the replies to them (with the views they carry).
 
 All of a container's processes run in one engine (one host process): a process another starts
 (`NtCreateUserProcess`, `nt/process.c`) is a new address space there, given its command line,
 directory, environment, standard handles and token. Named objects (events, semaphores, mutants,
-timers, sections) are one namespace, and a process's handle to another process or its threads
-reaches it: memory calls on another process, its threads' contexts, suspension, handles duplicated
-into it. An image whose preferred base is taken lands in a 16 MB slot its name's hash picks, so it
-is at the same address run after run, and FEXCore's translations, kept on disk across runs
-([x86.md](x86.md)), find it again.
+timers, sections, ALPC ports) are one namespace, and a process's handle to another process or its
+threads reaches it: memory calls on another process, its threads' contexts, suspension, handles
+duplicated into it. An image whose preferred base is taken lands in a 16 MB slot its name's hash
+picks, so it is at the same address run after run, and FEXCore's translations, kept on disk across
+runs ([x86.md](x86.md)), find it again.
+
+ALPC (`nt/alpc.c`) carries the RPC between them: a server's connection port in the object namespace
+and a pair of communication ports for each client it accepts. A message is copied when it is sent
+and when it is received (its PORT_MESSAGE header and data, a section view's contents copied into
+memory the receiver gets), with the attributes RPC reads: the context (which client), the sender's
+token for impersonation, a request's message id for its reply. A request that is not synchronous
+(RPC's asynchronous calls, the SCM's control waits) is answered later: the reply is queued to the
+client's port, where its completion port finds it. So is a connection asked for without
+ALPC_SYNC_CONNECTION (RPC's asynchronous binds, the endpoint mapper's from the LSA): the server's
+answer is queued to the new port as a connection reply, which RPC takes through the completion port
+it associates next, and only then sends its bind. A connection to an RPC endpoint not made yet,
+while the SCM still starts the automatic services, waits for it (a minute after the SCM's start at
+most): a Windows program starts once they have started, and finds their endpoints there. The
+container's programs wait so for any endpoint (RPCSS's endpoint mapper, which COM and RPC's
+lookups need), lsass only for CryptSvc's (`keysvc`, which Schannel's certificate checks call for a
+program); the services otherwise do not, as they start in an order of their own and one may be
+what another's start waits for.
 
 Named pipes are host socket pairs: the server's end when the pipe is made, the client's when its name
 is opened. A pipe's instances are counted against its limit, and are there while a server's handle to
@@ -204,7 +238,37 @@ of the engine. An event is given as csrss gives one: each of the container's pro
 process's handlers or ends it. A process takes the event at its next system call or wait, or, when it
 makes none (a loop), at the next block after a kick, as a thread being suspended stops.
 
-### Known DLLs, the registry and sockets
+### System processes
+
+A Windows container runs smss, csrss, wininit, lsass, the SCM (services.exe) and the services before
+its program; Docker's command comes through the Container Execution Agent, a service. dockless
+starts the program itself and, beside it, lsass and services.exe (as LocalSystem, in session 0),
+when the image has them; csrss is the engine's (`nt/csr.c`) and what wininit does for lsass (its
+LsaPid, its events) the engine does, but for SECURITY_SERVICES_STARTED, which lsass's service
+dispatcher waits for and the SCM itself sets once it would take that dispatcher (set earlier, the SCM
+turns lsass away, and the start of lsass's SamSs waits its 45 seconds for nothing, holding back every
+automatic service after it). They start at once with the program, which is not held back:
+a program that needs a service waits for it as it would (COM for RPCSS), or for its endpoint (ALPC
+above). `DOCKLESS_WINDOWS_SERVICES`
+in the engine's environment changes this: `0` for none, or the executables in System32 (by commas)
+to start instead.
+
+lsass opens the image's SAM and SECURITY hives, logs the services' accounts on (`NtCreateTokenEx`:
+a token keeps the user and groups lsass gives it, with the service SIDs the SCM looks for in the
+process it would start a service in) and answers the LSA's RPC. The SCM reads the services from the
+registry and starts the automatic ones in order, each svchost group a process with its token; the
+SCM's own checks (a caller in the SERVICE group: the SCM's children are; `NtAccessCheck` and
+`NtAccessCheckByType` otherwise grant what is asked) pass as they would. Drivers are said loaded
+(`NtLoadDriver`; the Mac is the kernel) and listed in `\Driver` and `\FileSystem`, where the SCM
+looks for a driver's object after it loads one (missing, the driver's service counts as failed, and so
+do those that depend on it: nsi, the Container Execution Agent, IIS's). A service that fails to start is logged by the SCM, which
+goes on with the next.
+
+COM in a single-threaded apartment connects to RPCSS (`ILocalObjectExporter`, which wants the
+thread's desktop: WinSta0's Default) and waits for its calls with
+`NtUserMsgWaitForMultipleObjectsEx`. A call into the apartment from another (the CLR's finalizer
+releasing an object, a call from another process) is posted to the apartment's window, which COM
+subclasses with its own procedure, and given to it as the apartment's thread pumps its messages.
 
 Nano Server keeps kernel32, advapi32 and the like only as reverse forwarders
 (`System32/forwarders`). The engine serves them as known DLLs, except kernel32 for ntdll's lookup at

@@ -719,6 +719,7 @@ int dkl_winx64_main(int argc, char **argv) {
   if (nt_load(t, argc - 1, argv + 1, &r)) {
     nt_watch_start();
     nt_control_start();
+    if (!getenv("DOCKLESS_WINDOWS_SERVICES") || strcmp(getenv("DOCKLESS_WINDOWS_SERVICES"), "0")) nt_start_services();
     vcpu_take(t, &r);
     task_run(t);
     vcpu_give(t);

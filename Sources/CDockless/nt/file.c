@@ -1896,6 +1896,26 @@ uint32_t nt_files(const char *name, uint64_t *a) {
         nt_iosb(a[4], 0, 8);
         return 0;
       }
+      if ((code == 0x390073 && !outlen && !(uint32_t)a[7]) || (code == 0x390084 && outlen == 8 && !(uint32_t)a[7])) {
+        // lsass's at its start (no input; the second wants 8 bytes): answered done, zeros. Observed requests,
+        // the answer assumed: what lets lsass go on
+        uint64_t z = 0;
+        if (outlen) user_write(self->mm, a[8], &z, 8);
+        nt_iosb(a[4], 0, outlen);
+        return 0;
+      }
+      if (code == 0x39006a && outlen == 8 && !(uint32_t)a[7] && a[4]) {
+        // lsass's, asynchronous, on KsecDD tied to its completion port: the wait for what the kernel asks of
+        // the LSA, which nothing here does. Pending, never done
+        return 0x103;
+      }
+      if (code == 0x398000 && outlen == 4 && !(uint32_t)a[7]) {
+        // lsass's when it opens KsecDD (LsapOpenKsec), its answer kept as LsapSystemProcessId: the System
+        // process's id, 4
+        nt_put32(a[8], 4);
+        nt_iosb(a[4], 0, 4);
+        return 0;
+      }
       NT_LOG("  %s control code %#x (%u in, %u out) not handled\n", o->path, code, (uint32_t)a[7], outlen);
       if (self->nt->debug > 1)  // (the request, for working out what it asks)
         for (uint32_t i = 0; i + 8 <= (uint32_t)a[7] && i < 256; i += 8) NT_LOG("    in +%#x: %#llx\n", i, (unsigned long long)nt_u64(a[6] + i));
