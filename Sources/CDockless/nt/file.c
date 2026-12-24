@@ -850,6 +850,40 @@ static uint32_t rw(nt_handle *o, uint64_t *a, int writing) {
   return 0;
 }
 
+// NtReadFileScatter, NtWriteFileGather (as NtReadFile's arguments, the buffer an array of the addresses of a page
+// each): a file's data into or from pages that are not together, at an offset (WMI's repository)
+static uint32_t rw_pages(nt_handle *o, uint64_t *a, int writing) {
+  uint32_t len = (uint32_t)a[6], all = 0x10000000u | 0x2000000u;
+  if (o->kind != NT_FILE || o->dir || nt_afd_is(o)) return 0xc0000010u;
+  if (o->access && !(o->access & (all | (writing ? 2u | 0x40000000u : 1u | 0x80000000u)))) return NT_DENIED;
+  uint64_t off = a[7] ? nt_u64(a[7]) : o->pos, done = 0;
+  if ((int64_t)off < 0) return NT_INVALID;
+  if (o->base && !writing) {  // (an image's file: its length in its layer's data)
+    if (off >= o->len) len = 0;
+    else if (len > o->len - off) len = (uint32_t)(o->len - off);
+  }
+  while (done < len) {
+    uint8_t page[4096];
+    uint64_t at = nt_u64(a[5] + done / sizeof page * 8);
+    size_t n = len - done < sizeof page ? len - done : sizeof page;
+    if (writing && user_read(self->mm, at, page, n)) return NT_FAULT;
+    ssize_t r;
+    do r = writing ? pwrite(o->fd, page, n, (off_t)(o->base + off + done)) : pread(o->fd, page, n, (off_t)(o->base + off + done));
+    while (r < 0 && errno == EINTR);
+    if (r < 0 && !done) return status_of(errno);
+    if (r > 0 && !writing && user_write(self->mm, at, page, (size_t)r)) return NT_FAULT;
+    if (r > 0) done += (uint64_t)r;
+    if (r < (ssize_t)n) break;
+  }
+  o->pos = off + done;
+  if (!o->base) lseek(o->fd, (off_t)o->pos, SEEK_SET);
+  if (!writing && !done && a[6]) { nt_iosb(a[4], NT_END, 0); return NT_END; }
+  nt_iosb(a[4], 0, done);
+  if (a[1]) nt_event_set(nt_get(a[1]), 1);
+  nt_io_done(o, a, 0);
+  return 0;
+}
+
 static uint32_t query_file(nt_handle *o, uint64_t *a) {
   uint64_t io = a[1], buf = a[2];
   uint32_t len = (uint32_t)a[3], cls = (uint32_t)a[4];
@@ -1505,6 +1539,7 @@ uint32_t nt_files(const char *name, uint64_t *a) {
   }
   if (!strcmp(name, "NtQueryInformationFile") || !strcmp(name, "NtQueryVolumeInformationFile") || !strcmp(name, "NtSetInformationFile") ||
       !strcmp(name, "NtReadFile") || !strcmp(name, "NtWriteFile") || !strncmp(name, "NtQueryDirectoryFile", 20) ||
+      !strcmp(name, "NtReadFileScatter") || !strcmp(name, "NtWriteFileGather") ||
       !strcmp(name, "NtFlushBuffersFile") || !strcmp(name, "NtFlushBuffersFileEx") || !strcmp(name, "NtDeviceIoControlFile") ||
       !strcmp(name, "NtFsControlFile") || !strcmp(name, "NtLockFile") || !strcmp(name, "NtUnlockFile") || !strcmp(name, "NtCancelIoFileEx") ||
       !strncmp(name, "NtNotifyChangeDirectoryFile", 27)) {
@@ -1527,6 +1562,8 @@ uint32_t nt_files(const char *name, uint64_t *a) {
     if (o->fd < 0 && !o->dir && strcmp(name, "NtDeviceIoControlFile")) return 0xc0000010u;  // (a device: only its controls)
     if (!strcmp(name, "NtReadFile")) return rw(o, a, 0);
     if (!strcmp(name, "NtWriteFile")) return rw(o, a, 1);
+    if (!strcmp(name, "NtReadFileScatter")) return rw_pages(o, a, 0);
+    if (!strcmp(name, "NtWriteFileGather")) return rw_pages(o, a, 1);
     if (!strcmp(name, "NtQueryInformationFile")) return query_file(o, a);
     if (!strcmp(name, "NtQueryVolumeInformationFile")) return query_volume(o, a);
     if (!strcmp(name, "NtSetInformationFile")) return set_file(o, a);
@@ -1646,6 +1683,7 @@ uint32_t nt_files(const char *name, uint64_t *a) {
       int k = pipe_end_of(o->fd);
       if (k < 0 || !pipe_ends[k].client) return 0xc00000b0u;  // STATUS_PIPE_DISCONNECTED: no client yet
       nt_me()->impersonating = 1;
+      nt_me()->imp_level = 2;
       nt_me()->imp_pid = pipe_ends[k].client;
       nt_iosb(a[4], 0, 0);
       return 0;

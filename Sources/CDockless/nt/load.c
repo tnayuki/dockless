@@ -192,9 +192,7 @@ static uint64_t params(const char *image, const char *cmd, const char *cwd, char
   // the standard handles are the host's descriptors
   uint64_t console = nt_new(NT_FILE, "\\Device\\ConDrv\\Reference", -1);
   nt_put64(p + 0x10, console ? console : (uint64_t)-1);
-  nt_put64(p + 0x20, NT_STDIN);
-  nt_put64(p + 0x28, NT_STDOUT);
-  nt_put64(p + 0x30, NT_STDERR);
+  for (int i = 0; i < 3; i++) nt_put64(p + 0x20 + 8 * (uint64_t)i, self->nt->std_h[i]);
   uint64_t at = p + 0x500;
   for (unsigned i = 0; i < sizeof strs / sizeof *strs; i++) {
     size_t n = strlen(strs[i].s);
@@ -456,7 +454,10 @@ int nt_load(vtask_t *t, int argc, char **argv, regs_t *start) {
   nt->tid = nt->pid + 4;
   if (!nt->proc && !(nt->proc = nt_proc_add(nt->pid, nt))) return 0;  // (the first process's)
   nt->proc->loaded = 1;
-  for (int fd = 0; fd < 3; fd++) nt_new(NT_STD, NULL, nt->std_fd[fd]);  // NT_STDIN, NT_STDOUT, NT_STDERR
+  for (int i = 0; i < 3; i++) {  // the standard handles: at the maker's values if inherited (nt_spawn), else new ones
+    if (!nt->std_h[i]) nt->std_h[i] = nt_new(NT_STD, NULL, nt->std_fd[i]);
+    if (nt_get(nt->std_h[i])) nt_get(nt->std_h[i])->hflags |= 1;  // (inherited on, as a console's are)
+  }
   nt->start_time = nt_system_time();
   nt->build = nt_build();
   if (!nt->build) { fprintf(stderr, "dockless: no Windows ntdll.dll in the image\n"); return 0; }

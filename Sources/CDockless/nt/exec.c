@@ -56,7 +56,7 @@ static void *serve(void *arg) {
   uint64_t pid = nt_new_id();
   nt_new_id();  // (its first thread's)
   char **argv = first ? arguments(&req, pid, &n) : NULL;
-  nt_proc *pr = argv ? nt_spawn(first, argv, n, req.fds, 0, pid, &err) : NULL;
+  nt_proc *pr = argv ? nt_spawn(first, argv, n, req.fds, NULL, 0, pid, &err) : NULL;
   nt_unlock();
   if (!pr) {
     // (nt_load said why on its stderr, the exec's): 127 as Docker's for a program not found, which is what it

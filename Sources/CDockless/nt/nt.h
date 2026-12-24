@@ -19,9 +19,6 @@
 #define NT_FAULT 0xc0000005u
 #define NT_UNIMPLEMENTED 0xc0000002u
 #define NT_NOMEM 0xc0000017u
-#define NT_STDIN 4
-#define NT_STDOUT 8
-#define NT_STDERR 12
 #define NT_LOG(...) do { if (self->nt->debug) fprintf(stderr, __VA_ARGS__); } while (0)
 
 typedef struct nt_region {
@@ -43,6 +40,7 @@ typedef struct nt_thread {
   char call_obj[160];  // what a wait's first handle is
   uint32_t status;
   uint64_t imp_pid;  // whose token it impersonates: a client process (an ALPC message's sender), 0 its own
+  uint8_t imp_level;  // the level it impersonates at (2: SecurityImpersonation)
   int impersonating;  // a token set on it (NtSetInformationThread's ThreadImpersonationToken): NtOpenThreadToken's
   struct nt_apc *apcs;  // user APCs queued to it, given in its next alertable wait (NtQueueApcThread)
   // its message queue (win32k's posted messages, oldest first from msg_head), and whether one came since it
@@ -94,6 +92,7 @@ typedef struct {
   void *port;  // the completion port the file is tied to (FileCompletionInformation), and its key
   uint64_t key;
   uint8_t hflags;  // ObjectHandleFlagInformation's: 1 inherit, 2 protected from close; 4 a WSAEventSelect's event
+  uint8_t impersonation, level;  // a token's: an impersonation token, not a primary one, and its SECURITY_IMPERSONATION_LEVEL
   uint32_t token;  // a token's, if lsass made it (token.c), 1 up
   uint32_t notify;  // FileIoCompletionNotificationInformation's modes (1: no packet for what succeeds at once)
   int watching;  // a directory's change watch pending (NtNotifyChangeDirectoryFile): its event, APC context, IOSB
@@ -111,7 +110,7 @@ void nt_event_set(nt_handle *o, int state);  // an event handle's state (an I/O'
 typedef struct nt_proc {
   int refs;  // the handles to it, and its own while it runs
   int loaded, done;  // 1 once loaded (-1: it could not be), once ended
-  uint64_t pid;
+  uint64_t pid, parent;  // (parent: the id of the process that made it)
   uint32_t status;
   int suspended;  // made suspended: its first thread waits for NtResumeThread
   struct nt_task *nt;  // while it runs
@@ -126,7 +125,8 @@ struct nt_task {
   int service;  // started by the SCM (a service's process): its token in the SERVICE group
   int system;  // its token LocalSystem's (the services' processes), not ContainerUser's
   int child;  // a process another made (its C: descriptor and the registry are the first one's)
-  int std_fd[3];  // the host descriptors its standard handles start as
+  int std_fd[3];  // the host descriptors its standard handles start as (each its handle's, -1 once that is closed)
+  uint64_t std_h[3];  // those handles: the maker's, inherited (0: not, the lowest free ones)
   nt_proc *proc;
   nt_thread **threads;  // its threads (nt/thread.c)
   int nthreads;
@@ -185,6 +185,9 @@ int nt_fs_open(const char *rel, int flags, uint64_t *base, uint64_t *len);
 int nt_fs_remove(const char *rel);
 int nt_fs_rename(const char *from, const char *to);
 int nt_fs_link(const char *from, const char *to);  // a hard link
+uint32_t nt_jobs(const char *name, uint64_t *a);
+void nt_job_retain(nt_handle *o);
+void nt_job_release(nt_handle *o);
 int nt_fs_utimes(const char *rel, const struct timespec ts[2]);
 int nt_fs_undeletable(const char *rel);  // a mount's place, a read-only mount's file
 int nt_fs_list(const char *rel, nt_dent **out, int *n);
@@ -205,7 +208,11 @@ void nt_wide(uint64_t addr, const char *s);
 void nt_ustr(uint64_t us, uint64_t addr, const char *s);
 uint64_t nt_new(enum nt_kind kind, const char *path, int fd);
 nt_handle *nt_get(uint64_t h);
+#define NT_PROCESS ((uint64_t)-1)
+#define NT_THREAD ((uint64_t)-2)
 void nt_close(nt_handle *o);
+int nt_handle_copy(const nt_handle *o, nt_handle *copy);
+uint64_t nt_handle_put(nt_handle *copy);
 uint32_t nt_files(const char *name, uint64_t *a);
 void nt_driver_loaded(const char *name, int loaded);  // NtLoadDriver's (a driver object listed in \Driver)
 uint32_t nt_registry(const char *name, uint64_t *a);
@@ -239,7 +246,6 @@ nt_thread *nt_me(void);
 int nt_others(void);
 nt_thread *nt_thread_of(uint64_t tid);
 uint32_t nt_tls_information(uint64_t buf, uint32_t len);
-int nt_thread_list(uint64_t *tids, uint64_t *starts, int max);
 uint32_t nt_create_thread(uint64_t *a);
 nt_thread *nt_new_thread(uint64_t start, uint64_t param, uint64_t flags, uint64_t reserve, uint64_t commit);
 uint32_t nt_resume_thread(nt_thread *th, uint64_t count);
@@ -302,7 +308,10 @@ nt_proc *nt_proc_of(uint64_t pid);  // a running process by id
 nt_proc *nt_proc_add(uint64_t pid, struct nt_task *nt);
 void nt_proc_put(nt_proc *p);
 void nt_proc_kill(nt_proc *p, uint32_t status);
-nt_proc *nt_spawn(struct nt_task *nt, char **argv, int n, const int fds[3], int suspended, uint64_t pid, uint32_t *err);
+// what a new process inherits of its maker's handles (self's): those marked so, or of them those listed; std: the
+// maker's standard handles, as it gives them
+typedef struct nt_inherit { uint64_t std[3]; const uint64_t *list; uint32_t n; } nt_inherit;
+nt_proc *nt_spawn(struct nt_task *nt, char **argv, int n, const int fds[3], const nt_inherit *inherit, int suspended, uint64_t pid, uint32_t *err);
 void nt_exec_start(struct nt_task *first);  // docker exec's processes (nt/exec.c), once the first is loaded
 void nt_thread_ended(vtask_t *t);  // an NT thread's task ending (vm/task.c)
 void nt_task_run(vtask_t *t, regs_t *r);  // a process's first thread run till it ends (vm/task.c)
@@ -322,6 +331,9 @@ extern uint64_t nt_scm_started, nt_lsass_pid;  // when services.exe started; lsa
 extern int nt_scm_running;  // services.exe started beside the first process (nt/process.c)
 extern void nt_reg_set_dword(const char *key, const char *name, uint32_t v);
 int nt_procs_running(void);
+uint64_t nt_committed(struct nt_task *nt);
+uint32_t nt_process_list(uint64_t buf, uint32_t len, uint64_t rl);
+uint32_t nt_basic_processes(uint64_t buf, uint32_t len, uint64_t rl);
 nt_thread *nt_thread_anywhere(uint64_t tid);
 void nt_watch_start(void);  // the processes besides the first still running
 int nt_engine_others(void);  // threads running in other processes or this one besides the caller

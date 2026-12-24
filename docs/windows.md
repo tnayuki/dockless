@@ -168,7 +168,10 @@ NAME in it and the replies to them (with the views they carry).
 
 All of a container's processes run in one engine (one host process): a process another starts
 (`NtCreateUserProcess`, `nt/process.c`) is a new address space there, given its command line,
-directory, environment, standard handles and token. Named objects (events, semaphores, mutants,
+directory, environment, standard handles and token. Its maker's inheritable handles (OBJ_INHERIT,
+`SetHandleInformation`; those listed, when `PROC_THREAD_ATTRIBUTE_HANDLE_LIST` lists some) are copied to
+it at the same values if it is made to inherit, which `cmd` counts on: it closes, in a pipeline's left
+side, the pipe's other end by the value it has itself. Named objects (events, semaphores, mutants,
 timers, sections, ALPC ports) are one namespace, and a process's handle to another process or its
 threads reaches it: memory calls on another process, its threads' contexts, suspension, handles
 duplicated into it. An image whose preferred base is taken lands in a 16 MB slot its name's hash
@@ -179,7 +182,12 @@ ALPC (`nt/alpc.c`) carries the RPC between them: a server's connection port in t
 and a pair of communication ports for each client it accepts. A message is copied when it is sent
 and when it is received (its PORT_MESSAGE header and data, a section view's contents copied into
 memory the receiver gets), with the attributes RPC reads: the context (which client), the sender's
-token for impersonation, a request's message id for its reply. A request that is not synchronous
+token for impersonation, a request's message id for its reply, and handles: the sender's are copied
+with the message, and the receiver's own are made as it takes them, from the attribute (one) or by
+`NtAlpcQueryInformationMessage` (any of several, by its index), an untaken one closed as the message
+goes. The RPC runtime answers a reply that brought handles once it took them: that ends the message
+and is not passed on to the server, which let go of it as it replied (inferred from what the runtime
+sends and expects). A request that is not synchronous
 (RPC's asynchronous calls, the SCM's control waits) is answered later: the reply is queued to the
 client's port, where its completion port finds it. So is a connection asked for without
 ALPC_SYNC_CONNECTION (RPC's asynchronous binds, the endpoint mapper's from the LSA): the server's
@@ -217,6 +225,10 @@ of a file's section is a copy of its pages; a writable one's changed pages go ba
 flushed (FlushViewOfFile) and unmapped, and a writable section longer than its file lengthens it. Two
 processes' views of one file are not shared.
 
+Job objects (`nt/job.c`) hold their processes and limits; of the limits only
+JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE acts (the job's other processes ended when its last handle closes),
+the rest read back as set.
+
 A handle's low two bits are the caller's tags, ignored when it is looked up; an overlapped request whose
 event has bit 0 set sets the event and posts no packet to the file's completion port (as
 GetOverlappedResult's callers ask). A thread pool's wait on a process (RegisterWaitForSingleObject on a
@@ -242,9 +254,16 @@ dispatcher waits for and the SCM itself sets once it would take that dispatcher 
 turns lsass away, and the start of lsass's SamSs waits its 45 seconds for nothing, holding back every
 automatic service after it). They start at once with the program, which is not held back:
 a program that needs a service waits for it as it would (COM for RPCSS), or for its endpoint (ALPC
-above). `DOCKLESS_WINDOWS_SERVICES`
+above). RPCSS's endpoint mapper is there before the interfaces COM needs, so a program's connection to
+it waits, while the system starts, until both of RPCSS's services have told the SCM that they run (seen
+in the RPC call that says so). `DOCKLESS_WINDOWS_SERVICES`
 in the engine's environment changes this: `0` for none, or the executables in System32 (by commas)
 to start instead.
+
+`NtQuerySystemInformation` lists all of the container's processes, with their threads, parents, sessions
+and memory (what is committed, not what is reserved). `tasklist`, `taskkill` and `Get-CimInstance` ask
+WMI, whose services COM starts: its calls impersonate their clients, so a token knows its type and
+impersonation level, as the pipe, the ALPC message or `NtDuplicateToken` gave it.
 
 lsass opens the image's SAM and SECURITY hives, logs the services' accounts on (`NtCreateTokenEx`:
 a token keeps the user and groups lsass gives it, with the service SIDs the SCM looks for in the

@@ -398,15 +398,6 @@ uint32_t nt_tls_information(uint64_t buf, uint32_t len) {
   return 0;
 }
 
-// this process's live threads (their ids and start addresses), at most max; the count
-int nt_thread_list(uint64_t *tids, uint64_t *starts, int max) {
-  nt_me();
-  int n = 0;
-  for (int k = 0; k < nthreads && n < max; k++)
-    if (!threads[k]->done) tids[n] = threads[k]->tid, starts[n] = threads[k]->start, n++;
-  return n;
-}
-
 // ---- console control events: what Docker's signals are to a Windows container (docker run's, passed on, and
 // docker kill's, on the server's control fd: Linux signal numbers, a line each). SIGINT is Ctrl-C, SIGQUIT
 // Ctrl-Break, SIGHUP the console closed and SIGTERM (docker stop's) shutdown. As csrss gives one, each of the

@@ -281,3 +281,22 @@ uint32_t nt_memory(const char *name, uint64_t *a) {
   nt_put64(pn, size);
   return 0;
 }
+
+// (nt_lock held) the private memory a process has committed
+uint64_t nt_committed(struct nt_task *nt) {
+  vtask_t *me = self, *t = NULL;
+  uint64_t n = 0;
+  for (int k = 0; k < nt->nthreads && !t; k++)
+    if (!nt->threads[k]->done) t = nt->threads[k]->t;
+  if (!t) return 0;
+  self = t;  // (its address space's)
+  for (nt_region *r = nt->regions; r; r = r->next) {
+    if (r->type != NT_PRIVATE) continue;
+    for (uint64_t p = r->base, end; p < r->base + r->size; p = end) {
+      end = r->base + r->size;
+      if (page_prot(p, &end)) n += end - p;
+    }
+  }
+  self = me;
+  return n;
+}

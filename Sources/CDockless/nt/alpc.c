@@ -18,10 +18,21 @@
 #define MSG_SYNC 0x20000       // ALPC_MSGFLG_SYNC_REQUEST
 #define ATTR_CONTEXT 0x20000000u
 #define ATTR_VIEW 0x40000000u
+#define ATTR_HANDLE 0x10000000u
+#define HANDLES_INDIRECT 0x40000u  // (a handle attribute's flag: an array of them)
 #define HEADER 0x28
 #define MAX_DATA 0xffd8  // (the lengths are 16-bit, the header's included in the total)
 
 enum { CONNECTION = 1, SERVER, CLIENT };
+
+// the handles a message gives its receiver: copies that hold their objects until it takes them, each with its
+// object type (a bit: 0x20 a process, 0x200 a token) and access as the sender said them
+typedef struct alpc_handles {
+  struct alpc_handles *next;
+  uint32_t id;  // the message's, once received
+  int n;
+  struct { nt_handle h; uint32_t type, access; int have; uint64_t given; } e[];  // (given: the receiver's)
+} alpc_handles;
 
 typedef struct alpc_msg {
   struct alpc_msg *next;
@@ -40,17 +51,21 @@ typedef struct alpc_msg {
   uint32_t rlen;
   uint8_t *view, *rview;  // a large message's data view (the request's, the reply's), copied as its data is
   uint64_t vlen, rvlen;
+  alpc_handles *handles, *rhandles;  // (the request's, the reply's)
   int dropped;  // its sender gave up waiting: the reply goes nowhere
 } alpc_msg;
 
 typedef struct alpc_port {
   int refs, kind, closed;
+  uint64_t pid;  // a named one's process
+  int running;  // the endpoint mapper's: how many of its process's services say they run
   int kernel;  // a client's port to one of the kernel's own (\SeRmCommandPort), which the engine answers
   char name[512];
   struct alpc_port *conn, *peer;  // a communication port's server connection port and its other end
   alpc_msg *queue;  // to be received here (a connection port's: its clients' too)
   alpc_msg *pending;  // received, waiting for a reply (or an accept)
   uint64_t context;  // a server communication port's context (the server's, given when it accepted)
+  alpc_handles *got;  // of the messages received here (a server's: on its connection port), the latest first
   void *completion;  // the I/O completion port told of what comes (its key)
   uint64_t key;
   struct alpc_port *next;
@@ -65,7 +80,14 @@ static alpc_port *port_new(int kind) {
   return p;
 }
 
+static void handles_free(alpc_handles *l) {
+  for (int i = 0; l && i < l->n; i++) if (l->e[i].have) nt_close(&l->e[i].h);
+  free(l);
+}
+
 static void msg_free(alpc_msg *m) {
+  handles_free(m->handles);
+  handles_free(m->rhandles);
   free(m->data);
   free(m->reply);
   free(m->view);
@@ -79,6 +101,7 @@ static void port_put(alpc_port *p) {
     if (*q == p) { *q = p->next; break; }
   for (alpc_msg *m = p->queue, *n; m; m = n) { n = m->next; if (m->sync) m->refused = 1; else msg_free(m); }
   for (alpc_msg *m = p->pending, *n; m; m = n) { n = m->next; if (m->sync) m->refused = 1; else msg_free(m); }
+  for (alpc_handles *l = p->got, *n; l; l = n) { n = l->next; handles_free(l); }
   if (p->conn) port_put(p->conn);
   free(p);
   nt_wake();
@@ -152,9 +175,54 @@ static uint8_t *view_from(uint64_t attrs, uint64_t *len) {
   return v;
 }
 
+// a message's handles, when its attributes give some (ALPC_HANDLE_ATTR {flags, handle, object type, access}, or
+// with HANDLES_INDIRECT {flags, an array of 4-byte {flags, handle, object type, access}, their count})
+static alpc_handles *handles_from(uint64_t attrs) {
+  if (!attrs || !(nt_u32(attrs + 4) & ATTR_HANDLE)) return NULL;
+  uint32_t at = attr_at(nt_u32(attrs), ATTR_HANDLE);
+  if (!at) return NULL;
+  uint64_t q = attrs + at, array = nt_u64(q + 8);
+  int many = (nt_u32(q) & HANDLES_INDIRECT) != 0;
+  uint32_t n = many ? nt_u32(q + 16) : 1;
+  alpc_handles *l = n && n <= 64 ? calloc(1, sizeof *l + n * sizeof *l->e) : NULL;
+  if (!l) return NULL;
+  l->n = (int)n;
+  for (uint32_t i = 0; i < n; i++) {
+    uint64_t h = many ? (uint64_t)(int64_t)(int32_t)nt_u32(array + 16 * i + 4) : array, more = many ? array + 16 * i + 8 : q + 16;
+    l->e[i].type = nt_u32(more);
+    l->e[i].access = nt_u32(more + 4);
+    nt_handle own = {.kind = NT_OBJ, .fd = -1}, *o = h == NT_PROCESS || h == NT_THREAD ? &own : nt_get(h);
+    if (h == NT_PROCESS) strlcpy(own.path, "Process", sizeof own.path), own.proc = self->nt->proc;
+    if (h == NT_THREAD) strlcpy(own.path, "Thread", sizeof own.path), own.thread = nt_me();
+    l->e[i].have = o && !nt_handle_copy(o, &l->e[i].h);
+    NT_LOG("  [%llx] alpc handle %u of %u: %#llx %s, type %#x access %#x\n", (unsigned long long)self->nt->pid, i, n, (unsigned long long)h, o ? o->path : "(none)", l->e[i].type, l->e[i].access);
+  }
+  return l;
+}
+// the receiver's own handle to the i'th, made as it first asks: 0 for one that was none
+static uint64_t handle_take(alpc_handles *l, int i) {
+  if (!l->e[i].have) return l->e[i].given;
+  l->e[i].have = 0;
+  return l->e[i].given = nt_handle_put(&l->e[i].h);
+}
+static alpc_port *got_at(alpc_port *p) { return p && p->kind == SERVER && p->conn ? p->conn : p; }
+// ALPC_MESSAGE_HANDLE_INFORMATION {index, asked for; flags, handle, object type, access}: one of a message's handles
+static uint32_t message_handle(alpc_port *p, uint64_t *a) {
+  uint32_t id = nt_u32(a[1] + 0x18), i = nt_u32(a[3]);
+  if ((uint32_t)a[4] < 20) return 0xc0000004u;
+  p = got_at(p);
+  alpc_handles *l = p ? p->got : NULL;
+  while (l && l->id != id) l = l->next;
+  NT_LOG("  [%llx] alpc message %u's handle %u asked for: %s\n", (unsigned long long)self->nt->pid, id, i, l && i < (uint32_t)l->n ? "given" : "none");
+  if (!l || i >= (uint32_t)l->n) return 0xc0000225u;  // STATUS_NOT_FOUND
+  uint32_t q[5] = {i, 0, (uint32_t)handle_take(l, (int)i), l->e[i].type, l->e[i].access};
+  if (a[5]) nt_put32(a[5], sizeof q);
+  return user_write(self->mm, a[3], q, sizeof q) ? NT_FAULT : 0;
+}
+
 // a message out to the receiver's buffer (*length its room, then what was written); attrs: its attributes, the
-// context one given if asked for
-static uint32_t msg_to(alpc_msg *m, uint32_t type, const uint8_t *data, uint32_t len, uint64_t pm, uint64_t lenp, uint64_t attrs,
+// context one given if asked for; *handles: those it brings, taken when the receiver has room for them
+static uint32_t msg_to(alpc_port *p, alpc_msg *m, alpc_handles **handles, uint32_t type, const uint8_t *data, uint32_t len, uint64_t pm, uint64_t lenp, uint64_t attrs,
                        const uint8_t *view, uint64_t vlen) {
   uint64_t room = lenp ? nt_u64(lenp) : HEADER + MAX_DATA;
   if (HEADER + (uint64_t)len > room) {
@@ -186,7 +254,25 @@ static uint32_t msg_to(alpc_msg *m, uint32_t type, const uint8_t *data, uint32_t
       user_write(self->mm, attrs + at, q, sizeof q);
       valid |= ATTR_VIEW;
     }
+    alpc_handles *l = handles ? *handles : NULL;
+    if (l && (at = attr_at(allocated, ATTR_HANDLE))) {  // (one here; more, or without the attribute, asked for)
+      uint64_t q[3] = {HANDLES_INDIRECT, 0, (uint64_t)l->n};
+      if (l->n == 1) q[0] = 0, q[1] = handle_take(l, 0), q[2] = l->e[0].type | (uint64_t)l->e[0].access << 32;
+      user_write(self->mm, attrs + at, q, sizeof q);
+      valid |= ATTR_HANDLE;
+    }
     nt_put32(attrs + 4, valid);
+  }
+  if (handles && *handles) {  // (kept for NtAlpcQueryInformationMessage)
+    alpc_handles *l = *handles;
+    *handles = NULL;
+    p = got_at(p);
+    l->id = m->id;
+    l->next = p->got;
+    p->got = l;
+    int k = 0;
+    for (alpc_handles **e = &p->got; *e; e = &(*e)->next)
+      if (++k > 16) { handles_free(*e); *e = NULL; break; }  // (long past)
   }
   return 0;
 }
@@ -218,6 +304,7 @@ static uint32_t create_port(uint64_t *a) {
   alpc_port *p = port_new(CONNECTION);
   if (!p) return NT_NOMEM;
   strlcpy(p->name, name, sizeof p->name);
+  p->pid = self->nt->pid;
   if (*name) { p->next = ports; ports = p; }
   uint64_t h = handle_of(p, *name ? name : "ALPC Port");
   if (!h) return 0xc000009au;
@@ -245,12 +332,16 @@ static uint32_t connect_port(int ex, uint64_t *a) {
   // has started it): waited for by the container's programs, as one started after boot would find it there,
   // and by lsass for CryptSvc's, which it calls for a program (Schannel's certificate checks, the roots fetched).
   // (Not by the services otherwise, which start in an order of their own and may be what another waits for)
+  // RPCSS's endpoint is there before the interfaces it serves (COM's activation): the programs use it once both of
+  // its services, RpcEptMapper and RpcSs, run
   int waits = !strncasecmp(name, "\\RPC Control\\", 13) &&
               (!self->nt->system || (self->nt->pid == nt_lsass_pid && !strcasecmp(name + 13, "keysvc")));
   for (;;) {
+    server = NULL;
     for (alpc_port *p = ports; p; p = p->next)
       if (!strcasecmp(p->name, name) && !p->closed) { server = p; break; }
-    if (server || self->dead || !waits || !nt_system_starting()) break;
+    int early = server && waits && !strcasecmp(name + 13, "epmapper") && server->running < 2;
+    if ((server && !early) || self->dead || !waits || !nt_system_starting()) break;
     nt_nap(100);
   }
   if (!server && !strcasecmp(name, "\\SeRmCommandPort")) {  // the security reference monitor's: lsass's
@@ -324,12 +415,19 @@ static uint32_t connect_port(int ex, uint64_t *a) {
   return 0;
 }
 
+// a message's handles its receiver did not ask for, as the message ends
+static void got_drop(alpc_port *p, uint32_t id) {
+  for (alpc_handles **e = &p->got; *e; e = &(*e)->next)
+    if ((*e)->id == id) { alpc_handles *l = *e; *e = l->next; handles_free(l); return; }
+}
+
 // a message received on p (by id) taken off its pending list
 static alpc_msg *take_pending(alpc_port *p, uint32_t id) {
   for (alpc_msg **q = &p->pending; *q; q = &(*q)->next)
     if ((*q)->id == id) {
       alpc_msg *m = *q;
       *q = m->next;
+      got_drop(p, id);
       return m;
     }
   return NULL;
@@ -384,6 +482,18 @@ static void alpc_dump(const char *port, const char *what, const uint8_t *d, uint
   }
 }
 
+// RPCSS's services as they come to run, seen in what they tell the SCM: RSetServiceStatus (number 7; after the
+// 0x40 bytes of the call's header the service's handle, then SERVICE_STATUS {type, state (4: it runs), ...})
+static void service_status(const alpc_port *to, const alpc_msg *m) {
+  uint32_t v[2];
+  if (m->len < 0x5c || strcasecmp(to->name, "\\RPC Control\\ntsvcs")) return;
+  memcpy(&v[0], m->data + 0x14, 4);
+  memcpy(&v[1], m->data + 0x58, 4);
+  if (v[0] != 7 || v[1] != 4) return;
+  for (alpc_port *p = ports; p; p = p->next)
+    if (p->pid == m->pid && !strcasecmp(p->name, "\\RPC Control\\epmapper")) p->running++;
+}
+
 // NtAlpcSendWaitReceivePort(port, flags, message to send, its attributes, buffer to receive into, *its length,
 // the received one's attributes, timeout)
 static uint32_t send_receive(uint64_t *a) {
@@ -412,6 +522,7 @@ static uint32_t send_receive(uint64_t *a) {
         r->tid = nt_me()->tid;
         if (len && (r->data = malloc(len)) && !user_read(self->mm, sm + HEADER, r->data, len)) r->len = len;
         r->view = view_from(a[3], &r->vlen);
+        r->handles = handles_from(a[3]);
         r->has_ctx = 1, r->ctx[0] = back->context, r->ctx[1] = m->ctx[1];
         enqueue(back, r);
       }
@@ -422,6 +533,7 @@ static uint32_t send_receive(uint64_t *a) {
       user_read(self->mm, sm, &len, 2);
       if (len && (m->reply = malloc(len)) && !user_read(self->mm, sm + HEADER, m->reply, len)) m->rlen = len;
       m->rview = view_from(a[3], &m->rvlen);
+      m->rhandles = handles_from(a[3]);
       m->replied = 1;
       nt_wake();
     }
@@ -433,11 +545,15 @@ static uint32_t send_receive(uint64_t *a) {
     uint32_t st = 0;
     if (flags & MSG_SYNC && rm) {
       uint8_t *z = calloc(1, m->len + 1);
-      st = z ? msg_to(m, LPC_REPLY, z, m->len, rm, lenp, rattrs, NULL, 0) : NT_NOMEM;
+      st = z ? msg_to(p, m, NULL, LPC_REPLY, z, m->len, rm, lenp, rattrs, NULL, 0) : NT_NOMEM;
       free(z);
     }
     msg_free(m);
     return st;
+  } else if (sm && p->kind == CLIENT && !(flags & MSG_SYNC) && (nt_u32(sm + 4) & 0xff) == LPC_REPLY && nt_u32(sm + 0x18)) {
+    // a client's answer to a reply, which the RPC runtime sends once it took the handles that one brought: the
+    // message ends there. Its server let go of it as it replied (ALPC_MSGFLG_RELEASE_MESSAGE) and is not to see it
+    got_drop(p, nt_u32(sm + 0x18));
   } else if (sm) {  // a request (or a datagram): to the other end, whose server receives it on its connection port
     alpc_port *to = p->kind == CLIENT ? (p->peer ? p->peer->conn : NULL) : p->kind == SERVER ? p->peer : NULL;
     if (!to || p->closed || (p->peer && p->peer->closed)) return 0xc0000037u;  // STATUS_PORT_DISCONNECTED
@@ -452,8 +568,10 @@ static uint32_t send_receive(uint64_t *a) {
     if (cat) m->ctx[0] = nt_u64(a[3] + cat), m->ctx[1] = nt_u64(a[3] + cat + 8);
     if (async && self->nt->debug) NT_LOG("  async request context %u: %#llx %#llx\n", cat, (unsigned long long)m->ctx[0], (unsigned long long)m->ctx[1]);
     m->view = view_from(a[3], &m->vlen);
+    m->handles = handles_from(a[3]);
     m->via = p->kind == CLIENT ? p->peer : p;
     if (flags & ~(MSG_SYNC | 0x10000u | 0x40000u)) NT_LOG("  alpc send flags %#x\n", flags);
+    if (sync && nt_system_starting()) service_status(to, m);
     enqueue(to, m);
     alpc_dump(to->name, "request", m->data, m->len);
     alpc_dump(to->name, "request view", m->view, m->vlen);
@@ -464,7 +582,7 @@ static uint32_t send_receive(uint64_t *a) {
       if (m->refused) { msg_free(m); return 0xc0000037u; }
       alpc_dump(to->name, "reply", m->reply, m->rlen);
       alpc_dump(to->name, "reply view", m->rview, m->rvlen);
-      st = rm ? msg_to(m, LPC_REPLY, m->reply, m->rlen, rm, lenp, rattrs, m->rview, m->rvlen) : 0;
+      st = rm ? msg_to(p, m, &m->rhandles, LPC_REPLY, m->reply, m->rlen, rm, lenp, rattrs, m->rview, m->rvlen) : 0;
       msg_free(m);
       return st;
     }
@@ -480,7 +598,7 @@ static uint32_t send_receive(uint64_t *a) {
     nt_nap(ms < 0 ? 100 : (int)(end - nt_now_ms() < 100 ? end - nt_now_ms() : 100));
   }
   alpc_msg *m = from->queue;
-  uint32_t st = msg_to(m, m->type, m->data, m->len, rm, lenp, rattrs, m->view, m->vlen);
+  uint32_t st = msg_to(p, m, &m->handles, m->type, m->data, m->len, rm, lenp, rattrs, m->view, m->vlen);
   if (st) return st;
   if (self->nt->debug) NT_LOG("  [%llx.%x] alpc received %u (type %u) on %s\n", (unsigned long long)self->nt->pid, (unsigned)nt_me()->tid, m->id, m->type, from->name);
   from->queue = m->next;
@@ -555,6 +673,7 @@ uint32_t nt_alpc(const char *name, uint64_t *a) {
   }
   if (!strcmp(name, "NtAlpcImpersonateClientOfPort")) {  // (the client's token: the thread's, as NtOpenThreadToken sees)
     nt_me()->impersonating = 1;
+    nt_me()->imp_level = 2;
     nt_me()->imp_pid = a[1] ? nt_u64(a[1] + 8) : 0;  // (port, message, flags): the message's sender
     return 0;
   }
@@ -564,6 +683,7 @@ uint32_t nt_alpc(const char *name, uint64_t *a) {
       if (a[5]) nt_put32(a[5], 8);
       return 0;
     }
+    if (a[2] == 3) return message_handle(port_of(a[0]), a);  // AlpcMessageHandleInformation
     NT_LOG("  NtAlpcQueryInformationMessage class %llu\n", (unsigned long long)a[2]);
     return 0xc0000003u;
   }
