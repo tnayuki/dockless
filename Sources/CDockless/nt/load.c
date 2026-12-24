@@ -189,7 +189,10 @@ static uint64_t params(const char *image, const char *cmd, const char *cwd, char
   nt_put32(p + 0x00, (uint32_t)size);
   nt_put32(p + 0x04, (uint32_t)size);
   nt_put32(p + 0x08, 1);  // RTL_USER_PROC_PARAMS_NORMALIZED
-  nt_put64(p + 0x10, (uint64_t)-1);  // ConsoleHandle: CONSOLE_DETACHED_PROCESS; the standard handles are the host's descriptors
+  // ConsoleHandle: a reference to the console (nt/console.c), under which KernelBase opens its connection;
+  // the standard handles are the host's descriptors
+  uint64_t console = nt_new(NT_FILE, "\\Device\\ConDrv\\Reference", -1);
+  nt_put64(p + 0x10, console ? console : (uint64_t)-1);
   nt_put64(p + 0x20, NT_STDIN);
   nt_put64(p + 0x28, NT_STDOUT);
   nt_put64(p + 0x30, NT_STDERR);

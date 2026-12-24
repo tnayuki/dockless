@@ -28,6 +28,7 @@ static int exports(const uint8_t *m, uint32_t size, uint32_t dir, uint64_t base,
     if (!strcmp(s, "RtlUserThreadStart")) nt->start = base + rva;
     if (!strcmp(s, "KiUserExceptionDispatcher")) nt->dispatcher = base + rva;
     if (!strcmp(s, "KiUserApcDispatcher")) nt->apc_dispatcher = base + rva;
+    if (!strcmp(s, "CtrlRoutine")) nt->ctrl_routine = base + rva;  // (kernelbase's)
     // Only read the syscall number in the exported AMD64 wrapper:
     // mov r10,rcx; mov eax,imm32. Zw aliases need no separate entry.
     if (strncmp(s, "Nt", 2) || size - rva < 8 || r32(m + rva) != 0xb8d18b4c) continue;
