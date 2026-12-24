@@ -4,9 +4,46 @@ This support is experimental and may change or go away in any release. dockless 
 Windows files: the images, pulled from their registry, bring them. Nothing here activates or
 licenses Windows, and nothing here bypasses activation.
 
-dockless pulls windows/amd64 images into the store. It does not run them yet.
+dockless pulls windows/amd64 images and runs them with `docker run`. Their x64 user mode (ntdll and
+up, the image's own) is translated by FEXCore in dockless's engine, which answers the NT system
+calls itself (`Sources/CDockless/nt`). (Windows container images are made for amd64 only, so there is
+no arm64 Windows engine; the one dockless had, from zake, is gone.)
 
-## Images
+## Windows containers
+
+dockless needs no Windows installation and no Windows license of its own to run them: an image
+carries its whole user mode, and the engine stands in for the kernel. The images come with
+Microsoft's license terms, which tie their use to a licensed Windows host; whether your use is
+covered is yours to make sure of.
+
+With the Docker CLI connected to dockless:
+
+    docker pull --platform windows/amd64 mcr.microsoft.com/windows/nanoserver:ltsc2025
+    docker run --rm --platform windows/amd64 mcr.microsoft.com/windows/nanoserver:ltsc2025 cmd /c ver
+
+`--platform` may be left out when no Linux image has the name. What works:
+
+- `cmd.exe` and the image's console programs (`sort`, `findstr`, `reg`, `xcopy`, `tar`,
+  `hostname`, `ipconfig`): `/c` commands, pipes between programs, redirection, files on C:,
+  child processes, exit codes. `-i` gives the container's stdin (`cmd.exe` with no arguments reads
+  commands from it).
+- `-e`, `-w`, `--hostname` (the computer name the registry reports), `-d`, `docker logs`,
+  `docker wait`, `docker stop`, `docker rm`, `--rm`.
+- The registry: changes last (on C:, so as long as the container does), and the image's layers'
+  registry deltas apply, so an image built on Nano Server (`mcr.microsoft.com/dotnet/runtime`'s,
+  whose `Path` is in its delta) runs as built. The environment is a logon's, from the registry.
+- Threads (each NT thread a thread of the engine), so programs that wait on helper
+  threads run, and the thread pool (worker factories, wait completion packets, timers).
+- It also runs without Hypervisor.framework, with `DOCKLESS_TRANSLATE=1`.
+
+What does not, yet: networking, `docker exec`, `docker cp`, mounts and volumes, a terminal (`-t`),
+Docker's signals (`docker stop` ends the container once its time is up), Windows PowerShell, GUI
+programs, and services (lsass and the service control manager are not started).
+
+Creating, starting and removing containers refuses what a Windows container does not have
+rather than ignoring it.
+
+### Images
 
 `dockless manifest` reads an image's manifest and config without downloading its layers.
 
@@ -27,3 +64,115 @@ uncompressed bytes are checked against its diff ID, and a reference (under
 `windows/images/amd64/refs`) becomes visible only after every layer is in. `docker image inspect`
 finds the image (without `--platform` too, when no Linux image has that name). Linux image listing,
 removal and prune do not list these images; the layer sweep keeps their chains.
+
+A container's C: is its image's top chain with a name store of its own over it, as a Linux
+container's root. The image's files are read where their layer keeps them (an executable's data
+page-aligned there, so it is mapped), and a file is copied up to the container's store when it is
+written. Windows names are case-insensitive and the layers keep them as the image has them: a name
+not found as given is looked up in its directory's listing.
+
+### How it works
+
+`docker run` starts the engine as for a Linux container, with `--windows`:
+
+    dockless run --lower CHAIN --windows C_DIR --cwd DIR --hostname NAME PROGRAM ARGS...
+
+The engine finds the program as CreateProcess finds it (a bare name through the container's PATH,
+`.exe` added). The engine maps the image's ntdll, the program and the API set schema, builds the PEB,
+the TEB and the process parameters as the kernel lays them out, and starts the thread in
+ntdll's `LdrInitializeThunk`. From there on, ntdll and everything above it is Windows' own x64
+code, translated by FEXCore. A `syscall` leaves the translated code for the engine, which answers
+it (`nt/syscall.c`): memory and sections (images mapped from their PE, `nt/memory.c`,
+`nt/file.c`), files on C: (`nt/fs.c`) and named pipes, the registry (`nt/reg.c`), threads, events,
+completion ports and the other waitable objects (`nt/thread.c`, `nt/syscall.c`), the token (ContainerUser,
+`nt/token.c`), and csrss's shared section and API port (`nt/csr.c`). A fault of the translated
+code (an access violation, an illegal instruction) is raised in the process as the kernel raises
+it: the faulting CONTEXT and its EXCEPTION_RECORD on the thread's stack, the thread resumed in
+ntdll's `KiUserExceptionDispatcher`, so structured exception handling works.
+
+win32k is not there: its system calls (win32u's, from 0x1000, named from win32u's exports) fail, and
+so does what needs user32 to start.
+
+A waiting thread gives its vCPU back when they run short, as the Linux side's waits do, and takes
+one again only as it goes back to its code, not each time it is woken to look again: a VM has 60,
+and a container's processes, all in one engine, have more threads than that, most of them waiting. A
+DLL with static TLS loaded after the process starts (clrjit, gdi32full, combase) gets its block
+through ProcessTlsInformation: each thread's TLS vector (TEB+0x58) takes the new block at the index,
+or a new vector, and the entry is marked taken (flags 1; an entry left 0 is one the loader frees,
+and it hands out no more TLS after that).
+
+A process has no console (it is started as a detached one): the standard handles, and `CONIN$` and
+`CONOUT$`, are the host's descriptors. `DOCKLESS_WINDOWS_DEBUG` (in the engine's environment) logs
+to stderr: 1 what the engine does (files, keys and objects looked up, long waits, processes and
+threads started) and the system calls that fail, 2 every system call and the return addresses of an
+exception raised (by the images' unwind data), 3 the loader's messages as well (FLG_SHOW_LDR_SNAPS,
+the debugger said to be there, DbgPrint's `int 2d` printed by the engine).
+`DOCKLESS_WINDOWS_WATCH=SECONDS` prints each process's threads every so often: whether each is in a
+system call, its last one and from where, and how many it has made.
+
+All of a container's processes run in one engine (one host process): a process another starts
+(`NtCreateUserProcess`, `nt/process.c`) is a new address space there, given its command line,
+directory, environment, standard handles and token. Named objects (events, semaphores, mutants,
+timers, sections) are one namespace, and a process's handle to another process or its threads
+reaches it: memory calls on another process, its threads' contexts, suspension, handles duplicated
+into it. An image whose preferred base is taken lands in a 16 MB slot its name's hash picks, so it
+is at the same address run after run, and FEXCore's translations, kept on disk across runs
+([x86.md](x86.md)), find it again.
+
+Named pipes are host socket pairs: the server's end when the pipe is made, the client's when its name
+is opened. The server's wait for its client (FSCTL_PIPE_LISTEN, ConnectNamedPipe) is pending till a
+client opens the name, and told as STATUS_PIPE_CONNECTED when one came first. A client gets the first
+made of the instances whose server waits, else the first made; the names in npfs's `Aliases` key are the
+pipe's they stand for (`lsarpc` and `samr` are `lsass`). FSCTL_PIPE_TRANSCEIVE writes and then reads, as
+RPC's clients do, and FSCTL_PIPE_IMPERSONATE gives the server's thread its client's token. A message pipe's
+messages (PIPE_TYPE_MESSAGE) keep their bounds: each is a length and its bytes on the stream, read a
+message at a time; one longer than the buffer is read in parts, STATUS_BUFFER_OVERFLOW till its
+last, and FSCTL_PIPE_PEEK tells how much is left of it. An overlapped read (an event or a completion
+port to tell) with nothing to read is left pending (`nt/pend.c`): a thread of the engine's polls the
+descriptors of such requests and does each when there is data, writing the process's status block,
+setting its event and posting its completion packet from there, and a request done at once posts
+its packet too. A thread pool's wait packet on an event is posted when one of the process's threads
+next waits, even when the pool has no worker yet (IIS's worker process waits so on its pipe to WAS).
+
+A file handle keeps the access it was opened with: a read without FILE_READ_DATA, or a write without
+FILE_WRITE_DATA, is refused (STATUS_ACCESS_DENIED), and a handle with only FILE_APPEND_DATA writes at the
+file's end whatever offset it is given. A directory's handle has no data (STATUS_INVALID_DEVICE_REQUEST).
+A name with a wildcard, `<>"|`, a control character or a colon (no alternate data streams) is not a
+file's (STATUS_OBJECT_NAME_INVALID). FileBasicInformation sets the access and write times (on the host
+file, copied up, or in the name store for what has none); FileLinkInformation makes a hard link. A view
+of a file's section is a copy of its pages; a writable one's changed pages go back to the file when it is
+flushed (FlushViewOfFile) and unmapped, and a writable section longer than its file lengthens it. Two
+processes' views of one file are not shared.
+
+A handle's low two bits are the caller's tags, ignored when it is looked up; an overlapped request whose
+event has bit 0 set sets the event and posts no packet to the file's completion port (as
+GetOverlappedResult's callers ask). A thread pool's wait on a process (RegisterWaitForSingleObject on a
+child) is posted when the process ends, even with no worker waiting.
+
+### Known DLLs, the registry and threads
+
+Nano Server keeps kernel32, advapi32 and the like only as reverse forwarders
+(`System32/forwarders`). The engine serves them as known DLLs, except kernel32 for ntdll's lookup at
+process start, which has to miss as it does in a Nano container.
+
+The registry is the image's hives with an overlay over them. Each layer's registry deltas
+(`Hives/*_Delta`: regf hives whose keys say whether they replace, or delete, what is below) are
+applied in order, the lowest first, at process start (`--hives DIR`, one for each layer that has
+them); the overlay is indexed by key, as a delta can hold tens of thousands of keys, and a key's
+subkey is looked up through its list's hints (an `lh` list's name hashes, an `lf` list's first
+characters), which rule most siblings out unread: a delta's keys look up the hive's below them, and
+read name by name, servercore's took seconds at every container's start. A change a program makes (a key made or deleted, a value set or deleted) is appended to
+`Windows/System32/config/DocklessChanges.journal` on C: and replayed by every process, so it is
+seen by the processes after it and lasts as long as the container; volatile keys are not written
+there. The environment is built as a logon builds it, from `Session Manager\Environment` and the
+user's `Environment` (`HKU\S-1-5-93-2-2`, ContainerUser's, from the image's default user's hive),
+with the container's `-e` over it.
+
+Each NT thread is an engine thread (a task with a FEXCore thread of its own on the process's address
+space), as the arm64 engine makes them. One lock is held through every system call, so the NT state
+stays one process's as it was with one thread; a call that waits (an object, an alert by thread id,
+a completion port, a child, a read of a pipe) gives it up while it waits.
+
+Nothing here sandboxes untrusted code: a Windows container's processes run with the engine's
+access to the Mac, as dockless's do. `NtQueryLicenseValue` answers that no value is there.
+

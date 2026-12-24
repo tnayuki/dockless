@@ -47,7 +47,14 @@ extension API {
         // the one a pull for it left (the tag moved to another's since); none means the client is to pull it
         let iid: String
         let arch: String
-        if let pl = r.q("platform"), !pl.isEmpty {
+        // a windows/amd64 image (WindowsImage): asked for, or the name's when no Linux image has it
+        let askedWindows = r.q("platform").map(platformName) == "windows/amd64"
+        let windows = askedWindows || ((r.q("platform") ?? "").isEmpty && imageID(image) == nil) ? WindowsImage.inspect(image) : nil
+        if askedWindows && windows == nil { throw APIError(404, "No such image: \(image) (for windows/amd64)") }
+        if let w = windows {
+            guard let id = w["Id"] as? String, Store.validDigest(id) else { throw APIError(500, "invalid Windows image record for \(image)") }
+            (iid, arch) = (String(id.dropFirst(7)), "amd64")
+        } else if let pl = r.q("platform"), !pl.isEmpty {
             guard let want = Registry.arch(platform: pl) else { throw APIError(400, "dockless runs \(Registry.platforms) images (asked for \(pl))") }
             let ref = image.hasPrefix("sha256:") ? String(image.dropFirst(7)) : image  // (an id, as imageID takes one)
             guard let d = Store.imageDir(ref, arch: want) else { throw APIError(404, "No such image: \(image) (for \(pl))") }
@@ -61,7 +68,7 @@ extension API {
         _ = try soundRequested(hc)
         if let json = seccompJSON(hc) { _ = try seccompProgram(json, hc) }  // (a profile Docker refuses: refused at the create, as Docker's)
         let nc = b.removeValue(forKey: "NetworkingConfig") as? [String: Any] ?? [:]
-        let ic = imageConfigJSON(iid)["config"] as? [String: Any] ?? [:]
+        let ic = windows.map { $0["Config"] as? [String: Any] ?? [:] } ?? imageConfigJSON(iid)["config"] as? [String: Any] ?? [:]
         func list(_ v: Any?) -> [String]? { (v as? [String]).flatMap { $0.isEmpty ? nil : $0 } }
         func str(_ v: Any?) -> String? { (v as? String).flatMap { $0.isEmpty ? nil : $0 } }
         var cfg = b
@@ -137,6 +144,10 @@ extension API {
         }
         if !links.isEmpty { hc["DklLinks"] = links }
         hc["DklArch"] = arch
+        if windows != nil {
+            hc["DklOS"] = "windows"
+            try windowsRefusals(hc)
+        }
         let c = Ctr(id: id, name: name, image: image, imageID: "sha256:\(iid)", config: cfg, hostConfig: hc)
 
         // networks: the mode's, and every endpoint asked for; another container's (container:NAME) shares its address
@@ -174,7 +185,11 @@ extension API {
             }
         }
         do {
-            _ = try Store.createContainer(image: "\(Store.home)/i/\(iid)", id: c.short)
+            if windows != nil {
+                try createWindowsRoot(image, c)  // (what it does not have refused before: windowsRefusals)
+            } else {
+                _ = try Store.createContainer(image: "\(Store.home)/i/\(iid)", id: c.short)
+            }
         } catch {
             throw APIError(500, "\(error)")
         }

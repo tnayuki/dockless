@@ -393,3 +393,29 @@ int fex_sigreturn(fex_thread *t, U *mask, U *alt, U *size) {
   *size = (uc[3] & 2) ? 0 : uc[4];
   return 0;
 }
+
+// A Windows x64 thread's registers in CONTEXT's order (rax, rcx, rdx, rbx, rsp, rbp, rsi, rdi, r8-r15), then
+// rip; fx (512 bytes, optional) gets the FXSAVE image. Returns EFLAGS.
+uint32_t fex_state64(fex_thread *t, U *regs, uint8_t *fx) {
+  auto &s = t->cpu();
+  memcpy(regs, s.gregs, 16 * sizeof(U));
+  regs[16] = s.rip;
+  if (fx) fxsave(s, fx);
+  return uint32_t(flags_of(t));
+}
+
+// One register by that index (16: rip).
+void fex_set64(fex_thread *t, int reg, U value) {
+  auto &s = t->cpu();
+  if (reg == 16) s.rip = value;
+  else if (reg >= 0 && reg < 16) s.gregs[reg] = value;
+}
+
+void fex_resume64(fex_thread *t, const U *regs, uint32_t flags, const uint8_t *fx) {
+  auto &s = t->cpu();
+  memcpy(s.gregs, regs, 16 * sizeof(U));
+  s.rip = regs[16];
+  s.callret_sp = 0;
+  set_flags(t, flags);
+  if (fx) fxrstor(s, fx);
+}

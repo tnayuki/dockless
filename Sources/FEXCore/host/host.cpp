@@ -1297,6 +1297,8 @@ void fex_restart(fex_thread *t) {
   fex_result(t, t->number);
 }
 
+U fex_rip64(fex_thread *t) { return t->cpu().rip; }
+
 U fex_rip(fex_thread *t, U arm) {
   auto &pc = t->owner->fault_pc;
   auto it = std::upper_bound(pc.begin(), pc.end(), arm, [](U key, FaultPC op) { return key < op.arm; });

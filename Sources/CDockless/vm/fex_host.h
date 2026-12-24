@@ -26,6 +26,7 @@ extern int vm_stats;
 FEX_API void fex_print_stats(void);
 // Translations kept across runs under dir, set before the sandbox (docs/x86.md); NULL: none
 FEX_API void fex_cache_dir(const char *dir);
+FEX_API void fex_cache_flush(void);
 FEX_API const char *fex_cache_path(void);
 void *fex_map_frame(mm_t *m, uint64_t va);
 FEX_API void fex_enter(fex_thread *t, pthread_mutex_t *lock);
@@ -67,6 +68,11 @@ FEX_API void fex_test_far(fex_context *c);  // every later link through the exit
 FEX_API int fex_svc(fex_thread *t, int op, regs_t *r, uint64_t *addr, pthread_mutex_t *lock);
 FEX_API void fex_spill(fex_thread *t, regs_t *r);
 FEX_API uint64_t fex_call(fex_thread *t, uint64_t *args, uint64_t *sp);
+// AMD64 CONTEXT integer registers in encoding order, followed by RIP.
+FEX_API void fex_resume64(fex_thread *t, const uint64_t *regs, uint32_t flags, const uint8_t *fx);
+FEX_API uint64_t fex_rip64(fex_thread *t);
+FEX_API uint32_t fex_state64(fex_thread *t, uint64_t *regs, uint8_t *fx);
+FEX_API void fex_set64(fex_thread *t, int reg, uint64_t value);
 // The x86 state at an instruction's boundary, for ptrace: x86-64's user_regs_struct (an i386 program's in it too),
 // orig_rax the last system call's number; and the XSAVE area (x87, SSE, the YMM registers' upper halves)
 enum { FEX_RAX = 10, FEX_ORIG_RAX = 15, FEX_RIP = 16, FEX_RSP = 19, FEX_USER_REGS = 27, FEX_XSTATE = 832 };

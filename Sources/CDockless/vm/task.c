@@ -1,6 +1,9 @@
 // Tasks: one guest thread on one host thread and one vCPU; the run loop
 // that takes the guest's exits and starts a container (vm_start).
 #include "vm.h"
+#include "../nt/nt.h"
+#include <mach-o/dyld.h>
+const char *sys_lower_path(void);
 const char *dkl_workdir = 0;
 
 static uint64_t now_ns(void);
@@ -519,7 +522,7 @@ static void task_run(vtask_t *t) {
         if (pt_killed(t)) goto resume;  // (the call not made)
       }
       t->pt.in_call = 1;
-      int done = skip ? 0 : vm_syscall(t);
+      int done = skip ? 0 : t->nt ? nt_syscall(t) : vm_syscall(t);
       if (vm_stats) {
         uint64_t d = now_ns() - g1;
         int nr = t->last_nr >= 0 && t->last_nr < 460 ? t->last_nr : 0;
@@ -564,7 +567,7 @@ static void task_run(vtask_t *t) {
       } else if (faulted) {
         kill_sig = 11;
         t->fault_sig = 11; t->fault_addr = far;
-        if (vm_log || (t->proc->act[11].handler <= 1))
+        if (vm_log || (!t->nt && t->proc->act[11].handler <= 1))  // (a Windows process's: raised in it)
           fprintf(stderr, "dockless: pid %d: segmentation fault at %#llx (pc %#llx, esr %#llx)\n", t->proc->pid, far, pc, esr);
       }
     } else if (ec == 0x18 && (esr & 1) && ((esr >> 20) & 3) == 3 && !((esr >> 14) & 7) && !((esr >> 10) & 15)) {
@@ -598,6 +601,12 @@ static void task_run(vtask_t *t) {
       vcpu_set_regs(&t->vcpu, &r);
       spilled = 1;
     }
+    if (kill_sig && t->nt) {  // (raised in the process, as Windows raises it, unless it cannot be)
+      int wr = ec == 0x24 && (esr & (1 << 6)) && !(esr & (1 << 8));
+      if ((kill_sig == 11 || kill_sig == 7 || kill_sig == 4 || kill_sig == 5) && t->fex && !nt_exception(t, kill_sig, far, wr)) goto resume;
+      fprintf(stderr, "dockless: Windows fault %d at %#llx (rip %#llx)\n", kill_sig, far, fex_rip64(t->fex));
+      return;
+    }
     if (kill_sig) {  // a synchronous signal: to its handler if there is one, else the process ends
       pthread_mutex_lock(&proc_lock);
       proc_t *p = t->proc;
@@ -617,6 +626,14 @@ static void task_run(vtask_t *t) {
     }
   resume:
     if (t->dead) return;
+    if (t->nt) {  // (NtSuspendThread: stopped between blocks, where its state is whole)
+      nt_go_on(t);
+      if (t->ntt && __atomic_load_n(&t->ntt->suspend, __ATOMIC_ACQUIRE) && t->fex) {
+        if (!spilled) fex_poll(t->fex);
+        else { nt_park(t); goto resume; }
+      }
+      goto flush;
+    }
     // deliverable() includes job stops. Poll first if the task would
     // otherwise park with a return PC in the translation arena.
     if ((!t->fex || spilled) && stop_wait(t)) return;
@@ -656,6 +673,80 @@ static void task_run(vtask_t *t) {
   }
 }
 
+// One foreground NT thread. Use the normal task loop and vCPU lifetime,
+// without Linux signal delivery, fd tables or wait status encoding.
+int dkl_winx64_main(int argc, char **argv) {
+  if (argc >= 2 && !strcmp(argv[0], "--lower")) {  // (a process another made: its maker's layers)
+    sys_set_lower(argv[1]);
+    argc -= 2;
+    argv += 2;
+  }
+  if (argc < 2) {
+    fprintf(stderr, "usage: dockless __winx64 [--lower CHAIN] C_DIR [OPTIONS] PROGRAM [ARGS...]\n");
+    return 2;
+  }
+  int root = open(argv[0], O_DIRECTORY | O_RDONLY | O_CLOEXEC);
+  if (root < 0) { perror(argv[0]); return 1; }
+  if (sys_lower_path()) {  // C: the image's layers with the container's name store over them (nt/fs.c)
+    char rp[1024], exe[1024], er[1024];
+    uint32_t el = sizeof exe;
+    if (!realpath(argv[0], rp)) strlcpy(rp, argv[0], sizeof rp);
+    if (_NSGetExecutablePath(exe, &el) || !realpath(exe, er)) strlcpy(er, "dockless", sizeof er);
+    sys_init(rp, er);
+  }
+  const char *tr = getenv("DOCKLESS_TRANSLATE");
+  vcpu_translate = tr && *tr && strcmp(tr, "0");
+  if (getenv("DOCKLESS_STATS")) vm_stats = 1;
+  vm_init();
+  proc_t *p = calloc(1, sizeof *p);
+  p->pid = 0x1000;
+  p->mm = mm_new();
+  p->x86 = p->mm->x86 = X86_64;
+  regs_t r = {0};
+  vtask_t *t = task_new(p, p->mm, &r);
+  self = t;
+  t->host = pthread_self();
+  t->tid = p->pid + 4;
+  t->nt = calloc(1, sizeof *t->nt);
+  t->nt->root = root;
+  if (!realpath(argv[0], t->nt->root_path)) strlcpy(t->nt->root_path, argv[0], sizeof t->nt->root_path);
+  t->nt->status = 1;
+  for (int i = 0; i < 3; i++) t->nt->std_fd[i] = i;
+  t->nt->debug = getenv("DOCKLESS_WINDOWS_DEBUG") ? atoi(getenv("DOCKLESS_WINDOWS_DEBUG")) : 0;
+  if (nt_load(t, argc - 1, argv + 1, &r)) {
+    nt_watch_start();
+    vcpu_take(t, &r);
+    task_run(t);
+    vcpu_give(t);
+    x86_stop(t);
+  } else fprintf(stderr, "dockless: cannot initialize Windows x64 image %s in %s\n", argv[1], argv[0]);
+  int result = t->nt->status;
+  nt_lock();
+  int others = nt_procs_running();
+  nt_unlock();
+  if (others) {  // (the container ends with its first process: the others' threads are not waited for)
+    fflush(stdout);
+    fflush(stderr);
+    fex_cache_flush();
+    if (vm_stats) fex_print_stats();
+    _exit(result);
+  }
+  if (t->nt->status_fd >= 0) {  // (the whole status, for the process that made this one)
+    uint32_t st = t->nt->status;
+    if (write(t->nt->status_fd, &st, 4) != 4) {}
+    close(t->nt->status_fd);
+  }
+  nt_cleanup(t->nt);
+  free(t->nt);
+  mm_put(t->mm);
+  mm_put(p->mm);
+  self = NULL;
+  dkl_mm = NULL;
+  free(t);
+  free(p);
+  return result;
+}
+
 static void *task_thread(void *arg) {
   vtask_t *t = arg;
   self = t;
@@ -665,8 +756,19 @@ static void *task_thread(void *arg) {
   free(t->start);
   t->start = NULL;
   task_run(t);
+  if (t->nt) nt_thread_ended(t);
   task_done(t);
   return NULL;
+}
+
+// a Windows process's first thread, loaded (nt/process.c): run till it ends
+void nt_task_run(vtask_t *t, regs_t *r) {
+  if (!t->dead) {
+    vcpu_take(t, r);
+    task_run(t);
+    vcpu_give(t);
+  }
+  x86_stop(t);
 }
 
 // 16 bytes of guest memory at va (16-aligned: in one page) through the page tables, no fault taken: 1, or 0

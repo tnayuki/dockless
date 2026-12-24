@@ -295,6 +295,18 @@ int dkl_main(int argc, char **argv) {
     if (!strcmp(a, "-t") || !strcmp(a, "--tty") || !strcmp(a, "-it") || !strcmp(a, "-ti")) { o.tty = 1; i++; continue; }
     if (!strcmp(a, "-i") || !strcmp(a, "--interactive")) { i++; continue; }  // stdin is the caller's either way
     if (!strcmp(a, "--translate")) { vcpu_translate = 1; i++; continue; }  // the translator instead of Hypervisor.framework (vm/vcpu_bt.c)
+    if (!strcmp(a, "--windows")) {
+      // --windows C_DIR [NT OPTIONS] PROGRAM [ARGS]: a Windows container's process, on the NT engine (vm/task.c,
+      // nt/), its environment (--env-fd before it) set over the system's
+      int n = 0;
+      char **w = calloc((size_t)(argc + 2 * nenv + 1), sizeof *w);
+      if (!w) return 2;
+      w[n++] = (char *)v;
+      for (int k = 0; k < nenv; k++) { w[n++] = "--setenv"; w[n++] = envs[k]; }
+      for (int k = i + 2; k < argc; k++) w[n++] = argv[k];
+      x86_cache_dir();
+      return dkl_winx64_main(n, w);
+    }
     if (!strcmp(a, "--ids")) { sys_set_ids(ids = v); i += 2; continue; }
     if (!strcmp(a, "--caps")) { sys_set_caps(strtoull(v, NULL, 16)); i += 2; continue; }  // the bounding set, in hex
     if (!strcmp(a, "--groups")) { sys_set_groups(groups = v); i += 2; continue; }  // the supplementary ones, "g1,g2,..."

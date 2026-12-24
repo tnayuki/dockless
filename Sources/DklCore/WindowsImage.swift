@@ -106,4 +106,35 @@ enum WindowsImage {
         let chain = "\(Store.home)/chains/\(Store.chainIDs(ids).last!.dropFirst(7))"
         return Layers.chainOK(chain) ? chain : nil
     }
+
+    // the registry deltas of an image's layers (their Hives/), the lowest first: the directories that have any
+    static func deltaDirs(_ ids: [String]) -> [String] {
+        Store.chainIDs(ids).map { hivesDir($0) }.filter { !((try? FileManager.default.contentsOfDirectory(atPath: $0)) ?? []).isEmpty }
+    }
+    // a container's, as its image's were when it was made (c/<id>/hives)
+    static func deltaDirs(container id: String) -> [String] {
+        ((try? String(contentsOfFile: "\(Store.containerDir(id))/hives", encoding: .utf8)) ?? "").split(separator: "\n").map(String.init)
+    }
+
+    // A container's root: a name store over the image's top chain, as a Linux container's (Store.createContainer).
+    static func createContainer(_ name: String, id: String) throws {
+        let cdir = Store.containerDir(id)
+        Store.mkdirs(cdir)
+        try "windows \(name)\n".write(toFile: "\(cdir)/image", atomically: true, encoding: .utf8)  // first: one cut short is still a container to remove
+        try Store.withLayersLock(exclusive: false) {
+            guard let chain = topChain(name), let ids = (inspect(name)?["RootFS"] as? [String: Any])?["Layers"] as? [String] else {
+                throw Failure("Windows image \(name) has no layers here: pull it again")
+            }
+            try deltaDirs(ids).map { $0 + "\n" }.joined().write(toFile: "\(cdir)/hives", atomically: true, encoding: .utf8)
+            try "\(chain)\n".write(toFile: "\(cdir)/lower", atomically: true, encoding: .utf8)
+        }
+        let root = Store.storeRoot(id)
+        let tmp = "\(root).tmp"
+        Store.mkdirs("\(Store.home)/store.noindex/c")
+        Store.removeRoot(tmp)
+        Store.mkdirs(tmp)
+        chmod(tmp, 0o755)
+        guard Layers.createStore(tmp, dev: false) else { throw Failure("\(tmp): cannot make a name store") }
+        if rename(tmp, root) != 0 { throw Failure("\(root): \(String(cString: strerror(errno)))") }
+    }
 }

@@ -43,6 +43,7 @@ __attribute__((visibility("default"))) int dkl_exec(const dkl_options *o, const 
 // --hostname is the name uname gives (the Mac's otherwise); --control-fd: an inherited fd a server writes
 // Linux signal numbers to, a line each, for the container's first process. --accept-execs: the engine makes
 // docker exec's processes (vm/exec.c); --exec: PATH run in ROOT's engine instead, as its client (client.c).
+__attribute__((visibility("default"))) int dkl_winx64_main(int argc, char **argv);
 __attribute__((visibility("default"))) int dkl_main(int argc, char **argv);
 __attribute__((visibility("default"))) int dkl_audio_main(void);
 __attribute__((visibility("default"))) int dkl_egress_main(const char *rules, const char *log);
