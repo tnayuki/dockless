@@ -232,6 +232,9 @@ static uint32_t status_of(int e) {
     case EISDIR: return NT_IS_DIR;
     case ENOTEMPTY: return 0xc0000101u;
     case ENOSPC: return 0xc000007fu;
+    case EROFS: return NT_DENIED;  // (a read-only mount's file written, as Windows answers it)
+    case EXDEV: return 0xc00000d4u;  // STATUS_NOT_SAME_DEVICE: a rename out of a mount or into one
+    case EBUSY: return 0xc0000043u;  // STATUS_SHARING_VIOLATION: a mount's place removed
     default: return 0xc0000001u;
   }
 }
@@ -945,6 +948,10 @@ static uint32_t create(uint64_t *a, int open_only) {
     if (fd == -EACCES && (flags & O_RDWR) && !(flags & (O_CREAT | O_TRUNC))) fd = nt_fs_open(rel, flags & ~O_RDWR, &base, &len);
     if (fd < 0) return missing(fd);
   }
+  if ((opts & 0x1000) && nt_fs_undeletable(rel)) {  // FILE_DELETE_ON_CLOSE of a mount's place or a read-only mount's file
+    close(fd);
+    return NT_DENIED;
+  }
   uint64_t h = nt_new(NT_FILE, rel, fd);
   if (!h) return 0xc000009au;
   nt_handle *o = nt_get(h);
@@ -1271,7 +1278,10 @@ static uint32_t set_file(nt_handle *o, uint64_t *a) {
       if (!o->base) lseek(o->fd, (off_t)o->pos, SEEK_SET);
       break;
     case 19: case 20: if (ftruncate(o->fd, (off_t)nt_u64(buf))) return status_of(errno); break;  // allocation, end of file
-    case 13: case 64: o->image = nt_u32(buf) & (cls == 64 ? 1 : 0xff); break;  // FileDispositionInformation(Ex)
+    case 13: case 64:  // FileDispositionInformation(Ex): a mount's place, or a read-only mount's file, not deleted
+      o->image = nt_u32(buf) & (cls == 64 ? 1 : 0xff);
+      if (o->image && o->kind == NT_FILE && nt_fs_undeletable(o->path)) { o->image = 0; return NT_DENIED; }
+      break;
     case 4: {  // FileBasicInformation: the access and write times (0 kept, -1 and -2 not updated: kept); not
                // creation's, change's or the attributes
       int64_t t[2] = {(int64_t)nt_u64(buf + 8), (int64_t)nt_u64(buf + 16)};

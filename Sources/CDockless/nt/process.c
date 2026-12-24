@@ -179,10 +179,11 @@ static void *proc_main(void *arg) {
   return NULL;
 }
 
-// a process loaded on a host thread of its own (proc_main), from nt_load's arguments (argv, taken): it, with a
-// reference for the caller, once it is loaded; NULL (*err) if it could not be. fds: its standard descriptors (copied)
-static nt_proc *spawn(char **argv, int n, const int fds[3], int suspended, uint64_t pid, uint32_t *err) {
-  struct nt_task *nt = self->nt;
+// a process loaded on a host thread of its own (proc_main), from nt_load's arguments (argv, taken), its C:, host
+// name, registry deltas and token as nt's (its maker's; an exec's, the container's first process's): it, with a
+// reference for the caller, once it is loaded; NULL (*err) if it could not be. fds: its standard descriptors
+// (copied). nt_big held
+nt_proc *nt_spawn(struct nt_task *nt, char **argv, int n, const int fds[3], int suspended, uint64_t pid, uint32_t *err) {
   struct nt_task *cn = calloc(1, sizeof *cn);
   nt_proc *pr = cn ? nt_proc_add(pid, cn) : NULL;
   if (!pr) { free(cn); for (int i = 0; i < n; i++) free(argv[i]); free(argv); *err = NT_NOMEM; return NULL; }
@@ -218,6 +219,10 @@ static nt_proc *spawn(char **argv, int n, const int fds[3], int suspended, uint6
   while (!pr->loaded) nt_nap(-1);
   if (pr->loaded < 0) { nt_proc_put(pr); *err = 0xc0000142u; return NULL; }
   return pr;
+}
+
+static nt_proc *spawn(char **argv, int n, const int fds[3], int suspended, uint64_t pid, uint32_t *err) {
+  return nt_spawn(self->nt, argv, n, fds, suspended, pid, err);
 }
 
 int nt_scm_running;  // services.exe was started (its "started" event is then its own to set)

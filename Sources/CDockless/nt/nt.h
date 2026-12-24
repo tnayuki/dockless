@@ -199,6 +199,7 @@ int nt_fs_remove(const char *rel);
 int nt_fs_rename(const char *from, const char *to);
 int nt_fs_link(const char *from, const char *to);  // a hard link
 int nt_fs_utimes(const char *rel, const struct timespec ts[2]);
+int nt_fs_undeletable(const char *rel);  // a mount's place, a read-only mount's file
 int nt_fs_list(const char *rel, nt_dent **out, int *n);
 void *nt_view(int fd, uint64_t base, uint64_t len);
 void *nt_fs_load(const char *rel, uint64_t *len);
@@ -337,6 +338,8 @@ nt_proc *nt_proc_of(uint64_t pid);  // a running process by id
 nt_proc *nt_proc_add(uint64_t pid, struct nt_task *nt);
 void nt_proc_put(nt_proc *p);
 void nt_proc_kill(nt_proc *p, uint32_t status);
+nt_proc *nt_spawn(struct nt_task *nt, char **argv, int n, const int fds[3], int suspended, uint64_t pid, uint32_t *err);
+void nt_exec_start(struct nt_task *first);  // docker exec's processes (nt/exec.c), once the first is loaded
 void nt_thread_ended(vtask_t *t);  // an NT thread's task ending (vm/task.c)
 void nt_task_run(vtask_t *t, regs_t *r);  // a process's first thread run till it ends (vm/task.c)
 void nt_cleanup_process(struct nt_task *nt);
