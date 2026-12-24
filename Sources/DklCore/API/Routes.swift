@@ -189,9 +189,13 @@ extension API {
         if m == "POST" && p.count == 2 && p[1] == "create" {
             guard var from = r.q("fromImage"), !from.isEmpty else { throw APIError(400, "importing images (fromSrc) is not supported") }
             if let t = r.q("tag"), !t.isEmpty { from += t.hasPrefix("sha256:") ? "@\(t)" : ":\(t)" }
+            // windows/amd64: its layers read into the store, its record apart from Linux images' (WindowsImage)
+            let windows = r.q("platform").map(platformName) == "windows/amd64"
             var arch: String? = nil
-            if let pl = r.q("platform"), !pl.isEmpty {
-                guard let a = Registry.arch(platform: pl) else { throw APIError(400, "dockless runs \(Registry.platforms) images (asked for \(pl))") }
+            if let pl = r.q("platform"), !pl.isEmpty, !windows {
+                guard let a = Registry.arch(platform: pl) else {
+                    throw APIError(400, "dockless runs \(Registry.platforms) images and pulls windows/amd64 ones (asked for \(pl))")
+                }
                 arch = a
             }
             conn.startChunked()
@@ -199,7 +203,14 @@ extension API {
             pullLock.lock()
             defer { pullLock.unlock() }
             do {
-                let id = try Registry.pull(from, arch: arch)
+                let id: String
+                if windows {
+                    id = try WindowsImage.pull(from) { digest, status in
+                        conn.chunkJSON(["id": String(digest.dropFirst(7).prefix(12)), "status": status])
+                    }
+                } else {
+                    id = try Registry.pull(from, arch: arch)
+                }
                 conn.chunkJSON(["status": "Digest: sha256:\(id)"])
                 conn.chunkJSON(["status": "Status: Downloaded newer image for \(familiar(from))"])
                 lock.lock()
@@ -221,6 +232,11 @@ extension API {
         let name = (action.isEmpty ? p[1...] : p[1..<(p.count - 1)]).joined(separator: "/")
         switch (m, action) {
         case ("GET", "json"), ("GET", "history"):
+            if action == "json" && (r.q("platform").map(platformName) == "windows/amd64" || (r.q("platform") == nil && imageID(name) == nil)) {
+                guard let image = WindowsImage.inspect(name) else { throw APIError(404, "No such image: \(name)") }
+                conn.json(200, image)
+                return true
+            }
             guard var id = imageID(name) else { throw APIError(404, "No such image: \(name)") }
             if let pl = r.q("platform"), !pl.isEmpty {  // docker image inspect/history --platform: that platform's image under the name
                 let a = try platformArch(pl)
@@ -284,9 +300,13 @@ extension API {
 
     // a platform the API names (an OCI platform as JSON, {"os":"linux","architecture":"amd64"}, or
     // linux/amd64) as one of Registry.arches: 400 for one dockless has no images of
-    static func platformArch(_ p: String) throws -> String {
+    static func platformName(_ p: String) -> String {
         let j = (try? JSONSerialization.jsonObject(with: Data(p.utf8))) as? [String: Any]
-        let s = j.map { ["\($0["os"] ?? "")", "\($0["architecture"] ?? "")", $0["variant"] as? String].compactMap { $0 }.joined(separator: "/") } ?? p
+        return j.map { ["\($0["os"] ?? "")", "\($0["architecture"] ?? "")", $0["variant"] as? String].compactMap { $0 }.joined(separator: "/") } ?? p
+    }
+
+    static func platformArch(_ p: String) throws -> String {
+        let s = platformName(p)
         guard let a = Registry.arch(platform: s) else { throw APIError(400, "dockless has no images of platform \(p)") }
         return a
     }

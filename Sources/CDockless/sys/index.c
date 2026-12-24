@@ -866,8 +866,46 @@ done:
 #undef FAIL
 }
 
+// A Windows layer (hives: not NULL) is C:'s contents under Files/, its registry deltas under Hives/ (written
+// into hives, a directory) and Hyper-V isolation's files under UtilityVM/ (left out). Its table holds Files/'s
+// tree at /, every name as the layer spells it, owned by root (directories 0755, files 0644: NT's permissions
+// are not Linux's); a file that is a PE (MZ) has pages to itself, as an ELF file has, for its sections.
+static int dkl_layer_import_as(const char *parent, const char *blob, const char *diffid, const char *out, const char *hives,
+                               char *err, size_t errlen);
 int dkl_layer_import(const char *parent, const char *blob, const char *diffid, const char *out, char *err, size_t errlen) {
+  return dkl_layer_import_as(parent, blob, diffid, out, NULL, err, errlen);
+}
+int dkl_windows_layer_import(const char *parent, const char *blob, const char *diffid, const char *out, const char *hives, char *err, size_t errlen) {
+  return dkl_layer_import_as(parent, blob, diffid, out, hives, err, errlen);
+}
+// a Windows layer's path as its table holds it: Files/'s under /; 1 for one of the Hives/ (its name in hive),
+// -1 for what is left out
+static int win_path(char *g, char *hive, size_t n) {
+  if (!strncmp(g, "/Files/", 7)) { memmove(g, g + 6, strlen(g + 6) + 1); return 0; }
+  if (!strcmp(g, "/Files")) { strcpy(g, "/"); return 0; }
+  if (!strncmp(g, "/Hives/", 7) && !strchr(g + 7, '/') && g[7] && g[7] != '.') { strlcpy(hive, g + 7, n); return 1; }
+  return -1;
+}
+// a Windows layer's whiteout of a registry hive (config/SOFTWARE and the like, a profile's NTUSER.DAT): the
+// layer has the hive as a delta in Hives/ instead, read over the one below, which is kept
+static int win_hive_whiteout(const char *g, const char *base) {
+  static const char *const hive[] = {"/Windows/System32/config/.wh.DEFAULT", "/Windows/System32/config/.wh.SAM",
+                                     "/Windows/System32/config/.wh.SECURITY", "/Windows/System32/config/.wh.SOFTWARE",
+                                     "/Windows/System32/config/.wh.SYSTEM", "/Users/Default/.wh.NTUSER.DAT"};
+  if (strncmp(base, ".wh.", 4)) return 0;
+  for (size_t i = 0; i < sizeof hive / sizeof *hive; i++) if (!strcasecmp(g, hive[i])) return 1;
+  return 0;
+}
+static void hives_drop(const char *dir) {  // (a directory of files only)
+  DIR *d = opendir(dir);
+  for (struct dirent *e; d && (e = readdir(d));) if (e->d_type != DT_DIR) unlinkat(dirfd(d), e->d_name, 0);
+  if (d) closedir(d);
+  rmdir(dir);
+}
+static int dkl_layer_import_as(const char *parent, const char *blob, const char *diffid, const char *out, const char *hives,
+                               char *err, size_t errlen) {
 #define FAIL(...) do { snprintf(err, errlen, __VA_ARGS__); goto fail; } while (0)
+  int hfd = -1;
   struct ixb b = {0};
   struct tar_entry entry = {0};
   char *buf = NULL;
@@ -879,6 +917,7 @@ int dkl_layer_import(const char *parent, const char *blob, const char *diffid, c
   char dpath[PATH_MAX], dtmp[PATH_MAX], ldir[PATH_MAX];
   int have_data = 0;
   char archive[PATH_MAX], staging[PATH_MAX] = {0};
+  char hdir[PATH_MAX] = {0};  // the Hives/ read so far, in hives' place once the layer is found whole
   if (strlen(diffid) != 64 || strspn(diffid, "0123456789abcdef") != 64) FAIL("bad diff id");
   // layers/ beside the chains/ that out is in
   strlcpy(ldir, out, sizeof ldir);
@@ -929,16 +968,34 @@ int dkl_layer_import(const char *parent, const char *blob, const char *diffid, c
     int64_t mtime = entry.mtime, mtime_ns = entry.mtime_ns;
     uint64_t ma = entry.ma, mi = entry.mi;
     if (tar_path(name, g, sizeof g)) FAIL("layer refused (a path outside the root: %s)", name);
+    int skip = 0;  // (a Windows layer's entry outside Files/: its data read past, the table not changed)
+    if (hives) {
+      char hive[256];
+      int w = win_path(g, hive, sizeof hive);
+      skip = w != 0;
+      if (w == 1 && (type == '0' || type == 0)) {
+        char hp[PATH_MAX];
+        if (!hdir[0]) {
+          snprintf(hdir, sizeof hdir, "%s.tmp.%d.%u", hives, getpid(), tmp_seq());
+          if (mkdir(hdir, 0700)) FAIL("%s: %s", hdir, strerror(errno));
+        }
+        snprintf(hp, sizeof hp, "%s/%s", hdir, hive);
+        if ((hfd = open(hp, O_CREAT | O_TRUNC | O_WRONLY | O_CLOEXEC, 0600)) < 0) FAIL("%s: %s", hp, strerror(errno));
+      }
+      uid = gid = 0;
+      perm = type == '5' ? 0755 : 0644;
+    }
     size_t gl = strlen(g);
     const char *base = gl == 1 ? "" : strrchr(g, '/') + 1;
     // (others carry none we keep, nor does a whiteout whatever it carries: skipped below)
-    uint64_t body = (type == '0' || type == 0 || type == '7') && strncmp(base, ".wh.", 4) ? size : 0;
+    uint64_t body = !skip && (type == '0' || type == 0 || type == '7') && strncmp(base, ".wh.", 4) ? size : 0;
     // the first of the entry's data, read now: what it is decides where the contents go
     size_t first = size < BUFSZ ? (size_t)size : BUFSZ;
     t.reading_body = body != 0;
     if (first && tar_read(&t, buf, first) != (ssize_t)first) FAIL("truncated tar");
-    uint64_t align = body && lay_paged(body, buf, first) ? LAYER_HDR : 16;
-    if (!strncmp(base, ".wh.", 4)) {  // whiteouts: what lower layers put there goes
+    uint64_t align = body && (lay_paged(body, buf, first) || (hives && first >= 2 && !memcmp(buf, "MZ", 2))) ? LAYER_HDR : 16;
+    if (skip || (hives && win_hive_whiteout(g, base))) {
+    } else if (!strncmp(base, ".wh.", 4)) {  // whiteouts: what lower layers put there goes
       size_t dl_ = (size_t)(base - g) > 1 ? (size_t)(base - g) - 1 : 1;
       if (!strcmp(base, ".wh..wh..opq")) b_delete_below(&b, g, dl_, 0, layer);
       else {
@@ -979,6 +1036,8 @@ int dkl_layer_import(const char *parent, const char *blob, const char *diffid, c
         case '1': {  // a hard link: the same file as the one named
           char tg[4096];
           if (tar_path(linkname, tg, sizeof tg)) FAIL("layer refused (a link outside the root)");
+          char unused[8];
+          if (hives && win_path(tg, unused, sizeof unused)) { s->mode = 0; break; }
           struct bent *y = b_live(&b, tg, strlen(tg));
           if (!y || !S_ISREG(y->e.st.mode)) { s->mode = 0; break; }  // (to nothing kept: left out)
           y = b_live(&b, tg, strlen(tg));  // (x may have moved the table: b_put above came first)
@@ -1007,6 +1066,7 @@ int dkl_layer_import(const char *parent, const char *blob, const char *diffid, c
     uint64_t left = size, padn = (512 - (size & 511)) & 511;
     for (size_t c = first; left;) {  // (the first part is in buf already)
       if (body && d_put(&d, buf, c)) FAIL("%s: %s", dtmp, strerror(errno));
+      if (hfd >= 0 && write(hfd, buf, c) != (ssize_t)c) FAIL("hive: %s", strerror(errno));
       left -= c;
       if (!left) break;
       c = left < BUFSZ ? (size_t)left : BUFSZ;
@@ -1019,6 +1079,7 @@ int dkl_layer_import(const char *parent, const char *blob, const char *diffid, c
       dl += pad;
     }
     t.reading_body = 0;
+    if (hfd >= 0) { close(hfd); hfd = -1; }
     if (padn && tar_read(&t, buf, padn) != (ssize_t)padn) FAIL("truncated tar");
   }
   {  // (the digest covers the whole stream; an error in its end is the layer's)
@@ -1043,12 +1104,19 @@ int dkl_layer_import(const char *parent, const char *blob, const char *diffid, c
     d.fd = -1;
     if (rename(dtmp, dpath)) FAIL("%s: %s", dpath, strerror(errno));
   } else if ((uint64_t)dst.st_size != dl) FAIL("%s: not this layer's data", dpath);
+  // (one there already, an earlier import's: exchanged, and dropped below)
+  if (hdir[0] && renamex_np(hdir, hives, RENAME_SWAP)) {
+    if (errno != ENOENT || rename(hdir, hives)) FAIL("%s: %s", hives, strerror(errno));
+    hdir[0] = 0;
+  }
   if (b_write(&b, out)) FAIL("%s: %s", out, strerror(errno));
   r = 0;
 fail:
+  if (hdir[0]) hives_drop(hdir);
   if (t.recipe) gzclose(t.recipe);
   if (staging[0]) unlink(staging);
   if (d.fd >= 0) { close(d.fd); unlink(dtmp); }
+  if (hfd >= 0) close(hfd);
   free(buf);
   free(entry.xa);
   free(entry.xk);

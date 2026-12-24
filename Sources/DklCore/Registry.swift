@@ -315,14 +315,15 @@ public enum Registry {
         // a blob into blobs/sha256/<hex>, verified; nothing cached is trusted unverified
         // size: what the manifest declared; more than that is not read
         // What a pull that was stopped left of it (blobs/sha256/<hex>.part.<pid> of a pid gone) is taken up:
-        // read again for its hash, and fetched on from where it ends.
-        func blob(_ digest: String, size: UInt64?) throws -> String {
+        // read again for its hash, and fetched on from where it ends. directory: another store's blobs
+        // (Windows archives, which are kept); a file already there stays until the verified one replaces it
+        func blob(_ digest: String, size: UInt64?, directory: String? = nil) throws -> String {
             guard Store.validDigest(digest) else { throw Failure("refusing digest \(digest.prefix(80))") }
-            let dir = "\(Store.home)/blobs/sha256"
+            let dir = directory ?? "\(Store.home)/blobs/sha256"
             Store.mkdirs(dir)
             let hex = String(digest.dropFirst(7))
             let path = "\(dir)/\(hex)"
-            unlink(path)
+            if directory == nil { unlink(path) }
             let tmp = "\(path).part.\(getpid())"
             unlink(tmp)
             Registry.adoptPart(dir: dir, hex: hex, to: tmp)
@@ -407,6 +408,62 @@ public enum Registry {
                 Store.rmrf("\(dir)/\(name)")
             }
         }
+    }
+
+    // An image of another OS (windows/amd64): its manifest and config, verified, without its layers.
+    // The Linux store and its importer never see it.
+    public static func inspectManifest(_ reference: String, os: String, arch: String, version: String? = nil) throws -> Data {
+        let image = try metadata(reference, os: os, arch: arch, version: version)
+        return try JSONSerialization.data(
+            withJSONObject: ["platform": image.platform, "manifest": image.manifest] as [String: Any], options: [.prettyPrinted, .sortedKeys])
+    }
+
+    static func metadata(_ reference: String, os: String, arch: String, version: String? = nil) throws
+        -> (client: Client, platform: [String: String], manifest: [String: Any], raw: Data, config: Data)
+    {
+        let c = Client(Store.Ref(reference))
+        let selected = try foreignManifest(c, reference: reference, os: os, arch: arch, version: version)
+        let desc = selected.document["config"] as? [String: Any]
+        guard let digest = desc?["digest"] as? String, Store.validDigest(digest) else { throw Failure("\(reference): bad config digest") }
+        let ref = c.ref
+        let g = try c.get("\(ref.base)/v2/\(ref.repo)/blobs/\(digest)", accept: nil, limit: size(desc))
+        guard g.status == 200, Store.sha256(g.body) == digest.dropFirst(7),
+            let config = try? JSONSerialization.jsonObject(with: g.body) as? [String: Any],
+            config["os"] as? String == os, config["architecture"] as? String == arch
+        else { throw Failure("\(reference): invalid config or platform mismatch") }
+        let build = config["os.version"] as? String ?? selected.version
+        if let expected = version ?? selected.version, build != expected { throw Failure("\(reference): OS version mismatch") }
+        var platform = ["os": os, "architecture": arch]
+        platform["os.version"] = build
+        return (c, platform, selected.document, selected.raw, g.body)
+    }
+
+    // the manifest of os/arch (and os.version, when given), through an index when the reference names one
+    private static func foreignManifest(_ c: Client, reference refstr: String, os: String, arch: String, version: String?)
+        throws -> (document: [String: Any], version: String?, raw: Data)
+    {
+        let ref = c.ref
+        var g = try c.get("\(ref.base)/v2/\(ref.repo)/manifests/\(ref.tag)", accept: acceptAny)
+        guard g.status == 200 else { throw Failure("\(refstr): manifest request failed (HTTP \(g.status))") }
+        if ref.tag.hasPrefix("sha256:") && !(Store.validDigest(ref.tag) && Store.sha256(g.body) == ref.tag.dropFirst(7)) {
+            throw Failure("\(refstr): manifest digest mismatch")
+        }
+        guard let m = try? JSONSerialization.jsonObject(with: g.body) as? [String: Any] else { throw Failure("\(refstr): unreadable manifest") }
+        guard let list = m["manifests"] as? [[String: Any]] else { return (m, nil, g.body) }
+        for entry in list {
+            guard let p = entry["platform"] as? [String: Any], p["os"] as? String == os, p["architecture"] as? String == arch else { continue }
+            let build = p["os.version"] as? String
+            if let version, build != version { continue }
+            let variant = p["variant"] as? String ?? ""
+            if arch == "amd64" && !variant.isEmpty && variant != "v1" { continue }
+            guard let pick = entry["digest"] as? String, Store.validDigest(pick) else { throw Failure("\(refstr): bad manifest digest") }
+            g = try c.get("\(ref.base)/v2/\(ref.repo)/manifests/\(pick)", accept: acceptAny, limit: size(entry))
+            guard g.status == 200 else { throw Failure("\(refstr): manifest request failed (HTTP \(g.status))") }
+            guard Store.sha256(g.body) == pick.dropFirst(7) else { throw Failure("\(refstr): manifest digest mismatch") }
+            guard let mm = try? JSONSerialization.jsonObject(with: g.body) as? [String: Any] else { throw Failure("\(refstr): unreadable manifest") }
+            return (mm, build, g.body)
+        }
+        throw Failure("\(refstr) has no \(os)/\(arch)\(version.map { " \($0)" } ?? "") image")
     }
 
     @discardableResult

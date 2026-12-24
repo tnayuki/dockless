@@ -156,6 +156,69 @@ final class FakeRegistry: @unchecked Sendable {
         #expect(Registry.size(["size": 12]) == 12 && Registry.size(["size": -1]) == nil && Registry.size(nil) == nil)
     }
 
+    @Test func inspectWindowsManifest() throws {
+        let reg = FakeRegistry()
+        let ref = "127.0.0.1:\(reg.port)/team/iis"
+        let root = "/v2/team/iis/manifests/"
+        let build = "10.0.20348.1"
+        let platform = ["os": "windows", "architecture": "amd64", "os.version": build]
+        let cfg = reg.blob("team/iis", try JSONSerialization.data(withJSONObject: platform))
+        let missing = "sha256:" + String(repeating: "b", count: 64)
+        let manifest = try JSONSerialization.data(withJSONObject: [
+            "schemaVersion": 2, "config": ["digest": cfg], "layers": [["digest": missing]],
+        ])
+        let digest = "sha256:" + Store.sha256(manifest)
+        reg.routes[root + digest] = ("application/json", manifest)
+        let entries: [[String: Any]] = [
+            ["digest": missing, "platform": ["os": "linux", "architecture": "amd64"]],
+            ["digest": missing, "platform": ["os": "windows", "architecture": "amd64", "os.version": "10.0.17763.1"]],
+            ["digest": digest, "platform": platform],
+        ]
+        reg.routes[root + "latest"] = ("application/json", try JSONSerialization.data(withJSONObject: ["manifests": entries]))
+        let data = try Registry.inspectManifest(ref, os: "windows", arch: "amd64", version: build)
+        let result = try JSONSerialization.jsonObject(with: data) as? [String: Any]
+        #expect(result?["platform"] as? [String: String] == platform)
+        #expect(!reg.hits.contains("/v2/team/iis/blobs/" + missing))
+        #expect(throws: (any Error).self) { try Registry.inspectManifest(ref, os: "windows", arch: "arm64") }
+        #expect(throws: (any Error).self) { try Registry.inspectManifest(ref + "@" + digest, os: "linux", arch: "amd64") }
+    }
+
+    @Test func windowsArchives() throws {
+        _ = TestEnv.home
+        let reg = FakeRegistry()
+        let repo = "team/win"
+        let name = "127.0.0.1:\(reg.port)/\(repo):test"
+        let data = self.layer([("Files/Windows/hello.txt", "hello"), ("UtilityVM/vm.sys", "vm")])
+        let gz = TestEnv.dir("wgz") + "/l.tar.gz"
+        try data.write(to: URL(fileURLWithPath: gz))
+        let sum: String = Store.lines("/bin/sh", ["-c", "/usr/bin/gzip -dc '\(gz)' | /usr/bin/shasum -a 256"]).lines.first ?? ""
+        let layer = reg.blob(repo, data)
+        let config = reg.blob(
+            repo,
+            try JSONSerialization.data(withJSONObject: [
+                "os": "windows", "architecture": "amd64", "rootfs": ["type": "layers", "diff_ids": ["sha256:" + sum.prefix(64)]] as [String: Any],
+            ]))
+        let doc = try JSONSerialization.data(withJSONObject: [
+            "schemaVersion": 2, "config": ["digest": config], "layers": [["digest": layer, "size": data.count] as [String: Any]],
+        ])
+        reg.routes["/v2/\(repo)/manifests/test"] = ("application/json", doc)
+        let url = "/v2/\(repo)/blobs/\(layer)"
+        reg.routes[url] = ("application/octet-stream", Data("bad".utf8))
+        #expect(throws: (any Error).self) { try WindowsImage.pull(name) { _, _ in } }
+        #expect(WindowsImage.inspect(name) == nil)
+        reg.routes[url] = ("application/octet-stream", data)
+        let digest = try WindowsImage.pull(name) { _, _ in }
+        #expect(digest == Store.sha256(doc))
+        #expect(WindowsImage.inspect(name)?["Os"] as? String == "windows")
+        #expect(Store.imageDir(name) == nil)
+        let chain = try #require(WindowsImage.topChain(name))
+        #expect(Layers.read(lower: chain, upper: TestEnv.dir("wupper"), "/Windows/hello.txt") == "hello")
+        #expect(!Layers.has(lower: chain, "/UtilityVM") && !Layers.has(lower: chain, "/Files"))
+        let count = reg.hits.filter { $0 == url }.count
+        _ = try WindowsImage.pull(name) { _, _ in }
+        #expect(reg.hits.filter { $0 == url }.count == count)
+    }
+
     @Test func pullsFromARegistry() throws {
         _ = TestEnv.home
         let reg = FakeRegistry()
