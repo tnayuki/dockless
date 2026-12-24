@@ -10,6 +10,12 @@
 // a thread here accepts the connections and reads the requests, each given to the queue its URL's group is bound
 // to: to a receive pending on it, or kept for the next, and a demand start pending on the queue (WAS's, which
 // starts a worker process for it) done when a request finds no receive waiting.
+//
+// An https URL's connections are the TLS program's to open (windows/guest/tls.c, a process of the engine's own in
+// the container): Schannel there does the handshake with the certificate bound to the port (nt/httpcfg.c), whose
+// key the container's lsass and KeyIso hold. It asks for a connection, for what comes on it and for what is to go
+// out on it at a device, \\.\DocklessTls, and gives back what it decrypts, which is read here as a plain
+// connection's data is.
 #include "nt.h"
 #include <arpa/inet.h>
 #include <netinet/in.h>
@@ -41,15 +47,23 @@ typedef struct http_req {
   nt_op *body_op;  // a read of its body waiting for data
 } http_req;
 
+// what is to go out on a connection: n bytes from at; a send left pending till most of it is gone
+typedef struct { uint8_t *b; size_t at, n, cap; nt_op *op; } http_out;
+enum { OUT_FULL = 4 << 20, OUT_LOW = 1 << 20 };  // (a send is pending while there is more than the first, till the second)
+
 typedef struct http_conn {
   struct http_conn *next;
-  int fd, closing;
+  int fd, closing;  // (closing: once what is to go out has; fd: -1 for a TLS one's, whose socket is its tls's)
+  struct http_tls *tls;
+  uint8_t *ssl;  // a TLS one's certificate and keys, as the TLS program tells them (ssl_len bytes)
+  uint32_t ssl_len;
   uint64_t id;
   uint16_t guest_port;
   struct sockaddr_storage peer, local;
   char *buf;
   size_t n, cap;
   http_req *cur;  // the request being answered: the next is not read before it is
+  http_out out;  // (a plain one's)
   uint64_t drain;  // what of an answered request's body is still to come, read and dropped
 } http_conn;
 
@@ -65,13 +79,28 @@ typedef struct http_group {
   struct http_group *next;
   uint64_t id, session;
   http_queue *q;
-  struct { uint16_t port; char host[128], path[512]; uint64_t ctx; } urls[16];
+  struct { uint16_t port; int tls; char host[128], path[512]; uint64_t ctx; } urls[16];
   int nurls;
 } http_group;
 
-static struct { int fd; uint16_t guest, host; } listeners[32];  // (IPv4's and IPv6's loopback each)
+// a TLS connection between its socket and the TLS program
+typedef struct http_tls {
+  struct http_tls *next;
+  uint64_t id;  // (the connection's)
+  int fd, wake[2];
+  enum { TLS_HELLO, TLS_READY, TLS_TAKEN } state;  // its ClientHello read; waiting for the program; the program's
+  int up;  // its handshake done
+  uint64_t since;  // (nt_now_ms) when it came
+  http_conn *c;  // NULL once the connection is closed here (what it was answered still goes out)
+  uint8_t *in;  // its first bytes, read for the name in them
+  size_t nin;
+  http_out out;  // plaintext to go out
+} http_tls;
+
+static struct { int fd, tls; uint16_t guest, host; } listeners[32];  // (IPv4's and IPv6's loopback each)
 static int nlisteners;
 static http_conn *conns;
+static http_tls *tlses;
 static http_queue *queues;
 static http_group *groups;
 static uint64_t next_id = 0x100;
@@ -124,6 +153,62 @@ static nt_op *op_take(http_queue *q, int kind) {
   return NULL;
 }
 
+// ---- what is sent on a connection
+
+static void tls_wake(http_tls *t) { char c = 0; (void)write(t->wake[1], &c, 1); }
+
+static int out_put(http_out *o, const char *b, size_t n) {
+  if (o->at + o->n + n > o->cap) {
+    if (o->at) memmove(o->b, o->b + o->at, o->n);
+    o->at = 0;
+    size_t cap = o->cap ? o->cap : 16384;
+    while (cap < o->n + n) cap *= 2;
+    uint8_t *m = cap == o->cap ? o->b : realloc(o->b, cap);
+    if (!m) return -1;
+    o->b = m, o->cap = cap;
+  }
+  memcpy(o->b + o->at + o->n, b, n);
+  o->n += n;
+  return 0;
+}
+// its first n bytes gone; a send waiting for that done
+static void out_took(http_out *o, size_t n) {
+  o->at += n, o->n -= n;
+  if (!o->n) o->at = 0;
+  nt_op *op = o->op;
+  if (op && o->n <= OUT_LOW) { o->op = NULL; nt_op_done(op, 0, op->len); }
+}
+static void out_free(http_out *o) {
+  nt_op *op = o->op;
+  o->op = NULL;
+  if (op) nt_op_done(op, 0xc000020du, 0);  // STATUS_CONNECTION_RESET
+  free(o->b);
+  *o = (http_out){0};
+}
+static void out_op_off(nt_op *op) { ((http_out *)op->data)->op = NULL; }
+
+// what a plain connection has to go out sent, as far as its socket takes it: -1 when it is broken
+static int flush_out(http_conn *c) {
+  while (c->out.n) {
+    ssize_t w = send(c->fd, c->out.b + c->out.at, c->out.n, 0);
+    if (w < 0 && errno == EINTR) continue;
+    if (w < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) return 0;
+    if (w <= 0) { out_free(&c->out); c->closing = 1; return -1; }
+    out_took(&c->out, (size_t)w);
+  }
+  return 0;
+}
+
+// a response, or more of it, to go out on a connection: 0, or -1 when the connection is gone. What its client is
+// slow to take is sent as it takes it, by the connections' thread or the TLS program
+static int conn_send(http_conn *c, const char *b, size_t n) {
+  if (!c || (!c->tls && c->fd < 0) || out_put(c->tls ? &c->tls->out : &c->out, b, n)) return -1;
+  if (c->tls) { tls_wake(c->tls); return 0; }
+  if (flush_out(c)) return -1;
+  if (c->out.n) wake_thread();
+  return 0;
+}
+
 // ---- the queues' requests
 
 static http_queue *queue_of(nt_handle *o) {
@@ -142,12 +227,12 @@ static void route(http_conn *c, http_req *r) {
   for (http_group *g = groups; g; g = g->next)
     for (int k = 0; k < g->nurls; k++) {
       size_t n = strlen(g->urls[k].path);
-      if (g->urls[k].port != c->guest_port || !g->q || strncasecmp(path, g->urls[k].path, n) || (best && n < best_len)) continue;
+      if (g->urls[k].port != c->guest_port || g->urls[k].tls != !!c->tls || !g->q || strncasecmp(path, g->urls[k].path, n) || (best && n < best_len)) continue;
       best = g, best_len = n, r->ctx = g->urls[k].ctx;
     }
   if (!best) {
     static const char nf[] = "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
-    (void)send(c->fd, nf, sizeof nf - 1, 0);
+    conn_send(c, nf, sizeof nf - 1);
     c->closing = 1;
     free(r->head);
     free(r);
@@ -256,16 +341,16 @@ static uint32_t build_request(http_req *r, uint8_t *b, uint32_t cap, uint64_t va
       snprintf(host, sizeof host, "%.*s", (int)strcspn(v, "\r\n"), v);
     }
   if (!strchr(host, ':')) snprintf(host + strlen(host), sizeof host - strlen(host), ":%u", r->c ? r->c->guest_port : 80);
-  const char *path = url;
-  if (!strncasecmp(path, "http://", 7)) { path = strchr(path + 7, '/'); if (!path) path = "/"; }
+  const char *scheme = r->c && r->c->tls ? "https://" : "http://", *path = url;
+  if (!strncasecmp(path, scheme, strlen(scheme))) { path = strchr(path + strlen(scheme), '/'); if (!path) path = "/"; }
   size_t pl = (size_t)(url + ul - path);
-  int n = snprintf(full, sizeof full, "http://%s%.*s", host, (int)pl, path);
+  int n = snprintf(full, sizeof full, "%s%s%.*s", scheme, host, (int)pl, path);
   if (n < 0 || (size_t)n >= sizeof full) n = (int)strlen(full);
   uint16_t w[2600];
   for (int i = 0; i < n; i++) w[i] = (uint8_t)full[i];
   w[n] = 0;
   uint64_t fu = put_bytes(&o, w, (uint32_t)(n + 1) * 2, 2);
-  uint32_t hostoff = 7, pathoff = 7 + (uint32_t)strlen(host);
+  uint32_t hostoff = (uint32_t)strlen(scheme), pathoff = hostoff + (uint32_t)strlen(host);
   const char *q = memchr(path, '?', pl);
   uint32_t qoff = q ? pathoff + (uint32_t)(q - path) : (uint32_t)n;
   set16(h, 64, (uint16_t)(n * 2));
@@ -319,6 +404,19 @@ static uint32_t build_request(http_req *r, uint8_t *b, uint32_t cap, uint64_t va
     set64(h, 128, list);
   }
   set64(h, 832, r->c ? r->c->id : 0);
+  if (r->c && r->c->ssl) {  // HTTP_SSL_INFO: the certificate's key size, the connection's, its issuer and subject
+    const uint8_t *i = r->c->ssl;
+    uint8_t v[48] = {0};
+    uint32_t il, sl;
+    memcpy(&il, i + 4, 4);
+    memcpy(&sl, i + 8, 4);
+    memcpy(v, i, 12);
+    set64(v, 16, put_bytes(&o, i + 12, il, 1));
+    put_bytes(&o, "", 1, 1);
+    set64(v, 24, put_bytes(&o, i + 12 + il, sl, 1));
+    put_bytes(&o, "", 1, 1);
+    set64(h, 840, put_bytes(&o, v, sizeof v, 8));
+  }
   if (cap >= REQ_SIZE) memcpy(b, h, REQ_SIZE);
   return o.n;
 }
@@ -437,9 +535,261 @@ static void conn_free(http_conn *c) {
   disconnected(c->id);
   for (http_conn **p = &conns; *p; p = &(*p)->next) if (*p == c) { *p = c->next; break; }
   if (c->cur && c->cur->c == c) { c->cur->c = NULL; body_try(c->cur); }
-  close(c->fd);
+  if (c->tls) { c->tls->c = NULL; tls_wake(c->tls); }  // (the program sends what is left, and ends it)
+  if (c->fd >= 0) close(c->fd);
+  out_free(&c->out);
+  free(c->ssl);
   free(c->buf);
   free(c);
+}
+
+// room for n more bytes of a connection's data
+static int room(http_conn *c, size_t n, size_t max) {
+  if (c->cap - c->n >= n) return 0;
+  size_t cap = c->cap ? c->cap * 2 : 16384;
+  while (cap - c->n < n) cap *= 2;
+  char *b = cap > max ? NULL : realloc(c->buf, cap);
+  if (!b) return -1;
+  c->buf = b, c->cap = cap;
+  return 0;
+}
+// n more bytes come, at the end of its data
+static void came(http_conn *c, size_t n) {
+  c->n += n;
+  if (c->drain) {
+    size_t d = c->n < c->drain ? c->n : (size_t)c->drain;
+    memmove(c->buf, c->buf + d, c->n - d);
+    c->n -= d, c->drain -= d;
+  }
+  if (c->cur) body_try(c->cur);
+  else parse(c);
+}
+
+static void tls_free(http_tls *t) {
+  for (http_tls **p = &tlses; *p; p = &(*p)->next) if (*p == t) { *p = t->next; break; }
+  if (t->c) { t->c->tls = NULL; t->c->closing = 1; }
+  close(t->fd);
+  close(t->wake[0]);
+  close(t->wake[1]);
+  out_free(&t->out);
+  free(t->in);
+  free(t);
+  wake_thread();
+}
+static http_tls *tls_new(http_conn *c) {
+  http_tls *t = calloc(1, sizeof *t);
+  if (!t || pipe(t->wake)) { free(t); return NULL; }
+  for (int k = 0; k < 2; k++) { fcntl(t->wake[k], F_SETFD, FD_CLOEXEC); fcntl(t->wake[k], F_SETFL, O_NONBLOCK); }
+  t->fd = c->fd;
+  t->id = c->id;
+  t->c = c;
+  t->since = nt_now_ms();
+  t->next = tlses;
+  tlses = t;
+  c->fd = -1;
+  c->tls = t;
+  return t;
+}
+enum { HELLO_MAX = 16384 + 5 };
+// more of a connection's ClientHello: given to the TLS program once its first record is whole; dropped when it
+// is no TLS client's
+static void tls_hello(http_tls *t) {
+  if (!t->in && !(t->in = malloc(HELLO_MAX))) { tls_free(t); return; }
+  ssize_t got = recv(t->fd, t->in + t->nin, HELLO_MAX - t->nin, 0);
+  if (got < 0 && (errno == EAGAIN || errno == EINTR)) return;
+  if (got <= 0) { tls_free(t); return; }
+  t->nin += (size_t)got;
+  if (t->in[0] != 0x16) { HLOG("  http %#llx: not TLS\n", (unsigned long long)t->id); tls_free(t); return; }
+  size_t rec = t->nin >= 5 ? 5 + ((size_t)t->in[3] << 8 | t->in[4]) : HELLO_MAX;
+  if (rec > HELLO_MAX) { tls_free(t); return; }
+  if (t->nin < rec) return;
+  t->state = TLS_READY;
+  nt_wake();
+}
+// the name a ClientHello asks for (its server_name extension: RFC 6066), "" for none
+static void tls_name(const http_tls *t, char *out, size_t n) {
+  const uint8_t *p = t->in + 5, *end = t->in + t->nin;
+  *out = 0;
+#define SKIP(k) do { size_t by = (k); if ((size_t)(end - p) < by) return; p += by; } while (0)
+#define NEED(k) do { if ((size_t)(end - p) < (size_t)(k)) return; } while (0)
+  NEED(1);
+  if (*p != 1) return;  // (a ClientHello: type, length, version, random, session, ciphers, compressions)
+  SKIP(4 + 2 + 32);
+  NEED(1);
+  SKIP(1u + p[0]);
+  NEED(2);
+  SKIP(2u + (p[0] << 8 | p[1]));
+  NEED(1);
+  SKIP(1u + p[0]);
+  SKIP(2);
+  for (;;) {
+    NEED(4);
+    unsigned type = p[0] << 8 | p[1], len = p[2] << 8 | p[3];
+    SKIP(4);
+    NEED(len);
+    if (type == 0 && len > 5 && p[2] == 0) {  // {list length, host_name, its length, the name}
+      unsigned l = p[3] << 8 | p[4];
+      if (l + 5 > len || l >= n) return;
+      memcpy(out, p + 5, l);
+      out[l] = 0;
+      if (strlen(out) != l) *out = 0;
+      return;
+    }
+    SKIP(len);
+  }
+#undef SKIP
+#undef NEED
+}
+
+// ---- the TLS program's device, \\.\DocklessTls: IOCTL 0x222004, in {connection, what, length} and data, out the
+// same. What it gives: more to send on the socket, what it decrypted, the certificate's details once the
+// handshake is done, the connection's end; what it asks for: a connection (its certificate's binding), or what
+// is next on one
+enum { T_ACCEPT, T_WAIT, T_CIPHER, T_PLAIN, T_INFO, T_END };  // (out: T_CIPHER what came, T_PLAIN what to encrypt, T_END closed)
+typedef struct { uint64_t id; uint32_t what, len; } tls_msg;
+static int tls_running;  // the program was started (and has not ended)
+
+static http_tls *tls_of(uint64_t id) {
+  for (http_tls *t = tlses; t; t = t->next) if (t->id == id && t->state == TLS_TAKEN) return t;
+  return NULL;
+}
+
+// started for the first https URL
+static void tls_start(void) {
+  if (tls_running) return;
+  tls_running = 1;
+  if (!nt_tls_path() || nt_start_own("dockless-tls.exe")) {
+    tls_running = 0;
+    fprintf(stderr, "dockless: https is not served: %s\n", nt_tls_path() ? "the TLS program did not start" : "dockless-tls-x86_64.exe is not there (make windows)");
+  }
+}
+
+// (the engine's program only)
+uint32_t nt_tls_open(uint64_t hp, uint64_t io) {
+  const char *leaf = strrchr(self->nt->image, '\\');
+  if (!self->nt->system || !leaf || strcasecmp(leaf + 1, "dockless-tls.exe")) return 0xc0000022u;  // STATUS_ACCESS_DENIED
+  uint64_t h = nt_new(NT_FILE, "\\Device\\DocklessTls", -1);
+  if (!h) return 0xc000009au;
+  nt_put64(hp, h);
+  nt_iosb(io, 0, 1);
+  return 0;
+}
+
+static uint32_t tls_give(uint64_t *a, uint64_t id, uint32_t what, const void *d, uint32_t n) {
+  tls_msg m = {id, what, n};
+  if (user_write(self->mm, a[8], &m, sizeof m) || (n && user_write(self->mm, a[8] + sizeof m, d, n))) return NT_FAULT;
+  nt_iosb(a[4], 0, sizeof m + n);
+  return 0;
+}
+
+static uint32_t tls_accept(uint64_t *a) {
+  while (!self->dead) {
+    http_tls *t = tlses;
+    while (t && t->state != TLS_READY) t = t->next;
+    if (!t) { nt_nap(1000); continue; }
+    char name[256];
+    nt_ssl_bind b;
+    tls_name(t, name, sizeof name);
+    if (!t->c || nt_ssl_binding(&t->c->local, t->c->guest_port, name, &b)) {
+      HLOG("  http %#llx: no certificate bound (%s)\n", (unsigned long long)t->id, name);
+      tls_free(t);
+      continue;
+    }
+    t->state = TLS_TAKEN;
+    return tls_give(a, t->id, T_ACCEPT, &b, sizeof b);
+  }
+  return 0xc0000120u;
+}
+
+// what is next on a connection: its answers first, then what comes on its socket (left there while the request
+// before it is not answered), its end once it is closed here
+static uint32_t tls_wait(uint64_t *a, uint64_t id, uint32_t room) {
+  uint8_t *b = malloc(room);
+  uint32_t st = 0xc0000120u;
+  while (b && !self->dead) {
+    http_tls *t = tls_of(id);
+    if (!t) break;
+    if (t->out.n) {
+      uint32_t n = t->out.n < room ? (uint32_t)t->out.n : room;
+      st = tls_give(a, id, T_PLAIN, t->out.b + t->out.at, n);
+      out_took(&t->out, n);
+      break;
+    }
+    http_conn *c = t->c;
+    if (!c || (!t->up && nt_now_ms() - t->since > 30000)) { st = tls_give(a, id, T_END, NULL, 0); break; }
+    if (t->nin) {
+      uint32_t n = t->nin < room ? (uint32_t)t->nin : room;
+      st = tls_give(a, id, T_CIPHER, t->in, n);
+      memmove(t->in, t->in + n, t->nin - n);
+      t->nin -= n;
+      break;
+    }
+    int reads = !c->closing && (!t->up || !c->cur || c->cur->body_op) && (!c->cur || c->n < 1u << 18);
+    ssize_t got = reads ? recv(t->fd, b, room, 0) : -1;
+    if (got > 0) { st = tls_give(a, id, T_CIPHER, b, (uint32_t)got); break; }
+    if (!got || (reads && errno != EAGAIN && errno != EINTR)) { c->closing = 1; wake_thread(); reads = 0; }
+    struct pollfd p[2] = {{fcntl(t->wake[0], F_DUPFD_CLOEXEC, 3), POLLIN, 0}, {reads ? fcntl(t->fd, F_DUPFD_CLOEXEC, 3) : -1, POLLIN, 0}};
+    nt_unlock_rest();  // (descriptors of its own: the program's end closes the connection's)
+    poll(p, 2, 1000);
+    if (p[0].revents) { char w[64]; (void)read(p[0].fd, w, sizeof w); }
+    for (int k = 0; k < 2; k++) if (p[k].fd >= 0) close(p[k].fd);
+    nt_lock();
+  }
+  free(b);
+  return st;
+}
+
+static uint32_t tls_send(uint64_t id, const uint8_t *b, size_t n) {
+  for (size_t k = 0; k < n;) {
+    http_tls *t = self->dead ? NULL : tls_of(id);
+    if (!t) return 0xc000020du;  // STATUS_CONNECTION_RESET
+    ssize_t w = send(t->fd, b + k, n - k, 0);
+    if (w > 0) { k += (size_t)w; continue; }
+    if (w < 0 && errno == EINTR) continue;
+    if (!w || (errno != EAGAIN && errno != EWOULDBLOCK)) return 0xc000020du;
+    struct pollfd p = {fcntl(t->fd, F_DUPFD_CLOEXEC, 3), POLLOUT, 0};
+    nt_unlock_rest();
+    poll(&p, 1, 1000);
+    if (p.fd >= 0) close(p.fd);
+    nt_lock();
+  }
+  return 0;
+}
+
+uint32_t nt_tls_ioctl(uint64_t *a) {
+  tls_msg m;
+  uint32_t inlen = (uint32_t)a[7], outlen = (uint32_t)a[9];
+  if ((uint32_t)a[5] != 0x222004 || inlen < sizeof m || user_read(self->mm, a[6], &m, sizeof m) || m.len > inlen - sizeof m || m.len > 1u << 20) return NT_INVALID;
+  if (m.what == T_ACCEPT) return outlen < sizeof m + sizeof(nt_ssl_bind) ? NT_INVALID : tls_accept(a);
+  if (m.what == T_WAIT) return outlen < sizeof m + 1024 ? NT_INVALID : tls_wait(a, m.id, outlen - (uint32_t)sizeof m);
+  http_tls *t = tls_of(m.id);
+  if (!t) return 0xc000020du;
+  uint8_t *b = malloc(m.len + 1);
+  uint32_t st = !b ? NT_NOMEM : m.len && user_read(self->mm, a[6] + sizeof m, b, m.len) ? NT_FAULT : 0;
+  http_conn *c = t->c;
+  if (st) {
+  } else if (m.what == T_CIPHER) {
+    st = tls_send(m.id, b, m.len);
+  } else if (m.what == T_PLAIN) {
+    if (!c || room(c, m.len, 2u << 20)) st = 0xc000020du;
+    else { memcpy(c->buf + c->n, b, m.len); came(c, m.len); }
+  } else if (m.what == T_INFO) {  // {the certificate's key size, the connection's, lengths, issuer, subject}
+    uint32_t il = 0, sl = 0;
+    if (m.len >= 12) { memcpy(&il, b + 4, 4); memcpy(&sl, b + 8, 4); }
+    if (m.len < 12 || il > 4096 || sl > 4096 || m.len != 12 + il + sl) st = NT_INVALID;
+    else {
+      t->up = 1;
+      HLOG("  http %#llx: TLS, %.*s\n", (unsigned long long)m.id, (int)sl, (char *)b + 12 + il);
+      if (c) { free(c->ssl); c->ssl = b, c->ssl_len = m.len, b = NULL; }
+    }
+  } else if (m.what == T_END) {
+    tls_free(t);
+  } else {
+    st = NT_INVALID;
+  }
+  free(b);
+  if (!st) nt_iosb(a[4], 0, 0);
+  return st;
 }
 
 static void *serve(void *arg) {
@@ -452,9 +802,15 @@ static void *serve(void *arg) {
     for (int k = 0; k < nlisteners && n < 256; k++) p[n++] = (struct pollfd){listeners[k].fd, POLLIN, 0};
     for (http_conn *c = conns, *next; c; c = next) {
       next = c->next;
-      if (c->closing) { conn_free(c); continue; }
-      if (!c->cur && c->n) parse(c);  // (a request that came before the one before it was answered)
-      if (n < 256) p[n++] = (struct pollfd){c->fd, (short)(!c->cur || c->cur->body_op ? POLLIN : 0), 0};
+      if (c->closing && !c->out.n) { conn_free(c); continue; }
+      if (!c->cur && c->n && !c->closing) parse(c);  // (a request that came before the one before it was answered)
+      short want = (short)((!c->closing && (!c->cur || c->cur->body_op) ? POLLIN : 0) | (c->out.n ? POLLOUT : 0));
+      if (want && c->fd >= 0 && n < 256) p[n++] = (struct pollfd){c->fd, want, 0};
+    }
+    for (http_tls *t = tlses, *next; t; t = next) {  // (one no program takes, or that says nothing, is dropped)
+      next = t->next;
+      if (t->state != TLS_TAKEN && nt_now_ms() - t->since > 60000) tls_free(t);
+      else if (t->state == TLS_HELLO && n < 256) p[n++] = (struct pollfd){t->fd, POLLIN, 0};
     }
     nt_unlock();
     if (poll(p, (nfds_t)n, 1000) <= 0) continue;
@@ -470,6 +826,7 @@ static void *serve(void *arg) {
         int fd = accept(p[i].fd, (struct sockaddr *)&peer, &pl);
         if (fd < 0) continue;
         fcntl(fd, F_SETFD, FD_CLOEXEC);
+        fcntl(fd, F_SETFL, O_NONBLOCK);  // (macOS's send waits for room whatever MSG_DONTWAIT says)
         int one = 1;
         setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof one);
         http_conn *c = calloc(1, sizeof *c);
@@ -485,28 +842,20 @@ static void *serve(void *arg) {
         c->next = conns;
         conns = c;
         HLOG("  http connection %#llx on port %u\n", (unsigned long long)c->id, c->guest_port);
+        if (listeners[k].tls && !tls_new(c)) c->closing = 1;
         continue;
       }
+      http_tls *t = tlses;
+      while (t && !(t->fd == p[i].fd && t->state == TLS_HELLO)) t = t->next;
+      if (t) { tls_hello(t); continue; }
       http_conn *c = conns;
       while (c && c->fd != p[i].fd) c = c->next;
-      if (!c || (c->cur && !c->cur->body_op)) continue;
-      if (c->cap - c->n < 4096) {
-        size_t cap = c->cap ? c->cap * 2 : 16384;
-        if (cap > (1u << 20)) { c->closing = 1; continue; }
-        char *b = realloc(c->buf, cap);
-        if (!b) { c->closing = 1; continue; }
-        c->buf = b, c->cap = cap;
-      }
+      if (!c || flush_out(c) || c->closing || (c->cur && !c->cur->body_op) || !(p[i].revents & ~POLLOUT)) continue;
+      if (room(c, 4096, 1u << 20)) { c->closing = 1; continue; }
       ssize_t got = recv(c->fd, c->buf + c->n, c->cap - c->n, 0);
-      if (got <= 0) { c->closing = 1; continue; }
-      c->n += (size_t)got;
-      if (c->drain) {
-        size_t d = c->n < c->drain ? c->n : (size_t)c->drain;
-        memmove(c->buf, c->buf + d, c->n - d);
-        c->n -= d, c->drain -= d;
-      }
-      if (c->cur) body_try(c->cur);
-      else parse(c);
+      if (got < 0 && (errno == EAGAIN || errno == EINTR)) continue;
+      if (got <= 0) c->closing = 1;
+      else came(c, (size_t)got);
     }
     nt_unlock();
   }
@@ -540,7 +889,8 @@ static int listener(int family, uint16_t port, uint16_t *got) {
 
 // a port listened on for a URL, on IPv4's loopback and IPv6's (the guest's port: the host's it is published at,
 // else the same when it is free, else one the host picks; the same for both when it can be)
-static int listen_on(uint16_t guest) {
+static int listen_on(uint16_t guest, int tls) {
+  if (tls) tls_start();
   for (int k = 0; k < nlisteners; k++) if (listeners[k].guest == guest) return 0;
   if (nlisteners + 2 > 32) return -1;
   uint16_t host = 0, host6 = 0, pub = nt_afd_published(guest);
@@ -550,11 +900,13 @@ static int listen_on(uint16_t guest) {
   int fd6 = listener(AF_INET6, host, &host6);
   if (fd6 < 0) fd6 = listener(AF_INET6, 0, &host6);
   nt_afd_port_map(AF_INET, guest, host);
+  listeners[nlisteners].tls = tls;
   listeners[nlisteners].fd = fd;
   listeners[nlisteners].guest = guest;
   listeners[nlisteners++].host = host;
   if (fd6 >= 0) {
     nt_afd_port_map(AF_INET6, guest, host6);
+    listeners[nlisteners].tls = tls;
     listeners[nlisteners].fd = fd6;
     listeners[nlisteners].guest = guest;
     listeners[nlisteners++].host = host6;
@@ -614,6 +966,10 @@ void nt_http_retain(nt_handle *o) {
 
 // a handle closed: what is pending on it cancelled; a queue no handle holds gone
 void nt_http_closed(nt_handle *o) {
+  if (o->kind == NT_FILE && !strcmp(o->path, "\\Device\\DocklessTls")) {  // (the TLS program ended: its connections too)
+    for (http_tls *t = tlses, *n; t; t = n) { n = t->next; if (t->state == TLS_TAKEN) tls_free(t); }
+    tls_running = 0;
+  }
   http_queue *q = queue_of(o);
   if (!q) return;
   nt_op_cancel(o, 0);
@@ -716,16 +1072,6 @@ static uint32_t put_chunks(sbuf *s, uint32_t count, uint64_t at, int chunked) {
   return 0;
 }
 
-static int send_all(http_conn *c, const char *b, size_t n) {
-  for (size_t k = 0; k < n;) {
-    ssize_t r = send(c->fd, b + k, n - k, 0);
-    if (r < 0 && errno == EINTR) continue;
-    if (r <= 0) return -1;
-    k += (size_t)r;
-  }
-  return 0;
-}
-
 // the request answered (its response's last data sent): the connection's next request read, or the
 // connection closed
 static void answered(http_req *r, int close_it) {
@@ -751,7 +1097,7 @@ static void answered(http_req *r, int close_it) {
 }
 
 // HttpSendHttpResponse's request: {response, ?, ?, ?, request id, flags (1 disconnect, 2 more data), ...}
-static uint32_t send_response(uint64_t in, uint32_t inlen, uint64_t *sent) {
+static uint32_t send_response(uint64_t in, uint32_t inlen, uint64_t *sent, http_out **out) {
   if (inlen < 48) return NT_INVALID;
   uint64_t resp = nt_u64(in), id = nt_u64(in + 0x20);
   uint32_t flags = nt_u32(in + 0x28);
@@ -819,15 +1165,16 @@ static uint32_t send_response(uint64_t in, uint32_t inlen, uint64_t *sent) {
   }
   r->chunked_out = chunked == 2;
   HLOG("  http response to %#llx: %u, %zu bytes, flags %#x\n", (unsigned long long)id, code, s.n, flags);
-  int bad = r->c ? send_all(r->c, s.b, s.n) : -1;
+  int bad = conn_send(r->c, s.b, s.n);
   *sent = s.n;
+  if (!bad && (flags & 2)) *out = r->c->tls ? &r->c->tls->out : &r->c->out;
   free(s.b);
   if (!(flags & 2) || bad) answered(r, (flags & 1) || closes || bad);
   return 0;
 }
 
 // HttpSendResponseEntityBody's: {?, chunk count, chunks, ?, request id, flags (as a response's)}
-static uint32_t send_body(uint64_t in, uint32_t inlen, uint64_t *sent) {
+static uint32_t send_body(uint64_t in, uint32_t inlen, uint64_t *sent, http_out **out) {
   if (inlen < 48) return NT_INVALID;
   http_req *r = given_of(nt_u64(in + 0x20));
   if (!r) return 0xc0000236u;
@@ -837,8 +1184,9 @@ static uint32_t send_body(uint64_t in, uint32_t inlen, uint64_t *sent) {
   if (st) { free(s.b); return st; }
   if (r->chunked_out && !(flags & 2)) sb_str(&s, "0\r\n\r\n");
   HLOG("  http entity to %#llx: %u chunks, %zu bytes, flags %#x\n", (unsigned long long)r->id, count, s.n, flags);
-  int bad = r->c && s.n ? send_all(r->c, s.b, s.n) : !r->c;
+  int bad = conn_send(r->c, s.b, s.n);
   *sent = s.n;
+  if (!bad && (flags & 2)) *out = r->c->tls ? &r->c->tls->out : &r->c->out;
   free(s.b);
   if (!(flags & 2) || bad) answered(r, (flags & 1) || bad);
   return 0;
@@ -892,7 +1240,7 @@ uint32_t nt_http_ioctl(nt_handle *o, uint64_t *a) {
         nt_handle *qh = (nt_u32(out) & 1) ? nt_get(nt_u64(out + 8)) : NULL;
         g->q = queue_of(qh);
         HLOG("  http group %#llx bound to %s\n", (unsigned long long)g->id, g->q ? g->q->name : "nothing");
-        if (g->q) for (int k = 0; k < g->nurls; k++) listen_on(g->urls[k].port);
+        if (g->q) for (int k = 0; k < g->nurls; k++) listen_on(g->urls[k].port, g->urls[k].tls);
       }
       break;
     }
@@ -907,13 +1255,13 @@ uint32_t nt_http_ioctl(nt_handle *o, uint64_t *a) {
       int https = url_parse(u, &port, host, sizeof host, path, sizeof path);
       HLOG("  http group %#llx: %s\n", (unsigned long long)g->id, u);
       if (https < 0) return NT_INVALID;
-      if (https) break;  // (not served yet)
       if (g->nurls == 16) return NT_NOMEM;
       g->urls[g->nurls].port = port;
+      g->urls[g->nurls].tls = https;
       strlcpy(g->urls[g->nurls].host, host, sizeof g->urls[0].host);
       strlcpy(g->urls[g->nurls].path, path, sizeof g->urls[0].path);
       g->urls[g->nurls++].ctx = nt_u64(in + 0x10);
-      if (g->q) listen_on(port);
+      if (g->q) listen_on(port, https);
       break;
     }
     case 0x128048: {  // a demand start waited for: done when a request comes to a queue no one receives on
@@ -922,14 +1270,22 @@ uint32_t nt_http_ioctl(nt_handle *o, uint64_t *a) {
       hand_out(q);
       return PENDING;
     }
-    case 0x12403f:  // a response sent
-      st = send_response(in, inlen, &info);
+    case 0x12403f:    // a response sent
+    case 0x124043: {  // a response's entity body sent (more of it)
+      http_out *to = NULL;
+      st = code == 0x12403f ? send_response(in, inlen, &info, &to) : send_body(in, inlen, &info, &to);
       if (st) return st;
-      break;
-    case 0x124043:  // a response's entity body sent (more of it)
-      st = send_body(in, inlen, &info);
-      if (st) return st;
-      break;
+      // (all of a response is done at once, its client slow or not: IIS receives the next request only then. One
+      // with more to come is done once its client has taken most of it)
+      if (!to || to->n <= OUT_FULL || to->op) break;
+      nt_op *op = nt_op_new(o, a);
+      if (!op) break;
+      op->len = (uint32_t)info, op->data = to, op->cancel = out_op_off;
+      nt_op_keep(op);
+      to->op = op;
+      HLOG("  http send of %u bytes pending\n", op->len);
+      return PENDING;
+    }
     case 0x12404c: {  // a connection's end waited for: {connection id, ?}
       uint64_t id = inlen >= 8 ? nt_u64(in) : 0;
       http_conn *c = conns;
@@ -977,11 +1333,19 @@ uint32_t nt_http_ioctl(nt_handle *o, uint64_t *a) {
       }
       if (!r) {
         if (!op_pend(OP_RECEIVE, o, a)) return NT_NOMEM;
+        HLOG("  http receive pending on %s\n", q->name);
         return PENDING;
       }
       st = fill(r, self->mm, out, outlen, &info);
       break;
     }
+    case 0x128089:  // a certificate's binding set, deleted, queried
+    case 0x128091:
+    case 0x124086:
+      st = nt_http_config(code, in, inlen, out, outlen, &info);
+      HLOG("  http configuration %u: %#x of %#x, %#x\n", inlen >= 4 ? nt_u32(in) : 0, inlen >= 12 ? nt_u32(in + 8) : 0, code, st);
+      if (st && st != 0x80000005u) return st;
+      break;
     default:
       HLOG("  http ioctl %#x on %s: in %u out %u\n", code, o->path, inlen, outlen);
       dump("in", in, inlen);
