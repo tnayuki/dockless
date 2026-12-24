@@ -2,7 +2,8 @@
 // layers keep the files, with the container's name store over it, which a file is copied up to when written.
 // A host directory (dockless __winx64 C_DIR) is the other. Paths here are nt_relative's ("Windows/System32/x.dll",
 // "" for C:\). NTFS names are any case and the layers' are as the image has them, so a name not found as given
-// is looked for in its directory's listing.
+// is looked for in its directory's listing. A path in a bind mount (-v HOST:C:\DIR, the container's) is the
+// host's file there (ov_resolve's 1, with its host path), a read-only mount's not written.
 #include "nt.h"
 #include "../sys/sys.h"
 
@@ -62,14 +63,42 @@ static int dir_match(const char *dir, const char *name, char *out) {
 }
 
 static int found(int r, struct ovr *o) { return r == 0 && o->where; }
+// a path in a bind mount, its host path in o->host
+static int in_mount(int r, struct ovr *o) { return r == 1 && o->host[0]; }
+static int mount_ro(struct ovr *o) {
+  int ro = 0;
+  return sys_guest_mount(o->canon, &ro) >= 0 && ro;
+}
+// an entry there: 0 with its attributes, or found() and in_mount() neither
+static int found_or_mounted(int r, struct ovr *o, struct stat *st) {
+  if (in_mount(r, o)) return !stat(o->host, st);
+  if (!found(r, o)) return 0;
+  if (st) entry_stat(o, st);
+  return 1;
+}
 static uint32_t mode_of(struct ovr *o) { return o->where == 1 ? o->ust.st_mode : idx_mode(o->e); }
+
+// (find) a path in a bind mount: 0 there, -ENOENT or -ENOTDIR not; canon its guest path without the slash
+static int mounted(struct ovr *o, char *canon, size_t cn) {
+  strlcpy(canon, o->canon + 1, cn);
+  struct stat st;
+  if (!stat(o->host, &st)) return 0;
+  if (errno != ENOENT) return -errno;
+  char parent[4096];
+  strlcpy(parent, o->host, sizeof parent);
+  char *s = strrchr(parent, '/');
+  if (s) *s = 0;
+  return !stat(parent, &st) && S_ISDIR(st.st_mode) ? -ENOENT : -ENOTDIR;
+}
 
 // rel to the layers' entry (o) and its path there as rel is (canon, without the leading slash): 0 there;
 // -ENOENT not, canon what it would be (its directory's as found, its name as asked); -ENOTDIR its directory not
 static int find(const char *rel, struct ovr *o, char *canon, size_t cn) {
   char g[4096];
   snprintf(g, sizeof g, "/%s", rel);
-  if (found(ov_resolve(g, 1, o), o)) { strlcpy(canon, o->canon + 1, cn); return 0; }
+  int r0 = ov_resolve(g, 1, o);
+  if (found(r0, o)) { strlcpy(canon, o->canon + 1, cn); return 0; }
+  if (in_mount(r0, o)) return mounted(o, canon, cn);
   char cur[4096] = "";
   for (const char *s = rel; *s;) {
     const char *e = strchr(s, '/');
@@ -79,10 +108,15 @@ static int find(const char *rel, struct ovr *o, char *canon, size_t cn) {
     memcpy(name, s, k);
     name[k] = 0;
     snprintf(g, sizeof g, "%s/%s", cur, name);
-    int ok = found(ov_resolve(g, 1, o), o);
-    if (!ok && !dir_match(*cur ? cur : "/", name, real)) {
+    int r = ov_resolve(g, 1, o), ok = found(r, o);
+    if (!ok && !in_mount(r, o) && !dir_match(*cur ? cur : "/", name, real)) {
       snprintf(g, sizeof g, "%s/%s", cur, real);
-      ok = found(ov_resolve(g, 1, o), o);
+      ok = found(r = ov_resolve(g, 1, o), o);
+    }
+    if (in_mount(r, o)) {  // (the mount's place, as the layers have it, then the rest in the host's directory)
+      snprintf(g, sizeof g, "%s%s%s", o->canon, e ? "/" : "", e ? e + 1 : "");
+      if (!in_mount(ov_resolve(g, 1, o), o)) return -ENOENT;
+      return mounted(o, canon, cn);
     }
     if (!ok) {
       if (*cur) snprintf(canon, cn, "%s/%s", cur + 1, name);
@@ -116,6 +150,7 @@ int nt_fs_find(char *rel, size_t n, struct stat *st) {
   char canon[4096];
   int r = find(rel, &o, canon, sizeof canon);
   if (strlcpy(rel, canon, n) >= n) return -ENAMETOOLONG;
+  if (!r && o.host[0]) return stat(o.host, st) ? -errno : 0;
   if (!r) entry_stat(&o, st);
   return r;
 }
@@ -130,6 +165,8 @@ int nt_fs_mkdir(const char *rel) {
   if (!layers()) return mkdirat(self->nt->root, rel, 0755) ? -errno : 0;
   char g[4096];
   snprintf(g, sizeof g, "/%s", rel);
+  struct ovr o;
+  if (in_mount(ov_resolve(g, OV_CREATE, &o), &o)) return mount_ro(&o) ? -EROFS : mkdir(o.host, 0755) ? -errno : 0;
   int r = sys_ns_on() ? ov_ns_create(AT_FDCWD, g, S_IFDIR | 0755, 0, NULL, NULL) : 1;
   if (r == 1) {
     char hp[4096];
@@ -156,6 +193,16 @@ int nt_fs_open(const char *rel, int flags, uint64_t *base, uint64_t *len) {
   struct ovr o;
   int r = ov_resolve(g, 1, &o), write = (flags & O_ACCMODE) != O_RDONLY || (flags & O_TRUNC);
   if (r < 0) return r;
+  if (in_mount(r, &o)) {
+    if (mount_ro(&o) && (write || (flags & O_CREAT))) {
+      if (!write && !access(o.host, F_OK)) flags &= ~O_CREAT;  // (there already: opened as it is)
+      else return -EROFS;
+    }
+    int fd = open(o.host, flags | O_CLOEXEC, 0644);
+    struct stat st;
+    if (fd >= 0 && !fstat(fd, &st)) *len = (uint64_t)st.st_size;
+    return fd < 0 ? -errno : fd;
+  }
   if (r || !o.where) {
     if (!(flags & O_CREAT)) return -ENOENT;
     r = sys_ns_on() ? ov_ns_create_at(&o, S_IFREG | 0644, 0, NULL, hp, NULL) : 1;
@@ -192,6 +239,12 @@ int nt_fs_remove(const char *rel) {
   if (!layers()) return unlinkat(self->nt->root, rel, 0) && unlinkat(self->nt->root, rel, AT_REMOVEDIR) ? -errno : 0;
   char g[4096];
   snprintf(g, sizeof g, "/%s", rel);
+  struct ovr o;
+  if (in_mount(ov_resolve(g, OV_ENTRY, &o), &o)) {
+    if (sys_mount_top(o.canon)) return -EBUSY;  // (the mount's place itself)
+    if (mount_ro(&o)) return -EROFS;
+    return unlink(o.host) && (errno != EPERM && errno != EISDIR ? 1 : rmdir(o.host)) ? -errno : 0;
+  }
   int r = ov_unlink(AT_FDCWD, g, 0);
   if (r == -EISDIR) r = ov_unlink(AT_FDCWD, g, 1);
   ov_bump();
@@ -199,7 +252,7 @@ int nt_fs_remove(const char *rel) {
 }
 
 // another name for a file (a hard link, FileLinkInformation): in the container's name store as Linux's link (the
-// image's file copied up first)
+// image's file copied up first), in a bind mount the host's
 int nt_fs_link(const char *from, const char *to) {
   if (!layers()) return linkat(self->nt->root, from, self->nt->root, to, 0) ? -errno : 0;
   char a[4096], b[4096];
@@ -209,6 +262,12 @@ int nt_fs_link(const char *from, const char *to) {
   int ra = ov_resolve(a, OV_ENTRY, &x), rb = ov_resolve(b, OV_CREATE, &d);
   if (ra < 0) return ra;
   if (rb < 0) return rb;
+  if (in_mount(ra, &x) || in_mount(rb, &d)) {
+    int ro1 = 0, ro2 = 0;
+    if (!in_mount(ra, &x) || !in_mount(rb, &d) || sys_guest_mount(x.canon, &ro1) != sys_guest_mount(d.canon, &ro2)) return -EXDEV;
+    if (ro2) return -EROFS;
+    return link(x.host, d.host) ? -errno : 0;
+  }
   if (!found(ra, &x)) return -ENOENT;
   if (d.where) return -EEXIST;
   if (S_ISDIR(mode_of(&x))) return -EPERM;
@@ -240,6 +299,7 @@ int nt_fs_utimes(const char *rel, const struct timespec ts[2]) {
   struct ovr o;
   int r = ov_resolve(g, OV_ENTRY, &o);
   if (r < 0) return r;
+  if (in_mount(r, &o)) return mount_ro(&o) ? -EROFS : utimensat(AT_FDCWD, o.host, ts, AT_SYMLINK_NOFOLLOW) ? -errno : 0;
   if (!found(r, &o)) return -ENOENT;
   if (sys_ns_on()) {
     uint64_t ino;
@@ -261,11 +321,30 @@ int nt_fs_utimes(const char *rel, const struct timespec ts[2]) {
   return r;
 }
 
+// a mount's place, or a path in a read-only mount: not removed (Windows' delete refused)
+int nt_fs_undeletable(const char *rel) {
+  if (!layers()) return 0;
+  char g[4096];
+  snprintf(g, sizeof g, "/%s", rel);
+  struct ovr o;
+  int r = ov_resolve(g, OV_ENTRY, &o);
+  if (r < 0 || (!in_mount(r, &o) && !found(r, &o))) return 0;
+  return sys_mount_top(o.canon) || (in_mount(r, &o) && mount_ro(&o));
+}
+
 int nt_fs_rename(const char *from, const char *to) {
   if (!layers()) return renameat(self->nt->root, from, self->nt->root, to) ? -errno : 0;
   char a[4096], b[4096];
   snprintf(a, sizeof a, "/%s", from);
   snprintf(b, sizeof b, "/%s", to);
+  struct ovr x, y;
+  int ma = in_mount(ov_resolve(a, OV_ENTRY, &x), &x), mb = in_mount(ov_resolve(b, OV_CREATE, &y), &y);
+  if (ma || mb) {  // (in one mount: the host's rename; out of it or into it, another volume's, as Windows says)
+    int ra = 0, rb = 0;
+    if (!ma || !mb || sys_guest_mount(x.canon, &ra) != sys_guest_mount(y.canon, &rb)) return -EXDEV;
+    if (ra || sys_mount_top(x.canon)) return ra ? -EROFS : -EBUSY;
+    return rename(x.host, y.host) ? -errno : 0;
+  }
   int r = ov_rename(AT_FDCWD, a, AT_FDCWD, b, 0);
   ov_bump();
   return r;
@@ -283,8 +362,12 @@ int nt_fs_list(const char *rel, nt_dent **out, int *n) {
   *n = 0;
   nt_dent *l = NULL;
   int k = 0, cap = 0;
-  if (!layers()) {
-    int fd = openat(self->nt->root, *rel ? rel : ".", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+  char g[4096];
+  snprintf(g, sizeof g, "/%s", rel);
+  struct ovr o;
+  int mounted_dir = layers() && in_mount(ov_resolve(g, 1, &o), &o);
+  if (!layers() || mounted_dir) {
+    int fd = mounted_dir ? open(o.host, O_RDONLY | O_DIRECTORY | O_CLOEXEC) : openat(self->nt->root, *rel ? rel : ".", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
     DIR *d = fd >= 0 ? fdopendir(fd) : NULL;
     if (!d) { if (fd >= 0) close(fd); return -errno; }
     for (struct dirent *e; (e = readdir(d));) {
@@ -296,9 +379,6 @@ int nt_fs_list(const char *rel, nt_dent **out, int *n) {
     }
     closedir(d);
   } else {
-    char g[4096];
-    snprintf(g, sizeof g, "/%s", rel);
-    struct ovr o;
     if (!found(ov_resolve(g, 1, &o), &o)) return -ENOENT;
     if (!S_ISDIR(mode_of(&o))) return -ENOTDIR;
     struct ov_dent *d;
@@ -314,9 +394,9 @@ int nt_fs_list(const char *rel, nt_dent **out, int *n) {
       char p[4096];
       struct ovr e;
       snprintf(p, sizeof p, "%s/%s", o.cl > 1 ? o.canon : "", d[i].name);
-      if (!found(ov_resolve(p, 0, &e), &e)) continue;
+      if (!found_or_mounted(ov_resolve(p, 0, &e), &e, &l[k].st)) continue;  // (a mount's place: the host's directory)
       strlcpy(l[k].name, d[i].name, sizeof l[k].name);
-      entry_stat(&e, &l[k++].st);
+      k++;
     }
     free(d);
   }

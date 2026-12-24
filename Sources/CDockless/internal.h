@@ -117,6 +117,7 @@ extern int dkl_control_fd;  // vm/signal.c: a server's control fd (--control-fd)
 extern int dkl_accept_execs;  // vm/exec.c: --accept-execs, docker exec's processes made in this engine
 int dkl_exec_socket_path(const char *root, char *out, size_t n);  // vm/exec.c: the socket of root's engine (0, or -1)
 int vm_exec_listen(void);  // vm/exec.c: before the sandbox, with --accept-execs: the socket bound (-1: said, no execs)
+int vm_exec_fd(void);  // the listening socket (-1: none)
 const char *vm_exec_socket(void);  // its path, NULL for none (the sandbox lets it be listened on)
 int vm_launch_error(int fd, const char *name, int r, int is_exec);  // negative Linux errno to diagnostic and exit status
 void vm_initial_cwd(const char *workdir, char *host, char *guest);

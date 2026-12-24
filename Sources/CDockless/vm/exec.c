@@ -66,6 +66,7 @@ int vm_exec_listen(void) {
   return 0;
 }
 const char *vm_exec_socket(void) { return xlisten >= 0 ? xpath : NULL; }
+int vm_exec_fd(void) { return xlisten; }  // (the listening socket, for the NT engine's own execs: nt/exec.c)
 
 // a bare command name in envp's PATH (Linux's default PATH when it has none), as runc looks for an exec's:
 // the first regular file with an execute bit, its guest path in found; -2 none

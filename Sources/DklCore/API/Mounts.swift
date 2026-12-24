@@ -26,7 +26,11 @@ struct ContainerMount {
     static func parse(_ config: [String: Any]) -> [ContainerMount] {
         var mounts: [ContainerMount] = []
         for spec in config["Binds"] as? [String] ?? [] {
-            let fields = spec.split(separator: ":").map(String.init)
+            var fields = spec.split(separator: ":").map(String.init)
+            // a Windows container's destination has its drive (SOURCE:C:\DIR[:MODE]): one field
+            if fields.count > 2, fields[1].count == 1, fields[1].first?.isLetter == true, fields[2].hasPrefix("\\") || fields[2].hasPrefix("/") {
+                fields[1] += ":" + fields.remove(at: 2)
+            }
             guard fields.count >= 2 else {
                 mounts.append(Self(.malformed(spec), ""))
                 continue
@@ -92,9 +96,12 @@ struct ContainerMount {
 extension API {
     static func mountsInfo(_ c: Ctr) -> [[String: Any]] { c.mounts.compactMap(\.info) }
 
-    static func mounts(_ c: Ctr) throws -> [String] {
+    // the engine's -v HOST:GUEST[:OPTIONS] for c's mounts; guest: a target as the engine has it (a Windows
+    // container's C:\DIR as /dir)
+    static func mounts(_ c: Ctr, guest: (String) throws -> String = { $0 }) throws -> [String] {
         let anonymous = c.hostConfig["DklAnonymousVolumes"] as? [String] ?? []
         return try c.mounts.map { mount in
+            let target = try guest(mount.target)
             let host: String
             var options = mount.readOnly ? ["ro"] : []
             switch mount.source {
@@ -106,7 +113,7 @@ extension API {
                 options.append("caller")
             case .volume(let name, let explicit):
                 if explicit { try ensureVolume(name, labels: [:], anonymous: anonymous.contains(name)) }
-                host = try Run.volumeSource(name, guest: mount.target, rootfs: c.rootfs, startwd: "/", lower: c.lower)
+                host = try Run.volumeSource(name, guest: target, rootfs: c.rootfs, startwd: "/", lower: c.lower)
             case .tmpfs:
                 // the engine's tmpfs (sys/tmpfs.c): Linux's tmpfs answers (statfs, xattrs, O_TMPFILE, inotify from
                 // the engine's own calls), within its size= if it has one (0: none). A read-only one stays a plain
@@ -116,7 +123,7 @@ extension API {
             case .unsupported(let type): throw APIError(400, "mount type \(type) is not supported")
             case .malformed(let spec): throw APIError(400, "invalid bind \(spec)")
             }
-            return "\(host):\(mount.target)" + (options.isEmpty ? "" : ":" + options.joined(separator: ","))
+            return "\(host):\(target)" + (options.isEmpty ? "" : ":" + options.joined(separator: ","))
         }
     }
 
