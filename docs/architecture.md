@@ -41,6 +41,7 @@ use files directly on the Mac and release its memory when it exits.
   processes, signals, timers, job control, file descriptors and `/proc`.
   The generated files in `/proc` have their own filesystem device number,
   so a walk of the root with `find / -xdev` skips the changing process tree.
+  `statfs` gives `/proc` its Linux type, by which systemd tells that it is mounted.
   Following a link out of `/proc` gives the target's device number. Faults
   can reach programs as signals, which matters for JITs and CPU feature probes.
   [Record locks and `flock`](../Sources/CDockless/vm/reclock.c) are the engine's

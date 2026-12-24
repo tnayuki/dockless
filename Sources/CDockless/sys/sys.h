@@ -138,6 +138,7 @@ const char *sys_private_dir(void);
 void dkl_test_proc_reset(void);
 int proc_dir_ready(void);
 dev_t proc_dev(dev_t dev, const char *path, int fd);
+void proc_statfs(const char *path, int fd, uint64_t *out);
 void proc_cleanup(void);
 int sys_cpu_path(const char *name, char *out);
 int sys_mm_path(const char *path, char *out);

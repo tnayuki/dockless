@@ -99,20 +99,32 @@ static int make_proc_dir(void) {
 // /proc is a filesystem of its own even when its generated files and the root share a volume.
 // Use the resolved file: following a link out of /proc gives the target's device. /dev/fd/N is
 // the host's spelling of a followed /proc/pid/fd link.
-dev_t proc_dev(dev_t dev, const char *path, int fd) {
+static int in_proc(const char *path, int fd) {
   size_t n = __atomic_load_n(&proc_len, __ATOMIC_ACQUIRE);
-  if (!n) return dev;
+  if (!n) return 0;
   char buf[PATH_MAX];
   if (path && !strncmp(path, "/dev/fd/", 8)) { fd = atoi(path + 8); path = NULL; }
   if (!path) {
-    if (fcntl(fd, F_GETPATH, buf) < 0) return dev;
+    if (fcntl(fd, F_GETPATH, buf) < 0) return 0;
     path = buf;
   }
-  if (strncmp(path, proc_dir, n)) return dev;
+  if (strncmp(path, proc_dir, n)) return 0;
   const char *p = path + n;
-  if (!*p || (*p == '/' && strncmp(p, "/cpu-", 5)) || !strncmp(p, "-threads/", 9))
-    return makedev(0, 66);  // after the root and the 64 possible tmpfs mounts
-  return dev;
+  return !*p || (*p == '/' && strncmp(p, "/cpu-", 5)) || !strncmp(p, "-threads/", 9);
+}
+dev_t proc_dev(dev_t dev, const char *path, int fd) {
+  return in_proc(path, fd) ? makedev(0, 66) : dev;  // after the root and the 64 possible tmpfs mounts
+}
+
+// statfs's answer for a file of /proc (out: struct statfs's 15 words): systemd, for one, takes a /proc of
+// another type for one not mounted. No blocks and no inodes, as Linux's
+void proc_statfs(const char *path, int fd, uint64_t *out) {
+  if (!in_proc(path, fd)) return;
+  memset(out, 0, 15 * sizeof *out);
+  out[0] = 0x9fa0;  // PROC_SUPER_MAGIC
+  out[1] = out[9] = 4096;
+  out[8] = 255;
+  out[10] = 0x102e;  // ST_VALID, and Docker's nosuid, nodev, noexec, relatime
 }
 
 // PID 1 can exit while another thread is still populating the tree.

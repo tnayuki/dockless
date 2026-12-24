@@ -951,6 +951,7 @@ void sys_dispatch(ctx_t *c) {
       o[0] = 0xEF53; o[1] = sf.f_bsize; o[2] = sf.f_blocks; o[3] = sf.f_bfree; o[4] = sf.f_bavail; o[5] = sf.f_files; o[6] = sf.f_ffree;
       o[8] = 255; o[9] = sf.f_bsize;
       tmpfs_statfs(nr == 43 ? p1 : NULL, (int)A0, o);
+      proc_statfs(nr == 43 ? p1 : NULL, (int)A0, o);
       r = copy_to_guest(A1, o, sizeof o); break; }
     case 45: if ((r = sys_resolve(c->args->path[0], p1, 1)) == -95) { r = -21; break; }  // (a name store's directory: no host file)
       if (!r && (int64_t)A1 >= 0) r = fsize_ok(-1, A1);

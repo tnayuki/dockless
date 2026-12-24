@@ -10,6 +10,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <sys/statfs.h>
 #include <sys/syscall.h>
 #include <sys/sysmacros.h>
 #include <sys/wait.h>
@@ -59,6 +60,22 @@ static int proc_device(void) {
   return 0;
 }
 
+// /proc's type, by path and by descriptor, as systemd asks for it (an O_PATH one); a link out of it the target's
+static int proc_type(void) {
+  struct statfs s;
+  if (statfs("/", &s) || s.f_type == 0x9fa0) return 1;
+  const char *in[] = {"/proc", "/proc/", "/proc/self", "/proc/self/status", "/proc/sys/kernel"};
+  for (int k = 0; k < 5; k++) {
+    if (statfs(in[k], &s) || s.f_type != 0x9fa0 || s.f_blocks || s.f_namelen != 255 || s.f_bsize != 4096) return 2 + k;
+    for (int path = 0; path < 2; path++) {
+      int d = open(in[k], O_RDONLY | (path ? O_PATH : 0));
+      if (d < 0 || fstatfs(d, &s) || s.f_type != 0x9fa0) return 10 + k * 2 + path;
+      close(d);
+    }
+  }
+  return statfs("/proc/self/root", &s) || s.f_type == 0x9fa0 ? 7 : 0;
+}
+
 static int virtual_names(void) {
   DIR *p = opendir("/proc");
   if (!p) return 1;
@@ -90,6 +107,8 @@ int main(void) {
   if (failure) { fprintf(stderr, "virtual names failed at %d\n", failure); return 1; }
   failure = proc_device();
   if (failure) { fprintf(stderr, "proc device failed at %d\n", failure); return 1; }
+  failure = proc_type();
+  if (failure) { fprintf(stderr, "proc type failed at %d\n", failure); return 1; }
   pid_t kids[12];
   setvbuf(stdout, NULL, _IONBF, 0);
   for (int k = 0; k < 12; k++) if (!(kids[k] = fork())) { pause(); _exit(0); }
