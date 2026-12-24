@@ -10,9 +10,8 @@
 #include <mach-o/dyld.h>
 #include <netdb.h>
 
-// the name provider's DLL beside the dockless executable, NULL if it is not there (make windows)
-const char *nt_nsp_path(void) {
-  static char path[PATH_MAX];
+// a file beside the dockless executable (make windows), NULL if it is not there
+static const char *beside(char path[PATH_MAX], const char *name) {
   if (!*path) {
     char exe[PATH_MAX], real[PATH_MAX];
     uint32_t n = sizeof exe;
@@ -20,9 +19,18 @@ const char *nt_nsp_path(void) {
     char *slash = strrchr(real, '/');
     if (!slash) return NULL;
     *slash = 0;
-    snprintf(path, sizeof path, "%s/dockless-nsp-x86_64.dll", real);
+    snprintf(path, PATH_MAX, "%s/%s", real, name);
   }
   return access(path, R_OK) ? NULL : path;
+}
+// the name provider's DLL; the TLS program (nt/http.c)
+const char *nt_nsp_path(void) {
+  static char path[PATH_MAX];
+  return beside(path, "dockless-nsp-x86_64.dll");
+}
+const char *nt_tls_path(void) {
+  static char path[PATH_MAX];
+  return beside(path, "dockless-tls-x86_64.exe");
 }
 
 // IP interface parameters (0xf0 bytes) of the loopback, IPv4's and IPv6's, as a real Windows gives them

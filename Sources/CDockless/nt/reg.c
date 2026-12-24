@@ -991,6 +991,14 @@ uint32_t nt_registry(const char *name, uint64_t *a) {
   return NT_UNIMPLEMENTED;
 }
 
+// the engine's own changes: a value, a key made if it is not there, a key deleted
+void nt_reg_set(const char *key, const char *name, uint32_t type, const void *d, uint32_t n) { journal_add('V', key, name, type, d, n); }
+void nt_reg_make(const char *key) {
+  regkey_t k;
+  if (!resolve(key, &k, 0)) journal_add('K', key, NULL, 0, NULL, 0);
+}
+void nt_reg_delete(const char *key) { journal_add('D', key, NULL, 0, NULL, 0); }
+
 // the name of a key's subkey, by its index: 0 when there is none
 int nt_reg_subkey(const char *path, uint32_t index, char *out, size_t n) {
   regkey_t k;
