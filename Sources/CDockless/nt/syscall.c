@@ -156,7 +156,8 @@ nt_handle *nt_get(uint64_t h) {
   return o->kind == NT_NONE ? NULL : o;
 }
 
-// ---- completion ports: a queue of packets. A wait on an empty one gives the lock up between looks
+// ---- completion ports: a queue of packets. A wait on an empty one also looks at the sockets whose requests
+// are still going (their completions are posted as a select would find them), the lock given up between looks
 typedef struct { uint64_t key, apc, info; uint32_t st; const void *wait; } nt_packet;  // (wait: a wait packet's own)
 typedef struct nt_port { nt_packet *q; int cap, head, n; } nt_port;  // (grown as needed: none is lost)
 static nt_port *port_of(uint64_t h) {
@@ -195,12 +196,13 @@ static uint32_t remove_completion(int ex, uint64_t *a) {
   int64_t ms = nt_timeout_ms(a[4]);
   uint64_t end = nt_now_ms() + (uint64_t)(ms < 0 ? 0 : ms);
   for (uint64_t start = nt_now_ms(); !p->n;) {
+    nt_afd_poll();
     waits_poll(p);
     if (p->n) break;
     if (self->dead) return 0xc000004bu;  // STATUS_THREAD_IS_TERMINATING
     if (ms >= 0 && nt_now_ms() >= end) return 0x102;  // STATUS_TIMEOUT
     if (ms < 0 && !nt_others() && nt_now_ms() - start > 600000) return 0x102;  // (nothing that could post: not forever)
-    nt_nap_on(port_sleep(p, time_left(ms, end)), 2, (const void *[]){p, nt_me()});
+    nt_nap_on(port_sleep(p, 10), 2, (const void *[]){p, nt_me()});
   }
   uint32_t max = ex ? (uint32_t)a[2] : 1, k = 0;
   for (; k < max && p->n; k++) {
@@ -467,6 +469,7 @@ static uint32_t factory_wait(uint64_t *a) {
 void nt_close(nt_handle *o) {
   if (o->kind == NT_OBJ && !strcmp(o->path, "WaitCompletionPacket") && o->data) ((nt_waitpkt *)o->data)->active = 0;
   nt_file_closed(o);
+  nt_afd_release(o);
   if (o->thread) o->thread->refs--;
   if (o->sync) nt_sync_put(o->sync);
   if (o->proc) nt_proc_put(o->proc);
@@ -764,8 +767,10 @@ static uint32_t wait_one(uint64_t h, uint64_t timeout) {
   if (!o) return NT_BAD_HANDLE;
   if (o->kind == NT_EVENT && o->sync) {
     if (sync_ready(o->sync, 1)) return 0;
-    int64_t ms = nt_timeout_ms(timeout);
-    if (ms >= 0) { usleep((useconds_t)ms * 1000); return NT_TIMEOUT; }
+    int ms = timeout ? (nt_u64(timeout) == 0 ? 0 : -1) : -1;
+    if (timeout && (int64_t)nt_u64(timeout) < 0) ms = (int)(-(int64_t)nt_u64(timeout) / 10000);
+    if (nt_afd_event_ready(h, ms)) return 0;  // (a WSAEventSelect's: its sockets looked at)
+    if (timeout) return NT_TIMEOUT;
     NT_LOG("  wait on an event no one can set: answered\n");
     return 0;
   }
@@ -825,6 +830,7 @@ static int ready(uint64_t h, int take) {
   nt_handle *o = nt_get(h);
   if (!o) return -2;
   if (o->thread) return o->thread->done;
+  if (o->kind == NT_EVENT && o->sync && !o->sync->signaled && nt_afd_event_ready(h, 0)) o->sync->signaled = 1;  // (a WSAEventSelect's)
   if (o->sync) return sync_ready(o->sync, take);
   if (o->proc) return o->proc->done;
   return 1;  // (the objects not kept here, a semaphore's or a timer's: signalled)
@@ -1996,6 +2002,7 @@ static int dispatch(vtask_t *t) {
       if (h) {
         nt_handle *n = nt_get(h);
         copy.fd = fd;
+        nt_afd_retain(&copy);
         if (copy.thread) copy.thread->refs++;
         if (copy.sync) copy.sync->refs++;
         if (copy.proc) copy.proc->refs++;

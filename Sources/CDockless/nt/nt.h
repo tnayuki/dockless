@@ -212,6 +212,7 @@ void nt_close(nt_handle *o);
 uint32_t nt_files(const char *name, uint64_t *a);
 void nt_driver_loaded(const char *name, int loaded);  // NtLoadDriver's (a driver object listed in \Driver)
 uint32_t nt_registry(const char *name, uint64_t *a);
+uint32_t nt_reg_read(const char *path, const char *name, void *out, uint32_t cap);
 int nt_reg_values(const char *path, void (*fn)(const char *name, uint32_t type, const uint8_t *data, uint32_t len, void *arg), void *arg);
 void nt_hives_free(struct nt_task *nt);
 uint32_t nt_build(void);
@@ -259,8 +260,15 @@ void nt_exit_now(uint32_t status);
 uint32_t nt_wait_alert(uint64_t timeout);
 uint32_t nt_alert(uint64_t tid);
 int nt_thread_regs(fex_thread *f, uint64_t stack, uint64_t start, uint64_t arg, uint64_t teb);
+const char *nt_nsp_path(void);
+uint32_t nt_nsi_ioctl(uint64_t *a);
+uint32_t nt_dns_ioctl(uint64_t *a);
 void nt_port_post(void *port, uint64_t key, uint64_t apc, uint32_t st, uint64_t info);
 void nt_io_done(nt_handle *o, uint64_t *a, uint32_t st);
+uint32_t nt_afd_open(const char *name, uint64_t hp, uint64_t io, uint64_t ea, uint32_t ealen);
+uint32_t nt_afd_ioctl(nt_handle *o, uint64_t *a);
+int nt_afd_is(const nt_handle *o);
+void nt_afd_publish(const char *spec);  // --publish GUEST:HOST
 // a request left pending, done later from any thread (nt/pend.c)
 typedef struct nt_op {
   struct nt_op *next, *qnext;  // all pending requests'; a module's own list's
@@ -290,6 +298,10 @@ void nt_op_keep(nt_op *op);
 nt_op *nt_op_find(const nt_handle *h, void (*ready)(nt_op *op));
 void nt_op_wait_fd(nt_op *op, int fd, void (*ready)(nt_op *op));
 int nt_op_cancel(nt_handle *h, uint64_t iosb);
+void nt_afd_poll(void);
+void nt_afd_retain(nt_handle *o);
+void nt_afd_release(nt_handle *o);
+int nt_afd_event_ready(uint64_t event, int ms);
 uint32_t nt_token(const char *name, uint64_t *a);
 uint32_t nt_process(const char *name, uint64_t *a);
 int nt_image_info_file(const char *rel, uint8_t q[0x40]);

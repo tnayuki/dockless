@@ -2,7 +2,8 @@
 // Linux container's root (WindowsImage), its processes x64 Windows user mode on the NT engine (`dockless run
 // --windows`, Sources/CDockless/nt), which finds the program on PATH as CreateProcess does. The rest is
 // a Linux container's: the monitor, the log, wait, attach, stop, rm. What a Windows container does not have yet
-// (exec, docker cp, mounts, networking) is refused rather than half done.
+// (exec, docker cp, mounts) is refused rather than half done. Its published ports (TCP's) are given to the
+// engine, whose sockets listen at them on the Mac's loopback.
 import Darwin
 import Foundation
 
@@ -19,7 +20,6 @@ extension API {
         for key in ["Binds", "Mounts", "Tmpfs", "VolumesFrom"] where given(key) {
             throw APIError(400, "a Windows container has no mounts yet (\(key))")
         }
-        if given("PortBindings") { throw APIError(400, "a Windows container has no networking yet (PortBindings)") }
         if given("Devices") || given("DeviceRequests") { throw APIError(400, "a Windows container has no devices") }
     }
 
@@ -46,6 +46,7 @@ extension API {
         guard let lower = c.lower else { throw APIError(500, "Windows container \(c.id) has no image chain") }
         let hives = WindowsImage.deltaDirs(container: c.short).flatMap { ["--hives", $0] }
         l.args = (c.tty ? ["-t"] : []) + ["--path-cache", "1", "--lower", lower, "--windows", c.rootfs, "--cwd", wd, "--hostname", hostname]
+        l.args += c.ports.filter { $0.proto == "tcp" }.flatMap { ["--publish", "\($0.guest):\($0.host)"] }
         l.args += hives + [first] + argv.dropFirst()
         return l
     }

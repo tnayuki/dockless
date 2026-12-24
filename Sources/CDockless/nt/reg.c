@@ -707,6 +707,17 @@ static int get_value(regkey_t *k, const char *name, val_t *out) {
   return 1;
 }
 
+// a value's data, for the engine's own use (KsecDD's answers from the registry's CNG configuration): its length,
+// 0 if it is not there; up to cap bytes copied
+uint32_t nt_reg_read(const char *path, const char *name, void *out, uint32_t cap) {
+  regkey_t k;
+  val_t v;
+  if (!resolve(path, &k, 0) || !get_value(&k, name, &v)) return 0;
+  memcpy(out, v.data, v.len < cap ? v.len : cap);
+  free(v.own);
+  return v.len;
+}
+
 static uint32_t put_value(uint32_t cls, const val_t *v, uint64_t b, uint32_t len, uint64_t rl) {
   uint16_t wname[512];
   uint32_t nl = 0;
@@ -855,6 +866,20 @@ uint32_t nt_registry(const char *name, uint64_t *a) {
     if (nt_string(a[1], vn, sizeof vn)) return NT_INVALID;
     val_t v;
     if (!get_value(&k, vn, &v)) { NT_LOG("  value %s\\%s: not found\n", k.path, vn); return NT_MISSING; }
+    // the DNS name provider of the Winsock catalog: the engine's (nt/net.c), as this process sees the catalog
+    if (!strcasecmp(vn, "LibraryPath") && strcasestr(k.path, "\\NameSpace_Catalog5\\Catalog_Entries64\\") && nt_nsp_path()) {
+      val_t ns;
+      if (get_value(&k, "SupportedNameSpace", &ns)) {
+        if (ns.len == 4 && c32(ns.data, 0) == 12) {  // NS_DNS
+          static const uint16_t provider[] = u"dockless-nsp.dll";
+          free(v.own);
+          v.own = NULL;
+          v.data = (const uint8_t *)provider;
+          v.len = sizeof provider;
+        }
+        free(ns.own);
+      }
+    }
     uint32_t s = put_value((uint32_t)a[2], &v, a[3], (uint32_t)a[4], a[5]);
     NT_LOG("  value %s\\%s: type %u, %u bytes\n", k.path, vn, v.type, v.len);
     free(v.own);
