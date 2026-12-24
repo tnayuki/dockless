@@ -2097,7 +2097,7 @@ int vm_syscall(vtask_t *t) {
       if (nr == 198 && r >= 0) peercred_made((int)r, p, 0);
       if (nr == 203 && (r == 0 || r == -115)) peercred_connected(hfd0, p);
       if (nr == 203 && !r && saved[2] >= 2 && !*(const uint16_t *)args.addr) fasync_rearm(hfd0);
-      if (nr == 200 && r == 0) peercred_bound(hfd0, p);
+      if (nr == 200 && r == 0) peercred_bound(hfd0, p, args.addr, saved[2]);
       if ((nr == 202 || nr == 242) && r >= 0) peercred_accepted(hfd0, (int)r);
       if (nr == 201) peercred_listened(hfd0, r == 0);  // its peer its own once listening; not a listener after all if it failed
       if (nr >= 63 && nr <= 66) r = vm_pty_moved(hfd0, nr == 64 || nr == 66, io_vec(&io), io_count(&io), io.size, r);

@@ -11,6 +11,8 @@
 #include <sys/un.h>
 
 int64_t sockaddr_l2d(const void *la, socklen_t len, struct sockaddr_storage *ss, socklen_t *dl);  // sys/socket.c
+const char *sun_host(const struct sockaddr_storage *ss);
+void sun_done(void);
 
 typedef struct { int pid; uint32_t uid, gid; } cred_t;
 static const cred_t outside = {0, 65534, 65534};
@@ -29,10 +31,10 @@ typedef struct {
   int h;                // a listening socket's host fd; the socket file its bind made
   int has_file;
   dev_t dev; ino_t ino;
-  int has_target;       // a connecting one's: the socket file its connect named, and the name
+  int has_target;       // a connecting one's: the socket file its connect named
   dev_t tdev; ino_t tino;
-  char tpath[104];
 } cred_note;
+static __thread char target[4096];  // and its whole host path, from peercred_connecting to peercred_connected
 static cred_note *notes;
 static int nnotes, cap;
 static pthread_mutex_t cred_lock = PTHREAD_MUTEX_INITIALIZER;
@@ -148,6 +150,19 @@ static cred_note *listener_at(dev_t dev, ino_t ino) {
   return NULL;
 }
 
+// the socket file a guest's address names (an abstract name's stand-in too; 0: none): its whole host path in path, as
+// one too long for the host's sun_path is there by its last component alone. This thread's directory, which
+// sockaddr_l2d moves for such a one, put back
+static int named_file(const void *addr, uint64_t len, char path[4096], struct stat *st) {
+  struct sockaddr_storage ss;
+  socklen_t dl;
+  if (len <= 2 || len > sizeof ss || *(const uint16_t *)addr != 1 || !((const char *)addr)[2]) return 0;
+  int ok = !sockaddr_l2d(addr, (socklen_t)len, &ss, &dl);
+  if (ok) strlcpy(path, sun_host(&ss), 4096);
+  sun_done();
+  return ok && !stat(path, st);
+}
+
 static cred_t cred_of(proc_t *p) { return (cred_t){p->pid, p->ids.e_uid, p->ids.e_gid}; }
 
 // a connection-oriented socket (a stream one; SEQPACKET is one here too): Linux gives a datagram socket a peer
@@ -168,14 +183,17 @@ void peercred_made(int h, proc_t *p, int pair) {
   pthread_mutex_unlock(&cred_lock);
 }
 
-// bind: the socket file it made (the name it has now: it may be renamed before a listen)
-void peercred_bound(int h, proc_t *p) {
+// bind (to the guest's address, len bytes): the socket file it made (the name it has now: it may be renamed before
+// a listen)
+void peercred_bound(int h, proc_t *p, const void *addr, uint64_t len) {
   uint64_t own;
   if (unix_pcbs(h, &own, NULL)) return;
   struct sockaddr_un a = {0};
   socklen_t l = sizeof a;
   struct stat st;
-  if (getsockname(h, (struct sockaddr *)&a, &l) || !a.sun_path[0] || stat(a.sun_path, &st)) return;
+  if (getsockname(h, (struct sockaddr *)&a, &l) || !a.sun_path[0]) return;
+  char path[4096];
+  if (a.sun_path[0] == '/' ? stat(a.sun_path, &st) : !named_file(addr, len, path, &st)) return;  // (one made short: by the address)
   pthread_mutex_lock(&cred_lock);
   cred_note *n = note_for(own);
   if (!n) n = note_new(own, cred_of(p));
@@ -218,11 +236,8 @@ void peercred_listened(int h, int ok) {
 void peercred_connecting(int h, proc_t *p, const void *addr, uint64_t len) {
   uint64_t own;
   if (unix_pcbs(h, &own, NULL)) return;
-  struct sockaddr_storage ss;
-  socklen_t dl;
   struct stat st;
-  int named = len > 2 && len <= sizeof ss && *(const uint16_t *)addr == 1 && ((const char *)addr)[2] &&
-              !sockaddr_l2d(addr, (socklen_t)len, &ss, &dl) && !stat(((struct sockaddr_un *)&ss)->sun_path, &st);
+  int named = named_file(addr, len, target, &st);
   pthread_mutex_lock(&cred_lock);
   cred_note *n = note_for(own);
   if (!n || !n->has_peer) {
@@ -231,7 +246,7 @@ void peercred_connecting(int h, proc_t *p, const void *addr, uint64_t len) {
     ino_t ino = has_file ? n->ino : 0;
     n = note_new(own, cred_of(p));
     if (n && has_file) { n->has_file = 1; n->dev = dev; n->ino = ino; }
-    if (n && named) { n->has_target = 1; n->tdev = st.st_dev; n->tino = st.st_ino; strlcpy(n->tpath, ((struct sockaddr_un *)&ss)->sun_path, sizeof n->tpath); }
+    if (n && named) { n->has_target = 1; n->tdev = st.st_dev; n->tino = st.st_ino; }
   }
   pthread_mutex_unlock(&cred_lock);
 }
@@ -249,7 +264,7 @@ void peercred_connected(int h, proc_t *p) {
   // meanwhile): the one at the socket file named, if the name is still that file (else not known: none of ours)
   struct stat st;
   cred_note *ln = NULL;
-  int now = n && n->has_target && !stat(n->tpath, &st);
+  int now = n && n->has_target && !stat(target, &st);
   int same = now && st.st_dev == n->tdev && st.st_ino == n->tino;
   if (same) ln = listener_at(n->tdev, n->tino);  // the same file: its listener
   // else (the name swapped meanwhile) not known till the accept, which names its connection's client by PCB

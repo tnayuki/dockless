@@ -279,8 +279,9 @@ import Testing
 
     // SO_PEERCRED: the peer process's pid, uid and gid as of its connect, listen or socketpair (the JDK's
     // attach listener checks them)
-    @Test func peerCredentials() throws {
-        let dir = "/tmp/dockless-pc-\(getpid())"  // (the socket files' host paths within macOS's 104 bytes)
+    // (the socket files' host paths within macOS's 104 bytes, and past them: made short for the host's calls)
+    @Test(arguments: [0, 120]) func peerCredentials(_ longer: Int) throws {
+        let dir = "/tmp/dockless-pc-\(getpid())-" + String(repeating: "d", count: longer)
         try? FileManager.default.removeItem(atPath: dir)
         try FileManager.default.createDirectory(atPath: dir, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(atPath: dir) }

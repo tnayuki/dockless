@@ -605,7 +605,7 @@ int proc_dump_read(int h, uint64_t off, char *buf, size_t n, int64_t *r);
 int proc_dump_write(int h, const char *buf, size_t n, int64_t *r);
 // SO_PEERCRED (vm/peercred.c): a unix socket end's process and its peer's, noted as they are made so
 void peercred_made(int h, proc_t *p, int pair);
-void peercred_bound(int h, proc_t *p);
+void peercred_bound(int h, proc_t *p, const void *addr, uint64_t len);
 void peercred_listening(int h, proc_t *p);
 void peercred_listened(int h, int ok);
 void peercred_connecting(int h, proc_t *p, const void *addr, uint64_t len);
