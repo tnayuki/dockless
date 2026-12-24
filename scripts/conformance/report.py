@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Compares the conformance run's results on dockless with Linux's, case by case.
+"""Compares the conformance run's results on dockless with Linux's (or Windows'), case by case.
 
     scripts/conformance/report.py RESULTS_DIR OUT_DIR [--expect LINUX_SHARDS DOCKLESS_SHARDS SUITE-ARCH...]
     scripts/conformance/report.py --passing SUITE ARCH LINUX_RESULTS_DIR OUT_FILE   (what passed on Linux)
@@ -7,6 +7,8 @@
 
 RESULTS_DIR holds a directory per run (the workflow's artifacts): results-SUITE-ARCH-linux-SHARD and
 results-SUITE-ARCH-dockless-SHARD, each with run-in-container.sh's status.txt and the tests' output.
+The Windows suites' (windows/run.py's, libuv's) are results-SUITE-ARCH-windows-SHARD beside dockless's:
+what passes on Windows is their baseline as Linux's is the Linux suites'.
 What passes on Linux is what dockless is measured against: a case Linux fails or skips (in the same
 container, on the runner's kernel) says nothing about dockless. OUT_DIR gets report.md (also the job's
 summary) and report.json, every case that passed on Linux and not on dockless with why.
@@ -128,6 +130,9 @@ def load(dirs, suite):
             if suite == "ltp":
                 cases[(name, "")] = "pass" if name in passed_again(d) else ltp_status(rc)
                 continue
+            if suite == "libuv":
+                cases[(name, "")] = libuv_status(os.path.join(d, name + ".log"), name, rc)
+                continue
             # googletest's lines, every run of the test (run-in-container.sh runs it again past a case that hung
             # or killed it; those cases are in NAME.died)
             try:
@@ -150,6 +155,20 @@ def load(dirs, suite):
 
 # (a parameterized case's line has ", where GetParam() = ..." between its name and its time)
 CASE = re.compile(r"^\[ +(OK|FAILED|SKIPPED) +\] ([^\s,]+)(?:, where .*)? \(\d+ ms\)$")
+
+
+def libuv_status(log, name, rc):
+    # its runner's TAP line for the test (test/runner.c), or how the run of it ended without one
+    try:
+        for line in open(log, errors="replace"):
+            m = re.match(rf"^(ok|not ok) \d+ - {re.escape(name)}( # SKIP)?", line)
+            if m:
+                return "skip" if m.group(2) else "pass" if m.group(1) == "ok" else f"fail (exit {rc})"
+    except OSError:
+        pass
+    if rc == 124:
+        return "hung"
+    return f"exit 0x{rc & 0xFFFFFFFF:08x}" if rc < 0 or rc > 255 else f"exit {rc}"
 
 
 def died(rc):
@@ -189,7 +208,7 @@ def passing(suite, arch, root, out):
     """What passed on Linux, for run-in-container.sh's /p/passing.txt: gVisor's a line per test (the test,
     then its cases joined by colons), LTP's a name a line."""
     dirs = [os.path.join(root, e) for e in (sorted(os.listdir(root)) if os.path.isdir(root) else [])
-            if re.fullmatch(rf"results-{suite}-{arch}-linux(?:-\d+)?", e)]
+            if re.fullmatch(rf"results-{suite}-{arch}-(?:linux|windows)(?:-\d+)?", e)]
     cases, _ = load(dirs, suite)
     by_test = defaultdict(list)
     for (test, case), status in sorted(cases.items()):
@@ -197,8 +216,8 @@ def passing(suite, arch, root, out):
             by_test[test].append(case)
     with open(out, "w") as f:
         for test, cs in by_test.items():
-            f.write(test + ("" if suite == "ltp" else " " + ":".join(cs)) + "\n")
-    print(f"{sum(len(v) for v in by_test.values())} cases of {len(by_test)} tests passed on Linux")
+            f.write(test + ("" if suite in ("ltp", "libuv") else " " + ":".join(cs)) + "\n")
+    print(f"{sum(len(v) for v in by_test.values())} cases of {len(by_test)} tests passed on the baseline")
 
 
 def asked_for(only, runs):
@@ -237,15 +256,19 @@ def main():
     if len(sys.argv) > 3 and sys.argv[3] == "--expect":
         expect = {"linux": int(sys.argv[4]), "dockless": int(sys.argv[5]), "targets": sys.argv[6:]}
     os.makedirs(out, exist_ok=True)
-    runs = defaultdict(lambda: {"linux": [], "dockless": []})
+    # (a Windows suite's baseline, Windows, is in Linux's place)
+    runs, os_name = defaultdict(lambda: {"linux": [], "dockless": []}), "Linux"
     shards = defaultdict(set)  # (suite, arch, side): the shards that ran to their end
     # (no results at all, as when no shard uploaded any: an empty directory, all of it missing)
     for entry in sorted(os.listdir(root)) if os.path.isdir(root) else []:
-        m = re.fullmatch(r"results-(\w+)-(\w+)-(linux|dockless)(?:-(\d+))?", entry)
+        m = re.fullmatch(r"results-(\w+)-(\w+)-(linux|windows|dockless)(?:-(\d+))?", entry)
         if m:
-            runs[(m.group(1), m.group(2))][m.group(3)].append(os.path.join(root, entry))
+            side = "dockless" if m.group(3) == "dockless" else "linux"
+            if m.group(3) == "windows":
+                os_name = "Windows"
+            runs[(m.group(1), m.group(2))][side].append(os.path.join(root, entry))
             if os.path.exists(os.path.join(root, entry, "complete")):
-                shards[(m.group(1), m.group(2), m.group(3))].add(int(m.group(4) or 0))
+                shards[(m.group(1), m.group(2), side)].add(int(m.group(4) or 0))
 
     missing = {}  # "suite-arch": {"linux": [shards], "dockless": [shards]}
     if expect:
@@ -259,7 +282,7 @@ def main():
     # (no results at all is not a complete run, with --expect or without)
     complete = bool(runs) and not any(v["dockless"] for v in missing.values())
 
-    md = ["# Linux conformance", ""]
+    md = [f"# {os_name} conformance", ""]
     if missing:
         md.append("**Incomplete run.** Shards missing or cut short (a job that failed, or lost its runner):")
         md.append("")
@@ -270,10 +293,10 @@ def main():
         md.append("A dockless shard missing counts its tests as lost; a Linux one leaves its tests out of both "
                   "columns." + ("" if complete else " This report is not published."))
         md.append("")
-    md.append("Cases that pass on Linux (Docker on a GitHub runner, the same image) and how many of them pass on "
+    md.append(f"Cases that pass on {os_name} (Docker on a GitHub runner, the same image) and how many of them pass on "
               "dockless (macOS runner, the translator), which runs only those.")
     md.append("")
-    md.append("| suite | arch | Linux passes | dockless passes | % |")
+    md.append(f"| suite | arch | {os_name} passes | dockless passes | % |")
     md.append("|---|---|---:|---:|---:|")
     details, summary = [], {}
     for (suite, arch), sides in sorted(runs.items()):
@@ -292,7 +315,7 @@ def main():
             pct += " (incomplete)"
         md.append(f"| {suite} | {arch} | {len(base)} | {passed} | {pct} |")
         summary[f"{suite}-{arch}"] = {
-            "linux_pass": len(base), "dockless_pass": passed,
+            f"{os_name.lower()}_pass": len(base), "dockless_pass": passed,
             "missing_shards": missing.get(f"{suite}-{arch}", {"linux": [], "dockless": []}),
             "lost": {t: [{"case": c, "status": s} for c, s in v] for t, v in sorted(lost.items())},
             "dockless_seconds": {t: v[1] for t, v in sorted(dtests.items())},
@@ -300,9 +323,9 @@ def main():
         details.append(f"## {suite} {arch}")
         details.append("")
         if not base:
-            details.append("No baseline: nothing of it passed on Linux in this run, so nothing was measured.")
+            details.append(f"No baseline: nothing of it passed on {os_name} in this run, so nothing was measured.")
         elif not lost:
-            details.append("Everything that passes on Linux passes on dockless.")
+            details.append(f"Everything that passes on {os_name} passes on dockless.")
         else:
             details.append("| test | cases lost | why (first cases) |")
             details.append("|---|---:|---|")
