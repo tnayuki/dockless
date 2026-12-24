@@ -50,6 +50,18 @@ static long raw_unlock(uint32_t *w) {
   if (__atomic_compare_exchange_n(w, &me, 0, 0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST)) return 0;
   return fx(w, FUTEX_UNLOCK_PI_PRIVATE, 0, NULL, NULL, 0);
 }
+// A freshly acquired PI lock has no WAITERS bit until the contender reaches the kernel.
+static void wait_for_pi_waiter(uint32_t *w) {
+  struct timespec start;
+  clock_gettime(CLOCK_MONOTONIC, &start);
+  while (!(__atomic_load_n(w, __ATOMIC_SEQ_CST) & FUTEX_WAITERS)) {
+    if (elapsed_ms(&start) >= 5000) {
+      fprintf(stderr, "timed out waiting for a PI futex waiter\n");
+      _exit(1);
+    }
+    ms(1);
+  }
+}
 
 // ---- contention
 static pthread_mutex_t pim;
@@ -230,7 +242,7 @@ static void requeue_others(void) {
   pthread_join(th, &r);
   raw_lock(&rmutex);
   pthread_create(&th, 0, lock_unlock_rmutex, 0);
-  queued_on(&rmutex, 1);
+  wait_for_pi_waiter(&rmutex);
   long piwake = err(fx(&rmutex, FUTEX_WAKE_PRIVATE, 1, NULL, NULL, 0));
   raw_unlock(&rmutex);
   pthread_join(th, 0);
@@ -238,17 +250,16 @@ static void requeue_others(void) {
 }
 
 // ---- errors
-static uint32_t m1, m2, live_tid;
-static volatile int stage;
+static uint32_t m1, m2;
+static _Atomic uint32_t live_tid;
+static _Atomic int stage;
 static void *sleeper(void *x) { live_tid = gettid_(); while (stage < 9) ms(1); return x; }
 static void *cycle_a(void *x) {
   raw_lock(&m1);
-  stage = 1;
-  while (stage < 2) ms(1);
-  long r = raw_lock(&m2);  // waits for B, which holds m2
-  raw_unlock(&m2);
+  int e = err(raw_lock(&m2));  // waits for B, which holds m2
+  if (!e) raw_unlock(&m2);
   raw_unlock(&m1);
-  return (void *)(intptr_t)err(r);
+  return (void *)(intptr_t)e;
 }
 static void *ended(void *x) { return (void *)(uintptr_t)gettid_(); }
 static void errors(void) {
@@ -259,9 +270,7 @@ static void errors(void) {
   pthread_t a, s;
   raw_lock(&m2);
   pthread_create(&a, 0, cycle_a, 0);
-  while (stage < 1) ms(1);
-  stage = 2;
-  ms(50);
+  wait_for_pi_waiter(&m2);  // this thread must close the cycle to get EDEADLK
   long cyc = err(raw_lock(&m1));
   raw_unlock(&m2);
   void *ar;
@@ -320,7 +329,7 @@ static void signal_while_waiting(void) {
   raw_lock(&sm);
   pthread_t th;
   pthread_create(&th, 0, sig_waiter, 0);
-  ms(50);
+  wait_for_pi_waiter(&sm);
   pthread_kill(th, SIGUSR1);
   ms(50);
   raw_unlock(&sm);
@@ -332,7 +341,7 @@ static void signal_while_waiting(void) {
 // ---- a non-robust PI lock's owner ends with a waiter queued: the waiter has it, OWNER_DIED set (as Linux's
 // fixup_pi_state_owner marks a lock whose owner is gone)
 static uint32_t hm;
-static void *hold_raw(void *x) { raw_lock(&hm); stage = 20; ms(80); return x; }
+static void *hold_raw(void *x) { raw_lock(&hm); stage = 20; wait_for_pi_waiter(&hm); return x; }
 static void *heir(void *x) {
   long r = fx(&hm, FUTEX_LOCK_PI_PRIVATE, 0, NULL, NULL, 0);
   uint32_t v = __atomic_load_n(&hm, __ATOMIC_SEQ_CST);
