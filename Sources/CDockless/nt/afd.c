@@ -25,9 +25,12 @@ typedef struct afd {
   uint32_t ncontext;
   int bound, claimed;  // claimed: its port is in the table below
   uint16_t port;
+  int hport;   // the host's (net_port)
   int placed;  // placed: at an address or a port of the program's choosing, so on the Mac's loopback
   int listening, connecting, connected, nonblocking;
   uint32_t connect_error;
+  struct sockaddr_storage peer, peer_at;  // a connected datagram socket's peer on the virtual network (ss_family 0: none), and
+                                          // where on the host it is connected to
   struct { int fd; uint32_t seq; } waiting[16];  // a listener's connections accepted, for IOCTL_AFD_ACCEPT
   int nwaiting;
   uint32_t next_seq;
@@ -95,10 +98,13 @@ static uint32_t dest_status(int e) { return sock_status(e == -ENETUNREACH_L ? EN
 // a socket's address (local) or its peer's, as the container has it: where a socket of the container's is on the
 // Mac's loopback, the port and address it was bound or connected at. The container's own is told as the loopback,
 // as it has no other interface (nt/net.c)
+static void own_to_loopback(struct sockaddr_storage *h) {
+  if (h->ss_family == AF_INET && net_my_ip() && ((struct sockaddr_in *)h)->sin_addr.s_addr == htonl(net_my_ip()))
+    ((struct sockaddr_in *)h)->sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+}
 static void view(int fd, struct sockaddr_storage *h, int local) {
   net_view(fd, h, local);
-  if (h->ss_family == AF_INET && net_my_ip() && ((struct sockaddr_in *)h)->sin_addr.s_addr == htonl(net_my_ip()) && !local)
-    ((struct sockaddr_in *)h)->sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+  if (!local) own_to_loopback(h);
 }
 
 // ---- addresses: Windows' SOCKADDRs (a 16-bit family, AF_INET6 23, then as BSD's) and the host's
@@ -173,11 +179,13 @@ static uint32_t sock_status(int e) {
 int nt_afd_is(const nt_handle *o) { return o && o->kind == NT_FILE && o->data && !strncmp(o->path, "\\Device\\Afd", 11); }
 static afd_t *afd_of(nt_handle *o) { return nt_afd_is(o) ? o->data : NULL; }
 static void put(afd_t *a);
+static void leave_port(afd_t *a);
 void nt_afd_retain(nt_handle *o) { afd_t *a = afd_of(o); if (a) a->refs++; }
 void nt_afd_release(nt_handle *o) { put(afd_of(o)); }
 static void put(afd_t *a) {
   if (!a || --a->refs > 0) return;
   for (int k = 0; k < a->nwaiting; k++) close(a->waiting[k].fd);
+  leave_port(a);
   if (a->claimed) nt_afd_unclaim(a->family == 23 ? AF_INET6 : AF_INET, (int)a->type, a->port);
   for (int k = 0; k < ngoing; k++) if (going[k] == a) going[k--] = going[--ngoing];
   free(a->context);
@@ -366,8 +374,29 @@ static int accept_one(nt_handle *o, afd_t *a, struct sockaddr_storage *peer) {
   }
 }
 
+// a connected datagram socket about to send: its peer's port may be another socket's than as it was connected (none
+// held it, or the one that did closed), so connected to the one that holds it now, or to nobody. net_dest's result
+static int find_peer(int fd, afd_t *s) {
+  struct sockaddr_storage h = s->peer, asked = h;
+  socklen_t hl = h.ss_family == AF_INET ? sizeof(struct sockaddr_in) : sizeof(struct sockaddr_in6);
+  any_to_loopback(&h);
+  int refused = net_dest(fd, &h);
+  if (refused || !memcmp(&h, &s->peer_at, hl)) return refused;
+  // (macOS's connect may give the refusal of a datagram sent before, once, and connect nothing)
+  if (connect(fd, (struct sockaddr *)&h, hl) && connect(fd, (struct sockaddr *)&h, hl)) return -ENETUNREACH_L;
+  net_connected(fd, &asked, &h);
+  s->peer_at = h;
+  return 0;
+}
+// the endpoint's descriptor is to be another: the port the old one is bound at is no longer its
+static void leave_port(afd_t *a) {
+  net_closed(a->type == 2, a->hport);
+  a->hport = 0;
+}
+
 // a connected socket put in an endpoint another opened (AFD_ACCEPT, SUPER_ACCEPT)
 static void take(nt_handle *b, int fd) {
+  if (afd_of(b)) leave_port(afd_of(b));
   if (b->fd >= 0) close(b->fd);
   b->fd = fd;
   b->path[0] = 0;
@@ -417,6 +446,7 @@ static uint32_t ioctl_on(nt_handle *o, afd_t *s, uint64_t *a) {
       if (r) return sock_status(r == -99 ? EADDRNOTAVAIL : errno);
       if (client && s->type == 2) net_listening(o->fd);  // (its port known, for answers to be sent to)
       s->bound = 1;
+      s->hport = net_port(o->fd);
       s->placed = !client;
       struct sockaddr_storage got;
       socklen_t gl = sizeof got;
@@ -429,7 +459,8 @@ static uint32_t ioctl_on(nt_handle *o, afd_t *s, uint64_t *a) {
       struct sockaddr_storage h;
       socklen_t hl = sizeof h;
       if ((fn == AFD_GET_SOCK_NAME ? getsockname : getpeername)(o->fd, (struct sockaddr *)&h, &hl)) return sock_status(errno);
-      view(o->fd, &h, fn == AFD_GET_SOCK_NAME);
+      if (fn == AFD_GET_PEER_NAME && s->type == 2 && s->peer.ss_family) h = s->peer;  // (who it is, not where it is on the host now)
+      else view(o->fd, &h, fn == AFD_GET_SOCK_NAME);
       uint32_t n = addr_out((struct sockaddr *)&h, out, outlen);
       return n ? done(a, 0, n) : TOO_SMALL;
     }
@@ -477,11 +508,19 @@ static uint32_t ioctl_on(nt_handle *o, afd_t *s, uint64_t *a) {
         fcntl(fd, F_SETFL, O_NONBLOCK);
         int one = 1;
         setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof one);
+        leave_port(ea);
         close(e->fd);
         e->fd = fd;
         ea->placed = 0;
       }
       int r = connect(e->fd, (struct sockaddr *)&h, hl), err = r ? errno : 0;
+      ea->peer.ss_family = 0;
+      if (!r && ea->type == 2 && net_dir[0] && (local || mapped)) {
+        ea->peer = asked;
+        ea->peer_at = h;
+        any_to_loopback(&ea->peer);
+        own_to_loopback(&ea->peer);
+      }
       if (!r || err == EINPROGRESS) { if (net_dir[0]) net_connected(e->fd, &asked, &h); else net_asked(e->fd, 0); }
       if (err == EINPROGRESS && !ea->nonblocking) {  // a blocking socket's: waited for here
         if (nt_wait_fd(e->fd, POLLOUT, -1) < 0) err = errno;
@@ -605,6 +644,10 @@ static uint32_t ioctl_on(nt_handle *o, afd_t *s, uint64_t *a) {
           any_to_loopback(&to);
           int e = net_dest(o->fd, &to);
           if (e == -ENETUNREACH_L) return done(a, dest_status(e), 0);
+        }
+        if (!tl && s->peer.ss_family) {
+          int e = find_peer(o->fd, s);
+          if (e) return done(a, dest_status(e), 0);
         }
         ssize_t n = send_bufs(o->fd, b, count, tl ? (struct sockaddr *)&to : NULL, tl, block);
         if (n < 0) return errno == EAGAIN ? NOT_READY : done(a, sock_status(errno), 0);

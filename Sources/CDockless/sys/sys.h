@@ -127,6 +127,8 @@ extern pthread_mutex_t nl_lock;
 int lerr(int e);
 int net_dest(int fd, struct sockaddr_storage *ss);
 extern int net_datagrams_kept;
+int net_port(int fd);
+void net_closed(int udp, int port);
 int net_kept_in(void);
 int net_echo_dest(struct sockaddr_storage *ss);
 int64_t net_bind(int fd, struct sockaddr_storage *ss, socklen_t dl);

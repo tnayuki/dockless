@@ -106,6 +106,31 @@ static int reg_rev(const char *proto, int hport, uint32_t *addr, int *vport, uin
   if (!reg_live(pid, rec)) { unlink(p); return -1; }
   *addr = a; *vport = vp; if (vip) *vip = ip; return 0;
 }
+// a bound socket's port on the host, for net_closed: of an IPv6-alone socket negative
+int net_port(int fd) {
+  struct sockaddr_storage at;
+  socklen_t l = sizeof at;
+  int only = 0;
+  if (getsockname(fd, (void *)&at, &l)) return 0;
+  if (at.ss_family != AF_INET6) return ntohs(((struct sockaddr_in *)&at)->sin_port);
+  l = sizeof only;
+  int port = ntohs(((struct sockaddr_in6 *)&at)->sin6_port);
+  return !getsockopt(fd, IPPROTO_IPV6, IPV6_V6ONLY, &only, &l) && only ? -port : port;
+}
+// the last descriptor of a socket bound at that port closes: nothing is sent to it from now on. (Its other
+// record stays: a TCP one's connections, and datagrams it sent that wait to be read, tell their address by it)
+void net_closed(int udp, int port) {
+  if (!net_dir[0] || !port) return;
+  const char *proto = udp ? port < 0 ? "udp6" : "udp" : port < 0 ? "tcp6" : "tcp";
+  int hport = port < 0 ? -port : port, vport, at, pid;
+  uint32_t a, vip;
+  if (reg_rev(proto, hport, &a, &vport, &vip)) return;
+  char ip[16], p[1200], v[96];
+  ipstr(vip, ip);
+  snprintf(p, sizeof p, "%s/ports/%s-%s-%d", net_dir, proto, ip, vport);
+  if (vip != my_ip || reg_read(p, v, sizeof v) || sscanf(v, "%d %d", &at, &pid) != 2 || at != hport || pid != getpid()) return;
+  unlink(p);
+}
 // Linux routes a destination of 0.0.0.0 or :: to this host. Do this before
 // an IPv4 destination is mapped for a converted host socket.
 void any_to_loopback(struct sockaddr_storage *ss) {
@@ -401,8 +426,9 @@ void net_listening(int fd) {
   if (!getsockname(fd, (void *)&got, &gl)) {
     int port = got.ss_family == AF_INET ? ntohs(((struct sockaddr_in *)&got)->sin_port) : got.ss_family == AF_INET6 ? ntohs(((struct sockaddr_in6 *)&got)->sin6_port) : 0;
     int any = got.ss_family == AF_INET ? !((struct sockaddr_in *)&got)->sin_addr.s_addr : got.ss_family == AF_INET6 && IN6_IS_ADDR_UNSPECIFIED(&((struct sockaddr_in6 *)&got)->sin6_addr);
-    uint32_t a; int vp;
-    if (port && any && reg_rev(sock_proto(fd), port, &a, &vp, NULL)) reg_put(sock_proto(fd), my_ip, 0, port, port);
+    uint32_t a, vip; int vp;
+    // (a record there may be a closed socket's, whose port on the host this one got: net_closed)
+    if (port && any && (reg_rev(sock_proto(fd), port, &a, &vp, &vip) || vip != my_ip || vp != port || reg_get(sock_proto(fd), my_ip, port) != port)) reg_put(sock_proto(fd), my_ip, 0, port, port);
   }
   if (listened) return;
   uint64_t st = start_time(getpid());
