@@ -19,6 +19,7 @@ void vcpu_debug(vcpu_t *cpu, const vcpu_debug_t *d, uint32_t gen) { vcpu_transla
 void vcpu_breaks(mm_t *m, const uint64_t *pc, int n) { if (vcpu_translate) bt_breaks(m, pc, n); }
 void vcpu_kick(vcpu_t *cpu) { vcpu_translate ? bt_kick(cpu) : hvf_kick(cpu); }
 void vcpu_kick_all(void) { vcpu_translate ? bt_kick_all() : hvf_kick_all(); }
+void vcpu_split_lock(vcpu_t *cpu) { if (vcpu_translate) bt_split_lock(cpu); }
 void vcpu_flush(vcpu_t *cpu, uint64_t lo, uint64_t hi) { vcpu_translate ? bt_flush(cpu, lo, hi) : hvf_flush(cpu, lo, hi); }
 void vcpu_get_regs(vcpu_t *cpu, regs_t *r) { vcpu_translate ? bt_get_regs(cpu, r) : hvf_get_regs(cpu, r); }
 void vcpu_set_regs(vcpu_t *cpu, const regs_t *r) { vcpu_translate ? bt_set_regs(cpu, r) : hvf_set_regs(cpu, r); }

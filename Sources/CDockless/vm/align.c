@@ -2,7 +2,8 @@
 // granule faults even with FEAT_LSE2: x86 allows it (a split lock, or with software TSO any load or store), so
 // the engine performs the one instruction itself and resumes after it, as FEX's unaligned handler does on
 // Linux. Like that handler it is atomic only against other emulated accesses (split_lock), not against a
-// vCPU touching the same bytes at the same time. Native arm64 code gets Linux's SIGBUS instead (task.c).
+// vCPU touching the same bytes at the same time. (The translator makes an ordered load or store that stays in a page
+// itself until the first locked operation made here: vcpu_split_lock.) Native arm64 code gets Linux's SIGBUS instead (task.c).
 #include "vm.h"
 
 static pthread_mutex_t split_lock = PTHREAD_MUTEX_INITIALIZER;
@@ -75,6 +76,7 @@ int align_emulate(vtask_t *t, uint64_t pc, uint64_t *addr, int *code) {
   // its operand writable whatever the comparison (x86's CMPXCHG).
   int write = kind == STORE || kind == RMW || kind == CAS || kind == CASP;
   if (pt_watched(t, va, len, write)) { *addr = va; return -EINTR; }
+  if (kind >= RMW) vcpu_split_lock(&t->vcpu);
   uint64_t last = va + len - 1;
   uint8_t b[16], *h0, *h1 = NULL;
   mm_t *m = t->mm;

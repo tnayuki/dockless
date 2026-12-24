@@ -43,6 +43,7 @@ void bt_breaks(mm_t *m, const uint64_t *pc, int n);
 void bt_kick(vcpu_t *cpu);
 void bt_kick_all(void);
 void bt_flush(vcpu_t *cpu, uint64_t lo, uint64_t hi);
+void bt_split_lock(vcpu_t *cpu);
 void bt_get_regs(vcpu_t *cpu, regs_t *r);
 void bt_set_regs(vcpu_t *cpu, const regs_t *r);
 void bt_get_call(vcpu_t *cpu, struct ctx *ctx);

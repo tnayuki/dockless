@@ -26,11 +26,12 @@ typedef struct {
   field_t f[4];   // general registers the core names besides the base
   int nf;
   int rt, rt2, rs, acq, rel, pair8;  // exclusives
+  uint32_t split;  // an ordered access that may be made a plain one with a barrier: that one's opcode, 0 not
   uint32_t xused;  // registers named implicitly (CASP's second of each pair)
 } memop_t;
 
 typedef struct {
-  int at, resume, next;  // body positions: the TLB-miss branch, after the TLB, after the instruction
+  int start, at, next;   // body positions: past the spill, the TLB-miss branch, after the instruction
   int misat;             // the alignment check's branch, -1 none
   int spat;              // the SP alignment check's, -1 none
   memop_t op;
@@ -48,7 +49,9 @@ typedef struct {
   int nlabel;
   slow_t slow[64];
   int nslow;
-  uint32_t copied[64], copied_temps[64];
+  struct { int label; uint64_t to; } side[64];  // the block's conditional branches when taken
+  int nside;
+  uint32_t copied[192], copied_temps[192];  // (an access has up to three)
   int ncopied;
   uint32_t cur_temps;  // the open run's temporaries, as bt_block_t's copied_temps (NO_TEMPS: none)
   // a run: memory accesses and the instructions between them that name none of its temporaries share one
@@ -58,13 +61,14 @@ typedef struct {
   uint64_t pc;
   int idx;
   int overflow;
+  int fex;  // FEX's code
   int one;  // a step's block: it leaves with BT_LINK set, for the run loop to see it ran
 } em_t;
 
 // the next instruction a copy of the guest's (a host SIGILL there is the guest's undefined instruction),
 // temps the registers spilled to BT_SPILL's slots in order, 5 bits each, 31 none
 static void note_copied(em_t *e, uint32_t temps) {
-  if (e->ncopied == 64) return;
+  if (e->ncopied == 192) return;
   e->copied_temps[e->ncopied] = temps;
   e->copied[e->ncopied++] = ((uint32_t)e->n << 8) | (uint32_t)e->idx;
 }
@@ -358,6 +362,28 @@ static void run_open(em_t *e, uint32_t used, int needR) {
   }
 }
 
+// guest address A looked up in the TLB, A the host address then; the position of the branch out on a miss, A as it was
+static int emit_probe(em_t *e, const memop_t *op, int A, int B, int C, int D) {
+  E(e, lsr_x(B, A, 12));
+  E(e, 0x8B400000 | ((uint32_t)B << 16) | (12u << 10) | ((uint32_t)B << 5) | (uint32_t)B);  // add B, B, B, lsr #12
+  E(e, ubfx_x(B, B, 0, BT_TLB_BITS));  // (bt_tlb_index)
+  ldr_sp(e, C, BT_TLB);
+  E(e, add_lsl(C, C, B, 5));
+  if (op->size > 1) { E(e, addi(B, A, op->size - 1)); E(e, lsr_x(B, B, 12)); }
+  else E(e, lsr_x(B, A, 12));
+  E(e, 0xA9400000 | ((op->write ? 2u : 0u) << 15) | ((uint32_t)C << 10) | ((uint32_t)C << 5) | (uint32_t)D);  // ldp D, C, [C, #tag]
+  E(e, eor_x(B, B, D));
+  int at = e->n;
+  E(e, 0xB5000000 | B);  // cbnz B, (miss)
+  E(e, add_lsl(A, A, C, 0));
+  // past a mispredicted miss, the host address 0 (below the host's __PAGEZERO), not a guess at one: no
+  // flags to spare (they are the guest's), so a mask from B, zero on a hit, rather than CSEL and CSDB
+  E(e, 0xDAC01000 | ((uint32_t)B << 5) | (uint32_t)D);  // clz D, B
+  E(e, 0x93400000 | (6u << 16) | (6u << 10) | ((uint32_t)D << 5) | (uint32_t)D);  // sbfx D, D, #6, #1
+  E(e, 0x8A000000 | ((uint32_t)D << 16) | ((uint32_t)A << 5) | (uint32_t)A);  // and A, A, D
+  return at;
+}
+
 static void emit_memop(em_t *e, const memop_t *op) {
   uint32_t used = op_used(op);
   int needR = op_names18(op);
@@ -374,6 +400,7 @@ static void emit_memop(em_t *e, const memop_t *op) {
   s->ntemps = e->run_n;
   memcpy(s->temps, e->run_t, sizeof s->temps);
   int A = s->A, B = s->B, C = s->C, D = s->D;
+  s->start = e->n;
   if (op->lit) mov_imm(e, A, op->litaddr);
   else {
     int base = op->base;
@@ -398,24 +425,7 @@ static void emit_memop(em_t *e, const memop_t *op) {
     s->misat = e->n;
     E(e, 0xB5000000 | B);  // cbnz B, (misaligned)
   }
-  E(e, lsr_x(B, A, 12));
-  E(e, 0x8B400000 | ((uint32_t)B << 16) | (12u << 10) | ((uint32_t)B << 5) | (uint32_t)B);  // add B, B, B, lsr #12
-  E(e, ubfx_x(B, B, 0, BT_TLB_BITS));  // (bt_tlb_index)
-  ldr_sp(e, C, BT_TLB);
-  E(e, add_lsl(C, C, B, 5));
-  if (op->size > 1) { E(e, addi(B, A, op->size - 1)); E(e, lsr_x(B, B, 12)); }
-  else E(e, lsr_x(B, A, 12));
-  E(e, 0xA9400000 | ((op->write ? 2u : 0u) << 15) | ((uint32_t)C << 10) | ((uint32_t)C << 5) | (uint32_t)D);  // ldp D, C, [C, #tag]
-  E(e, eor_x(B, B, D));
-  s->at = e->n;
-  E(e, 0xB5000000 | B);  // cbnz B, (miss)
-  E(e, add_lsl(A, A, C, 0));
-  // past a mispredicted miss, the host address 0 (below the host's __PAGEZERO), not a guess at one: no
-  // flags to spare (they are the guest's), so a mask from B, zero on a hit, rather than CSEL and CSDB
-  E(e, 0xDAC01000 | ((uint32_t)B << 5) | (uint32_t)D);  // clz D, B
-  E(e, 0x93400000 | (6u << 16) | (6u << 10) | ((uint32_t)D << 5) | (uint32_t)D);  // sbfx D, D, #6, #1
-  E(e, 0x8A000000 | ((uint32_t)D << 16) | ((uint32_t)A << 5) | (uint32_t)A);  // and A, A, D
-  s->resume = e->n;
+  s->at = emit_probe(e, op, A, B, C, D);
   emit_core(e, op, A, B, C, s->R, &used);
   emit_wb(e, op, B, C);
   s->next = e->n;  // (the run goes on: its temporaries stay spilled)
@@ -423,67 +433,75 @@ static void emit_memop(em_t *e, const memop_t *op) {
 
 static void patch19(em_t *e, int at, int to) { e->w[at] |= ((uint32_t)(to - at) & 0x7FFFF) << 5; }
 
+// The code for an access that does not go straight through, short since every access has it: out to the run loop
+// (bt_memx, x16 the bt_mem_t), and the two ways back in from there, right behind the bt_mem_t: to make the access,
+// or its body on the bounce buffer. The run's temporaries stay spilled; the run loop restores them if it goes elsewhere.
+static void reload3(em_t *e) {
+  E(e, 0xA9400000 | ((BT_X(15) / 8) << 15) | (16 << 10) | (31 << 5) | 15);  // ldp x15, x16, [sp, #X15]
+  ldr_sp(e, 17, BT_X(17));
+}
+static void jump(em_t *e, int to) { E(e, 0x14000000 | ((uint32_t)(to - e->n) & 0x3FFFFFF)); }
 static void emit_slow(em_t *e, slow_t *s) {
   const memop_t *op = &s->op;
-  uint32_t info = (uint32_t)op->size | (op->write ? BT_MEM_WRITE : 0) | (op->align ? BT_MEM_ALIGN : 0) | (op->bounce ? BT_MEM_BOUNCE : 0);
-  if (s->spat >= 0) {
-    patch19(e, s->spat, e->n);
-    mov_imm(e, s->B, info | BT_MEM_SPALIGN);
-    str_sp(e, s->B, BT_FINFO);
-    restore(e, s->temps, s->ntemps);
-    exit_now(e, BT_EXIT_MEM, s->pc, 0, 0);
+  uint32_t info = (uint32_t)op->size | (op->write ? BT_MEM_WRITE : 0) | (op->align ? BT_MEM_ALIGN : 0) | (op->bounce ? BT_MEM_BOUNCE : 0) |
+                  (s->spat >= 0 ? BT_MEM_SPBASE : 0) | (op->wb != WB_NONE ? BT_MEM_WB | (uint32_t)op->base << 16 : 0);
+  uint32_t temps = NO_TEMPS, used = op_used(op);
+  for (int k = 0; k < s->ntemps; k++) {
+    temps = (temps & ~(31u << 5 * k)) | (uint32_t)s->temps[k] << 5 * k;
+    used |= 1u << s->temps[k];
   }
-  if (s->misat >= 0) {
+  int split = -1, off = -1;
+  if (s->misat >= 0 && e->fex && op->split) {
+    // x86 allows it: done here as FEX's own handler does on Linux, a plain access and a barrier. One that
+    // crosses pages finds one of them missing, and the engine makes it (align.c), as all of them once it has made
+    // a locked operation across 16 bytes: only the engine's lock keeps a store from being lost within one
     patch19(e, s->misat, e->n);
-    str_sp(e, s->A, BT_FVA);
-    mov_imm(e, s->B, info | BT_MEM_MISALIGNED);
-    str_sp(e, s->B, BT_FINFO);
-    restore(e, s->temps, s->ntemps);
-    exit_now(e, BT_EXIT_MEM, s->pc, 0, 0);
-  }
-  patch19(e, s->at, e->n);
-  int out = -1, off = -1;
-  if (op->bounce) {
-    // an access across two pages: the host copied it into the bounce buffer (loads), or will copy it out (stores)
-    ldr_sp(e, s->B, BT_BOUNCE_ON);
+    s->misat = -1;
+    info |= BT_MEM_SPLIT;
+    ldr_sp(e, s->B, BT_NOSPLIT);
     off = e->n;
-    E(e, 0xB4000000 | s->B);  // cbz: none
-    ldr_sp(e, s->B, BT_BOUNCE_VA);
-    E(e, eor_x(s->B, s->B, s->A));
-    out = e->n;
-    E(e, 0xB5000000 | s->B);
-    E(e, str_x(31, 31, BT_BOUNCE_ON));
-    str_sp(e, s->A, BT_FVA);
-    E(e, addi(s->A, 31, BT_BOUNCE));
-    uint32_t used = op_used(op);
-    for (int k = 0; k < s->ntemps; k++) used |= 1u << s->temps[k];
-    e->cur_temps = NO_TEMPS;
-    for (int k = 0; k < s->ntemps; k++) e->cur_temps = (e->cur_temps & ~(31u << 5 * k)) | (uint32_t)s->temps[k] << 5 * k;
-    emit_core(e, op, s->A, s->B, s->C, s->R, &used);
-    // (a store: the host copies the buffer out after this exit, past the instruction; should that fault, it
-    // puts the base back from BT_WB_OLD and reports the store itself)
-    if (op->write && op->wb != WB_NONE) {
-      int n = op->base;
-      if (n == 31 || n == 18) { ldr_sp(e, s->B, reg_slot(n)); str_sp(e, s->B, BT_WB_OLD); }
-      else str_sp(e, n, BT_WB_OLD);
-    }
-    emit_wb(e, op, s->B, s->C);
-    if (op->write) {
-      mov_imm(e, s->B, info | (op->wb != WB_NONE ? BT_MEM_WB | (uint32_t)op->base << 16 : 0));
-      str_sp(e, s->B, BT_FINFO);
-      restore(e, s->temps, s->ntemps);
-      exit_now(e, BT_EXIT_BOUNCE_STORE, s->pc + 4, 0, 0);
-    } else {
-      E(e, 0x14000000 | ((uint32_t)(s->next - e->n) & 0x3FFFFFF));  // b next (in the run still)
-    }
-    patch19(e, out, e->n);
-    patch19(e, off, e->n);
+    E(e, 0xB5000000 | s->B);  // cbnz
+    split = emit_probe(e, op, s->A, s->B, s->C, s->D);
+    memop_t plain = *op;
+    plain.core = op->split | (op->core & (3u << 30 | 31u));
+    e->cur_temps = temps;
+    if (op->write) E(e, 0xD5033BBF);  // dmb ish
+    emit_core(e, &plain, s->A, s->B, s->C, s->R, &used);
+    if (!op->write) E(e, 0xD50339BF);  // dmb ishld
+    jump(e, s->next);  // (in the run still)
   }
+  if (split >= 0) patch19(e, split, e->n), patch19(e, off, e->n);
+  if (s->spat >= 0) patch19(e, s->spat, e->n);
+  if (s->misat >= 0) patch19(e, s->misat, e->n);
+  patch19(e, s->at, e->n);
   str_sp(e, s->A, BT_FVA);
-  mov_imm(e, s->B, info);
-  str_sp(e, s->B, BT_FINFO);
-  restore(e, s->temps, s->ntemps);
-  exit_now(e, BT_EXIT_MEM, s->pc, 0, 0);
+  save3(e);
+  E(e, 0x10000000 | (3u << 5) | 16);  // adr x16, the bt_mem_t
+  ldr_sp(e, 17, BT_MEMX);
+  E(e, 0xD61F0220);  // br x17
+  int meta = e->n;
+  E(e, info);
+  E(e, temps);
+  E(e, (uint32_t)s->pc);
+  E(e, (uint32_t)(s->pc >> 32));
+  E(e, 0);
+  reload3(e);  // BT_MEM_BACK
+  jump(e, s->start);
+  if (!op->bounce) return;
+  reload3(e);  // BT_MEM_CROSS
+  E(e, addi(s->A, 31, BT_BOUNCE));
+  e->cur_temps = temps;
+  emit_core(e, op, s->A, s->B, s->C, s->R, &used);
+  emit_wb(e, op, s->B, s->C);
+  if (op->write) {  // (the host copies the buffer out)
+    save3(e);
+    E(e, 0x10000000 | ((uint32_t)(meta - e->n) & 0x7FFFF) << 5 | 16);  // adr x16, the bt_mem_t
+    ldr_sp(e, 17, BT_STOREX);
+    E(e, 0xD61F0220);
+    if (e->n < MAXW) e->w[meta + 4] = (uint32_t)(e->n - meta);
+    reload3(e);
+  }
+  jump(e, s->next);
 }
 
 static int64_t sext(uint64_t v, int bits) { return (int64_t)(v << (64 - bits)) >> (64 - bits); }
@@ -596,6 +614,7 @@ static int decode_mem(uint32_t insn, uint64_t pc, memop_t *op) {
       return 1;
     }
     if (o2) {  // LDAR, STLR; LDLAR, STLLR (no LORegions: the same)
+      if (!L) op->split = 0x39000000;
       op->size = 1 << size; op->write = !L;
       op->core = insn | (31u << 16) | (31u << 10) | (1u << 15);
       field(op, 0, L ? 2 : 1);
@@ -620,6 +639,7 @@ static int decode_mem(uint32_t insn, uint64_t pc, memop_t *op) {
     op->size = 1 << size; op->align = 1; op->core = insn;
     if (o3 && opc == 4) {  // LDAPR: A set, R clear
       if (((insn >> 16) & 31) != 31 || ((insn >> 22) & 3) != 2) return -1;
+      op->split = 0x39400000;
       field(op, 0, 2);
       return 1;
     }
@@ -634,6 +654,7 @@ static int decode_mem(uint32_t insn, uint64_t pc, memop_t *op) {
     op->size = 1 << size; op->write = opc == 0; op->align = 1;
     op->imm = sext((insn >> 12) & 0x1FF, 9);
     op->core = insn & ~(0x1FFu << 12);
+    op->split = 0x39000000 | (uint32_t)opc << 22;
     field(op, 0, op->write ? 1 : 2);
     return 1;
   }
@@ -915,7 +936,16 @@ static int translate_system(em_t *e, uint32_t insn, uint64_t pc) {
   return END;
 }
 
+// a conditional branch when taken: a direct exit after the block's code, which goes on past the branch
+static int side_exit(em_t *e, uint64_t to) {
+  int l = newlabel(e);
+  e->side[e->nside].label = l;
+  e->side[e->nside++].to = to;
+  return l;
+}
+
 static int translate_branch(em_t *e, uint32_t insn, uint64_t pc) {
+  if (insn == 0x14000001 && !e->one) return CONT;  // (FEX's exits not linked yet)
   if ((insn & 0x7C000000) == 0x14000000) {  // B, BL
     uint64_t to = pc + (uint64_t)(sext(insn & 0x3FFFFFF, 26) * 4);
     if (insn >> 31) mov_imm(e, 30, pc + 4);
@@ -924,6 +954,7 @@ static int translate_branch(em_t *e, uint32_t insn, uint64_t pc) {
   }
   if ((insn & 0xFF000000) == 0x54000000) {  // B.cond, BC.cond
     uint64_t to = pc + (uint64_t)(sext((insn >> 5) & 0x7FFFF, 19) * 4);
+    if (!e->one) { branch_to(e, 0x54000000 | (insn & 15), side_exit(e, to)); return CONT; }
     int taken = newlabel(e);
     branch_to(e, 0x54000000 | (insn & 15), taken);
     goto_direct(e, pc + 4, 1);
@@ -935,6 +966,13 @@ static int translate_branch(em_t *e, uint32_t insn, uint64_t pc) {
     int tb = (insn & 0x7E000000) == 0x36000000, rt = insn & 31;
     uint64_t to = tb ? pc + (uint64_t)(sext((insn >> 5) & 0x3FFF, 14) * 4) : pc + (uint64_t)(sext((insn >> 5) & 0x7FFFF, 19) * 4);
     int intact = rt != 18;
+    if (!e->one && intact) {
+      if (tb) {  // (its reach is short of a long block's end)
+        E(e, ((insn & 0xFFF80000) ^ (1u << 24)) | (2u << 5) | (uint32_t)rt);
+        branch_to(e, 0x14000000, side_exit(e, to));
+      } else branch_to(e, (insn & 0xFF000000) | (uint32_t)rt, side_exit(e, to));
+      return CONT;
+    }
     if (!intact) { save3(e); ldr_sp(e, 16, BT_X(18)); rt = 16; }
     int taken = newlabel(e);
     uint32_t w = tb ? (insn & 0xFFF80000) : (insn & 0xFF000000);
@@ -1016,7 +1054,7 @@ static void resolve(em_t *e) {
   }
 }
 
-bt_block_t *bt_translate(mm_t *m, uint64_t pc, uint64_t *esr, uint64_t *far) {
+bt_block_t *bt_translate(mm_t *m, uint64_t pc, int breaks, uint64_t *esr, uint64_t *far) {
   uint64_t one = pc & BT_ONE;
   pc &= ~BT_ONE;
   uint64_t e0 = bt_walk(m, pc);
@@ -1029,7 +1067,7 @@ bt_block_t *bt_translate(mm_t *m, uint64_t pc, uint64_t *esr, uint64_t *far) {
   static __thread em_t *em;
   if (!em) em = malloc(sizeof *em);
   em_t *e = em;
-  e->n = e->nfix = e->nlabel = e->nslow = e->ncopied = e->overflow = e->one = 0;
+  e->n = e->nfix = e->nlabel = e->nslow = e->nside = e->ncopied = e->overflow = e->one = 0;
   e->run_n = 0, e->run_mask = 0, e->run_R = -1, e->cur_temps = NO_TEMPS;
   // the poll stub, then the entry: chained blocks pass no dispatcher, so each checks POLL itself (a kick, a flush)
   goto_dispatch(e, pc);
@@ -1039,10 +1077,11 @@ bt_block_t *bt_translate(mm_t *m, uint64_t pc, uint64_t *esr, uint64_t *far) {
   E(e, 0xA9400000 | ((BT_X(15) / 8) << 15) | (16 << 10) | (31 << 5) | 15);  // ldp x15, x16, [sp, #X15]
   ldr_sp(e, 17, BT_X(17));
   e->one = one != 0;
+  e->fex = m->fex != NULL;
   int k = 0;
   for (;; k++) {
     uint64_t at = pc + 4 * (uint64_t)k;
-    if (k == (one ? 1 : 64) || (k && bt_break_at(m->bt, at)) || (at & ~(PG - 1)) != (pc & ~(PG - 1)) || e->nslow >= 60 || e->n > MAXW - 2048) {
+    if (k == (one ? 1 : 64) || (k && breaks && bt_break_at(m->bt, at)) || (at & ~(PG - 1)) != (pc & ~(PG - 1)) || e->nslow >= 60 || e->n > MAXW - 2048) {
       run_close(e);
       goto_direct(e, at, 1);
       break;
@@ -1052,6 +1091,7 @@ bt_block_t *bt_translate(mm_t *m, uint64_t pc, uint64_t *esr, uint64_t *far) {
     uint32_t insn = __atomic_load_n(&code[k], __ATOMIC_RELAXED);
     if (translate_one(e, insn, at) == END) { k++; break; }
   }
+  for (int s = 0; s < e->nside; s++) { bind(e, e->side[s].label); goto_direct(e, e->side[s].to, 1); }
   for (int s = 0; s < e->nslow; s++) emit_slow(e, &e->slow[s]);
   resolve(e);
   if (e->overflow) DIE("bt: block at %#llx too large", pc);

@@ -1092,6 +1092,11 @@ import Testing
         #expect(split.stdout == "splitlock 100000 100000 1\n", "\(split.stderr)")
         let splitFault = try F.dockless(["/tmp/dockless-tests/x86", "splitfault"], timeout: 60)
         #expect(splitFault.stdout == "splitfault 1 1 1 1\n", "\(splitFault.stdout) \(splitFault.stderr)")
+        // (only the translator's: the hardware makes the store itself, the engine the locked operation)
+        let splitStore = try F.dockless(["/tmp/dockless-tests/x86", "splitstore"], timeout: 60, env: ["DOCKLESS_TRANSLATE": "1"])
+        #expect(splitStore.stdout == "splitstore 0 1\n", "\(splitStore.stdout) \(splitStore.stderr)")
+        let misaligned = try F.dockless(["/tmp/dockless-tests/x86", "misaligned"], timeout: 60)
+        #expect(misaligned.stdout == "misaligned 0 1 1\n", "\(misaligned.stdout) \(misaligned.stderr)")
         let smc = try F.dockless(["/tmp/dockless-tests/x86", "smc"])
         #expect(smc.stdout == "smc 1 1 1 1 1\n")
         // the same code on a second page: its four blocks moved from the first's translations, each RIP its own
@@ -2083,7 +2088,7 @@ import Testing
     }
 
     // code a program writes and runs, rewritten in place (cache maintenance) and through mprotect: the new
-    // instructions run (the translator drops what it translated from that page)
+    // instructions run (the translator drops what it translated from those bytes)
     @Test func generatedCodeRewritten() throws {
         let r = try F.dockless(["/tmp/dockless-tests/jitcode"], timeout: 30)
         #expect(r.status == 0 && r.stdout == "jit ok\n", "\(r.stdout) \(r.stderr)")

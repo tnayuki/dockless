@@ -16,6 +16,9 @@
 // performed by the engine), from two threads at once, none lost.
 // "x86 splitfault": such an operation across a page it may not write or that is not there faults at that
 // page, nothing written; a failing cmpxchg on a read-only page faults too; a misaligned cmpxchg16b is #GP.
+// "x86 splitstore": plain stores within the operand of another thread's locked operation, both across 16 bytes, none lost.
+// "x86 misaligned": plain loads and stores of every size at every offset across 16-byte and page boundaries, and
+// one of each into a page it may not read or write: the fault, at that page, nothing written.
 // "x86 legacy": x86-64's calls arm64 has not (poll, select, alarm and pause, time, epoll's packed
 // events, the old getdents, utime and utimes, mknod), each as Linux answers it.
 #define _GNU_SOURCE
@@ -679,6 +682,68 @@ static int splitfault(void) {
   return 0;
 }
 
+static atomic_int ss_stop;
+static void *ss_add(void *arg) {
+  while (!atomic_load_explicit(&ss_stop, memory_order_relaxed)) __asm__ volatile("lock incq %0" : "+m"(*(volatile unsigned long *)(split_buf + 60)) : : "memory", "cc");
+  return arg;
+}
+static int splitstore(void) {
+  volatile unsigned short *p = (volatile unsigned short *)(split_buf + 63);  // bytes 63-64 of the operand's 60-67
+  int lost = 0;
+  for (int k = 0; k < 200000; k++) { *p = (unsigned short)k; if (*p != (unsigned short)k) lost++; }  // (before any locked one)
+  pthread_t t;
+  pthread_create(&t, 0, ss_add, 0);
+  for (int k = 0; k < 100000; k++) {
+    *p = (unsigned short)k;
+    for (int j = 0; j < 100; j++) __asm__ volatile("pause");  // (time for the other thread to put an old value back)
+    if (*p != (unsigned short)k) lost++;
+  }
+  atomic_store_explicit(&ss_stop, 1, memory_order_relaxed);
+  pthread_join(t, 0);
+  printf("splitstore %d %d\n", lost, *(volatile unsigned *)(split_buf + 60) << 8 != 0);
+  return 0;
+}
+
+static int misaligned(void) {
+  struct sigaction sa = {0};
+  sa.sa_sigaction = sf_on;
+  sa.sa_flags = SA_SIGINFO;
+  sigaction(SIGSEGV, &sa, 0);
+  unsigned char *m = mmap(0, 3 * 4096, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+  int bad = 0;
+  for (int round = 0; round < 3; round++)
+    for (int at = 4096 - 40; at < 4096 + 40; at++) {
+      unsigned char *p = m + at, want[8];
+      for (int k = -8; k < 16; k++) p[k] = (unsigned char)((at + k) * 37 + round);
+      for (int k = 0; k < 8; k++) want[k] = (unsigned char)((at + k) * 37 + round);
+      unsigned long q = 0, sq = 0; unsigned d = 0, sd = 0; unsigned short h = 0;
+      __asm__ volatile("movq %1, %0" : "=r"(q) : "m"(*(volatile unsigned long *)p));
+      __asm__ volatile("movl %1, %0" : "=r"(d) : "m"(*(volatile unsigned *)p));
+      __asm__ volatile("movw %1, %0" : "=r"(h) : "m"(*(volatile unsigned short *)p));
+      __asm__ volatile("movslq %1, %0" : "=r"(sq) : "m"(*(volatile unsigned *)p));
+      __asm__ volatile("movswl %1, %0" : "=r"(sd) : "m"(*(volatile unsigned short *)p));
+      if (memcmp(&q, want, 8) || memcmp(&d, want, 4) || memcmp(&h, want, 2) || sq != (unsigned long)(long)(int)d || sd != (unsigned)(short)h) bad++;
+      __asm__ volatile("movq %1, %0" : "=m"(*(volatile unsigned long *)p) : "r"(~q));
+      if (*(volatile unsigned long *)p != ~q) bad++;
+      __asm__ volatile("movl %1, %0" : "=m"(*(volatile unsigned *)p) : "r"(d));
+      __asm__ volatile("movw %1, %0" : "=m"(*(volatile unsigned short *)(p + 4)) : "r"((unsigned short)(q >> 32)));
+      for (int k = 0; k < 6; k++) if (p[k] != want[k]) bad++;
+      for (int k = 6; k < 8; k++) if (p[k] != (unsigned char)~want[k]) bad++;
+      if (p[-1] != (unsigned char)((at - 1) * 37 + round) || p[8] != (unsigned char)((at + 8) * 37 + round)) bad++;
+    }
+  int load = 0, store = 0;
+  memset(m, 1, 2 * 4096);
+  mprotect(m + 4096, 4096, PROT_READ);
+  if (!sigsetjmp(sf_jb, 1)) __asm__ volatile("movq %1, %0" : "=m"(*(volatile unsigned long *)(m + 4093)) : "r"(0ul));
+  else store = sf_addr == (uintptr_t)(m + 4096) && sf_code == 2 && m[4093] == 1 && m[4095] == 1;
+  mprotect(m + 4096, 4096, PROT_NONE);
+  unsigned long q = 0;
+  if (!sigsetjmp(sf_jb, 1)) __asm__ volatile("movq %1, %0" : "=r"(q) : "m"(*(volatile unsigned long *)(m + 4093)));
+  else load = sf_addr == (uintptr_t)(m + 4096) && sf_code == 2;
+  printf("misaligned %d %d %d\n", bad, store, load);
+  return 0;
+}
+
 // vfork (musl's: the syscall itself): the child runs in its parent's address space until it execs or exits,
 // the parent held until then, so what the child stored late, before _exit, is there as vfork returns. A
 // parent held so dies by SIGKILL all the same (Linux's wait is killable), its child left as it was.
@@ -714,6 +779,8 @@ static int vfork_check(char *self) {
 
 int main(int argc, char **argv) {
   if (argc > 1 && !strcmp(argv[1], "splitfault")) return splitfault();
+  if (argc > 1 && !strcmp(argv[1], "splitstore")) return splitstore();
+  if (argc > 1 && !strcmp(argv[1], "misaligned")) return misaligned();
   if (argc > 1 && !strcmp(argv[1], "splitlock")) return splitlock();
   if (argc > 1 && !strcmp(argv[1], "decommit")) return decommit();
   if (argc > 1 && !strcmp(argv[1], "lookup")) return lookup();

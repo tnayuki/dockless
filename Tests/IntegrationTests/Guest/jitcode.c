@@ -1,6 +1,7 @@
 // generated code, rewritten in place: the second call must run the new instructions. Also through a second,
 // writable mapping of the same memory (a W^X JIT's alias), flushed at that alias; in memory another process
 // shares, rewritten there; and a load-exclusive into xzr still arms the store-exclusive after it.
+// Several pieces in one page, one cache line at a time rewritten: the others stay as they are.
 // "churn": threads rewriting their own code over and over (the translator's arena filled and flushed again).
 #define _GNU_SOURCE
 #include <pthread.h>
@@ -72,6 +73,31 @@ int main(int argc, char **argv) {
       long a = ((long (*)(void))x)();
       if (a != k) { printf("alias k=%d got %ld\n", k, a); bad++; }
     }
+  // pieces of one page: f(x) at word 32 goes on past a branch into the next two lines, g at word 128. The last word
+  // of f's fall-through alone is rewritten and its line flushed, through either mapping
+  if (w != MAP_FAILED && x != MAP_FAILED) {
+    uint32_t *views[] = {w, x};
+    uint32_t *priv = mmap(NULL, 4096, PROT_READ | PROT_WRITE | PROT_EXEC, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    for (int v = 0; v < 3; v++) {
+      uint32_t *to = v == 2 ? priv : views[0], *run = v == 2 ? priv : views[1];
+      to[32] = 0xB4000000 | (70u << 5);  // cbz x0, word 102
+      for (int j = 33; j < 98; j++) to[j] = 0xD503201F;  // nop
+      to[99] = 0xD65F03C0;
+      to[102] = 0xD2800000 | (7u << 5);  // mov x0, #7
+      to[103] = 0xD65F03C0;
+      to[128] = 0xD2800000 | (9u << 5);
+      to[129] = 0xD65F03C0;
+      to[98] = 0xD2800000;
+      flush(to + 32, 98 * 4);
+      long (*f)(long) = (long (*)(long))(run + 32), (*tail)(long) = (long (*)(long))(run + 60);
+      for (int k = 1; k <= 50; k++) {
+        to[98] = 0xD2800000 | ((uint32_t)k << 5);
+        flush(v == 1 ? run + 98 : to + 98, 4);
+        long a = f(1), z = f(0), t = tail(1), g = ((long (*)(void))(run + 128))();
+        if (a != k || z != 7 || t != k || g != 9) { printf("pieces view %d k=%d: %ld %ld %ld %ld\n", v, k, a, z, t, g); bad++; break; }
+      }
+    }
+  }
   // shared with a child that has run it: rewritten and flushed here, the child runs the new instructions
   uint32_t *sh = mmap(NULL, 4096, PROT_READ | PROT_WRITE | PROT_EXEC, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
   int go[2], done[2];

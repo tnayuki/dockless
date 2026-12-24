@@ -11,39 +11,55 @@
 #define S_(x) #x
 #define S(x) S_(x)
 
-// bt_enter(ctx): host callee-saved state into the context, SP onto the context, the guest's registers loaded,
-// then the dispatcher at the guest PC. bt_exit: the guest's registers saved, the host's back, the reason returned.
+// host callee-saved state into the context, SP onto the context, the guest's registers loaded but x15-x17
+#define ENTER \
+  "add x9, x0, #" S(BT_HOST) "\n" \
+  "stp x19, x20, [x9]\n" \
+  "stp x21, x22, [x9, #16]\n" \
+  "stp x23, x24, [x9, #32]\n" \
+  "stp x25, x26, [x9, #48]\n" \
+  "stp x27, x28, [x9, #64]\n" \
+  "stp x29, x30, [x9, #80]\n" \
+  "stp d8, d9, [x9, #96]\n" \
+  "stp d10, d11, [x9, #112]\n" \
+  "stp d12, d13, [x9, #128]\n" \
+  "stp d14, d15, [x9, #144]\n" \
+  "mov x1, sp\nstr x1, [x9, #160]\n" \
+  "mrs x1, fpcr\nstr x1, [x9, #168]\n" \
+  "mrs x1, fpsr\nstr x1, [x9, #176]\n" \
+  "mov sp, x0\n" \
+  "add x1, sp, #" S(BT_Q) "\n" \
+  "ldp q0, q1, [x1, #0]\nldp q2, q3, [x1, #32]\nldp q4, q5, [x1, #64]\nldp q6, q7, [x1, #96]\n" \
+  "ldp q8, q9, [x1, #128]\nldp q10, q11, [x1, #160]\nldp q12, q13, [x1, #192]\nldp q14, q15, [x1, #224]\n" \
+  "ldp q16, q17, [x1, #256]\nldp q18, q19, [x1, #288]\nldp q20, q21, [x1, #320]\nldp q22, q23, [x1, #352]\n" \
+  "ldp q24, q25, [x1, #384]\nldp q26, q27, [x1, #416]\nldp q28, q29, [x1, #448]\nldp q30, q31, [x1, #480]\n" \
+  "ldr x1, [sp, #" S(BT_FPCR) "]\nmsr fpcr, x1\n" \
+  "ldr x1, [sp, #" S(BT_FPSR) "]\nmsr fpsr, x1\n" \
+  "ldr x1, [sp, #" S(BT_NZCV) "]\nmsr nzcv, x1\n" \
+  "isb\n" \
+  "ldp x0, x1, [sp, #0]\nldp x2, x3, [sp, #16]\nldp x4, x5, [sp, #32]\nldp x6, x7, [sp, #48]\n" \
+  "ldp x8, x9, [sp, #64]\nldp x10, x11, [sp, #80]\nldp x12, x13, [sp, #96]\nldr x14, [sp, #112]\n" \
+  "ldp x19, x20, [sp, #152]\nldp x21, x22, [sp, #168]\nldp x23, x24, [sp, #184]\nldp x25, x26, [sp, #200]\n" \
+  "ldp x27, x28, [sp, #216]\nldp x29, x30, [sp, #232]\n"
+
+// bt_enter(ctx): in at the guest PC, through the dispatcher. bt_resume(ctx): back in after a memory exit, at BT_RESUME.
+// bt_exit: the guest's registers saved, the host's back, the reason returned.
 __asm__(
     ".text\n.p2align 2\n"
+    ".globl _bt_resume\n_bt_resume:\n"
+    ENTER
+    "ldr x16, [sp, #" S(BT_RESUME) "]\n"
+    "br x16\n"
+    // out of a memory access, x15-x17 saved, x16 its bt_mem_t
+    ".globl _bt_storex\n_bt_storex:\n"
+    "mov x17, #9\nb 4f\n"  // BT_EXIT_BOUNCE_STORE
+    ".globl _bt_memx\n_bt_memx:\n"
+    "mov x17, #3\n"  // BT_EXIT_MEM
+    "4: str x16, [sp, #" S(BT_MEM) "]\n"
+    "str x17, [sp, #" S(BT_REASON) "]\n"
+    "b _bt_exit\n"
     ".globl _bt_enter\n_bt_enter:\n"
-    "add x9, x0, #" S(BT_HOST) "\n"
-    "stp x19, x20, [x9]\n"
-    "stp x21, x22, [x9, #16]\n"
-    "stp x23, x24, [x9, #32]\n"
-    "stp x25, x26, [x9, #48]\n"
-    "stp x27, x28, [x9, #64]\n"
-    "stp x29, x30, [x9, #80]\n"
-    "stp d8, d9, [x9, #96]\n"
-    "stp d10, d11, [x9, #112]\n"
-    "stp d12, d13, [x9, #128]\n"
-    "stp d14, d15, [x9, #144]\n"
-    "mov x1, sp\nstr x1, [x9, #160]\n"
-    "mrs x1, fpcr\nstr x1, [x9, #168]\n"
-    "mrs x1, fpsr\nstr x1, [x9, #176]\n"
-    "mov sp, x0\n"
-    "add x1, sp, #" S(BT_Q) "\n"
-    "ldp q0, q1, [x1, #0]\nldp q2, q3, [x1, #32]\nldp q4, q5, [x1, #64]\nldp q6, q7, [x1, #96]\n"
-    "ldp q8, q9, [x1, #128]\nldp q10, q11, [x1, #160]\nldp q12, q13, [x1, #192]\nldp q14, q15, [x1, #224]\n"
-    "ldp q16, q17, [x1, #256]\nldp q18, q19, [x1, #288]\nldp q20, q21, [x1, #320]\nldp q22, q23, [x1, #352]\n"
-    "ldp q24, q25, [x1, #384]\nldp q26, q27, [x1, #416]\nldp q28, q29, [x1, #448]\nldp q30, q31, [x1, #480]\n"
-    "ldr x1, [sp, #" S(BT_FPCR) "]\nmsr fpcr, x1\n"
-    "ldr x1, [sp, #" S(BT_FPSR) "]\nmsr fpsr, x1\n"
-    "ldr x1, [sp, #" S(BT_NZCV) "]\nmsr nzcv, x1\n"
-    "isb\n"
-    "ldp x0, x1, [sp, #0]\nldp x2, x3, [sp, #16]\nldp x4, x5, [sp, #32]\nldp x6, x7, [sp, #48]\n"
-    "ldp x8, x9, [sp, #64]\nldp x10, x11, [sp, #80]\nldp x12, x13, [sp, #96]\nldr x14, [sp, #112]\n"
-    "ldp x19, x20, [sp, #152]\nldp x21, x22, [sp, #168]\nldp x23, x24, [sp, #184]\nldp x25, x26, [sp, #200]\n"
-    "ldp x27, x28, [sp, #216]\nldp x29, x30, [sp, #232]\n"
+    ENTER
     "ldr x16, [sp, #" S(BT_PC) "]\n"
     // the dispatcher: x16 the guest PC, guest x15-x17 in the context
     ".globl _bt_dispatch\n_bt_dispatch:\n"
@@ -98,11 +114,14 @@ __asm__(
     "ldr x0, [x0, #" S(BT_REASON) "]\n"
     "ret\n");
 uint64_t bt_enter(uint8_t *ctx);
-extern void bt_exit_restore(void), bt_miss(void);
+uint64_t bt_resume(uint8_t *ctx);
+extern void bt_exit_restore(void), bt_miss(void), bt_memx(void), bt_storex(void);
+_Static_assert(BT_EXIT_MEM == 3 && BT_EXIT_BOUNCE_STORE == 9, "bt_memx, bt_storex");
 
 static pthread_mutex_t bt_lock = PTHREAD_MUTEX_INITIALIZER;
 static bt_cpu_t *cpus, *spare;  // contexts are never freed: a late kick finds memory, at worst another task's
 static __thread bt_cpu_t *bt_self;
+static uint64_t no_split_new;  // (bt_lock) a new vCPU's BT_NOSPLIT
 
 // ---- the code arena: one MAP_JIT region, written with this thread's JIT protection lifted
 
@@ -217,10 +236,12 @@ static bt_mm_t *bt_mm(mm_t *m) {
   if (!m->bt) {
     bt_mm_t *b = calloc(1, sizeof *b);
     pthread_mutex_init(&b->lock, NULL);
-    b->nhash = 4096;
-    b->hash = calloc(b->nhash, sizeof *b->hash);
+    b->hash = calloc(1, sizeof *b->hash + 4096 * sizeof *b->hash->slot);
+    b->hash->n = 4096;
     b->gen = 1;
     b->m = m;
+    static uint64_t ids;
+    b->id = ++ids;
     b->next = mms;
     mms = b;
     __atomic_store_n(&m->bt, b, __ATOMIC_RELEASE);
@@ -235,10 +256,14 @@ static size_t page_find(bt_mm_t *b, uint64_t page) {
   return lo;
 }
 
-static bt_block_t *lookup_locked(bt_mm_t *b, uint64_t pc) {
-  for (bt_block_t *x = b->hash[(pc >> 2) & (b->nhash - 1)]; x; x = x->hnext)
-    if (x->pc == pc) return x;
-  return NULL;
+static bt_block_t **hash_slot(struct bt_hash *h, uint64_t pc) { return &h->slot[(pc >> 2) & (h->n - 1)]; }
+
+// The block at pc. Without the lock it may miss one, being moved to a larger table, or find one just dropped. That is
+// one the vCPU could have entered before: its jump cache loses it with the drop's generation, not seen yet.
+static bt_block_t *find(bt_mm_t *b, uint64_t pc) {
+  bt_block_t *x = __atomic_load_n(hash_slot(__atomic_load_n(&b->hash, __ATOMIC_ACQUIRE), pc), __ATOMIC_ACQUIRE);
+  while (x && x->pc != pc) x = __atomic_load_n(&x->hnext, __ATOMIC_ACQUIRE);
+  return x;
 }
 
 int bt_break_at(const bt_mm_t *b, uint64_t pc) {
@@ -261,18 +286,21 @@ static void alias_remove(bt_mm_t *b, uint64_t pa, uint64_t page) {
 }
 
 static void insert_locked(bt_mm_t *b, bt_block_t *x) {
-  if (b->nblocks >= b->nhash * 2) {
-    size_t n = b->nhash * 4;
-    bt_block_t **h = calloc(n, sizeof *h);
-    for (size_t k = 0; k < b->nhash; k++)
-      for (bt_block_t *y = b->hash[k], *nx; y; y = nx) { nx = y->hnext; y->hnext = h[(y->pc >> 2) & (n - 1)]; h[(y->pc >> 2) & (n - 1)] = y; }
-    free(b->hash);
-    b->hash = h;
-    b->nhash = n;
+  if (b->nblocks >= b->hash->n * 2) {
+    struct bt_hash *o = b->hash, *h = calloc(1, sizeof *h + o->n * 4 * sizeof *h->slot);
+    h->n = o->n * 4;
+    h->old = o;
+    for (size_t k = 0; k < o->n; k++)
+      for (bt_block_t *y = o->slot[k], *nx; y; y = nx) {
+        nx = y->hnext;
+        __atomic_store_n(&y->hnext, *hash_slot(h, y->pc), __ATOMIC_RELEASE);
+        *hash_slot(h, y->pc) = y;
+      }
+    __atomic_store_n(&b->hash, h, __ATOMIC_RELEASE);
   }
-  bt_block_t **slot = &b->hash[(x->pc >> 2) & (b->nhash - 1)];
+  bt_block_t **slot = hash_slot(b->hash, x->pc);
   x->hnext = *slot;
-  *slot = x;
+  __atomic_store_n(slot, x, __ATOMIC_RELEASE);
   b->nblocks++;
   uint64_t page = x->pc >> 12;
   size_t i = page_find(b, page);
@@ -339,30 +367,46 @@ static void chain_locked(uint64_t link, bt_block_t *x) {
   site_write(site, 0x14000000u | ((uint32_t)(d >> 2) & 0x3FFFFFF));
 }
 
-// the blocks whose code lies in [start, end) go; vCPUs running the address space refill their jump caches
+// the blocks with code in [start, end) go; vCPUs running the address space refill their jump caches
 void bt_mm_invalidate(mm_t *m, uint64_t start, uint64_t end) {
   bt_mm_t *b = __atomic_load_n(&m->bt, __ATOMIC_ACQUIRE);
   if (!b || start >= end) return;
   pthread_mutex_lock(&b->lock);
-  uint64_t p0 = start >> 12, p1 = (end - 1) >> 12;
-  size_t i = page_find(b, p0), j = i;
-  for (; j < b->npages && b->pages[j].page <= p1; j++)
-    for (bt_block_t *x = b->pages[j].blocks; x; x = x->pnext) {
-      alias_remove(b, x->pa, b->pages[j].page);  // (the block itself stays: code may still run it)
-      bt_block_t **pp = &b->hash[(x->pc >> 2) & (b->nhash - 1)];
+  b->seq++;
+  uint64_t lo = ~0ull, hi = 0;
+  size_t i = page_find(b, start >> 12), kept = i, j = i;
+  for (; j < b->npages && b->pages[j].page <= (end - 1) >> 12; j++) {
+    struct bt_page p = b->pages[j];
+    bt_block_t *gone = NULL;
+    for (bt_block_t **pp = &p.blocks, *x; (x = *pp);) {  // (a block lies within its page)
+      uint64_t pc = x->pc & ~BT_ONE;
+      if (pc >= end || pc + 4 * (uint64_t)x->ninsns <= start) { pp = &x->pnext; continue; }
+      *pp = x->pnext;
+      x->pnext = gone;
+      gone = x;
+    }
+    for (bt_block_t *x = gone; x; x = x->pnext) {  // (the block itself stays: code may still run it)
+      const bt_block_t *y = p.blocks;
+      while (y && y->pa != x->pa) y = y->pnext;
+      if (!y) alias_remove(b, x->pa, p.page);
+      bt_block_t **pp = hash_slot(b->hash, x->pc);
       while (*pp != x) pp = &(*pp)->hnext;
-      *pp = x->hnext;
+      __atomic_store_n(pp, x->hnext, __ATOMIC_RELEASE);
       b->nblocks--;
       for (uint32_t k = 0; k < x->nin; k++) site_write(x->in[k], BT_SITE_OPEN);  // (no exit jumps to it any more)
       x->nin = 0;
+      uint64_t pc = x->pc & ~BT_ONE;
+      if (pc < lo) lo = pc;
+      if (pc > hi) hi = pc;
     }
-  if (i == j) { pthread_mutex_unlock(&b->lock); return; }
-  memmove(b->pages + i, b->pages + j, (b->npages - j) * sizeof *b->pages);
-  b->npages -= j - i;
+    if (p.blocks) b->pages[kept++] = p;
+  }
+  if (kept != j) memmove(b->pages + kept, b->pages + j, (b->npages - j) * sizeof *b->pages);
+  b->npages -= j - kept;
+  if (lo > hi) { pthread_mutex_unlock(&b->lock); return; }
   uint64_t g = b->gen + 1;
-  b->dropped[g % 16].gen = g;
-  b->dropped[g % 16].lo = p0;
-  b->dropped[g % 16].hi = p1;
+  b->dropped[g % BT_DROPS].lo = lo;
+  b->dropped[g % BT_DROPS].hi = hi;
   __atomic_store_n(&b->gen, g, __ATOMIC_SEQ_CST);
   __atomic_add_fetch(&n_drop, 1, __ATOMIC_RELAXED);
   pthread_mutex_unlock(&b->lock);
@@ -383,7 +427,7 @@ void bt_mm_destroy(mm_t *m) {
   for (bt_mm_t **pp = &mms; *pp; pp = &(*pp)->next) if (*pp == b) { *pp = b->next; break; }
   m->bt = NULL;
   pthread_mutex_unlock(&mms_lock);
-  free(b->hash);
+  for (struct bt_hash *h = b->hash, *o; h; h = o) { o = h->old; free(h); }
   free(b->pages);
   free(b->breaks);
   alias_free(b);
@@ -412,13 +456,13 @@ static void arena_flush(void) {
   pthread_mutex_lock(&mms_lock);
   for (bt_mm_t *b = mms; b; b = b->next) {
     pthread_mutex_lock(&b->lock);
-    memset(b->hash, 0, b->nhash * sizeof *b->hash);
+    memset(b->hash->slot, 0, b->hash->n * sizeof *b->hash->slot);
+    b->seq++;
     b->nblocks = b->npages = 0;
     alias_free(b);
     uint64_t g = b->gen + 1;
-    b->dropped[g % 16].gen = g;
-    b->dropped[g % 16].lo = 0;
-    b->dropped[g % 16].hi = ~0ull;
+    b->dropped[g % BT_DROPS].lo = 0;
+    b->dropped[g % BT_DROPS].hi = ~0ull;
     __atomic_store_n(&b->gen, g, __ATOMIC_SEQ_CST);
     pthread_mutex_unlock(&b->lock);
   }
@@ -507,19 +551,32 @@ static void tlb_catch_up(bt_cpu_t *c, uint64_t g) {
 
 // the jump cache's entries for the blocks dropped since it was last current; all of them when it is far behind
 static void jc_catch_up(bt_cpu_t *c, bt_mm_t *b) {
+  struct { uint64_t lo, hi; } r[BT_DROPS];
   pthread_mutex_lock(&b->lock);
-  uint64_t g = b->gen, lo = ~0ull, hi = 0;
-  if (!c->jc_gen || g - c->jc_gen > 16) lo = 0, hi = ~0ull;
-  for (uint64_t k = c->jc_gen + 1; lo && k <= g; k++) {
-    if (b->dropped[k % 16].lo < lo) lo = b->dropped[k % 16].lo;
-    if (b->dropped[k % 16].hi > hi) hi = b->dropped[k % 16].hi;
+  uint64_t g = b->gen, n = g - c->jc_gen;
+  for (uint64_t k = 0; n <= BT_DROPS && k < n; k++) {
+    r[k].lo = b->dropped[(g - k) % BT_DROPS].lo;
+    r[k].hi = b->dropped[(g - k) % BT_DROPS].hi;
   }
   pthread_mutex_unlock(&b->lock);
   c->jc_gen = g;
+  if (n > BT_DROPS) { jc_clear(c); return; }
+  uint64_t lo = ~0ull, hi = 0;  // the wide ranges, looked for in one pass over the cache
+  for (uint64_t k = 0; k < n; k++) {
+    if (r[k].hi - r[k].lo < PG)
+      for (uint64_t pc = r[k].lo; pc <= r[k].hi; pc += 4) {
+        uint64_t slot = bt_jc_slot(pc);
+        if (CTX64(c, slot) == pc) jc_empty(c, (int)((slot - BT_JC) / 16));
+      }
+    else {
+      if (r[k].lo < lo) lo = r[k].lo;
+      if (r[k].hi > hi) hi = r[k].hi;
+    }
+  }
   if (!lo && hi == ~0ull) { jc_clear(c); return; }
-  for (int k = 0; k < 1 << BT_JC_BITS; k++) {
-    uint64_t p = CTX64(c, BT_JC + 16 * k) >> 12;
-    if (p >= lo && p <= hi) jc_empty(c, k);
+  for (int k = 0; lo <= hi && k < 1 << BT_JC_BITS; k++) {
+    uint64_t pc = CTX64(c, BT_JC + 16 * k);
+    if (pc >= lo && pc <= hi) jc_empty(c, k);
   }
 }
 
@@ -645,11 +702,25 @@ int bt_vm_map(void *host, uint64_t ipa, uint64_t len, int exec) { (void)host; (v
 
 #define STACK (256u << 10)
 
+// nothing cached yet of c->mm
+static void fresh(bt_cpu_t *c, uint64_t id) {
+  c->mm_id = id;
+  c->tlb_seen = tlb_flush_current();
+  c->jc_gen = __atomic_load_n(&c->mm->bt->gen, __ATOMIC_ACQUIRE);
+  tlb_clear(c);
+  jc_clear(c);
+}
+
 void bt_create(vcpu_t *cpu, mm_t *m, int tso) {
   if (tso) DIE("x86-64 needs Hypervisor.framework's memory ordering, which the translator does not have yet");
+  uint64_t id = bt_mm(m)->id;
   pthread_mutex_lock(&bt_lock);
-  bt_cpu_t *c = spare;
-  if (c) spare = c->next;
+  // (one that ran this address space before a wait, if there is one: it catches up like a vCPU that only stood still)
+  bt_cpu_t **pp = &spare;
+  while (*pp && (*pp)->mm_id != id) pp = &(*pp)->next;
+  if (!*pp) pp = &spare;
+  bt_cpu_t *c = *pp;
+  if (c) *pp = c->next;
   pthread_mutex_unlock(&bt_lock);
   if (!c) {
     c = calloc(1, sizeof *c);
@@ -663,16 +734,15 @@ void bt_create(vcpu_t *cpu, mm_t *m, int tso) {
   CTX64(c, BT_DISPATCH) = (uint64_t)(uintptr_t)bt_dispatch;
   CTX64(c, BT_EXIT) = (uint64_t)(uintptr_t)bt_exit;
   CTX64(c, BT_TLB) = (uint64_t)(uintptr_t)c->tlb;
-  tlb_clear(c);
-  jc_clear(c);
+  CTX64(c, BT_MEMX) = (uint64_t)(uintptr_t)bt_memx;
+  CTX64(c, BT_STOREX) = (uint64_t)(uintptr_t)bt_storex;
   c->mm = m;
-  c->tlb_seen = tlb_flush_current();
-  c->jc_gen = 0;
+  if (c->mm_id != id) fresh(c, id);
   c->kicked = 0;
   c->in_code = 0;
   c->nbreak = c->nwatch = c->once = 0;
-  bt_mm(m);
   pthread_mutex_lock(&bt_lock);
+  CTX64(c, BT_NOSPLIT) = no_split_new;
   c->next = cpus;
   cpus = c;
   pthread_mutex_unlock(&bt_lock);
@@ -700,10 +770,7 @@ void bt_switch_mm(vcpu_t *cpu, mm_t *m) {
   pthread_mutex_lock(&bt_lock);
   c->mm = m;
   pthread_mutex_unlock(&bt_lock);
-  bt_mm(m);
-  tlb_clear(c);
-  jc_clear(c);
-  c->jc_gen = 0;
+  fresh(c, bt_mm(m)->id);
 }
 
 int bt_set_tso(vcpu_t *cpu, int tso) { (void)cpu; return tso ? -1 : 0; }
@@ -748,6 +815,24 @@ void bt_flush(vcpu_t *cpu, uint64_t lo, uint64_t hi) {
   flush_progress();
 }
 
+// Set on every vCPU before the first locked operation the engine makes, for good: programs that have one are few.
+// Each vCPU in code is waited for (the flush), as one may have looked at its flag already.
+static int no_split;  // (__atomic)
+void bt_split_lock(vcpu_t *cpu) {
+  static pthread_mutex_t first = PTHREAD_MUTEX_INITIALIZER;
+  if (__atomic_load_n(&no_split, __ATOMIC_ACQUIRE)) return;
+  pthread_mutex_lock(&first);
+  if (!no_split) {
+    pthread_mutex_lock(&bt_lock);
+    no_split_new = 1;
+    for (bt_cpu_t *c = cpus; c; c = c->next) __atomic_store_n(&CTX64(c, BT_NOSPLIT), 1, __ATOMIC_SEQ_CST);
+    pthread_mutex_unlock(&bt_lock);
+    bt_flush(cpu, 0, ~0ull);
+    __atomic_store_n(&no_split, 1, __ATOMIC_RELEASE);
+  }
+  pthread_mutex_unlock(&first);
+}
+
 static vcpu_exit_t fault(uint64_t esr, uint64_t far, uint64_t pc) {
   return (vcpu_exit_t){.kind = VCPU_EXCEPTION, .esr = esr, .far = far, .pc = pc};
 }
@@ -787,26 +872,32 @@ static int watched(const bt_cpu_t *c, uint64_t va, int size, int write, uint64_t
   return hit;
 }
 
-// a memory exit: the TLB filled and the access run again, a page-crossing access bounced, or the guest's fault
-static int mem_exit(bt_cpu_t *c, vcpu_exit_t *out) {
-  uint64_t va = CTX64(c, BT_FVA), info = CTX64(c, BT_FINFO), pc = CTX64(c, BT_PC);
+// A memory exit: where to go back in (words from the bt_mem_t) once the TLB is filled, or the bounce buffer has an
+// access that crosses pages; 0 for the guest's fault, in *out.
+static uint32_t mem_exit(bt_cpu_t *c, const bt_mem_t *x, vcpu_exit_t *out) {
+  uint64_t va = CTX64(c, BT_FVA), pc = x->pc[0] | (uint64_t)x->pc[1] << 32;
+  uint32_t info = x->info;
   int size = info & 0xFF, write = (info & BT_MEM_WRITE) != 0;
-  uint64_t dabt = (0x24ull << 26) | (1ull << 25) | (write ? 1ull << 6 : 0);
-  if (info & BT_MEM_SPALIGN) { *out = fault((0x26ull << 26) | (1ull << 25), 0, pc); return 1; }
-  if (info & BT_MEM_MISALIGNED) { *out = fault(dabt | 0x21, va, pc); return 1; }
-  uint64_t last = va + size - 1;
+  uint64_t last = va + size - 1, dabt = (0x24ull << 26) | (1ull << 25) | (write ? 1ull << 6 : 0);
+  if ((info & BT_MEM_SPBASE) && (CTX64(c, BT_SP) & 15)) { *out = fault((0x26ull << 26) | (1ull << 25), 0, pc); return 0; }
+  if ((info & BT_MEM_ALIGN) && (va >> 4) != (last >> 4)) {
+    // (back in with its page there, when it lies in one and the engine need not see it)
+    if ((info & BT_MEM_SPLIT) && (va >> 12) == (last >> 12) && !c->nwatch && !__atomic_load_n(&CTX64(c, BT_NOSPLIT), __ATOMIC_RELAXED) && !tlb_fill(c, va, write)) return BT_MEM_BACK;
+    *out = fault(dabt | 0x21, va, pc);
+    return 0;
+  }
   int st = tlb_fill(c, va, write);
-  if (st) { *out = fault(dabt | (uint64_t)st, va, pc); return 1; }
+  if (st) { *out = fault(dabt | (uint64_t)st, va, pc); return 0; }
   if ((va >> 12) != (last >> 12)) st = tlb_fill(c, last, write);
-  if (st) { *out = fault(dabt | (uint64_t)st, last & ~(PG - 1), pc); return 1; }
+  if (st) { *out = fault(dabt | (uint64_t)st, last & ~(PG - 1), pc); return 0; }
   uint64_t at;
   if (watched(c, va, size, write, &at, &c->once)) {
     c->once = 0;
     *out = fault((0x34ull << 26) | (1ull << 25) | (write ? 1ull << 6 : 0) | 0x22, at, pc);
-    return 1;
+    return 0;
   }
-  if ((va >> 12) == (last >> 12)) return 0;
-  if (!(info & BT_MEM_BOUNCE)) { *out = fault(dabt | 0x21, va, pc); return 1; }  // (cannot happen: aligned within a granule)
+  if ((va >> 12) == (last >> 12)) return BT_MEM_BACK;
+  if (!(info & BT_MEM_BOUNCE)) { *out = fault(dabt | 0x21, va, pc); return 0; }  // (cannot happen: aligned within a granule)
   if (!write) {  // (through the host addresses just filled in, as bounce_store)
     uint8_t *h0 = (uint8_t *)(uintptr_t)(va + c->tlb[bt_tlb_index(va)].addend);
     uint8_t *h1 = (uint8_t *)(uintptr_t)(last + c->tlb[bt_tlb_index(last)].addend);
@@ -814,27 +905,26 @@ static int mem_exit(bt_cpu_t *c, vcpu_exit_t *out) {
       uint64_t a = va + k;
       c->ctx[BT_BOUNCE + k] = *((a >> 12) == (va >> 12) ? h0 + k : h1 - (last - a));
     }
+  } else if (info & BT_MEM_WB) {
+    int n = (info >> 16) & 31;
+    c->wb_old = CTX64(c, n == 31 ? BT_SP : BT_X(n));
   }
-  CTX64(c, BT_BOUNCE_VA) = va;
-  CTX64(c, BT_BOUNCE_ON) = 1;
-  tlb_drop(c, va, last + 1);  // (the page-crossing access must miss again to find the bounce)
-  return 0;
+  return BT_MEM_CROSS;
 }
 
-// a bounced store, run past already: its bytes out of the buffer, both pages checked first. If one has gone
-// meanwhile (another thread's munmap or mprotect), the store faults as itself: PC back on it, its base as it was.
-static int bounce_store(bt_cpu_t *c, vcpu_exit_t *out) {
-  uint64_t va = CTX64(c, BT_FVA), info = CTX64(c, BT_FINFO), size = info & 0xFF, last = va + size - 1, far = va;
+// a store run on the bounce buffer: its bytes out of it, both pages checked again. If one has gone meanwhile
+// (another thread's munmap or mprotect), the store faults as itself, its base as it was.
+static uint32_t bounce_store(bt_cpu_t *c, const bt_mem_t *x, vcpu_exit_t *out) {
+  uint64_t va = CTX64(c, BT_FVA), size = x->info & 0xFF, last = va + size - 1, far = va;
   int st = tlb_fill(c, va, 1);
   if (!st && (st = tlb_fill(c, last, 1))) far = last & ~(PG - 1);
   if (st) {
-    if (info & BT_MEM_WB) {
-      int n = (info >> 16) & 31;
-      CTX64(c, n == 31 ? BT_SP : BT_X(n)) = CTX64(c, BT_WB_OLD);
+    if (x->info & BT_MEM_WB) {
+      int n = (x->info >> 16) & 31;
+      CTX64(c, n == 31 ? BT_SP : BT_X(n)) = c->wb_old;
     }
-    CTX64(c, BT_PC) -= 4;
-    *out = fault((0x24ull << 26) | (1ull << 25) | (1ull << 6) | (uint64_t)st, far, CTX64(c, BT_PC));
-    return 1;
+    *out = fault((0x24ull << 26) | (1ull << 25) | (1ull << 6) | (uint64_t)st, far, x->pc[0] | (uint64_t)x->pc[1] << 32);
+    return 0;
   }
   // (through the host addresses just checked, not the page tables again: the chunks stay, this vCPU in code)
   uint8_t *h0 = (uint8_t *)(uintptr_t)(va + c->tlb[bt_tlb_index(va)].waddend);
@@ -843,7 +933,7 @@ static int bounce_store(bt_cpu_t *c, vcpu_exit_t *out) {
     uint64_t a = va + k;
     *((a >> 12) == (va >> 12) ? h0 + k : h1 - (last - a)) = c->ctx[BT_BOUNCE + k];
   }
-  return 0;
+  return x->stored;
 }
 
 static uint64_t exits[16], translated;
@@ -855,11 +945,13 @@ void bt_stats(void) {
           exits[BT_EXIT_UNDEF], exits[BT_EXIT_SYSREG], exits[BT_EXIT_ICIVAU], exits[BT_EXIT_BOUNCE_STORE]);
 }
 
-// ic ivau: the blocks translated from this physical page go, in every address space and through every mapping
-// of it (a JIT's writable alias, memory another process shares), as the hardware's instruction cache would
+// ic ivau: the blocks with code in that cache line of the physical page go, in every address space and through every
+// mapping of it (a JIT's writable alias, memory another process shares), as from the hardware's instruction cache
 static void ic_ivau(bt_cpu_t *c, uint64_t va) {
+  uint64_t line = 4ull << (bt_ctr_el0() & 15), at = va & (PG - 1) & ~(line - 1);
   uint64_t e = walk_leaf(c->mm, va);
-  bt_mm_invalidate(c->mm, va, va + PG);
+  va &= ~(PG - 1);
+  bt_mm_invalidate(c->mm, va + at, va + at + line);
   if ((e & 3) != 3) return;
   uint64_t pa = e & PTE_ADDR, *pages = NULL;
   size_t n, cap = 0;
@@ -867,13 +959,14 @@ static void ic_ivau(bt_cpu_t *c, uint64_t va) {
   for (bt_mm_t *b = mms; b; b = b->next) {
     n = 0;
     pthread_mutex_lock(&b->lock);
+    b->seq++;
     for (struct bt_alias *a = *alias_slot(b, pa); a; a = a->next) {
       if (a->pa != pa) continue;
       if (n == cap) { cap = cap ? cap * 2 : 16; pages = realloc(pages, cap * sizeof *pages); }
       pages[n++] = a->page;
     }
     pthread_mutex_unlock(&b->lock);
-    for (size_t k = 0; k < n; k++) bt_mm_invalidate(b->m, pages[k] << 12, (pages[k] + 1) << 12);
+    for (size_t k = 0; k < n; k++) bt_mm_invalidate(b->m, (pages[k] << 12) + at, (pages[k] << 12) + at + line);
   }
   pthread_mutex_unlock(&mms_lock);
   free(pages);
@@ -912,15 +1005,28 @@ static int bt_pass(bt_cpu_t *c, int step, vcpu_exit_t *out) {
   uint64_t reason = bt_enter(c->ctx);
   if (one) jc_empty(c, (int)((bt_jc_slot(from) - BT_JC) / 16));
   if (vm_stats) __atomic_add_fetch(&exits[reason & 15], 1, __ATOMIC_RELAXED);
-  uint64_t pc = CTX64(c, BT_PC), info = CTX64(c, BT_FINFO);
-  // (still in code for the memory exits: they read and write guest memory through the page tables, which a
-  // chunk freed meanwhile must not be handed on under)
-  if (reason == BT_EXIT_MEM || reason == BT_EXIT_BOUNCE_STORE) {
-    int r = reason == BT_EXIT_MEM ? mem_exit(c, out) : bounce_store(c, out);
-    __atomic_store_n(&c->in_code, 0, __ATOMIC_SEQ_CST);
-    if (c->tlb_seen != tlb_flush_current()) flush_progress();
-    return !r && step && reason == BT_EXIT_BOUNCE_STORE ? stepped(c, out) : r;
+  // A memory exit goes back to the access, still in code: what it has not seen since the pass began (a flush, a
+  // kick) it sees at its next POLL check, as it would have without the exit. (It reads and writes guest memory
+  // through the page tables, which a chunk freed meanwhile must not be handed on under: in code for that too.)
+  while (reason == BT_EXIT_MEM || reason == BT_EXIT_BOUNCE_STORE) {
+    const bt_mem_t *x = (const bt_mem_t *)(uintptr_t)CTX64(c, BT_MEM);
+    uint32_t back = reason == BT_EXIT_MEM ? mem_exit(c, x, out) : bounce_store(c, x, out);
+    if (!back || (c->once && !one)) {  // (once: from its PC again, in a block of its own, a watched page in the TLB for it)
+      for (int k = 0; k < 5; k++) {
+        uint32_t t = (x->temps >> 5 * k) & 31;
+        if (t != 31) CTX64(c, BT_X(t)) = CTX64(c, BT_SPILL + 8 * k);
+      }
+      CTX64(c, BT_PC) = x->pc[0] | (uint64_t)x->pc[1] << 32;
+      __atomic_store_n(&c->in_code, 0, __ATOMIC_SEQ_CST);
+      if (c->tlb_seen != tlb_flush_current()) flush_progress();
+      return !back;
+    }
+    c->once = 0;
+    CTX64(c, BT_RESUME) = (uint64_t)(uintptr_t)((const uint32_t *)x + back);
+    reason = bt_resume(c->ctx);
+    if (vm_stats) __atomic_add_fetch(&exits[reason & 15], 1, __ATOMIC_RELAXED);
   }
+  uint64_t pc = CTX64(c, BT_PC), info = CTX64(c, BT_FINFO);
   __atomic_store_n(&c->in_code, 0, __ATOMIC_SEQ_CST);
   if (c->tlb_seen != tlb_flush_current()) flush_progress();
   if (one && (reason == BT_EXIT_POLL || reason == BT_EXIT_MISS)) return step && CTX64(c, BT_LINK) ? stepped(c, out) : 0;
@@ -930,27 +1036,39 @@ static int bt_pass(bt_cpu_t *c, int step, vcpu_exit_t *out) {
     uint64_t site = CTX64(c, BT_LINK);
     if (pc & 3) { *out = fault((0x22ull << 26) | (1ull << 25), pc, pc); return 1; }
     bt_mm_t *b = bt_mm(c->mm);
-    pthread_mutex_lock(&b->lock);
-    if (bt_break_at(b, pc)) {
+    bt_block_t *x = find(b, pc);
+    if (!x || site) {
+      uint64_t esr = 0, far = 0;
+      int fresh = 0;
+      pthread_mutex_lock(&b->lock);
+      if (bt_break_at(b, pc)) {
+        pthread_mutex_unlock(&b->lock);
+        if (own_break(c, pc)) { *out = fault((0x30ull << 26) | (1ull << 25) | 0x22, 0, pc); return 1; }
+        c->once = 1;  // (another task's)
+        return 0;
+      }
+      x = find(b, pc);
+      if (!x && !b->nbreaks) {  // (other vCPUs go on meanwhile)
+        uint64_t seq = b->seq;
+        pthread_mutex_unlock(&b->lock);
+        bt_block_t *made = bt_translate(c->mm, pc, 0, &esr, &far);
+        pthread_mutex_lock(&b->lock);
+        x = find(b, pc);
+        if (!x && made && b->seq == seq) x = made, fresh = 1;
+        // (else one left in the arena until its flush)
+      }
+      if (!x && bt_break_at(b, pc)) { pthread_mutex_unlock(&b->lock); return 0; }
+      if (!x && (x = bt_translate(c->mm, pc, 1, &esr, &far))) fresh = 1;
+      if (fresh) { insert_locked(b, x); __atomic_add_fetch(&translated, 1, __ATOMIC_RELAXED); }
+      if (x && site) chain_locked(site, x);
       pthread_mutex_unlock(&b->lock);
-      if (own_break(c, pc)) { *out = fault((0x30ull << 26) | (1ull << 25) | 0x22, 0, pc); return 1; }
-      c->once = 1;  // (another task's)
-      return 0;
+      if (!x) { *out = fault(esr, far, pc); return 1; }
     }
-    bt_block_t *x = lookup_locked(b, pc);
-    uint64_t esr = 0, far = 0;
-    if (!x) {
-      x = bt_translate(c->mm, pc, &esr, &far);
-      if (x) { insert_locked(b, x); __atomic_add_fetch(&translated, 1, __ATOMIC_RELAXED); }
-    }
-    if (x && site) chain_locked(site, x);
-    pthread_mutex_unlock(&b->lock);
-    if (!x) { *out = fault(esr, far, pc); return 1; }
     CTX64(c, bt_jc_slot(pc)) = pc;
     CTX64(c, bt_jc_slot(pc) + 8) = (uint64_t)(uintptr_t)x->entry;
     return 0;
   }
-  case BT_EXIT_ICIVAU: ic_ivau(c, CTX64(c, BT_FVA) & ~(PG - 1)); return step ? stepped(c, out) : 0;
+  case BT_EXIT_ICIVAU: ic_ivau(c, CTX64(c, BT_FVA)); return step ? stepped(c, out) : 0;
   case BT_EXIT_SVC: *out = fault((0x15ull << 26) | (1ull << 25) | (info & 0xFFFF), 0, pc); return 1;
   case BT_EXIT_BRK: *out = fault((0x3Cull << 26) | (1ull << 25) | (info & 0xFFFF), 0, pc); return 1;
   case BT_EXIT_SYSREG: *out = fault(info, 0, pc); return 1;
@@ -965,8 +1083,8 @@ static int one_block(bt_cpu_t *c, vcpu_exit_t *out) {
   if (pc & 3) { *out = fault((0x22ull << 26) | (1ull << 25), pc, pc); return 0; }
   bt_mm_t *b = bt_mm(c->mm);
   pthread_mutex_lock(&b->lock);
-  bt_block_t *x = lookup_locked(b, pc | BT_ONE);
-  if (!x && (x = bt_translate(c->mm, pc | BT_ONE, &esr, &far))) insert_locked(b, x);
+  bt_block_t *x = find(b, pc | BT_ONE);
+  if (!x && (x = bt_translate(c->mm, pc | BT_ONE, 1, &esr, &far))) insert_locked(b, x);
   pthread_mutex_unlock(&b->lock);
   if (!x) { *out = fault(esr, far, pc); return 0; }
   CTX64(c, bt_jc_slot(pc)) = pc;
@@ -978,9 +1096,6 @@ void bt_step(vcpu_t *cpu, int on) { cpu->step = on; }
 vcpu_exit_t bt_run(vcpu_t *cpu) {
   bt_cpu_t *c = cpu->state;
   bt_self = c;
-  // (a page-crossing access bounced in an earlier run has not run yet: a signal came between, or the state was
-  // set anew; it bounces again, never finds what was read before)
-  CTX64(c, BT_BOUNCE_ON) = 0;
   vcpu_exit_t out;
   for (;;) {
     gate_enter(c);

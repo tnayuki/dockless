@@ -35,6 +35,7 @@ void vcpu_debug(vcpu_t *cpu, const vcpu_debug_t *d, uint32_t gen);
 void vcpu_breaks(mm_t *m, const uint64_t *pc, int n);
 void vcpu_kick(vcpu_t *cpu);
 void vcpu_kick_all(void);  // every vCPU out of guest code once (memory pressure: their flushes, memory.c)
+void vcpu_split_lock(vcpu_t *cpu);  // the engine is about to make a locked operation the CPU would not: no vCPU makes a misaligned ordered access itself from here on (Hypervisor.framework's make plain ones, which this does not stop)
 void vcpu_flush(vcpu_t *cpu, uint64_t lo, uint64_t hi);  // invalidate translations (those of [lo, hi) at least) before resuming EL0; tlb_flush_done once every vCPU has
 
 void vcpu_get_regs(vcpu_t *cpu, regs_t *r);

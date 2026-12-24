@@ -104,7 +104,8 @@ vCPU has passed the `dsb`.
 ## The translator
 
 The translator runs guest code on the task's own host thread, a block at a time. A block is
-up to 64 instructions of one guest page, ending at a branch, `isb`, `svc` or `brk`. A direct
+up to 64 instructions of one guest page, ending at an unconditional branch, `isb`, `svc` or `brk`.
+It goes on past a conditional branch, whose taken side is an exit after the block's code. A direct
 branch's exit is a site the run loop chains straight to the target's block once it has been
 translated (one `b` replacing another, safe while other threads run it); an indirect branch
 looks the PC up in a 16384-entry jump cache in the vCPU's context right at its own site, so
@@ -132,13 +133,13 @@ from the host's `hw.optional.arm.*` features with SVE, SME, MTE, pointer authent
 the random-number instructions hidden; pointer-authentication hints are NOPs. Counter reads (`CNTVCT_EL0`, `CNTFRQ_EL0`, and
 `CNTPCT_EL0` turned into `CNTVCT_EL0`) are copied, so the guest reads the dockless process's own counter, whose base
 need not be `mach_absolute_time`'s; the [vDSO](vdso.md)'s data page is drawn against that counter in this mode. `CTR_EL0`
-says DIC=0, so a JIT issues `ic ivau`, which drops the translations of that page, and of
-any other page, in any address space, whose code came from the same physical page. A W^X JIT
+says DIC=0, so a JIT issues `ic ivau`, which drops the blocks with code in that cache line, and
+those of any other page, in any address space, whose code came from the same physical line. A W^X JIT
 writes and flushes through one mapping and runs another, and processes share a JIT's buffer,
 as a physically indexed, inner-shareable instruction cache allows.
 `wfe` and `wfi` become `yield`. TSO is refused: x86 tasks get FEX's own ordering instead
-(`CONFIG_TSOENABLED`), and the code FEX publishes or patches drops the translations of its
-pages, as the guest's own `ic ivau` would. FEX takes the features it may emit from the same ID
+(`CONFIG_TSOENABLED`), and the code FEX publishes or patches drops the blocks made of those
+bytes from the host, so FEX's dispatcher is given no lines to `ic ivau`. FEX takes the features it may emit from the same ID
 registers the translator shows a program, not from Hypervisor.framework's configuration, which a
 Mac without it does not have. A CI runner is such a Mac: the integration tests run there under
 the translator, and only the comparison with the hardware is skipped.
@@ -155,15 +156,25 @@ reading the engine's memory.
 Accesses that must stay within 16 bytes (atomics, exclusives, ordered accesses) are checked
 and fault with an alignment status, as does an access based on an SP that is not 16-byte
 aligned (SCTLR_EL1.SA0, as Linux sets it); an ordinary access crossing a page goes through a
-bounce buffer in the context, dropping the two pages' entries so the access misses again and
-finds it. The bounced bytes count only within the run that read them: a signal, or new register
-state, in between, and the access bounces again. A store runs into the buffer, and the host copies
-it out after both pages check writable; should another thread have taken one away meanwhile, the
+bounce buffer in the context: the host fills it for a load, and copies it out after a store,
+once both pages check writable; should another thread have taken one away meanwhile, the
 store faults as itself, its base register put back from before its writeback. Exclusives become compare-and-swap on the host address the load-exclusive saw. The
 registers an access borrows are spilled to the context once for a run of accesses and of the
 instructions between them that name none of them; a branch, an exit or an instruction naming
 one restores them. A run's exits restore them too, and a copied instruction's SIGILL takes them
 from the spill slots.
+
+An access that misses leaves for the run loop with little code of its own: its description
+(`bt_mem_t`) lies in the arena behind the branch out, and the host reads there what the access
+is and which registers are spilled. Once the TLB has the page the vCPU goes back in behind
+that description, to the access itself, still in the pass it was in. Only a fault, or an access
+to a page with a watched byte, restores the guest's state and starts again from its PC.
+In FEX's code an ordered load or store (`ldapr`, `ldapur`, `stlr`, `stlur`) that crosses 16
+bytes within a page becomes a plain access with a `dmb`, as FEX's own handler makes it on
+Linux. Across pages, and for atomics, it still faults and the engine performs it
+([x86.md](x86.md)). The engine's lock is what keeps a store from being lost inside such an atomic,
+so before the first one every vCPU is told to leave all of these accesses to the engine, for good
+(`vcpu_split_lock`).
 
 A kick sets `POLL`, which the next dispatch sees, so a tight loop leaves within a block.
 `vcpu_flush` carries the range of the entries the task changed (`tlb_changed_at`; all of them
@@ -177,9 +188,17 @@ broadcast `tlbi` would, since a fast entry lets another vCPU run on past its `PO
 exit that reads or writes guest memory from the host counts as being in translated code, so a
 chunk freed meanwhile waits for it too. Code invalidation (unmapping, copy-on-write, `madvise`, `ic ivau`) drops blocks
 from the address space's index, unchains the exits chained to them and bumps its generation,
-recording the pages each generation took. A vCPU that sees a new one drops its jump cache
-entries for those pages, or all of them when it is more than 16 generations behind. A dropped
-block's code stays in the arena, since a vCPU may still be running it.
+recording where the blocks each generation took start. Only blocks with code in the changed bytes
+go. FEX appends its translations to a page that already runs and patches a branch at a time, and
+dropping the whole page each time had most of a starting JVM's code translated over and over.
+A vCPU that sees a new generation drops its jump cache entries for those blocks, or all of them
+when it is more than 1024 generations behind. A dropped block's code stays in the arena, since a
+vCPU may still be running it. A task that gives its vCPU up for a wait gets one back that ran the
+same address space, if there is one, and catches up from there instead of with both caches empty.
+
+A miss looks its target up in the address space's index without the lock. A new block is translated
+outside the lock too, and thrown away if any code of the address space was invalidated meanwhile
+(`seq`): then it is made again under the lock, as it always is while there are breakpoints.
 
 The decoder follows the hardware where the architecture leaves a choice: fields that should be
 ones are ignored for exclusive and ordered accesses and required for compare-and-swap, and the

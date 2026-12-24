@@ -335,6 +335,7 @@ struct fex_context {
     U site = at.site;
     sys_icache_invalidate(dest, sizeof *dest);
     bt_mm_invalidate(space, site, site + 4);
+    if (vcpu_translate) return;  // (no guest alias to synchronize: the translator's copies are gone)
     // Also synchronize the guest alias on the next dispatcher entry. Bound
     // the list even for a single munmap affecting many thousands of exits.
     U line = site & ~63ULL;
@@ -1042,7 +1043,7 @@ static int step(fex_thread *t, regs_t *r, pthread_mutex_t *lock) {
   U dest = c->step_code(t);
   c->publish(dest, out.arm.data(), out.arm.size(), PROT_READ | PROT_EXEC);
   r->x[1] = dest;
-  r->x[0] = (out.arm.size() + 63) / 64;
+  r->x[0] = vcpu_translate ? 0 : (out.arm.size() + 63) / 64;
   t->step_rip = pc;
   t->step_end = out.end;
   store(step_way(t), {dest, pc});
@@ -1081,9 +1082,10 @@ static int lookup(fex_thread *t, regs_t *r, pthread_mutex_t *lock) {
       }
       c->publish(dest, arm, size, PROT_READ | PROT_EXEC);
       c->next_code += size;
-      // A 64-byte step covers both 64 and 128 byte I-cache lines.
+      // A 64-byte step covers both 64 and 128 byte I-cache lines. The translator has none: publish
+      // has dropped its copies.
       r->x[1] = dest & ~63ULL;
-      r->x[0] = (c->next_code - r->x[1] + 63) / 64;
+      r->x[0] = vcpu_translate ? 0 : (c->next_code - r->x[1] + 63) / 64;
       for (auto &op : ops)
         c->fault_pc.push_back({dest + op.HostEntryOffset, pc + op.GuestEntryOffset});
       if (auto in = c->incoming.find(pc); in != c->incoming.end())
