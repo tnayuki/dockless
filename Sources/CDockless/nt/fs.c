@@ -7,6 +7,7 @@
 #include "nt.h"
 #include "../sys/sys.h"
 
+#define ELOOP_L 40  // (Linux's, as ov_resolve gives it)
 static int layers(void) { return sys_ov_on(); }
 
 static void from_lstat(const struct lstat *l, struct stat *st) {
@@ -33,7 +34,6 @@ static void entry_stat(struct ovr *o, struct stat *st) {
     st->st_size = hs.st_size;
     st->st_mtimespec = hs.st_mtimespec;
     st->st_atimespec = hs.st_atimespec;
-    st->st_mode = (st->st_mode & ~0777) | (hs.st_mode & 0777);
   }
 }
 
@@ -93,12 +93,75 @@ static int mounted(struct ovr *o, char *canon, size_t cn) {
 
 // rel to the layers' entry (o) and its path there as rel is (canon, without the leading slash): 0 there;
 // -ENOENT not, canon what it would be (its directory's as found, its name as asked); -ENOTDIR its directory not
-static int find(const char *rel, struct ovr *o, char *canon, size_t cn) {
+static int find_at(const char *rel, struct ovr *o, char *canon, size_t cn, int links);
+static int find(const char *rel, struct ovr *o, char *canon, size_t cn) { return find_at(rel, o, canon, cn, 0); }
+
+// ---- links: a reparse point is a symbolic link of the layers', its target as Linux's are ("/dir/x", "../x"), so
+// the lookups follow it; what it was made with (its REPARSE_DATA_BUFFER, after a byte: 1 a directory's) in REPARSE.
+// One of the image's has none, and its target may be as Windows writes it. The tags of none that lead anywhere are
+// links to nowhere
+#define REPARSE "user.dockless.reparse"
+static ssize_t link_target(struct ovr *o, char *t, size_t n) {
+  ssize_t k;
+  if (o->host[0]) k = readlink(o->host, t, n - 1);
+  else if (o->where == 2) {
+    size_t l;
+    const char *p = idx_link(o->e, &l);
+    if (l >= n) return -ENAMETOOLONG;
+    memcpy(t, p, l);
+    k = (ssize_t)l;
+  } else if (sys_ns_on()) k = (ssize_t)ns_readlink(ov_ns(), o->ust.st_ino, t, n - 1);
+  else {
+    char hp[4096];
+    int r = ov_host_path(AT_FDCWD, o->canon, 0, 0, hp);
+    if (r) return r;
+    k = readlink(hp, t, n - 1);
+  }
+  if (k >= 0) t[k] = 0;
+  return k;
+}
+static ssize_t link_data(struct ovr *o, uint8_t *b, size_t n) {
+  if (o->host[0]) return getxattr(o->host, REPARSE, b, n, 0, XATTR_NOFOLLOW);
+  if (o->where == 2) return (ssize_t)idx_getxattr(o->e, REPARSE, b, n);
+  if (sys_ns_on()) return (ssize_t)ns_getxattr(ov_ns(), o->ust.st_ino, REPARSE, b, n);
+  char hp[4096];
+  return ov_host_path(AT_FDCWD, o->canon, 0, 0, hp) ? -1 : getxattr(hp, REPARSE, b, n, 0, XATTR_NOFOLLOW);
+}
+// the target t of a link in directory cur ("/a/b", "" the root), with what comes after it, as a path under C:
+static int link_path(const char *cur, char *t, const char *rest, char *out, size_t n) {
+  for (char *c = t; *c; c++) if (*c == '\\') *c = '/';
+  if (!strncmp(t, "/??/", 4) || !strncmp(t, "//?/", 4)) t += 4;
+  if ((t[0] | 0x20) == 'c' && t[1] == ':') t += 2, cur = "";
+  else if (!strncasecmp(t, NT_VOLUME, sizeof NT_VOLUME - 1)) t += sizeof NT_VOLUME - 1, cur = "";
+  else if (t[0] == '/') cur = "";
+  char all[8192];
+  if (snprintf(all, sizeof all, "%s/%s/%s", cur, t, rest) >= (int)sizeof all) return -ENAMETOOLONG;
+  size_t k = 0;
+  for (char *s = all, *e; *s; s = e + (*e != 0)) {
+    if (!(e = strchr(s, '/'))) e = s + strlen(s);
+    size_t l = (size_t)(e - s);
+    if (!l || (l == 1 && *s == '.')) continue;
+    if (l == 2 && s[0] == '.' && s[1] == '.') {
+      while (k && out[k - 1] != '/') k--;
+      if (k) k--;
+      continue;
+    }
+    if (k + l + 2 > n) return -ENAMETOOLONG;
+    if (k) out[k++] = '/';
+    memcpy(out + k, s, l);
+    k += l;
+  }
+  out[k] = 0;
+  return 0;
+}
+
+static int find_at(const char *rel, struct ovr *o, char *canon, size_t cn, int links) {
   char g[4096];
   snprintf(g, sizeof g, "/%s", rel);
   int r0 = ov_resolve(g, 1, o);
   if (found(r0, o)) { strlcpy(canon, o->canon + 1, cn); return 0; }
   if (in_mount(r0, o)) return mounted(o, canon, cn);
+  if (r0 == -ELOOP_L) return -ELOOP;
   char cur[4096] = "";
   for (const char *s = rel; *s;) {
     const char *e = strchr(s, '/');
@@ -117,6 +180,14 @@ static int find(const char *rel, struct ovr *o, char *canon, size_t cn) {
       snprintf(g, sizeof g, "%s%s%s", o->canon, e ? "/" : "", e ? e + 1 : "");
       if (!in_mount(ov_resolve(g, 1, o), o)) return -ENOENT;
       return mounted(o, canon, cn);
+    }
+    struct ovr l;
+    char t[4096], to[4096];
+    if (!ok && found(ov_resolve(g, 0, &l), &l) && S_ISLNK(mode_of(&l)) && link_target(&l, t, sizeof t) >= 0) {
+      // (a link whose target is not there as it is written: looked for in any case)
+      if (links == 32) return -ELOOP;
+      int lr = link_path(cur, t, e ? e + 1 : "", to, sizeof to);
+      return lr ? lr : find_at(to, o, canon, cn, links + 1);
     }
     if (!ok) {
       if (*cur) snprintf(canon, cn, "%s/%s", cur + 1, name);
@@ -138,6 +209,171 @@ static int find(const char *rel, struct ovr *o, char *canon, size_t cn) {
 
 // the engine's own program (nt/http.c's), in System32 as far as it is asked for by its name: its host path
 static const char *own(const char *rel) { return strcasecmp(rel, "Windows/System32/dockless-tls.exe") ? NULL : nt_tls_path(); }
+
+// an entry itself, a link not followed: as nt_fs_find, a link's st with st_flags whether it is a directory's
+// (NT_LINK_DIR) and st_gen its reparse tag
+static void link_stat(struct ovr *o, struct stat *st) {
+  uint8_t b[16384 + 9];
+  ssize_t k = link_data(o, b, sizeof b);
+  struct stat to;
+  char p[4096];
+  st->st_size = 0;
+  st->st_flags = 0;
+  st->st_gen = 0xa000000c;
+  if (k >= 9) {
+    st->st_flags = b[0] ? NT_LINK_DIR : 0;
+    memcpy(&st->st_gen, b + 1, 4);
+  } else if (strlcpy(p, o->canon + 1, sizeof p) < sizeof p && !nt_fs_find(p, sizeof p, &to) && S_ISDIR(to.st_mode)) st->st_flags = NT_LINK_DIR;
+}
+static int find_entry(const char *rel, struct ovr *o, char *canon, size_t cn) {
+  char g[4096], dir[4096], real[256];
+  if (!*rel) return find(rel, o, canon, cn);
+  snprintf(g, sizeof g, "/%s", rel);
+  int r = ov_resolve(g, 0, o);
+  if (!found(r, o) && !in_mount(r, o)) {
+    strlcpy(dir, rel, sizeof dir);
+    char *s = strrchr(dir, '/');
+    const char *name = s ? s + 1 : dir;
+    if (s) *s = 0;
+    r = find(s ? dir : "", o, canon, cn);
+    if (r) return r == -ENOENT ? -ENOTDIR : r;
+    if (!in_mount(1, o) && !S_ISDIR(mode_of(o))) return -ENOTDIR;
+    char at[4096];
+    snprintf(at, sizeof at, "%s%s", *canon ? "/" : "", canon);
+    snprintf(g, sizeof g, "%s/%s", at, s ? name : rel);
+    r = ov_resolve(g, 0, o);
+    if (!found(r, o) && !in_mount(r, o)) {
+      if (dir_match(*at ? at : "/", s ? name : rel, real)) { strlcpy(canon, g + 1, cn); return -ENOENT; }
+      snprintf(g, sizeof g, "%s/%s", at, real);
+      r = ov_resolve(g, 0, o);
+      if (!found(r, o) && !in_mount(r, o)) { strlcpy(canon, g + 1, cn); return -ENOENT; }
+    }
+  }
+  if (in_mount(r, o)) {
+    struct stat st;
+    strlcpy(canon, o->canon + 1, cn);
+    return lstat(o->host, &st) ? (errno == ENOENT ? mounted(o, canon, cn) : -errno) : 0;
+  }
+  strlcpy(canon, o->canon + 1, cn);
+  return 0;
+}
+int nt_fs_entry(char *rel, size_t n, struct stat *st) {
+  if (own(rel) || !layers()) return nt_fs_find(rel, n, st);
+  struct ovr o;
+  char canon[4096];
+  int r = find_entry(rel, &o, canon, sizeof canon);
+  if (strlcpy(rel, canon, n) >= n) return -ENAMETOOLONG;
+  if (r) return r;
+  if (o.host[0]) { if (lstat(o.host, st)) return -errno; }
+  else entry_stat(&o, st);
+  if (S_ISLNK(st->st_mode)) link_stat(&o, st);
+  return 0;
+}
+
+// a link, or one it leads to, whose target ends in a separator or which is a junction: a directory's name
+int nt_fs_link_slash(const char *rel) {
+  char at[4096], dir[4096], t[4096], to[4096];
+  if (strlcpy(at, rel, sizeof at) >= sizeof at) return 0;
+  for (int i = 0; i < 32; i++) {
+    struct stat st;
+    struct ovr o;
+    ssize_t k;
+    if (nt_fs_entry(at, sizeof at, &st) || !S_ISLNK(st.st_mode)) return 0;
+    if (st.st_gen == 0xa0000003) return 1;
+    uint8_t b[16384 + 8];  // (its target as it was given: the layers' link has it without)
+    uint16_t at_end[2], c;
+    if ((k = nt_fs_reparse(at, b, sizeof b)) < 20) return 0;
+    memcpy(at_end, b + 8, 4);
+    size_t e = 20u + at_end[0] + at_end[1];
+    if (st.st_gen != 0xa000000c || at_end[1] < 2 || e > (size_t)k) return 0;
+    memcpy(&c, b + e - 2, 2);
+    if (c == '/' || c == '\\') return 1;
+    if (find_entry(at, &o, to, sizeof to) || link_target(&o, t, sizeof t) <= 0) return 0;
+    strlcpy(dir, o.canon, sizeof dir);
+    *strrchr(dir, '/') = 0;
+    if (link_path(dir, t, "", at, sizeof at)) return 0;
+  }
+  return 0;
+}
+
+// a link's reparse data (in b, its length), one of the image's made up from its target: a symbolic link's
+ssize_t nt_fs_reparse(const char *rel, uint8_t *b, size_t n) {
+  struct ovr o;
+  char canon[4096], t[4096];
+  if (!layers()) return -EINVAL;
+  int r = find_entry(rel, &o, canon, sizeof canon);
+  if (r) return r;
+  uint8_t d[16384 + 9];
+  ssize_t k = link_data(&o, d, sizeof d);
+  if (k >= 9) {
+    if ((size_t)k - 1 > n) return -ERANGE;
+    memcpy(b, d + 1, (size_t)k - 1);
+    return k - 1;
+  }
+  k = link_target(&o, t, sizeof t);
+  if (k < 0) return -EINVAL;
+  for (char *c = t; *c; c++) if (*c == '/') *c = '\\';
+  const char *p = t;
+  if (!strncmp(p, "\\\\?\\", 4) || !strncmp(p, "\\??\\", 4)) p += 4;
+  int drive = isalpha((uint8_t)p[0]) && p[1] == ':', rooted = !drive && *p == '\\';
+  char sub[4200], print[4200];
+  snprintf(print, sizeof print, "%s%s", rooted ? "C:" : "", p);
+  snprintf(sub, sizeof sub, "%s%s", drive || rooted ? "\\??\\" : "", print);
+  uint16_t w[9000];
+  size_t ns = nt_utf16(sub, w, 4400), np = nt_utf16(print, w + ns, 4400), len = 20 + 2 * (ns + np);
+  if (len > n) return -ERANGE;
+  uint32_t tag = 0xa000000c, relative = !(drive || rooted);
+  uint16_t h[6] = {(uint16_t)(len - 8), 0, 0, (uint16_t)(2 * ns), (uint16_t)(2 * ns), (uint16_t)(2 * np)};
+  memcpy(b, &tag, 4);
+  memcpy(b + 4, h, 12);
+  memcpy(b + 16, &relative, 4);
+  memcpy(b + 20, w, 2 * (ns + np));
+  return (ssize_t)len;
+}
+
+// the entry rel (an empty file, an empty directory or a link) made a link, with the reparse data b
+int nt_fs_set_reparse(const char *rel, const uint8_t *b, size_t n, int dir) {
+  if (!layers()) return -ENOTSUP;
+  uint32_t tag;
+  memcpy(&tag, b, 4);
+  char t[4096] = "/??/reparse";  // (nowhere)
+  if (tag == 0xa000000c || tag == 0xa0000003) {
+    size_t at = tag == 0xa000000c ? 20 : 16;
+    uint16_t off, len;
+    if (n < at) return -EINVAL;
+    memcpy(&off, b + 8, 2);
+    memcpy(&len, b + 10, 2);
+    if (at + off + len > n) return -EINVAL;
+    uint16_t w[8192];
+    memcpy(w, b + at + off, len & ~1u);
+    if (nt_utf8(w, len / 2, t, sizeof t) < 0) return -ENAMETOOLONG;
+    for (char *c = t; *c; c++) if (*c == '\\') *c = '/';
+    char *p = t;
+    if (!strncmp(p, "/??/", 4) && (p[4] | 0x20) == 'c' && p[5] == ':') p += 6;  // (C:'s root is the container's)
+    else if (!strncasecmp(p, "/??/" NT_VOLUME, sizeof "/??/" NT_VOLUME - 1)) p += sizeof "/??/" NT_VOLUME - 1;
+    if (!*p) p = "/";
+    memmove(t, p, strlen(p) + 1);
+    size_t k = strlen(t);
+    while (k > 1 && t[k - 1] == '/') t[--k] = 0;
+  }
+  uint8_t *x = malloc(n + 1);
+  if (!x) return -ENOMEM;
+  x[0] = (uint8_t)dir;
+  memcpy(x + 1, b, n);
+  char g[4096], hp[4096];
+  snprintf(g, sizeof g, "/%s", rel);
+  struct ovr o;
+  int r = nt_fs_remove(rel);
+  if (r) { free(x); return r; }
+  if (in_mount(ov_resolve(g, OV_CREATE, &o), &o)) r = symlink(t, o.host) || setxattr(o.host, REPARSE, x, n + 1, 0, XATTR_NOFOLLOW) ? -errno : 0;
+  else if (sys_ns_on()) {
+    uint64_t ino;
+    if (!(r = ov_ns_create_at(&o, S_IFLNK | 0777, 0, t, NULL, &ino))) r = ns_setxattr(ov_ns(), ino, REPARSE, x, n + 1, 0);
+  } else if (!(r = ov_host_path(AT_FDCWD, g, 0, 1, hp))) r = symlink(t, hp) || setxattr(hp, REPARSE, x, n + 1, 0, XATTR_NOFOLLOW) ? -errno : 0;
+  free(x);
+  ov_bump();
+  return r;
+}
 
 int nt_fs_find(char *rel, size_t n, struct stat *st) {
   if (own(rel)) return stat(own(rel), st) ? -errno : 0;
@@ -340,6 +576,31 @@ int nt_fs_utimes(const char *rel, const struct timespec ts[2]) {
   return r;
 }
 
+// a path's read-only attribute, as Linux's chmod: 0 or -errno
+int nt_fs_read_only(const char *rel, int on) {
+  struct stat st;
+  char at[4096], g[4096], hp[4096];
+  if (strlcpy(at, rel, sizeof at) >= sizeof at) return -ENAMETOOLONG;
+  int r = nt_fs_entry(at, sizeof at, &st);
+  if (r) return r;
+  mode_t m = on ? st.st_mode & 07555 : (st.st_mode & 07777) | 0200;
+  if (!layers()) return S_ISREG(st.st_mode) && fchmodat(self->nt->root, at, m, AT_SYMLINK_NOFOLLOW) ? -errno : 0;
+  snprintf(g, sizeof g, "/%s", at);
+  struct ovr o;
+  if (in_mount(r = ov_resolve(g, OV_ENTRY, &o), &o)) {  // (a directory's or a link's not kept there: the host's would lose more)
+    if (mount_ro(&o)) return -EROFS;
+    return S_ISREG(st.st_mode) && fchmodat(AT_FDCWD, o.host, m, AT_SYMLINK_NOFOLLOW) ? -errno : 0;
+  }
+  if (!found(r, &o)) return r < 0 ? r : -ENOENT;
+  uint64_t ino;
+  if (!S_ISREG(st.st_mode)) {
+    if (!sys_ns_on() || (r = ov_ns_entry(AT_FDCWD, g, 0, &ino, NULL))) return r < 0 ? r : 0;
+    r = ns_chmod(ov_ns(), ino, m);
+  } else if (!(r = ov_host_path(AT_FDCWD, g, 0, 1, hp))) r = set_mode(hp, -1, m) ? -errno : 0;
+  ov_bump();
+  return r;
+}
+
 // a mount's place, or a path in a read-only mount: not removed (Windows' delete refused)
 int nt_fs_undeletable(const char *rel) {
   if (!layers()) return 0;
@@ -392,6 +653,8 @@ int nt_fs_list(const char *rel, nt_dent **out, int *n) {
     for (struct dirent *e; (e = readdir(d));) {
       struct stat st;
       if (fstatat(dirfd(d), e->d_name, &st, AT_SYMLINK_NOFOLLOW)) continue;
+      char p[2048];
+      if (mounted_dir && S_ISLNK(st.st_mode) && snprintf(p, sizeof p, "%s/%s", rel, e->d_name) < (int)sizeof p) nt_fs_entry(p, sizeof p, &st);
       if (k == cap) l = realloc(l, (size_t)(cap = cap ? 2 * cap : 64) * sizeof *l);
       strlcpy(l[k].name, e->d_name, sizeof l[k].name);
       l[k++].st = st;
@@ -414,6 +677,7 @@ int nt_fs_list(const char *rel, nt_dent **out, int *n) {
       struct ovr e;
       snprintf(p, sizeof p, "%s/%s", o.cl > 1 ? o.canon : "", d[i].name);
       if (!found_or_mounted(ov_resolve(p, 0, &e), &e, &l[k].st)) continue;  // (a mount's place: the host's directory)
+      if (S_ISLNK(l[k].st.st_mode)) link_stat(&e, &l[k].st);
       strlcpy(l[k].name, d[i].name, sizeof l[k].name);
       k++;
     }

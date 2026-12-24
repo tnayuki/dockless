@@ -10,6 +10,8 @@
 #define NT_DENIED 0xc0000022u
 #define NT_NOT_DIR 0xc0000103u
 #define NT_IS_DIR 0xc00000bau
+#define NT_BAD_NAME 0xc0000033u  // STATUS_OBJECT_NAME_INVALID
+#define NT_CANNOT_DELETE 0xc0000121u
 #define NT_END 0xc0000011u
 #define NT_NO_MORE 0x80000006u
 #define NT_NO_SUCH 0xc000000fu
@@ -234,6 +236,7 @@ static uint32_t status_of(int e) {
     case ENOSPC: return 0xc000007fu;
     case EROFS: return NT_DENIED;  // (a read-only mount's file written, as Windows answers it)
     case EXDEV: return 0xc00000d4u;  // STATUS_NOT_SAME_DEVICE: a rename out of a mount or into one
+    case ELOOP: return 0xc0000280u;  // STATUS_REPARSE_POINT_NOT_RESOLVED
     case EBUSY: return 0xc0000043u;  // STATUS_SHARING_VIOLATION: a mount's place removed
     default: return 0xc0000001u;
   }
@@ -252,9 +255,13 @@ int nt_relative(const char *win, char *out, size_t n) {
 }
 
 // An object name (and the directory it is relative to) as a path under C:, or what it names otherwise
-enum { P_FILE, P_KNOWN, P_DEVICE, P_OTHER };
+// (P_DOTS: a whole one with "." or ".." in it, which are Win32's to resolve and names no file can have here)
+enum { P_FILE, P_KNOWN, P_DEVICE, P_OTHER, P_DOTS };
+static int path_slash;  // the last nt_path's name ended in a separator: a directory's alone
+static int path_volume;  // it was the drive itself, with no separator (\\.\C:): the volume, not its root directory
 static int nt_path(uint64_t oa, char *out, size_t n, char *full, size_t fn) {
   char name[2048];
+  path_slash = path_volume = 0;
   if (!oa || nt_string(nt_u64(oa + 0x10), name, sizeof name)) return -1;
   uint64_t dir = nt_u64(oa + 8);
   if (full) snprintf(full, fn, "%s", name);
@@ -266,11 +273,16 @@ static int nt_path(uint64_t oa, char *out, size_t n, char *full, size_t fn) {
     snprintf(out, n, "%s%s%s", d->path, *d->path && *name ? "/" : "", name);
   } else {
     const char *p = name;
-    static const char *const drive[] = {"\\??\\C:", "\\DosDevices\\C:", "\\GLOBAL??\\C:", "\\Device\\HarddiskVolume3"};
+    static const char *const drive[] = {"\\??\\C:", "\\DosDevices\\C:", "\\GLOBAL??\\C:", "\\Device\\HarddiskVolume3", "\\??\\" NT_VOLUME};
     int found = 0;
     for (unsigned i = 0; i < sizeof drive / sizeof *drive && !found; i++) {
       size_t l = strlen(drive[i]);
       if (!strncasecmp(p, drive[i], l) && (p[l] == '\\' || !p[l])) { p += l; found = 1; }
+    }
+    path_volume = found && !*p;
+    for (const char *c = found ? p : ""; (c = strchr(c, '\\'));) {
+      size_t k = strcspn(++c, "\\");
+      if ((k == 1 && *c == '.') || (k == 2 && c[0] == '.' && c[1] == '.')) return P_DOTS;
     }
     if (!found && !strncasecmp(p, "\\SystemRoot", 11) && (p[11] == '\\' || !p[11])) {
       snprintf(out, n, "Windows%s", p + 11);
@@ -287,6 +299,7 @@ static int nt_path(uint64_t oa, char *out, size_t n, char *full, size_t fn) {
   }
   for (char *c = out; *c; c++) if (*c == '\\') *c = '/';
   size_t l = strlen(out);
+  path_slash = l && out[l - 1] == '/';
   while (l && out[l - 1] == '/') out[--l] = 0;
   // "." and ".." stay inside C:
   char norm[2048] = "";
@@ -312,12 +325,14 @@ static uint64_t filetime(struct timespec ts) {
   return ((uint64_t)ts.tv_sec + 11644473600ull) * 10000000ull + (uint64_t)ts.tv_nsec / 100;
 }
 
+static int is_dir(const struct stat *st) { return S_ISDIR(st->st_mode) || (S_ISLNK(st->st_mode) && st->st_flags == NT_LINK_DIR); }
 static uint32_t attributes(const struct stat *st, const char *path) {
-  uint32_t a = S_ISDIR(st->st_mode) ? 0x10 : 0;
+  uint32_t a = (is_dir(st) ? 0x10 : 0) | (S_ISLNK(st->st_mode) ? 0x400 : 0);
   const char *b = strrchr(path, '/');
   b = b ? b + 1 : path;
   if (*b == '.' && b[1] && strcmp(b, "..")) a |= 2;
   if (!(st->st_mode & 0200)) a |= 1;
+  if (S_ISREG(st->st_mode)) a |= 0x20;  // (FILE_ATTRIBUTE_ARCHIVE, as every file NTFS writes: always, here)
   return a ? a : 0x80;
 }
 
@@ -345,6 +360,8 @@ static uint32_t missing(int e) { return status_of(-e); }
 
 // a handle's file: its attributes as its name has them (an image's file has no descriptor of its own)
 static int handle_stat(nt_handle *o, struct stat *st) {
+  char p[1024];
+  if (o->link) return strlcpy(p, o->path, sizeof p) >= sizeof p || nt_fs_entry(p, sizeof p, st) || !S_ISLNK(st->st_mode) ? -1 : 0;
   if (o->kind == NT_FILE && !nt_fs_stat(o->path, st)) return 0;
   return o->fd >= 0 ? fstat(o->fd, st) : -1;
 }
@@ -851,6 +868,71 @@ static void pipe_ready(nt_op *op) {
   nt_op_done(op, r < 0 ? 0xc000014bu : more ? 0x80000005u : 0, r > 0 ? (uint64_t)r : 0);  // (STATUS_PIPE_BROKEN)
 }
 
+// ---- sharing: the files open now, the container's processes' all, each with what it was opened for and what it lets
+// others open it for (1 read, 2 write, 4 delete). An open that asks for another's file in a way that one does not
+// share, or does not share what the other has, is refused. One opened for its attributes alone takes no part
+typedef struct nt_share {
+  int refs;  // the handles it is open by
+  char *path;
+  uint8_t has, lets;
+  struct nt_share *next;
+} nt_share;
+static nt_share *shares[256];
+static nt_share **share_bucket(const char *path) {
+  uint32_t h = 2166136261u;
+  for (; *path; path++) h = (h ^ (uint8_t)tolower((uint8_t)*path)) * 16777619u;
+  return &shares[(h ^ h >> 8 ^ h >> 16) & 255];
+}
+static uint8_t share_of(uint32_t access) {
+  if (access & 0x12000000) return 7;  // GENERIC_ALL, MAXIMUM_ALLOWED
+  return (uint8_t)((access & 0xa0000021u ? 1 : 0) | (access & 0x40000006u ? 2 : 0) | (access & 0x10000u ? 4 : 0));
+}
+static int share_refused(const char *path, uint8_t has, uint8_t lets) {
+  for (nt_share *s = has ? *share_bucket(path) : NULL; s; s = s->next)
+    if (((has & ~s->lets) || (s->has & ~lets)) && !strcasecmp(s->path, path)) return 1;
+  return 0;
+}
+static void share_add(nt_handle *o, uint8_t has, uint8_t lets) {
+  nt_share *s = has ? calloc(1, sizeof *s) : NULL, **b = share_bucket(o->path);
+  if (!s) return;
+  *s = (nt_share){1, strdup(o->path), has, lets, *b};
+  *b = o->share = s;
+}
+void nt_share_retain(nt_handle *o) { if (o->share) o->share->refs++; }
+static void share_unlink(nt_share *s) {
+  for (nt_share **p = share_bucket(s->path); *p; p = &(*p)->next) if (*p == s) { *p = s->next; break; }
+}
+static void share_closed(nt_handle *o) {
+  nt_share *s = o->share;
+  o->share = NULL;
+  if (!s || --s->refs > 0) return;
+  share_unlink(s);
+  free(s->path);
+  free(s);
+}
+// a name gone from its file (removed, or another's now): those open by it are nobody's in the way
+static void share_gone(const char *path) {
+  for (nt_share *s = *share_bucket(path); s; s = s->next) if (!strcasecmp(s->path, path)) s->has = 0, s->lets = 7;
+}
+// a file or a directory, with what is in it, by another name
+static void share_renamed(const char *from, const char *to) {
+  size_t l = strlen(from);
+  nt_share *moved = NULL;
+  for (int i = 0; i < 256; i++)
+    for (nt_share **p = &shares[i], *s; (s = *p);) {
+      if (strncasecmp(s->path, from, l) || (s->path[l] && s->path[l] != '/')) { p = &s->next; continue; }
+      *p = s->next;
+      s->next = moved, moved = s;
+    }
+  for (nt_share *s; (s = moved);) {
+    char *n = NULL;
+    moved = s->next;
+    if (asprintf(&n, "%s%s", to, s->path + l) >= 0) free(s->path), s->path = n;
+    nt_share **b = share_bucket(s->path);
+    s->next = *b, *b = s;
+  }
+}
+
 static uint32_t create(uint64_t *a, int open_only) {
   uint64_t hp = a[0], oa = a[2], io = a[3];
   uint32_t disp = open_only ? 1 : (uint32_t)a[7], opts = (uint32_t)(open_only ? a[5] : a[8]);
@@ -866,11 +948,15 @@ static uint32_t create(uint64_t *a, int open_only) {
       if (!strncasecmp(nm, "\\Device\\ConDrv\\", 15)) return nt_console_open(nm + 15, hp, io);
       if (!strcasecmp(nm, "\\??\\CONOUT$")) return nt_console_open("CurrentOut", hp, io);
       if (!strcasecmp(nm, "\\??\\CONIN$")) return nt_console_open("CurrentIn", hp, io);
+      if (!strcasecmp(nm, "\\??\\CON")) return nt_console_open(access & 0x40000002u ? "CurrentOut" : "CurrentIn", hp, io);
     }
   }
+  if ((opts & 0x41) == 0x41) return NT_INVALID;  // (a directory and not one)
   char rel[2048], full[2048];
-  int kind = nt_path(oa, rel, sizeof rel, full, sizeof full);
+  int kind = nt_path(oa, rel, sizeof rel, full, sizeof full), slash = path_slash;
   if (kind < 0) return NT_INVALID;
+  if (kind == P_DOTS) return NT_BAD_NAME;
+  if (path_volume && (access & 0xd2000007u)) return NT_DENIED;  // (the volume's own data: an administrator's)
   if (kind == P_KNOWN) { snprintf(full, sizeof full, NT_SYS "%s", rel); strlcpy(rel, full, sizeof rel); kind = P_FILE; }
   // the kernel's random numbers (ioctl below; \Device\CNG answers as KsecDD: combase cannot start COM in a
   // process without it), and Plug and Play's device, there with no devices to tell of
@@ -919,14 +1005,35 @@ static uint32_t create(uint64_t *a, int open_only) {
   for (const char *c = leaf; *c && !drive; c++)
     if ((unsigned char)*c < 32 || strchr("<>\"|?*:", *c)) {
       NT_LOG("  open %s: an invalid name\n", full);
-      return 0xc0000033u;  // STATUS_OBJECT_NAME_INVALID
+      return NT_BAD_NAME;
     }
   int flags = 0;
   // (the data written: a file of the image's copied up to the container's when opened)
   int wants_write = (access & (0x40000000 | 0x10000000 | 2 | 4)) != 0;
   struct stat st;
-  int e = nt_fs_find(rel, sizeof rel, &st), exists = !e;
+  char at[2048];
+  strlcpy(at, rel, sizeof at);
+  int e = nt_fs_entry(at, sizeof at, &st), exists = !e, link = exists && S_ISLNK(st.st_mode);
+  // OBJ_DONT_REPARSE: no link on the way, nor at its end unless that is what is opened
+  if ((nt_u32(oa + 0x18) & 0x1000) && ((link && !(opts & 0x200000) && disp != 2) || strcasecmp(at, rel))) return 0xc000050bu;  // STATUS_REPARSE_POINT_ENCOUNTERED
+  if (link && !(opts & 0x200000) && disp != 2) {  // FILE_OPEN_REPARSE_POINT: the link itself
+    if (st.st_gen != 0xa000000c && st.st_gen != 0xa0000003) return 0xc0000279u;  // STATUS_IO_REPARSE_TAG_NOT_HANDLED
+    slash |= nt_fs_link_slash(at);
+    e = nt_fs_find(rel, sizeof rel, &st), exists = !e, link = 0;
+  } else strlcpy(rel, at, sizeof rel);
+  if (link && (disp == 0 || disp == 4 || disp == 5)) {  // (replaced: a file in its place)
+    if (st.st_flags == NT_LINK_DIR) return NT_COLLISION;
+    if ((e = nt_fs_remove(rel))) return status_of(-e);
+    exists = link = 0;
+    e = -ENOENT;
+    disp = 5;
+  }
   if (e && e != -ENOENT) return missing(e);
+  if (slash && exists && !is_dir(&st)) return NT_NOT_DIR;  // ("file\": a directory's name)
+  if (slash && !exists && disp != 1 && disp != 4 && !(opts & 1)) return NT_BAD_NAME;
+  int read_only = exists && S_ISREG(st.st_mode) && !(st.st_mode & 0200);  // FILE_ATTRIBUTE_READONLY
+  if (read_only && (wants_write || disp == 0 || disp == 4 || disp == 5)) return NT_DENIED;
+  if (read_only && (opts & 0x1000)) return NT_CANNOT_DELETE;
   uint32_t info = 1;
   switch (disp) {
     case 1: if (!exists) return missing(e); break;
@@ -936,10 +1043,15 @@ static uint32_t create(uint64_t *a, int open_only) {
     case 0: case 5: flags |= O_CREAT | O_TRUNC; info = exists ? 3 : 2; break;
     default: return NT_INVALID;
   }
-  if (exists && S_ISDIR(st.st_mode) && (opts & 0x40)) return NT_IS_DIR;
+  if (exists && is_dir(&st) && (opts & 0x40)) return NT_IS_DIR;
   if (exists && S_ISDIR(st.st_mode) && (disp == 0 || disp == 5)) return NT_COLLISION;  // (a directory not replaced)
-  if (exists && !S_ISDIR(st.st_mode) && (opts & 1)) return NT_NOT_DIR;
-  int fd = -1, dir = (opts & 1) || (exists && S_ISDIR(st.st_mode));
+  if (exists && !is_dir(&st) && (opts & 1)) return NT_NOT_DIR;
+  uint8_t has = share_of(access | (opts & 0x1000 ? 0x10000 : 0)), lets = (uint8_t)a[open_only ? 4 : 6] & 7;
+  if (exists && share_refused(rel, has, lets)) {
+    NT_LOG("  open %s: shared otherwise\n", full);
+    return 0xc0000043u;  // STATUS_SHARING_VIOLATION
+  }
+  int fd = -1, dir = !link && ((opts & 1) || (exists && S_ISDIR(st.st_mode)));
   uint64_t base = 0, len = 0;
   if (dir) {
     if (!exists) {
@@ -947,7 +1059,7 @@ static uint32_t create(uint64_t *a, int open_only) {
       if (r) return missing(r);
       info = 2;
     }
-  } else {
+  } else if (!link) {
     if (wants_write || (flags & (O_CREAT | O_TRUNC))) flags |= O_RDWR;
     fd = nt_fs_open(rel, flags, &base, &len);
     if (fd == -EACCES && (flags & O_RDWR) && !(flags & (O_CREAT | O_TRUNC))) fd = nt_fs_open(rel, flags & ~O_RDWR, &base, &len);
@@ -962,11 +1074,14 @@ static uint32_t create(uint64_t *a, int open_only) {
   nt_handle *o = nt_get(h);
   o->image = (opts & 0x1000) != 0;  // FILE_DELETE_ON_CLOSE
   o->dir = dir;
+  o->link = link;
   o->base = base;
   o->len = len;
   o->access = access;
   o->mode = opts & 0x103e;
   o->wrote = exists && (flags & O_TRUNC);
+  share_add(o, has, lets);
+  if (!exists && !open_only && (a[5] & 1)) nt_fs_read_only(rel, 1);  // (its attributes; this handle writes all the same)
   if (!exists) nt_notify(rel, NT_ACTION_ADDED, dir ? NT_CHANGE_DIR_NAME : NT_CHANGE_FILE_NAME);
   nt_put64(hp, h);
   nt_iosb(io, 0, info);
@@ -976,18 +1091,24 @@ static uint32_t create(uint64_t *a, int open_only) {
 
 static uint32_t attributes_of(uint64_t oa, uint64_t out, int full) {
   char rel[2048], name[2048];
-  int kind = nt_path(oa, rel, sizeof rel, name, sizeof name);
+  int kind = nt_path(oa, rel, sizeof rel, name, sizeof name), slash = path_slash;
+  if (kind == P_DOTS) return NT_BAD_NAME;
+  if (path_volume) return NT_INVALID;  // (the volume's no file)
   if (kind == P_KNOWN) { snprintf(name, sizeof name, NT_SYS "%s", rel); strlcpy(rel, name, sizeof rel); kind = P_FILE; }
+  static const char *const devices[] = {"NUL", "CON", "CONIN$", "CONOUT$"};
+  for (unsigned i = 0; i < 4 && kind == P_DEVICE; i++)  // (there, and no file)
+    if (!strncasecmp(name, "\\??\\", 4) && !strcasecmp(name + 4, devices[i])) return NT_INVALID;
   if (kind != P_FILE) {
     NT_LOG("  attributes of %s: not a C: path\n", name);
     return kind < 0 ? NT_INVALID : NT_MISSING;
   }
   struct stat st;
-  int e = nt_fs_find(rel, sizeof rel, &st);
+  int e = nt_fs_entry(rel, sizeof rel, &st);  // (a link's own)
   if (e) {
     NT_LOG("  attributes of %s: none\n", name);
     return missing(e);
   }
+  if (slash && !is_dir(&st)) return NT_NOT_DIR;
   uint8_t b[56];
   if (full) network_open(&st, rel, b);
   else basic(&st, rel, b);
@@ -1176,7 +1297,8 @@ static uint32_t query_file(nt_handle *o, uint64_t *a) {
       memcpy(b, &alloc, 8);
       memcpy(b + 8, &eof, 8);
       memcpy(b + 16, &links, 4);
-      b[21] = S_ISDIR(st.st_mode);
+      b[20] = gone || (o->kind == NT_FILE && o->image);
+      b[21] = (uint8_t)is_dir(&st);
       n = 24;
       break;
     }
@@ -1189,9 +1311,10 @@ static uint32_t query_file(nt_handle *o, uint64_t *a) {
     case 7: n = 4; break;  // FileEaInformation
     case 8: { uint32_t acc = 0x1f01ff; memcpy(b, &acc, 4); n = 4; break; }  // FileAccessInformation
     case 16: memcpy(b, &o->mode, 4); n = 4; break;  // FileModeInformation
+    case 41: memcpy(b, &o->notify, 4); n = 4; break;  // FileIoCompletionNotificationInformation
     case 17: n = 4; break;  // FileAlignmentInformation
     case 34: network_open(&st, o->path, b); n = 56; break;
-    case 35: { uint32_t at = attributes(&st, o->path); memcpy(b, &at, 4); n = 8; break; }  // FileAttributeTagInformation
+    case 35: { uint32_t at = attributes(&st, o->path); if (o->link) memcpy(b + 4, &st.st_gen, 4); memcpy(b, &at, 4); n = 8; break; }  // FileAttributeTagInformation
     case 9: case 48: {  // FileNameInformation, FileNormalizedNameInformation
       char p[1100];
       nt_file_name(o, p, sizeof p);
@@ -1211,7 +1334,7 @@ static uint32_t query_file(nt_handle *o, uint64_t *a) {
       memcpy(b + 40, &alloc, 8);
       memcpy(b + 48, &eof, 8);
       memcpy(b + 56, &links, 4);
-      b[61] = S_ISDIR(st.st_mode);
+      b[61] = (uint8_t)is_dir(&st);
       uint64_t id = st.st_ino;
       memcpy(b + 64, &id, 8);
       uint32_t acc = 0x1f01ff;
@@ -1237,6 +1360,7 @@ static uint32_t query_file(nt_handle *o, uint64_t *a) {
       memcpy(b + 48, &eof, 8);
       uint32_t at = attributes(&st, o->path), links = (uint32_t)st.st_nlink, acc = 0x1f01ff;
       memcpy(b + 56, &at, 4);
+      if (o->link) memcpy(b + 60, &st.st_gen, 4);
       memcpy(b + 64, &links, 4);
       memcpy(b + 68, &acc, 4);
       n = 72;
@@ -1262,6 +1386,7 @@ static uint32_t query_volume(nt_handle *o, uint64_t *a) {
     case 4: {  // FileFsDeviceInformation: disk, or a pipe for what is not a file
       uint32_t v[2] = {regular ? 7u : 0x11u, regular ? 0u : 0u};
       if (!strncmp(o->path, "\\Device\\ConDrv", 14)) v[0] = 0x50;  // (FILE_DEVICE_CONSOLE)
+      if (!strcmp(o->path, "\\Device\\Null")) v[0] = 0x15;  // (FILE_DEVICE_NULL)
       memcpy(b, v, 8);
       n = 8;
       break;
@@ -1273,8 +1398,9 @@ static uint32_t query_volume(nt_handle *o, uint64_t *a) {
       n = 18;
       break;
     }
-    case 5: {  // FileFsAttributeInformation: NTFS
-      uint32_t v[3] = {0x0000001f | 0x40000, 255, 8};
+    case 5: {  // FileFsAttributeInformation: NTFS, with reparse points; object ids and opening by a file's id, which
+               // say that a directory's listing has the files' ids (neither can be asked for)
+      uint32_t v[3] = {0x0000001f | 0x40000 | 0x10000 | 0x1000000, 255, 8};
       memcpy(b, v, 12);
       const char *fs = "NTFS";
       for (int i = 0; i < 4; i++) b[12 + 2 * i] = (uint8_t)fs[i];
@@ -1310,6 +1436,10 @@ static uint32_t query_volume(nt_handle *o, uint64_t *a) {
   return 0;
 }
 
+static int file_read_only(nt_handle *o) {
+  struct stat st;
+  return o->kind == NT_FILE && !handle_stat(o, &st) && S_ISREG(st.st_mode) && !(st.st_mode & 0200);
+}
 static uint32_t set_file(nt_handle *o, uint64_t *a) {
   uint64_t io = a[1], buf = a[2];
   uint32_t cls = (uint32_t)a[4];
@@ -1319,15 +1449,35 @@ static uint32_t set_file(nt_handle *o, uint64_t *a) {
       if (!o->base) lseek(o->fd, (off_t)o->pos, SEEK_SET);
       break;
     case 19: case 20:  // allocation, end of file
+      if (o->kind != NT_FILE) return NT_INVALID;  // (a pipe has none)
       if (ftruncate(o->fd, (off_t)nt_u64(buf))) return status_of(errno);
       o->wrote = 1;
       break;
     case 13: case 64:  // FileDispositionInformation(Ex): a mount's place, or a read-only mount's file, not deleted
       o->image = nt_u32(buf) & (cls == 64 ? 1 : 0xff);
+      if (o->image && !(cls == 64 && (nt_u32(buf) & 0x10)) && file_read_only(o)) {  // (0x10: ..._IGNORE_READONLY_ATTRIBUTE)
+        o->image = 0;
+        return NT_CANNOT_DELETE;
+      }
       if (o->image && o->kind == NT_FILE && nt_fs_undeletable(o->path)) { o->image = 0; return NT_DENIED; }
+      if (o->image && o->dir) {  // (a directory with something in it)
+        nt_dent *l;
+        int n, more = 0;
+        if (!nt_fs_list(o->path, &l, &n))
+          for (int i = 0; i < n; i++) more |= strcmp(l[i].name, ".") && strcmp(l[i].name, "..");
+        free(l);
+        if (more) { o->image = 0; return 0xc0000101u; }  // STATUS_DIRECTORY_NOT_EMPTY
+      }
       break;
-    case 4: {  // FileBasicInformation: the access and write times (0 kept, -1 and -2 not updated: kept); not
-               // creation's, change's or the attributes
+    case 4: {  // FileBasicInformation: the access and write times (0 kept, -1 and -2 not updated: kept), of the
+               // attributes (0 kept) the read-only one; not creation's or change's
+      uint32_t at = nt_u32(buf + 32);
+      struct stat now;
+      if (at && o->kind == NT_FILE && !handle_stat(o, &now) && (at & 1) != !(now.st_mode & 0200)) {
+        int e = nt_fs_read_only(o->path, at & 1);
+        if (e) return status_of(-e);
+        nt_notify(o->path, NT_ACTION_MODIFIED, NT_CHANGE_ATTRIBUTES);
+      }
       int64_t t[2] = {(int64_t)nt_u64(buf + 8), (int64_t)nt_u64(buf + 16)};
       struct timespec ts[2];
       int any = 0;
@@ -1363,17 +1513,47 @@ static uint32_t set_file(nt_handle *o, uint64_t *a) {
       if (!strncasecmp(p, "\\??\\C:\\", 7)) p += 7;
       strlcpy(rel, p, sizeof rel);
       for (char *c = rel; *c; c++) if (*c == '\\') *c = '/';
-      if (!strchr(rel, '/') && strncasecmp(name, "\\??\\", 4)) {  // a name in the same directory
-        char dir[2048];
+      for (size_t l = strlen(rel); l && rel[l - 1] == '/';) rel[--l] = 0;  // (its end's separator no part of it)
+      nt_handle *root = nt_u64(buf + 8) ? nt_get(nt_u64(buf + 8)) : NULL;
+      if (nt_u64(buf + 8) && !root) return NT_BAD_HANDLE;
+      if (root) {  // (relative to that directory)
+        if (root->kind != NT_FILE || !root->dir) return NT_INVALID;
+        char sub[2048];
+        strlcpy(sub, rel, sizeof sub);
+        if (snprintf(rel, sizeof rel, "%s%s%s", root->path, *root->path ? "/" : "", sub) >= (int)sizeof rel) return NT_INVALID;
+      } else if (!strchr(rel, '/') && strncasecmp(name, "\\??\\", 4)) {  // a name in the same directory
+        char dir[2048], sub[2048];
+        strlcpy(sub, rel, sizeof sub);
         strlcpy(dir, o->path, sizeof dir);
         char *s = strrchr(dir, '/');
-        if (s) { *s = 0; snprintf(rel, sizeof rel, "%s/%s", dir, name); }
+        if (s) { *s = 0; snprintf(rel, sizeof rel, "%s/%s", dir, sub); }
       }
       struct stat st;
-      int e = nt_fs_find(rel, sizeof rel, &st);
+      char asked[2048];
+      strlcpy(asked, rel, sizeof asked);
+      int e = nt_fs_entry(rel, sizeof rel, &st);  // (a link there: itself)
+      if (!e && !strcasecmp(o->path, rel) && cls != 11 && cls != 72) {  // its own name, in another case perhaps
+        const char *leaf = strrchr(asked, '/');
+        leaf = leaf ? leaf + 1 : asked;
+        char *at = strrchr(rel, '/'), by[2048];
+        at = at ? at + 1 : rel;
+        if (strlen(at) != strlen(leaf) || !strcmp(at, leaf)) break;
+        // (by way of a third name: the two are one to the file system)
+        snprintf(by, sizeof by, "%.*s.%08x.renamed", (int)(at - rel), rel, arc4random());
+        memcpy(at, leaf, strlen(leaf));
+        if ((e = nt_fs_rename(o->path, by))) return status_of(-e);
+        if ((e = nt_fs_rename(by, rel))) { nt_fs_rename(by, o->path); return status_of(-e); }
+        nt_notify_renamed(o->path, rel, o->dir);
+        strlcpy(o->path, rel, sizeof o->path);
+        break;
+      }
       if (!e && !(flags & 1)) return NT_COLLISION;
+      // a directory is not replaced (but by another with FILE_RENAME_POSIX_SEMANTICS, if it is empty)
+      if (!e && S_ISDIR(st.st_mode) && !((flags & 2) && o->dir)) return NT_DENIED;
+      if (!e && S_ISREG(st.st_mode) && !(st.st_mode & 0200) && !(flags & 0x40)) return NT_DENIED;  // (read-only; ..._IGNORE_READONLY_ATTRIBUTE)
       if (e && e != -ENOENT) return missing(e);
       int over = !e && strcasecmp(o->path, rel);  // (one there is replaced)
+      if ((cls == 11 || cls == 72) && !handle_stat(o, &st) && is_dir(&st)) return NT_IS_DIR;
       if (cls == 11 || cls == 72) {  // (a new name for the file, which keeps its own: one there replaced if asked)
         if (!e && (e = nt_fs_remove(rel))) return status_of(-e);
         if (over) nt_notify(rel, NT_ACTION_REMOVED, NT_CHANGE_FILE_NAME);
@@ -1382,6 +1562,8 @@ static uint32_t set_file(nt_handle *o, uint64_t *a) {
         break;
       }
       if ((e = nt_fs_rename(o->path, rel))) return status_of(-e);
+      if (over) share_gone(rel);
+      share_renamed(o->path, rel);
       if (over) nt_notify(rel, NT_ACTION_REMOVED, NT_CHANGE_FILE_NAME);
       nt_notify_renamed(o->path, rel, o->dir);
       strlcpy(o->path, rel, sizeof o->path);
@@ -1392,6 +1574,65 @@ static uint32_t set_file(nt_handle *o, uint64_t *a) {
       return 0xc0000003u;
   }
   nt_iosb(io, 0, 0);
+  return 0;
+}
+
+// FSCTL_SET_REPARSE_POINT, FSCTL_GET_REPARSE_POINT, FSCTL_DELETE_REPARSE_POINT: {tag, length, 0, its data}, with a
+// GUID before the data for a tag that is not Microsoft's (bit 31). An empty file or directory becomes the link, and
+// is an empty one again when that is deleted
+static uint32_t reparse(nt_handle *o, uint64_t *a) {
+  uint32_t code = (uint32_t)a[5], inlen = (uint32_t)a[7], outlen = (uint32_t)a[9];
+  uint8_t b[16384 + 8];
+  struct stat st;
+  if (code == 0x900a8) {
+    ssize_t n = o->link ? nt_fs_reparse(o->path, b, sizeof b) : -EINVAL;
+    if (n < 0) return 0xc0000275u;  // STATUS_NOT_A_REPARSE_POINT
+    if (outlen < 8) return 0xc0000023u;
+    size_t k = (size_t)n < outlen ? (size_t)n : outlen;
+    if (user_write(self->mm, a[8], b, k)) return NT_FAULT;
+    nt_iosb(a[4], k < (size_t)n ? 0x80000005u : 0, k);
+    return k < (size_t)n ? 0x80000005u : 0;
+  }
+  if (inlen < 8 || inlen > sizeof b) return 0xc0000278u;  // STATUS_IO_REPARSE_DATA_INVALID
+  if (user_read(self->mm, a[6], b, inlen)) return NT_FAULT;
+  if (handle_stat(o, &st)) return NT_MISSING;
+  uint32_t tag, head;
+  memcpy(&tag, b, 4);
+  head = tag & 0x80000000u ? 8 : 24;
+  int dir = is_dir(&st), e;
+  if (code == 0x900ac) {
+    if (!o->link) return 0xc0000275u;
+    if (tag != st.st_gen) return 0xc0000277u;  // STATUS_IO_REPARSE_TAG_MISMATCH
+    if ((e = nt_fs_remove(o->path))) return status_of(-e);
+    if (dir) e = nt_fs_mkdir(o->path);
+    else {
+      int fd = nt_fs_open(o->path, O_CREAT | O_RDWR, &o->base, &o->len);
+      e = fd < 0 ? fd : 0;
+      if (fd >= 0) o->fd = fd;
+    }
+    o->link = 0;
+    o->dir = dir;
+    if (e) return status_of(-e);
+  } else {
+    if (inlen < head || head + (b[4] | b[5] << 8) != inlen) return 0xc0000278u;
+    if (!*o->path || (tag == 0xa0000003 && !dir)) return tag == 0xa0000003 ? NT_NOT_DIR : NT_DENIED;
+    if (!o->link && !dir && st.st_size) return NT_UNIMPLEMENTED;  // (a file's data kept beside its reparse point: not done)
+    if (S_ISDIR(st.st_mode)) {
+      nt_dent *l;
+      int n, more = 0;
+      if (!nt_fs_list(o->path, &l, &n))
+        for (int i = 0; i < n; i++) more |= strcmp(l[i].name, ".") && strcmp(l[i].name, "..");
+      free(l);
+      if (more) return 0xc0000101u;
+    }
+    if ((e = nt_fs_set_reparse(o->path, b, inlen, dir))) return e == -EINVAL ? 0xc0000278u : status_of(-e);
+    if (o->fd > 2) close(o->fd);
+    o->fd = -1;
+    o->dir = 0;
+    o->link = 1;
+  }
+  nt_notify(o->path, NT_ACTION_MODIFIED, NT_CHANGE_ATTRIBUTES);
+  nt_iosb(a[4], 0, 0);
   return 0;
 }
 
@@ -1475,6 +1716,7 @@ static uint32_t query_directory(nt_handle *o, uint64_t *a, int ex) {
       memcpy(r + 0x30, &alloc, 8);
       uint32_t at_ = attributes(&st, e->name);
       memcpy(r + 0x38, &at_, 4);
+      if (S_ISLNK(st.st_mode) && cls != 1) memcpy(r + (cls == 60 ? 0x44 : 0x40), &st.st_gen, 4);  // (its tag, for its EAs' size)
       memcpy(r + 0x3c, &fni, 4);
       if (cls == 37 || cls == 38) { uint64_t id = st.st_ino; memcpy(r + (cls == 37 ? 0x60 : 0x48), &id, 8); }
       if (cls == 60) { uint64_t id = st.st_ino; memcpy(r + 0x48, &id, 8); }
@@ -1704,6 +1946,7 @@ static void zero_user(uint64_t at, uint32_t n) {
 }
 
 static void wrote(nt_handle *o);
+static uint32_t mount_points(uint64_t *a);
 uint32_t nt_files(const char *name, uint64_t *a) {
   if (!strcmp(name, "NtCreateNamedPipeFile")) return create_pipe(a);
   if (!strcmp(name, "NtCreateFile")) return create(a, 0);
@@ -1928,7 +2171,9 @@ uint32_t nt_files(const char *name, uint64_t *a) {
       nt_iosb(a[1], 0, 0);
       return 0;
     }
-    if (o->fd < 0 && !o->dir && strcmp(name, "NtDeviceIoControlFile")) return 0xc0000010u;  // (a device: only its controls)
+    if (o->fd < 0 && !o->dir && !o->link && strcmp(name, "NtDeviceIoControlFile")) return 0xc0000010u;  // (a device: only its controls)
+    if (!strcmp(name, "NtFsControlFile") && o->kind == NT_FILE && ((uint32_t)a[5] == 0x900a4 || (uint32_t)a[5] == 0x900a8 || (uint32_t)a[5] == 0x900ac)) return reparse(o, a);
+    if (o->link && strncmp(name, "NtQuery", 7) && strcmp(name, "NtSetInformationFile") && strncmp(name, "NtCancel", 8)) return 0xc0000010u;
     if (!strcmp(name, "NtReadFile")) return rw(o, a, 0);
     if (!strcmp(name, "NtWriteFile")) return rw(o, a, 1);
     if (!strcmp(name, "NtReadFileScatter")) return rw_pages(o, a, 0);
@@ -1967,6 +2212,18 @@ uint32_t nt_files(const char *name, uint64_t *a) {
       user_write(self->mm, a[8] + 4, c, sizeof c);
       nt_iosb(a[4], 0, want);
       return 0;
+    }
+    if (!strcmp(name, "NtDeviceIoControlFile") && !strcmp(o->path, "\\Device\\MountPointManager") && (uint32_t)a[5] == 0x6d0008) return mount_points(a);
+    if (!strcmp(name, "NtDeviceIoControlFile") && o->kind == NT_FILE && o->dir && (uint32_t)a[5] == 0x4d0008) {
+      // IOCTL_MOUNTDEV_QUERY_DEVICE_NAME, on a directory of the volume: {length (2), its device's name}
+      uint16_t w[64];
+      uint32_t bytes = 2 * (uint32_t)nt_utf16("\\Device\\HarddiskVolume3", w + 1, 63), outlen = (uint32_t)a[9];
+      w[0] = (uint16_t)bytes;
+      if (outlen < 2) return NT_INVALID;
+      uint32_t k = outlen < bytes + 2 ? 2 : bytes + 2, st = outlen < bytes + 2 ? 0x80000005u : 0;
+      if (user_write(self->mm, a[8], w, k)) return NT_FAULT;
+      nt_iosb(a[4], st, k);
+      return st;
     }
     if (!strcmp(name, "NtDeviceIoControlFile") && !strcmp(o->path, "\\Device\\DocklessDns")) return nt_dns_ioctl(a);
     if (!strcmp(name, "NtDeviceIoControlFile") && !strcmp(o->path, "\\Device\\DocklessIcmp")) return nt_icmp_ioctl(o, a);
@@ -2096,6 +2353,42 @@ uint32_t nt_files(const char *name, uint64_t *a) {
   return NT_UNIMPLEMENTED;
 }
 
+// IOCTL_MOUNTMGR_QUERY_POINTS (a[6]: a MOUNTMGR_MOUNT_POINT, of what is asked for: a link's name, or any): C:'s two
+// names, each {the link's name, the volume's id, its device: an offset (4) and a length (4) each}, after {size, count}
+static uint32_t mount_points(uint64_t *a) {
+  static const char *const links[] = {"\\DosDevices\\C:", "\\??\\" NT_VOLUME};
+  uint8_t b[1024] = {0};
+  uint32_t n = 0, at = 8 + 2 * 24, inlen = (uint32_t)a[7], outlen = (uint32_t)a[9];
+  char asked[256] = "";
+  if (inlen < 24 || outlen < 8) return NT_INVALID;
+  uint32_t off = nt_u32(a[6]), len = nt_u32(a[6] + 4) & 0xffff;
+  if (len) {
+    uint16_t w[128];
+    if (len > sizeof w || off > inlen || len > inlen - off) return NT_INVALID;
+    if (user_read(self->mm, a[6] + off, w, len)) return NT_FAULT;
+    if (nt_utf8(w, len / 2, asked, sizeof asked) < 0) return NT_INVALID;
+  }
+  for (int i = 0; i < 2; i++) {
+    if (*asked && strcasecmp(asked, links[i])) continue;
+    const char *part[3] = {links[i], "C:", "\\Device\\HarddiskVolume3"};
+    for (int k = 0; k < 3; k++) {
+      uint16_t w[64];
+      uint32_t v[2] = {at, 2 * (uint32_t)nt_utf16(part[k], w, 64)};
+      memcpy(b + 8 + 24 * n + 8 * (uint32_t)k, v, 8);
+      memcpy(b + at, w, v[1]);
+      at += v[1];
+    }
+    n++;
+  }
+  if (!n) return NT_MISSING;
+  memcpy(b, &at, 4);
+  memcpy(b + 4, &n, 4);
+  uint32_t k = outlen < at ? 8 : at, st = outlen < at ? 0x80000005u : 0;  // (STATUS_BUFFER_OVERFLOW: the size it wants)
+  if (user_write(self->mm, a[8], b, k)) return NT_FAULT;
+  nt_iosb(a[4], st, k);
+  return st;
+}
+
 // a file's data written through o, told to its directory's watchers
 static void wrote(nt_handle *o) {
   if (o->wrote && o->kind == NT_FILE) nt_notify(o->path, NT_ACTION_MODIFIED, NT_CHANGE_SIZE | NT_CHANGE_LAST_WRITE);
@@ -2107,8 +2400,9 @@ void nt_file_closed(nt_handle *o) {
   nt_notify_closed(o);
   nt_op_cancel(o, 0);
   pipe_closed(o);
+  share_closed(o);
   if (o->kind == NT_FILE && o->image && *o->path) {
-    if (!nt_fs_remove(o->path)) nt_notify(o->path, NT_ACTION_REMOVED, o->dir ? NT_CHANGE_DIR_NAME : NT_CHANGE_FILE_NAME);
+    if (!nt_fs_remove(o->path)) share_gone(o->path), nt_notify(o->path, NT_ACTION_REMOVED, o->dir ? NT_CHANGE_DIR_NAME : NT_CHANGE_FILE_NAME);
   } else {
     wrote(o);
   }

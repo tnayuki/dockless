@@ -167,6 +167,7 @@ int nt_handle_copy(const nt_handle *o, nt_handle *copy) {
   nt_http_retain(copy);
   nt_notify_retain(copy);
   nt_pipe_retain(copy);
+  nt_share_retain(copy);
   copy->wrote = 0;  // (the one it was written through tells it)
   if (copy->thread) copy->thread->refs++;
   if (copy->sync) copy->sync->refs++;

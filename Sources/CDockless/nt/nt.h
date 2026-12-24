@@ -96,6 +96,7 @@ typedef struct nt_handle {
   char path[1024];
   char mask[256];  // a directory scan's pattern, from its first query
   struct nt_dent *list;  // a directory scan's entries (nlist), from its first query
+  int link;  // a link's own handle (FILE_OPEN_REPARSE_POINT), not its target's
   int nlist, dir;  // dir: a directory's handle (no descriptor in the layers)
   uint32_t access;  // a file's access as opened (0: not checked)
   uint64_t base, len, pos;  // a file's: where it starts in fd and its length (an image's file, in its layer's data), the position
@@ -201,6 +202,10 @@ int nt_exception(vtask_t *t, int sig, uint64_t addr, int write);
 void nt_cleanup(struct nt_task *nt);
 int nt_fs_find(char *rel, size_t n, struct stat *st);
 int nt_fs_stat(const char *rel, struct stat *st);
+enum { NT_LINK_DIR = 1 };  // a link's st_flags from nt_fs_entry and nt_fs_list: a directory's (its st_gen the reparse tag)
+int nt_fs_entry(char *rel, size_t n, struct stat *st);  // the entry itself, a link not followed
+ssize_t nt_fs_reparse(const char *rel, uint8_t *b, size_t n);
+int nt_fs_set_reparse(const char *rel, const uint8_t *b, size_t n, int dir);
 int nt_fs_mkdir(const char *rel);
 int nt_fs_mounted(const char *rel, char *host, size_t n);  // a bind mount's path: its host one; -1 for another
 int nt_fs_open(const char *rel, int flags, uint64_t *base, uint64_t *len);
@@ -211,6 +216,9 @@ uint32_t nt_jobs(const char *name, uint64_t *a);
 void nt_job_retain(nt_handle *o);
 void nt_job_release(nt_handle *o);
 int nt_fs_utimes(const char *rel, const struct timespec ts[2]);
+int nt_fs_read_only(const char *rel, int on);  // FILE_ATTRIBUTE_READONLY: the mode without its owner's writing
+int nt_fs_link_slash(const char *rel);  // whether a link leads by a name only a directory can have
+#define NT_VOLUME "Volume{12345678-0000-0000-0000-100000000000}"  // C:'s volume, by its name of its own
 int nt_fs_undeletable(const char *rel);  // a mount's place, a read-only mount's file
 int nt_fs_list(const char *rel, nt_dent **out, int *n);
 void *nt_view(int fd, uint64_t base, uint64_t len);

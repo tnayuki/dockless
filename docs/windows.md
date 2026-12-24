@@ -247,11 +247,19 @@ A file handle keeps the access it was opened with: a read without FILE_READ_DATA
 FILE_WRITE_DATA, is refused (STATUS_ACCESS_DENIED), and a handle with only FILE_APPEND_DATA writes at the
 file's end whatever offset it is given. A directory's handle has no data (STATUS_INVALID_DEVICE_REQUEST).
 A name with a wildcard, `<>"|`, a control character or a colon (no alternate data streams) is not a
-file's (STATUS_OBJECT_NAME_INVALID). FileBasicInformation sets the access and write times (on the host
+file's (STATUS_OBJECT_NAME_INVALID). Sharing modes hold among the container's processes: an open another's
+does not share is refused (STATUS_SHARING_VIOLATION); a program being run or a DLL loaded is not counted as
+an open. FileBasicInformation sets the access and write times (on the host
 file, copied up, or in the name store for what has none); FileLinkInformation makes a hard link. A view
 of a file's section is a copy of its pages; a writable one's changed pages go back to the file when it is
 flushed (FlushViewOfFile) and unmapped, and a writable section longer than its file lengthens it. Two
 processes' views of one file are not shared.
+
+A reparse point (`mklink`, junctions) is a symbolic link of the name store's, or of the host's in a mount, so
+the lookups follow it as they do the image's links; a target written in another case is looked for in any.
+The data it was made with is kept beside it in an extended attribute (`user.dockless.reparse`), and a link of
+the image's gets data made up from its target. A reparse point with a tag of neither kind leads nowhere
+(STATUS_IO_REPARSE_TAG_NOT_HANDLED) and can be read back; one on a file with data in it is not made.
 
 Job objects (`nt/job.c`) hold their processes and limits; of the limits only
 JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE acts (the job's other processes ended when its last handle closes),
