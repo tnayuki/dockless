@@ -541,7 +541,7 @@ static void pipe_write_ready(nt_op *op) {
     ssize_t r = send(op->fd, w->m + w->at, w->total - w->at, 0);
     if (r < 0 && errno == EINTR) continue;
     if (r < 0 && (errno == EAGAIN || errno == ENOBUFS)) return;
-    if (r <= 0) { pipe_wrote(op, 0xc000014bu, 0); return; }
+    if (r <= 0) { pipe_wrote(op, 0xc00000b1u, 0); return; }  // STATUS_PIPE_CLOSING
     w->at += (size_t)r;
   }
   pipe_wrote(op, 0, w->len);
@@ -563,7 +563,7 @@ static uint32_t pipe_write(nt_handle *o, uint64_t *a, uint64_t buf, uint32_t len
     ssize_t r = send(o->fd, m + at, total - at, 0);
     if (r < 0 && errno == EINTR) continue;
     if (r < 0 && (errno == EAGAIN || errno == ENOBUFS)) break;
-    if (r <= 0) { free(m); return 0xc000014bu; }  // STATUS_PIPE_BROKEN
+    if (r <= 0) { free(m); return 0xc00000b1u; }  // STATUS_PIPE_CLOSING
     at += (size_t)r;
   }
   *done = len;
@@ -1086,7 +1086,7 @@ static uint32_t rw(nt_handle *o, uint64_t *a, int writing) {
       if (errno == EINTR || (off < 0 && !writing && !done && errno == EAGAIN)) continue;
       if (done) break;
       NT_LOG("  %s fd %d: %s\n", writing ? "write" : "read", o->fd, strerror(errno));
-      return errno == EPIPE ? 0xc000014bu : status_of(errno);
+      return errno == EPIPE ? 0xc00000b1u : status_of(errno);  // STATUS_PIPE_CLOSING
     }
     if (!r) break;
     done += (uint64_t)r;
@@ -1104,6 +1104,40 @@ static uint32_t rw(nt_handle *o, uint64_t *a, int writing) {
     nt_event_set(e, 1);
   }
   if (overlapped || file) nt_io_done(o, a, 0);  // (and the packet: done at once; a file's always is)
+  return 0;
+}
+
+// NtReadFileScatter, NtWriteFileGather (as NtReadFile's arguments, the buffer an array of the addresses of a page
+// each): a file's data into or from pages that are not together, at an offset (WMI's repository)
+static uint32_t rw_pages(nt_handle *o, uint64_t *a, int writing) {
+  uint32_t len = (uint32_t)a[6], all = 0x10000000u | 0x2000000u;
+  if (o->kind != NT_FILE || o->dir || nt_afd_is(o)) return 0xc0000010u;
+  if (o->access && !(o->access & (all | (writing ? 2u | 0x40000000u : 1u | 0x80000000u)))) return NT_DENIED;
+  uint64_t off = a[7] ? nt_u64(a[7]) : o->pos, done = 0;
+  if ((int64_t)off < 0) return NT_INVALID;
+  if (o->base && !writing) {  // (an image's file: its length in its layer's data)
+    if (off >= o->len) len = 0;
+    else if (len > o->len - off) len = (uint32_t)(o->len - off);
+  }
+  while (done < len) {
+    uint8_t page[4096];
+    uint64_t at = nt_u64(a[5] + done / sizeof page * 8);
+    size_t n = len - done < sizeof page ? len - done : sizeof page;
+    if (writing && user_read(self->mm, at, page, n)) return NT_FAULT;
+    ssize_t r;
+    do r = writing ? pwrite(o->fd, page, n, (off_t)(o->base + off + done)) : pread(o->fd, page, n, (off_t)(o->base + off + done));
+    while (r < 0 && errno == EINTR);
+    if (r < 0 && !done) return status_of(errno);
+    if (r > 0 && !writing && user_write(self->mm, at, page, (size_t)r)) return NT_FAULT;
+    if (r > 0) done += (uint64_t)r;
+    if (r < (ssize_t)n) break;
+  }
+  o->pos = off + done;
+  if (!o->base) lseek(o->fd, (off_t)o->pos, SEEK_SET);
+  if (!writing && !done && a[6]) { nt_iosb(a[4], NT_END, 0); return NT_END; }
+  nt_iosb(a[4], 0, done);
+  if (a[1]) nt_event_set(nt_get(a[1]), 1);
+  nt_io_done(o, a, 0);
   return 0;
 }
 
@@ -1448,14 +1482,47 @@ static uint32_t query_directory(nt_handle *o, uint64_t *a, int ex) {
   return 0;
 }
 
-// ---- sections
+// ---- sections: a file's, each view a copy of its bytes (a writable one's changes go back to the file), an image's,
+// and the page file's, memory every view of it shares, in whichever process
+
+static uint32_t section_new(uint64_t *a, nt_handle *f, uint64_t size, nt_sync *y);
+
+// a handle to a section already there, by its name
+static uint32_t section_again(nt_sync *y, uint64_t hp) {
+  nt_handle copy;
+  if (nt_handle_copy(y->section, &copy)) return 0xc000009au;
+  copy.sync = y;
+  y->refs++;
+  uint64_t h = nt_handle_put(&copy);
+  if (!h) return 0xc000009au;
+  nt_put64(hp, h);
+  return 0;
+}
 
 static uint32_t section(uint64_t *a) {
   uint64_t hp = a[0], sizep = a[3], fh = a[6];
-  uint32_t attrs = (uint32_t)a[5], prot = (uint32_t)a[4];
   nt_handle *f = fh ? nt_get(fh) : NULL;
   if (fh && !f) return NT_BAD_HANDLE;
   uint64_t size = sizep ? nt_u64(sizep) : 0;
+  if (!f && !size) return 0xc00000f2u;  // STATUS_INVALID_PARAMETER_4
+  char name[600];
+  nt_object_name(a[2], name, sizeof name);
+  int existed = 0;
+  nt_sync *y = *name || !f ? nt_sync_new(NT_SECTION_OBJ, name, &existed) : NULL;
+  if (!y && (*name || !f)) return *name ? 0xc0000024u : 0xc000009au;  // STATUS_OBJECT_TYPE_MISMATCH
+  if (existed) {
+    uint32_t st = section_again(y, hp);
+    nt_sync_put(y);
+    return st ? st : 0x40000000u;  // STATUS_OBJECT_NAME_EXISTS
+  }
+  uint32_t st = section_new(a, f, size, y);
+  if (st && y) nt_sync_put(y);
+  return st;
+}
+// a new one, y its name or its memory (NULL for a file's without a name)
+static uint32_t section_new(uint64_t *a, nt_handle *f, uint64_t size, nt_sync *y) {
+  uint64_t hp = a[0];
+  uint32_t attrs = (uint32_t)a[5], prot = (uint32_t)a[4];
   int fd = -1;
   uint64_t flen = 0;
   if (f) {
@@ -1482,7 +1549,37 @@ static uint32_t section(uint64_t *a) {
   if (f) { s->base = f->base; s->len = flen; }
   s->image = (attrs & 0x1000000) != 0;
   s->prot = prot;
+  if (y) {
+    if (!f && !(y->memory = sobj_try_anon())) { nt_close(s); return 0xc000009au; }
+    if (*y->name) {
+      nt_handle *own = calloc(1, sizeof *own);
+      if (!own || nt_handle_copy(s, own)) { free(own); nt_close(s); return 0xc000009au; }
+      own->hflags = 0;
+      y->section = own;
+    }
+    s->sync = y;
+  }
   nt_put64(hp, h);
+  return 0;
+}
+
+// a PAGE_WRITECOPY view of the page file's memory: pages of its own, as they are now (what the others write later is
+// not seen in it, where Windows shows it in the pages it has not written)
+static uint64_t copied_view(uint64_t want, uint64_t size, uint32_t prot, struct sobj *memory, uint64_t off) {
+  uint64_t base = nt_alloc(want, size, 4, NT_MAPPED), from = base ? nt_alloc_shared(0, size, 2, memory, off) : 0;
+  int bad = !from;
+  uint8_t page[4096];
+  static const uint8_t zero[4096];
+  for (uint64_t at = 0; !bad && at < PG_ROUND(size); at += sizeof page) {
+    bad = user_read(self->mm, from + at, page, sizeof page) != 0;
+    if (!bad && memcmp(page, zero, sizeof page)) bad = user_write(self->mm, base + at, page, sizeof page) != 0;
+  }
+  if (from) nt_release(from);
+  if (!bad && !nt_protect(base, size, prot)) {
+    nt_find(base)->prot = prot;
+    return base;
+  }
+  if (base) nt_release(base);
   return 0;
 }
 
@@ -1509,6 +1606,23 @@ static uint32_t map_view(uint64_t *a) {
     nt_put64(sizep, r ? r->size : 0);
     return 0;
   }
+  vtask_t *me = self, *there = a[1] == NT_PROCESS ? NULL : nt_remote_task(a[1]);  // (a view in another process)
+  uint32_t none = there ? 0 : nt_remote_none(a[1]);
+  if (none) return none;
+  if (s->sync && s->sync->memory) {
+    uint64_t all = PG_ROUND(s->size);
+    if (off & 65535) return 0xc0000220u;  // STATUS_MAPPED_ALIGNMENT
+    if (off >= all || size > all - off) return 0xc000001fu;  // STATUS_INVALID_VIEW_SIZE
+    if (!size) size = all - off;
+    if (there) self = there;
+    uint64_t base = (prot & 0x88 ? copied_view : nt_alloc_shared)(want, size, prot ? prot : 4, s->sync->memory, off);
+    self = me;
+    if (!base) return 0xc0000018u;
+    nt_put64(basep, base);
+    nt_put64(sizep, PG_ROUND(size));
+    return 0;
+  }
+  if (there) { NT_LOG("  a file's view in another process: not handled\n"); return NT_UNIMPLEMENTED; }
   if (!size) size = s->size > off ? s->size - off : 0;
   if (!size) return NT_INVALID;
   uint64_t base = nt_alloc(want, size, 4, NT_MAPPED);
@@ -1610,6 +1724,10 @@ uint32_t nt_files(const char *name, uint64_t *a) {
   if (!strcmp(name, "NtOpenSection")) {
     char rel[2048], full[2048];
     if (nt_path(a[2], rel, sizeof rel, full, sizeof full) != P_KNOWN) {
+      char name[600];
+      nt_object_name(a[2], name, sizeof name);
+      nt_sync *y = nt_sync_find(name);
+      if (y) return y->type == NT_SECTION_OBJ ? section_again(y, a[0]) : 0xc0000024u;
       NT_LOG("  section %s: none\n", full);
       return NT_MISSING;
     }
@@ -1781,6 +1899,7 @@ uint32_t nt_files(const char *name, uint64_t *a) {
   }
   if (!strcmp(name, "NtQueryInformationFile") || !strcmp(name, "NtQueryVolumeInformationFile") || !strcmp(name, "NtSetInformationFile") ||
       !strcmp(name, "NtReadFile") || !strcmp(name, "NtWriteFile") || !strncmp(name, "NtQueryDirectoryFile", 20) ||
+      !strcmp(name, "NtReadFileScatter") || !strcmp(name, "NtWriteFileGather") ||
       !strcmp(name, "NtFlushBuffersFile") || !strcmp(name, "NtFlushBuffersFileEx") || !strcmp(name, "NtDeviceIoControlFile") ||
       !strcmp(name, "NtFsControlFile") || !strcmp(name, "NtLockFile") || !strcmp(name, "NtUnlockFile") || !strncmp(name, "NtCancelIoFile", 14) ||
       !strncmp(name, "NtNotifyChangeDirectoryFile", 27)) {
@@ -1804,6 +1923,8 @@ uint32_t nt_files(const char *name, uint64_t *a) {
     if (o->fd < 0 && !o->dir && strcmp(name, "NtDeviceIoControlFile")) return 0xc0000010u;  // (a device: only its controls)
     if (!strcmp(name, "NtReadFile")) return rw(o, a, 0);
     if (!strcmp(name, "NtWriteFile")) return rw(o, a, 1);
+    if (!strcmp(name, "NtReadFileScatter")) return rw_pages(o, a, 0);
+    if (!strcmp(name, "NtWriteFileGather")) return rw_pages(o, a, 1);
     if (!strcmp(name, "NtQueryInformationFile")) return query_file(o, a);
     if (!strcmp(name, "NtQueryVolumeInformationFile")) return query_volume(o, a);
     if (!strcmp(name, "NtSetInformationFile")) return set_file(o, a);
@@ -1938,6 +2059,7 @@ uint32_t nt_files(const char *name, uint64_t *a) {
       int k = pipe_end_of(o->fd);
       if (k < 0 || !pipe_ends[k].client) return 0xc00000b0u;  // STATUS_PIPE_DISCONNECTED: no client yet
       nt_me()->impersonating = 1;
+      nt_me()->imp_level = 2;
       nt_me()->imp_pid = pipe_ends[k].client;
       nt_iosb(a[4], 0, 0);
       return 0;

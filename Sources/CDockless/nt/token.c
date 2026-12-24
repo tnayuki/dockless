@@ -80,7 +80,7 @@ static uint32_t make(uint64_t user, uint64_t groups) {
   return nmade;
 }
 
-static uint32_t query(const made_t *t, uint32_t cls, uint64_t b, uint32_t len, uint64_t rl) {
+static uint32_t query(const made_t *t, const nt_handle *h, uint32_t cls, uint64_t b, uint32_t len, uint64_t rl) {
   out_t o = {.b = b};
   if (t && t->user_len && cls == 1) {
     sid_and_attributes(&o, t->user, t->user_len, 0);
@@ -148,7 +148,8 @@ static uint32_t query(const made_t *t, uint32_t cls, uint64_t b, uint32_t len, u
       put(&o, 0, &id, 8);
       put(&o, 8, &auth, 8);
       put(&o, 16, &exp, 8);
-      u32(&o, 24, 1);  // TokenPrimary
+      u32(&o, 24, h && h->impersonation ? 2 : 1);  // TokenPrimary, TokenImpersonation
+      u32(&o, 28, h ? h->level : 0);
       u32(&o, 0x28, 4);
       u32(&o, 0x2c, 5);
       o.n = 0x38;
@@ -156,8 +157,8 @@ static uint32_t query(const made_t *t, uint32_t cls, uint64_t b, uint32_t len, u
     }
     case 11: o.n = 8; break;  // TokenRestrictedSids: none (count 0)
     case 17: { uint64_t sys = 0x3e7; put(&o, 0, &sys, 8); o.n = 8; break; }  // TokenOrigin: the system's logon session
-    case 8: u32(&o, 0, 1); o.n = 4; break;   // TokenType: primary
-    case 9: o.n = 4; break;                  // TokenImpersonationLevel
+    case 8: u32(&o, 0, h && h->impersonation ? 2 : 1); o.n = 4; break;  // TokenType: primary, impersonation
+    case 9: u32(&o, 0, h ? h->level : 0); o.n = 4; break;               // TokenImpersonationLevel
     case 12: u32(&o, 0, SYS ? 0 : 1); o.n = 4; break;  // TokenSessionId (the services': 0)
     case 18: u32(&o, 0, 1); o.n = 4; break;  // TokenElevationType: default
     case 27: u32(&o, 0, 1); o.n = 4; break;  // TokenMandatoryPolicy: no write up
@@ -220,6 +221,12 @@ uint32_t nt_token(const char *name, uint64_t *a) {
     nt_handle *src = a[0] >= (uint64_t)-6 ? NULL : nt_get(a[0]);
     uint64_t whose = src && src->kind == NT_TOKEN ? src->key : 0, h = nt_new(NT_TOKEN, NULL, -1);
     if (h) nt_get(h)->key = whose, nt_get(h)->token = src && src->kind == NT_TOKEN ? src->token : 0;
+    if (h && name[2] == 'F') nt_get(h)->impersonation = src ? src->impersonation : 0, nt_get(h)->level = src ? src->level : 0;
+    if (h && name[2] == 'D' && (uint32_t)a[4] == 2) {  // an impersonation token: its level in the attributes' QoS
+      uint64_t qos = a[2] ? nt_u64(a[2] + 0x28) : 0;
+      nt_get(h)->impersonation = 1;
+      nt_get(h)->level = qos ? (uint8_t)nt_u32(qos + 4) : src ? src->level : 0;
+    }
     nt_put64(a[5], h);
     return h ? 0 : 0xc000009au;
   }
@@ -227,12 +234,14 @@ uint32_t nt_token(const char *name, uint64_t *a) {
                  !strcmp(name, "NtSetInformationToken") || !strcmp(name, "NtAdjustPrivilegesToken") || !strcmp(name, "NtAdjustGroupsToken") || !strcmp(name, "NtPrivilegeCheck");
   if (!on_token) return NT_UNIMPLEMENTED;
   const made_t *t = NULL;
+  const nt_handle *h = NULL;
   if (!(a[0] >= (uint64_t)-6 && a[0] <= (uint64_t)-4)) {  // (-4, -5, -6: the process's, the thread's, the one in effect)
     nt_handle *o = nt_get(a[0]);
     if (!o || o->kind != NT_TOKEN) return NT_BAD_HANDLE;
     if (o->token && o->token <= nmade) t = made[o->token - 1];
+    h = o;
   }
-  if (!strcmp(name, "NtQueryInformationToken")) return query(t, (uint32_t)a[1], a[2], (uint32_t)a[3], a[4]);
+  if (!strcmp(name, "NtQueryInformationToken")) return query(t, h, (uint32_t)a[1], a[2], (uint32_t)a[3], a[4]);
   if (!strcmp(name, "NtQuerySecurityAttributesToken")) {  // none: a count of 0
     uint8_t z[0x18] = {1};
     nt_put32(a[5], sizeof z);

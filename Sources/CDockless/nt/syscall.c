@@ -52,8 +52,6 @@ static void unwind_bt(const uint64_t *r) {
 #define NT_INFO_LENGTH 0xc0000004u
 #define NT_PENDING 0x103u
 #define NT_TIMEOUT 0x102u
-#define NT_PROCESS ((uint64_t)-1)
-#define NT_THREAD ((uint64_t)-2)
 
 int nt_cpus(void) {
   int n = 1;
@@ -62,6 +60,7 @@ int nt_cpus(void) {
   return n < 1 ? 1 : n > 64 ? 64 : n;
 }
 static uint64_t affinity(void) { return nt_cpus() >= 64 ? ~0ull : (1ull << nt_cpus()) - 1; }
+static uint64_t affinity_of(const struct nt_task *nt) { return nt && nt->affinity ? nt->affinity : affinity(); }
 
 // a fixed-size answer: its length to rl, then data if buf holds it
 static uint32_t answer(uint64_t buf, uint32_t len, uint64_t rl, const void *data, uint32_t n) {
@@ -156,13 +155,47 @@ nt_handle *nt_get(uint64_t h) {
   return o->kind == NT_NONE ? NULL : o;
 }
 
+static void port_held(const nt_handle *o, int by);
+// a handle to o's object again (a file's descriptor duplicated), in no table yet: 0, or -1. nt_handle_put gives it
+// this process, nt_close drops it
+int nt_handle_copy(const nt_handle *o, nt_handle *copy) {
+  int fd = o->fd > 2 || o->kind == NT_STD ? dup(o->fd) : o->fd;
+  if (o->fd >= 0 && fd < 0) return -1;
+  if (o->kind == NT_STD && fd >= 0) fcntl(fd, F_SETFD, FD_CLOEXEC);
+  *copy = *o;
+  copy->fd = fd;
+  nt_afd_retain(copy);
+  if (copy->thread) copy->thread->refs++;
+  if (copy->sync) copy->sync->refs++;
+  if (copy->proc) copy->proc->refs++;
+  nt_alpc_retain(copy);
+  port_held(copy, 1);
+  nt_job_retain(copy);
+  copy->list = NULL;
+  copy->nlist = 0;
+  return 0;
+}
+
+uint64_t nt_handle_put(nt_handle *copy) {
+  uint64_t h = nt_new(copy->kind, copy->path, -1);
+  if (h) *nt_get(h) = *copy;
+  else nt_close(copy);
+  return h;
+}
+
 // ---- completion ports: a queue of packets. A wait on an empty one also looks at the sockets whose requests
 // are still going (their completions are posted as a select would find them), the lock given up between looks
 typedef struct { uint64_t key, apc, info; uint32_t st; const void *wait; } nt_packet;  // (wait: a wait packet's own)
-typedef struct nt_port { nt_packet *q; int cap, head, n; } nt_port;  // (grown as needed: none is lost)
+typedef struct nt_port { nt_packet *q; int cap, head, n, handles; } nt_port;  // (grown as needed: none is lost; its open handles)
 static nt_port *port_of(uint64_t h) {
   nt_handle *o = nt_get(h);
   return o && o->kind == NT_OBJ && !strcmp(o->path, "IoCompletion") ? o->data : NULL;
+}
+// a handle to a port copied (1) or closed (-1): its last one ends the waits on it (STATUS_ABANDONED_WAIT_0)
+static void port_held(const nt_handle *o, int by) {
+  if (o->kind != NT_OBJ || strcmp(o->path, "IoCompletion") || !o->data) return;
+  nt_port *p = o->data;
+  if (!(p->handles += by)) nt_wake_for(p);
 }
 static void port_told(nt_port *p);
 void nt_port_post(void *port, uint64_t key, uint64_t apc, uint32_t st, uint64_t info) {
@@ -180,10 +213,10 @@ void nt_port_post(void *port, uint64_t key, uint64_t apc, uint32_t st, uint64_t 
   port_told(p);
 }
 // a request on a file done (not pending): a packet if the file is tied to a port and the request gave a context,
-// unless it failed (h, event, apc, context, iosb, ...)
+// unless it failed (h, event, apc, context, iosb, ...); a warning's (a datagram cut short) whatever its file's modes
 void nt_io_done(nt_handle *o, uint64_t *a, uint32_t st) {
   // (no packet either for a request whose event has bit 0 set: GetOverlappedResult's, not the port's)
-  if (!o->port || !a[3] || st == 0x103 || st >= 0xc0000000u || (o->notify & 1) || (a[1] & 1)) return;
+  if (!o->port || !a[3] || st == 0x103 || st >= 0xc0000000u || ((o->notify & 1) && st < 0x80000000u) || (a[1] & 1)) return;
   nt_port_post(o->port, o->key, a[3], st, nt_u64(a[4] + 8));
 }
 static void waits_poll(nt_port *only);
@@ -200,6 +233,7 @@ static uint32_t remove_completion(int ex, uint64_t *a) {
     waits_poll(p);
     if (p->n) break;
     if (self->dead) return 0xc000004bu;  // STATUS_THREAD_IS_TERMINATING
+    if (!p->handles) return 0x80;  // STATUS_ABANDONED_WAIT_0
     if (ms >= 0 && nt_now_ms() >= end) return 0x102;  // STATUS_TIMEOUT
     if (ms < 0 && !nt_others() && nt_now_ms() - start > 600000) return 0x102;  // (nothing that could post: not forever)
     nt_nap_on(port_sleep(p, 10), 2, (const void *[]){p, nt_me()});
@@ -485,7 +519,11 @@ void nt_close(nt_handle *o) {
   if (o->sync) nt_sync_put(o->sync);
   if (o->proc) nt_proc_put(o->proc);
   if (o->alpc) nt_alpc_close(o);
+  port_held(o, -1);
+  nt_job_release(o);
   if (o->fd > 2) close(o->fd);
+  for (int i = 0; i < 3 && o->fd > 2; i++)  // (a standard one: not closed again as the process ends)
+    if (self->nt && self->nt->std_fd[i] == o->fd) self->nt->std_fd[i] = -1;
   free(o->list);
   memset(o, 0, sizeof *o);
 }
@@ -553,21 +591,26 @@ void nt_ustr(uint64_t us, uint64_t addr, const char *s) {
 
 // a UNICODE_STRING and its text right after it, the way the info classes answer one
 static uint32_t answer_ustr(uint64_t buf, uint32_t len, uint64_t rl, const char *s) {
-  uint16_t w[2048];
-  size_t n = nt_utf16(s, w, 2048);
-  uint32_t need = (uint32_t)(16 + 2 * n + 2);
+  uint16_t *w = malloc(32768 * sizeof *w);  // (a command line's up to 32767 characters)
+  if (!w) return NT_NOMEM;
+  size_t n = nt_utf16(s, w, 32767);
+  uint32_t need = (uint32_t)(16 + 2 * n + 2), st = 0;
   if (rl) nt_put32(rl, need);
-  if (len < need) return NT_INFO_LENGTH;
-  nt_put16(buf, (uint16_t)(2 * n));
-  nt_put16(buf + 2, (uint16_t)(2 * n + 2));
-  nt_put64(buf + 8, buf + 16);
-  return user_write(self->mm, buf + 16, w, 2 * n + 2) ? NT_FAULT : 0;
+  if (len < need) st = NT_INFO_LENGTH;
+  else {
+    nt_put16(buf, (uint16_t)(2 * n));
+    nt_put16(buf + 2, (uint16_t)(2 * n + 2));
+    nt_put64(buf + 8, buf + 16);
+    st = user_write(self->mm, buf + 16, w, 2 * n + 2) ? NT_FAULT : 0;
+  }
+  free(w);
+  return st;
 }
 
 // ---- events (their waits: wait_many)
 
 // an object's name under its OBJECT_ATTRIBUTES (its directory's path before it), or "" for none
-static void object_name(uint64_t oa, char *out, size_t n) {
+void nt_object_name(uint64_t oa, char *out, size_t n) {
   *out = 0;
   char name[512];
   if (!oa || !nt_u64(oa + 0x10) || nt_string(nt_u64(oa + 0x10), name, sizeof name) || !*name) return;
@@ -583,7 +626,7 @@ static void object_name(uint64_t oa, char *out, size_t n) {
   if (!strncasecmp(out, "\\BaseNamedObjects\\Local\\", 24)) memmove(out + 18, out + 24, strlen(out + 24) + 1);  // (session 0's Local\: itself)
 }
 
-// the object namespace: the named events, semaphores, mutants and timers
+// the object namespace: the named events, semaphores, mutants, timers and sections
 static nt_sync *named;
 
 nt_sync *nt_sync_new(int type, const char *name, int *existed) {
@@ -618,10 +661,18 @@ int nt_system_starting(void) {
   return 1;
 }
 
+nt_sync *nt_sync_find(const char *name) {
+  nt_sync *s = *name ? named : NULL;
+  while (s && strcasecmp(s->name, name)) s = s->next;
+  return s;
+}
+
 void nt_sync_put(nt_sync *s) {
   if (--s->refs > 0) return;
   for (nt_sync **p = &named; *p; p = &(*p)->next)
     if (*p == s) { *p = s->next; break; }
+  sobj_put(s->memory);
+  if (s->section) nt_close(s->section), free(s->section);
   free(s);
 }
 
@@ -631,7 +682,7 @@ void nt_event_set(nt_handle *o, int state) {
   if (state) nt_signaled(o->sync);
 }
 
-static const char *const sync_types[] = {"", "Semaphore", "Mutant", "Timer", "Event"};
+static const char *const sync_types[] = {"", "Semaphore", "Mutant", "Timer", "Event", "Section"};
 
 // a handle to an object: its kind, its type's name
 static uint64_t sync_handle(nt_sync *s) {
@@ -646,7 +697,7 @@ static uint64_t sync_handle(nt_sync *s) {
 // NtOpen{Event,Semaphore,Mutant,Timer}(*h, access, oa): another handle to the object with that name
 static uint32_t open_named(uint64_t *a, int type) {
   char name[600];
-  object_name(a[2], name, sizeof name);
+  nt_object_name(a[2], name, sizeof name);
   if (!*name) return NT_INVALID;
   for (nt_sync *s = named; s; s = s->next) {
     if (strcasecmp(s->name, name)) continue;
@@ -710,7 +761,7 @@ static uint32_t open_named(uint64_t *a, int type) {
 // caller's; the timer's type): the named object already there is opened (STATUS_OBJECT_NAME_EXISTS)
 static uint32_t create_sync(int type, uint64_t *a) {
   char name[600];
-  object_name(a[2], name, sizeof name);
+  nt_object_name(a[2], name, sizeof name);
   int existed;
   nt_sync *s = nt_sync_new(type, name, &existed);
   if (!s) return *name ? 0xc0000024u : 0xc000009au;
@@ -749,13 +800,14 @@ static uint32_t event(const char *name, uint64_t *a) {
 }
 
 // NtReleaseSemaphore(h, count, *previous), NtReleaseMutant(h, *previous), NtSetTimer(h, *due, apc, its
-// context, resume, period in ms, *previous state), NtCancelTimer(h, *state): on the objects kept
+// context, resume, period in ms, *previous state), NtSetTimerEx, NtCancelTimer(h, *state): on the objects kept
 static int sync_ready(nt_sync *s, int take);
 static uint32_t sync_call(const char *name, uint64_t *a) {
   int sem = !strcmp(name, "NtReleaseSemaphore"), mut = !strcmp(name, "NtReleaseMutant");
   int set = !strcmp(name, "NtSetTimer"), cancel = !strcmp(name, "NtCancelTimer");
+  int setx = !strcmp(name, "NtSetTimerEx") && !a[1] && a[3] >= 0x30;  // (h, class 0, info, length): below
   int set2 = !strcmp(name, "NtSetTimer2"), cancel2 = !strcmp(name, "NtCancelTimer2");  // (h, *due, *period, params)
-  if (!sem && !mut && !set && !cancel && !set2 && !cancel2) return NT_UNIMPLEMENTED;
+  if (!sem && !mut && !set && !setx && !cancel && !set2 && !cancel2) return NT_UNIMPLEMENTED;
   nt_handle *o = nt_get(a[0]);
   if (!o || !o->sync) return o ? 0 : NT_BAD_HANDLE;  // (a Timer2's and the like: not kept)
   nt_sync *s = o->sync;
@@ -788,6 +840,12 @@ static uint32_t sync_call(const char *name, uint64_t *a) {
       s->period = (uint32_t)a[5];
       if (a[2]) NT_LOG("  timer %#llx: its APC routine %#llx is not called\n", a[0], a[2]);
       if (a[6]) nt_put32(a[6], was);
+    } else if (setx) {  // SetWaitableTimer's: {due time, apc, its context, wake context, period, tolerable delay, *previous state}
+      int64_t ms = nt_timeout_ms(a[2]);
+      s->due = nt_now_ms() + (uint64_t)(ms < 0 ? 0 : ms);
+      s->period = nt_u32(a[2] + 0x20);
+      if (nt_u64(a[2] + 8)) NT_LOG("  timer %#llx: its APC routine %#llx is not called\n", a[0], (unsigned long long)nt_u64(a[2] + 8));
+      if (nt_u64(a[2] + 0x28)) nt_put32(nt_u64(a[2] + 0x28), was);
     } else if (cancel && a[1]) nt_put32(a[1], was);
   }
   if (sem || mut) nt_signaled(s);
@@ -1000,13 +1058,20 @@ static uint32_t image_info(uint64_t buf, uint32_t len, uint64_t rl) {
 
 
 // another process's (h a handle to one): a running thread's task, whose memory and regions its calls use
-static vtask_t *remote_task(uint64_t h) {
+vtask_t *nt_remote_task(uint64_t h) {
   nt_handle *o = h && h != NT_PROCESS ? nt_get(h) : NULL;
   if (!o || !o->proc || o->proc == self->nt->proc || !o->proc->nt || o->proc->done) return NULL;
   struct nt_task *n = o->proc->nt;
   for (int k = 0; k < n->nthreads; k++)
     if (n->threads[k] && !n->threads[k]->done && n->threads[k]->t) return n->threads[k]->t;
   return NULL;
+}
+
+uint32_t nt_remote_none(uint64_t h) {
+  if (h == NT_PROCESS) return 0;
+  nt_handle *o = nt_get(h);
+  if (!o || !o->proc) return NT_BAD_HANDLE;
+  return o->proc == self->nt->proc ? 0 : 0xc000010au;  // STATUS_PROCESS_IS_TERMINATING
 }
 
 // the memory calls on another process (lsass's on its clients, which it gives what it answers in): read and
@@ -1073,10 +1138,10 @@ static uint32_t query_process(uint64_t *a) {
   if (child && child->proc && child->proc != nt->proc) {  // another process
     uint32_t status = child->proc->done ? child->proc->status : NT_PENDING;
     if (cls == 0) {
-      uint64_t q[6] = {status, child->proc->nt ? child->proc->nt->peb : 0, affinity(), 8, child->proc->pid, nt->pid};
+      uint64_t q[6] = {status, child->proc->nt ? child->proc->nt->peb : 0, affinity_of(child->proc->nt), 8, child->proc->pid, child->proc->parent};
       return answer(buf, len, rl, q, sizeof q);
     }
-    if (cls == 4) { uint64_t q[4] = {0}; return answer(buf, len, rl, q, sizeof q); }
+    if (cls == 4) { uint64_t q[4] = {child->proc->nt ? child->proc->nt->start_time : 0}; return answer(buf, len, rl, q, sizeof q); }
     if (cls == 61) { uint8_t v = 0; return answer(buf, len, rl, &v, 1); }  // ProcessProtectionInformation: none
     if (cls == 26 || cls == 30 || cls == 7) { uint64_t v = 0; return answer(buf, len, rl, &v, 8); }  // Wow64, DebugObject, DebugPort
     struct nt_task *cn = child->proc->nt;
@@ -1088,6 +1153,10 @@ static uint32_t query_process(uint64_t *a) {
       return answer_ustr(buf, len, rl, cls == 27 ? p : cn->image);
     }
     if (cls == 92) { uint64_t v = child->proc->pid; return answer(buf, len, rl, &v, 8); }  // ProcessSequenceNumber
+    if (cls == 60) {  // ProcessCommandLineInformation: what it was made with (its loader's --cmdline)
+      for (int i = 0; i + 1 < child->proc->argc; i++)
+        if (!strcmp(child->proc->argv[i], "--cmdline")) return answer_ustr(buf, len, rl, child->proc->argv[i + 1]);
+    }
     if (cls == 24) {  // ProcessSessionInformation: the services' session 0, the others' 1
       uint32_t v = child->proc->nt && child->proc->nt->system ? 0 : 1;
       return answer(buf, len, rl, &v, 4);
@@ -1097,7 +1166,7 @@ static uint32_t query_process(uint64_t *a) {
   }
   switch (cls) {
     case 0: {  // ProcessBasicInformation
-      uint64_t q[6] = {NT_PENDING, nt->peb, affinity(), 8, nt->pid, 0};
+      uint64_t q[6] = {NT_PENDING, nt->peb, affinity_of(nt), 8, nt->pid, nt->proc ? nt->proc->parent : 0};
       return answer(buf, len, rl, q, sizeof q);
     }
     case 2: return answer(buf, len, rl, nt->io, sizeof nt->io);  // ProcessIoCounters
@@ -1133,6 +1202,10 @@ static uint32_t query_process(uint64_t *a) {
     }
     case 43: return answer_ustr(buf, len, rl, nt->image);
     case 92: { uint64_t v = nt->pid; return answer(buf, len, rl, &v, 8); }  // ProcessSequenceNumber
+    case 60:  // ProcessCommandLineInformation
+      for (int i = 0; nt->proc && i + 1 < nt->proc->argc; i++)
+        if (!strcmp(nt->proc->argv[i], "--cmdline")) return answer_ustr(buf, len, rl, nt->proc->argv[i + 1]);
+      break;
     case 4: {  // ProcessTimes
       uint64_t q[4] = {nt->start_time, 0, 0, 0};
       return answer(buf, len, rl, q, sizeof q);
@@ -1147,19 +1220,26 @@ static uint32_t query_process(uint64_t *a) {
   return 0xc0000003;
 }
 
+// the process a thread is of, NULL once it ended
+static struct nt_task *task_of(const nt_thread *th) {
+  if (th->pid == self->nt->pid) return self->nt;
+  nt_proc *p = nt_proc_of(th->pid);
+  return p ? p->nt : NULL;
+}
+
 static uint32_t query_thread(uint64_t *a) {
   uint32_t cls = (uint32_t)a[1], len = (uint32_t)a[3];
   uint64_t buf = a[2], rl = a[4];
-  struct nt_task *nt = self->nt;
   nt_handle *o = a[0] != NT_THREAD ? nt_get(a[0]) : NULL;
   nt_thread *th = o && o->thread ? o->thread : nt_me();
+  struct nt_task *nt = task_of(th);
   switch (cls) {
     case 0: {  // ThreadBasicInformation: exit status, TEB, client id, affinity, priority, base priority
-      uint64_t q[6] = {th->done ? th->status : NT_PENDING, th->teb, nt->pid, th->tid, th->affinity ? th->affinity : affinity(),
+      uint64_t q[6] = {th->done ? th->status : NT_PENDING, th->teb, th->pid, th->tid, th->affinity ? th->affinity : affinity_of(nt),
                        (uint32_t)(8 + th->base) | (uint64_t)(uint32_t)th->base << 32};
       return answer(buf, len, rl, q, sizeof q);
     }
-    case 30: { uint64_t q[2] = {th->affinity ? th->affinity : affinity(), 0}; return answer(buf, len, rl, q, sizeof q); }  // ThreadGroupInformation
+    case 30: { uint64_t q[2] = {th->affinity ? th->affinity : affinity_of(nt), 0}; return answer(buf, len, rl, q, sizeof q); }  // ThreadGroupInformation
     case 38: {  // ThreadNameInformation: a UNICODE_STRING and its text after it
       if (rl) nt_put32(rl, 16u + th->name_len);
       if (len < 16u + th->name_len) return 0xc0000023u;
@@ -1169,7 +1249,7 @@ static uint32_t query_thread(uint64_t *a) {
     }
     case 12: { uint32_t v = !nt_others(); return answer(buf, len, rl, &v, 4); }  // ThreadAmILastThread
     case 18: { uint32_t v = (uint32_t)th->done; return answer(buf, len, rl, &v, 4); }  // ThreadIsTerminated
-    case 9: { uint64_t v = th->first ? nt->start_address : th->start; return answer(buf, len, rl, &v, 8); }  // ThreadQuerySetWin32StartAddress
+    case 9: { uint64_t v = th->first ? nt ? nt->start_address : 0 : th->start; return answer(buf, len, rl, &v, 8); }  // ThreadQuerySetWin32StartAddress
     case 1: { uint64_t q[4] = {0}; return answer(buf, len, rl, q, sizeof q); }  // ThreadTimes
     case 40: { uint32_t v = 0; return answer(buf, len, rl, &v, 4); }  // ThreadSuspendCount
   }
@@ -1191,7 +1271,7 @@ static uint32_t set_thread(uint64_t *a) {
   } else if (cls == 4 || cls == 30) {  // ThreadAffinityMask, ThreadGroupInformation {mask, group}
     if (len < 8) return NT_LENGTH;
     uint64_t m = nt_u64(a[2]);
-    if (!m || m & ~affinity()) return NT_INVALID;
+    if (!m || m & ~affinity_of(task_of(th))) return NT_INVALID;
     th->affinity = m;
   } else if (cls == 38) {  // ThreadNameInformation: a UNICODE_STRING
     if (len < 16) return NT_LENGTH;
@@ -1213,56 +1293,6 @@ static uint32_t last_cache(void) {
 }
 
 static uint32_t logical_processors(uint64_t buf, uint32_t len, uint64_t rl);
-// SystemProcessInformation: the idle process, then this one with its threads (0x100 bytes a process, 0x50 a
-// thread, its name after them); the other processes of the container are not told of
-static uint32_t process_list(uint64_t buf, uint32_t len, uint64_t rl) {
-  struct nt_task *nt = self->nt;
-  uint64_t tids[256], starts[256];
-  int nth = nt_thread_list(tids, starts, 256);
-  const char *base = strrchr(nt->image, '\\');
-  base = base ? base + 1 : nt->image;
-  size_t nl = strlen(base);
-  uint32_t first = 0x100 + 0x50, mine = 0x100 + 0x50 * (uint32_t)nth, name = (uint32_t)(2 * nl + 2);
-  uint32_t need = first + ((mine + name + 7) & ~7u);
-  if (rl) nt_put32(rl, need);
-  if (len < need) return NT_INFO_LENGTH;
-  uint8_t *b = calloc(1, need);
-  if (!b) return 0xc000009au;
-#define P32(o, v) do { uint32_t v_ = (v); memcpy(b + (o), &v_, 4); } while (0)
-#define P64(o, v) do { uint64_t v_ = (v); memcpy(b + (o), &v_, 8); } while (0)
-  P32(0, first);  // the idle process: no name, one thread
-  P32(4, 1);
-  P64(0x50, 0);
-  P32(0x100 + 0x44, 2);  // (its thread running)
-  uint32_t p = first;
-  P32(p + 4, (uint32_t)nth);
-  P64(p + 0x20, nt->start_time);
-  uint16_t l16[2] = {(uint16_t)(2 * nl), (uint16_t)(2 * nl + 2)};
-  memcpy(b + p + 0x38, l16, 4);
-  P64(p + 0x40, buf + p + mine);
-  P32(p + 0x48, 8);  // normal priority
-  P64(p + 0x50, nt->pid);
-  P32(p + 0x60, 64);  // handles
-  P32(p + 0x64, 1);   // session
-  uint64_t mem = 64ull << 20;
-  P64(p + 0x70, mem); P64(p + 0x78, mem); P64(p + 0x88, mem); P64(p + 0x90, mem); P64(p + 0xc8, mem);
-  for (int i = 0; i < nth; i++) {
-    uint32_t t = p + 0x100 + 0x50 * (uint32_t)i;
-    P64(t + 0x10, nt->start_time);
-    P64(t + 0x20, starts[i]);
-    P64(t + 0x28, nt->pid);
-    P64(t + 0x30, tids[i]);
-    P32(t + 0x38, 8); P32(t + 0x3c, 8);
-    P32(t + 0x44, 5); P32(t + 0x48, 6);  // waiting (a user request): what most threads are, most of the time
-  }
-  for (size_t i = 0; i < nl; i++) b[p + mine + 2 * i] = (uint8_t)base[i];
-#undef P32
-#undef P64
-  uint32_t st = user_write(self->mm, buf, b, need) ? NT_FAULT : 0;
-  free(b);
-  return st;
-}
-
 static uint32_t query_system(uint64_t *a) {
   uint32_t cls = (uint32_t)a[0], len = (uint32_t)a[2];
   uint64_t buf = a[1], rl = a[3];
@@ -1316,7 +1346,8 @@ static uint32_t query_system(uint64_t *a) {
       vm_deallocate(mach_task_self(), (vm_address_t)info, count * sizeof *info);
       return answer(buf, len, rl, b, 48 * want);
     }
-    case 5: return process_list(buf, len, rl);
+    case 5: return nt_process_list(buf, len, rl);  // SystemProcessInformation
+    case 252: return nt_basic_processes(buf, len, rl);  // SystemBasicProcessInformation
     case 9: { uint32_t v = 0; return answer(buf, len, rl, &v, 4); }  // SystemFlagsInformation
     case 35: { uint8_t v[2] = {0, 1}; return answer(buf, len, rl, v, 2); }  // SystemKernelDebuggerInformation
     case 50: { uint64_t v = 0xFFFF800000000000ull; return answer(buf, len, rl, &v, 8); }
@@ -1465,7 +1496,9 @@ static uint32_t query_system_ex(uint64_t *a) {
     // kernel mode, user mode, native, the process's, WoW64 container}, a zero one last. x64 only, every
     // process's own (no WoW64 here)
     uint32_t q[2] = {0x8664u | 1u << 16 | 1u << 17 | 1u << 18 | 1u << 19, 0};
-    return answer(buf, len, rl, q, sizeof q);
+    // (its length asked for is STATUS_BUFFER_TOO_SMALL: RPCSS gives any other failure to the activation, WMI's too)
+    uint32_t st = answer(buf, len, rl, q, sizeof q);
+    return st == NT_INFO_LENGTH ? 0xc0000023u : st;
   }
   uint64_t b[4] = {cls, buf, len, rl};
   return query_system(b);
@@ -1625,10 +1658,23 @@ static void give_apc(vtask_t *t, uint64_t r[17], uint32_t eflags, const uint8_t 
 // ---- dispatch
 
 static int dispatch(vtask_t *t);
+
+// the calls that make a handle as (*handle, access, OBJECT_ATTRIBUTES, ...)
+static int inherits(const char *name) {
+  static const char *const calls[] = {"NtCreateFile", "NtOpenFile", "NtCreateNamedPipeFile", "NtCreateEvent", "NtOpenEvent",
+    "NtCreateMutant", "NtOpenMutant", "NtCreateSemaphore", "NtOpenSemaphore", "NtCreateSection", "NtOpenSection",
+    "NtCreateTimer", "NtOpenTimer", "NtOpenProcess", "NtOpenThread", "NtCreateJobObject", "NtOpenJobObject"};
+  if (strncmp(name, "NtCreate", 8) && strncmp(name, "NtOpen", 6)) return 0;
+  for (size_t i = 0; i < sizeof calls / sizeof *calls; i++) if (!strcmp(name, calls[i])) return 1;
+  return 0;
+}
+
 int nt_syscall(vtask_t *t) {
   faults_in_row = 0;
   nt_lock();
   nt_thread *me = nt_me();
+  if (me->stopping) t->dead = 1;
+  if (t->dead) { nt_unlock(); return 1; }  // (made to stop as it came here)
   nt_control_give();
   me->in_call = 1;
   int r = dispatch(t);
@@ -1708,7 +1754,7 @@ static int dispatch(vtask_t *t) {
       goto out;
     }
     if (!a[0] || a[0] == NT_PROCESS) {
-      if (!a[0]) { nt_stop_others(); st = 0; goto out; }  // (ntdll's: the other threads first)
+      if (!a[0]) { nt_end_others(); st = 0; goto out; }  // (ntdll's: the other threads first)
       end_process((uint32_t)a[1]);
       return 1;
     }
@@ -1731,8 +1777,9 @@ static int dispatch(vtask_t *t) {
       NT_LOG("  [%llx.%x] close %#llx %s\n", (unsigned long long)nt->pid, (unsigned)t->tid, a[0], o->path);
     if (o) { waits_closed(a[0]); nt_close(o); st = 0; }
     else st = a[0] >= (uint64_t)-6 ? 0 : NT_BAD_HANDLE;
-  } else if (strstr(name, "VirtualMemory") && remote_task(a[0])) {
-    st = remote_memory(name, a, remote_task(a[0]));
+  } else if (strstr(name, "VirtualMemory") && nt_remote_task(a[0])) {
+    st = remote_memory(name, a, nt_remote_task(a[0]));
+  } else if (strstr(name, "VirtualMemory") && (st = nt_remote_none(a[0]))) {
   } else if (!strncmp(name, "NtQueryVirtualMemory", 20) || strstr(name, "VirtualMemory") || !strncmp(name, "NtUnmapViewOfSection", 20)) {
     st = nt_memory(name, a);
     if (st == NT_UNIMPLEMENTED) {
@@ -1763,6 +1810,7 @@ static int dispatch(vtask_t *t) {
       nt_handle *tk = nt_u64(a[2]) ? nt_get(nt_u64(a[2])) : NULL;
       th->impersonating = nt_u64(a[2]) != 0;
       th->imp_pid = tk && tk->kind == NT_TOKEN ? tk->key : 0;
+      th->imp_level = tk && tk->impersonation ? tk->level : 2;
       st = 0;
     }
   }
@@ -1798,6 +1846,15 @@ static int dispatch(vtask_t *t) {
       uint8_t class = v[ex ? 2 : 1];
       st = class && class <= 6 ? 0 : NT_INVALID;
       if (p && !st) p->priority = class;
+    }
+  } else if (!strcmp(name, "NtSetInformationProcess") && (uint32_t)a[1] == 21) {  // ProcessAffinityMask, its threads' too
+    nt_handle *o = a[0] == NT_PROCESS ? NULL : nt_get(a[0]);
+    struct nt_task *of = a[0] == NT_PROCESS ? nt : o && o->proc ? o->proc->nt : NULL;
+    uint64_t m = nt_u64(a[2]);
+    st = !of ? NT_BAD_HANDLE : a[3] < 8 ? NT_LENGTH : !m || m & ~affinity() ? NT_INVALID : 0;
+    if (!st) {
+      of->affinity = m;
+      for (int k = 0; k < of->nthreads; k++) if (of->threads[k]) of->threads[k]->affinity = 0;
     }
   } else if (!strcmp(name, "NtSetInformationProcess") || !strcmp(name, "NtSetInformationObject")) st = 0;
   else if (!strcmp(name, "NtGetWriteWatch") || !strcmp(name, "NtResetWriteWatch")) {
@@ -1895,7 +1952,7 @@ static int dispatch(vtask_t *t) {
       st = h ? 0 : 0xc000009a;
     } else {
       uint64_t h = nt_new(NT_OBJ, name + 8, -1);
-      if (h && !strcmp(name, "NtCreateIoCompletion")) nt_get(h)->data = calloc(1, sizeof(nt_port));  // (kept: files hold it)
+      if (h && !strcmp(name, "NtCreateIoCompletion")) nt_get(h)->data = calloc(1, sizeof(nt_port)), port_held(nt_get(h), 1);  // (kept: files hold it)
       if (h && !strcmp(name, "NtCreateWaitCompletionPacket")) {
         nt_waitpkt *w = calloc(1, sizeof *w);
         w->nt = nt;
@@ -2008,6 +2065,7 @@ static int dispatch(vtask_t *t) {
     else {
       uint64_t h = nt_new(NT_TOKEN, NULL, -1);
       if (h) nt_get(h)->key = th->imp_pid;  // (a token handle's key: whose token, 0 the process's own)
+      if (h) nt_get(h)->impersonation = 1, nt_get(h)->level = th->imp_level;
       nt_put64(a[name[17] == 'E' ? 4 : 3], h);
       st = h ? 0 : 0xc000009a;
     }
@@ -2020,8 +2078,8 @@ static int dispatch(vtask_t *t) {
     uint32_t options = (uint32_t)a[6];
     uint64_t h = 0;
     nt_handle *from = a[0] == NT_PROCESS ? NULL : nt_get(a[0]);
-    vtask_t *src_t = from && from->proc && from->proc != nt->proc ? remote_task(a[0]) : NULL;
-    vtask_t *dst_t = a[2] && a[2] != NT_PROCESS ? remote_task(a[2]) : NULL, *me = self;
+    vtask_t *src_t = from && from->proc && from->proc != nt->proc ? nt_remote_task(a[0]) : NULL;
+    vtask_t *dst_t = a[2] && a[2] != NT_PROCESS ? nt_remote_task(a[2]) : NULL, *me = self;
     if (from && from->proc && from->proc != nt->proc && !src_t) {
       // from a child not running: only the closing of what it inherited, which it holds as its own descriptors
       if (!(options & 1) || a[2]) { st = 0xc00000bbu; goto out; }
@@ -2031,6 +2089,12 @@ static int dispatch(vtask_t *t) {
     if (src_t) self = src_t;
     nt_handle *o = src == NT_PROCESS || src == NT_THREAD ? NULL : nt_get(src);
     if (src_t && !o) { self = me; st = NT_BAD_HANDLE; goto out; }
+    if (!a[2]) {  // (no target process: the source closed alone, by DUPLICATE_CLOSE_SOURCE)
+      st = !(options & 1) || (!o && src != NT_PROCESS && src != NT_THREAD) ? NT_BAD_HANDLE : 0;
+      if (!st && o) waits_closed(src), nt_close(o);
+      self = me;
+      goto out;
+    }
     if (src == NT_PROCESS || src == NT_THREAD) {
       nt_thread *th = nt_me();
       if (dst_t) self = dst_t;
@@ -2040,24 +2104,11 @@ static int dispatch(vtask_t *t) {
       self = me;
     }
     else if (o) {
-      nt_handle copy = *o;
-      int fd = o->fd > 2 || o->kind == NT_STD ? dup(o->fd) : o->fd;
-      if (o->fd >= 0 && fd < 0) { self = me; st = 0xc0000001; goto out; }
-      if (o->kind == NT_STD && fd >= 0) fcntl(fd, F_SETFD, FD_CLOEXEC);
+      nt_handle copy;
+      if (nt_handle_copy(o, &copy)) { self = me; st = 0xc0000001; goto out; }
+      if (!(options & 4)) copy.hflags = (uint8_t)((copy.hflags & 4) | !!(a[5] & 2));  // (DUPLICATE_SAME_ATTRIBUTES, OBJ_INHERIT)
       self = dst_t ? dst_t : me;
-      h = nt_new(copy.kind == NT_STD ? NT_STD : copy.kind, copy.path, fd);
-      if (h) {
-        nt_handle *n = nt_get(h);
-        copy.fd = fd;
-        nt_afd_retain(&copy);
-        if (copy.thread) copy.thread->refs++;
-        if (copy.sync) copy.sync->refs++;
-        if (copy.proc) copy.proc->refs++;
-        nt_alpc_retain(&copy);
-        copy.list = NULL;
-        copy.nlist = 0;
-        *n = copy;
-      }
+      h = nt_handle_put(&copy);
       self = src_t ? src_t : me;
       if (options & 1) waits_closed(src), nt_close(nt_get(src));
       self = me;
@@ -2141,13 +2192,13 @@ static int dispatch(vtask_t *t) {
   else if (!strcmp(name, "NtIsUILanguageComitted")) st = 0;
   else if (!strcmp(name, "NtOpenThread") || !strcmp(name, "NtOpenProcess") || !strcmp(name, "NtAlpcOpenSenderProcess") ||
            !strcmp(name, "NtAlpcOpenSenderThread")) {
-    // a process by client id (any of the engine's), or one of this process's threads: a handle to the object;
+    // a process or a thread by client id (any of the engine's): a handle to the object;
     // NtAlpcOpenSender*'s (h, port, message, flags, access, attributes): the message's sender's (its client id
     // at +8)
     int thread = name[6] == 'T' || !strcmp(name, "NtAlpcOpenSenderThread");
     uint64_t want = name[2] == 'A' ? nt_u64(a[2] + 8 + (thread ? 8 : 0)) : nt_u64(a[3] + (thread ? 8 : 0));
     nt_thread *th = thread ? nt_thread_of(want) : NULL;
-    if (thread && !th && name[2] == 'A') th = nt_thread_anywhere(want);
+    if (thread && !th) th = nt_thread_anywhere(want);
     nt_proc *pr = thread ? NULL : nt_proc_of(want);
     if (thread ? !th : !pr) st = 0xc000000bu;  // STATUS_INVALID_CID
     else {
@@ -2191,8 +2242,13 @@ static int dispatch(vtask_t *t) {
     }
   } else if ((st = nt_win32k(name, a)) != NT_UNIMPLEMENTED) {
   } else if ((st = nt_files(name, a)) != NT_UNIMPLEMENTED) {
+  } else if ((st = nt_jobs(name, a)) != NT_UNIMPLEMENTED) {
   } else if ((st = nt_registry(name, a)) != NT_UNIMPLEMENTED) {
   } else known = 0;
+  if (!st && inherits(name) && a[2] && (nt_u32(a[2] + 0x18) & 2)) {  // the OBJECT_ATTRIBUTES' OBJ_INHERIT
+    nt_handle *o = nt_get(nt_u64(a[0]));
+    if (o) o->hflags |= 1;
+  }
 out:
   if (!known || nt->debug > 1 || (st & 0xc0000000) == 0xc0000000)
     NT_LOG("[%llx.%x] %s%s(%#llx, %#llx, %#llx, %#llx, %#llx, %#llx) = %#x\n", (unsigned long long)nt->pid, (unsigned)t->tid, known ? "" : "unimplemented ", name, a[0], a[1], a[2], a[3], a[4], a[5], st);

@@ -149,6 +149,7 @@ nt_thread *nt_me(void) {
   if (!self->ntt) {
     nt_thread *th = calloc(1, sizeof *th);
     th->tid = self->nt->tid;
+    th->pid = self->nt->pid;
     th->teb = self->nt->teb;
     th->t = self;
     th->running = th->first = 1;
@@ -210,6 +211,7 @@ nt_thread *nt_new_thread(uint64_t start, uint64_t param, uint64_t flags, uint64_
   if (!limit) return NULL;
   nt_thread *th = calloc(1, sizeof *th);
   th->tid = nt_new_id();
+  th->pid = nt->pid;
   th->teb = nt_teb(limit + size, limit, th->tid);
   if (!th->teb) { free(th); nt_release(limit); return NULL; }
   uint16_t same = 0;  // SameTebFlags, which the loader reads before it starts the thread
@@ -352,9 +354,9 @@ uint32_t nt_thread_context(nt_thread *th, uint64_t ctx, int set) {
 int nt_thread_exit(uint32_t status) {
   nt_thread *me = nt_me();
   if (me->first) {
-    // (the first thread's end ends the engine's process: it waits for the others to end first)
-    while (nt_others()) nt_nap(-1);
-    return 0;
+    // (the first thread's end ends the engine's process: it waits for the others to end first, or for one to end them)
+    while (nt_others() && !self->dead) nt_nap(-1);
+    return self->dead;
   }
   me->status = status;
   if (!me->done) running_threads--;
@@ -366,7 +368,7 @@ int nt_thread_exit(uint32_t status) {
   return 1;
 }
 
-// the other threads made to stop (NtTerminateProcess(NULL)): each at its next system call, wait or block
+// the other threads made to stop (NtTerminateProcess): each at its next system call, wait or block
 void nt_stop_others(void) {
   nt_thread *me = nt_me();
   for (int k = 0; k < nthreads; k++) {
@@ -376,6 +378,42 @@ void nt_stop_others(void) {
     kick(th->t);  // (one that makes no system call)
   }
   nt_wake();
+}
+
+// NtTerminateProcess(NULL): back when they have stopped, as on Windows. One still running could take a lock the
+// caller has let go, and end with it: ntdll, finding that as the process ends, ends it with STATUS_THREAD_IS_TERMINATING.
+// One in its own code may hold such a lock already, for as long as that code takes to translate (a thread's end, which
+// frees its fiber-local storage): it goes on to its next system call, 50 ms at most
+void nt_end_others(void) {
+  nt_thread *me = nt_me();
+  self->nt->ender = me;
+  for (uint64_t end = nt_now_ms() + 50; !self->dead && nt_now_ms() < end;) {
+    int n = 0;
+    for (int k = 0; k < nthreads; k++) {
+      nt_thread *th = threads[k];
+      if (th == me || !th->running || !th->t) continue;
+      if (th->in_call || th->suspend || th->suspended) th->t->dead = 1;
+      else th->stopping = 1, n++;
+    }
+    nt_wake();
+    if (!n) break;
+    nt_nap(1);
+  }
+  while (!self->dead) {
+    nt_stop_others();
+    int n = 0;
+    for (int k = 0; k < nthreads; k++) {
+      nt_thread *th = threads[k];
+      n += th != me && th->running;
+    }
+    if (!n) return;
+    nt_nap(1);
+  }
+}
+
+// the first thread has ended: another one ending the process (nt_end_others) is let finish, with its status
+void nt_await_ender(void) {
+  while (self->nt->ender && self->nt->ender != nt_me() && self->nt->ender->running) nt_nap(100);
 }
 
 // the process's end while other threads still run: its status given, at once. (A process another made: its
@@ -450,15 +488,6 @@ uint32_t nt_tls_information(uint64_t buf, uint32_t len) {
     nt_put32(e, 1);  // (taken: an entry left 0 is one the loader frees, and stops handing out TLS)
   }
   return 0;
-}
-
-// this process's live threads (their ids and start addresses), at most max; the count
-int nt_thread_list(uint64_t *tids, uint64_t *starts, int max) {
-  nt_me();
-  int n = 0;
-  for (int k = 0; k < nthreads && n < max; k++)
-    if (!threads[k]->done) tids[n] = threads[k]->tid, starts[n] = threads[k]->start, n++;
-  return n;
 }
 
 // ---- console control events: what Docker's signals are to a Windows container (docker run's, passed on, and

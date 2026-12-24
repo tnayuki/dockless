@@ -15,8 +15,9 @@ nt_proc *nt_proc_add(uint64_t pid, struct nt_task *nt) {
   p->refs = 1;  // (its own, while it runs)
   p->pid = pid;
   p->nt = nt;
-  p->next = nt_procs;
-  nt_procs = p;
+  nt_proc **end = &nt_procs;  // (the oldest first, as Windows lists them)
+  while (*end) end = &(*end)->next;
+  *end = p;
   return p;
 }
 
@@ -54,6 +55,106 @@ int nt_procs_running(void) {
   int n = 0;
   for (nt_proc *p = nt_procs; p; p = p->next) n += p->nt && !p->done && p->nt->child;
   return n;
+}
+
+// SystemProcessInformation: the idle process, then each of the container's: 0x100 bytes, 0x50 for each of its
+// threads, and its name after them
+uint32_t nt_process_list(uint64_t buf, uint32_t len, uint64_t rl) {
+  uint32_t need = 0x150;
+  for (nt_proc *p = nt_procs; p; p = p->next) {
+    if (!p->nt || p->done || !*p->nt->image) continue;
+    const char *n = strrchr(p->nt->image, '\\');
+    uint32_t live = 0;
+    for (int k = 0; k < p->nt->nthreads; k++) live += !p->nt->threads[k]->done;
+    need += (uint32_t)((0x100 + 0x50 * live + 2 * strlen(n ? n + 1 : p->nt->image) + 2 + 7) & ~7ul);
+  }
+  if (rl) nt_put32(rl, need);
+  if (len < need) return 0xc0000004u;  // STATUS_INFO_LENGTH_MISMATCH
+  uint8_t *b = calloc(1, need);
+  if (!b) return NT_NOMEM;
+#define P32(o, v) do { uint32_t v_ = (v); memcpy(b + (o), &v_, 4); } while (0)
+#define P64(o, v) do { uint64_t v_ = (v); memcpy(b + (o), &v_, 8); } while (0)
+  P32(4, 1);  // the idle process: no name, one thread, running
+  P32(0x100 + 0x44, 2);
+  uint32_t last = 0, at = 0x150;
+  for (nt_proc *p = nt_procs; p; p = p->next) {
+    struct nt_task *nt = p->nt;
+    if (!nt || p->done || !*nt->image) continue;
+    P32(last, at - last);
+    last = at;
+    uint32_t t = at + 0x100, n = 0, handles = 0;
+    for (int k = 0; k < nt->nthreads; k++) {
+      nt_thread *th = nt->threads[k];
+      if (th->done) continue;
+      P64(t + 0x10, nt->start_time);
+      P64(t + 0x20, th->first ? nt->start_address : th->start);
+      P64(t + 0x28, p->pid);
+      P64(t + 0x30, th->tid);
+      P32(t + 0x38, 8); P32(t + 0x3c, 8);
+      P32(t + 0x44, 5); P32(t + 0x48, 6);  // waiting (a user request): what most threads are, most of the time
+      t += 0x50, n++;
+    }
+    for (size_t i = 0; i < sizeof nt->handles / sizeof *nt->handles; i++) handles += nt->handles[i].kind != NT_NONE;
+    uint64_t all = 0, private = nt_committed(nt);
+    for (nt_region *r = nt->regions; r; r = r->next) all += r->size;
+    const char *name = strrchr(nt->image, '\\');
+    name = name ? name + 1 : nt->image;
+    size_t nl = strlen(name);
+    uint16_t l16[2] = {(uint16_t)(2 * nl), (uint16_t)(2 * nl + 2)};
+    P32(at + 4, n);
+    P64(at + 0x20, nt->start_time);
+    memcpy(b + at + 0x38, l16, 4);
+    P64(at + 0x40, buf + t);
+    P32(at + 0x48, 8);  // normal priority
+    P64(at + 0x50, p->pid);
+    P64(at + 0x58, p->parent);
+    P32(at + 0x60, handles);
+    P32(at + 0x64, nt->system ? 0 : 1);  // session
+    P64(at + 0x70, all); P64(at + 0x78, all);
+    P64(at + 0x88, private); P64(at + 0x90, private);  // working set: all it has committed
+    P64(at + 0xb8, private); P64(at + 0xc0, private); P64(at + 0xc8, private);
+    for (size_t i = 0; i < nl; i++) b[t + 2 * i] = (uint8_t)name[i];
+    at = (t + (uint32_t)(2 * nl) + 2 + 7) & ~7u;
+  }
+#undef P32
+#undef P64
+  uint32_t st = user_write(self->mm, buf, b, need) ? NT_FAULT : 0;
+  free(b);
+  return st;
+}
+
+// SystemBasicProcessInformation: a SYSTEM_BASICPROCESS_INFORMATION {next entry's offset, id, its parent's,
+// sequence number, image name} each, the idle process's first, then every process running here
+uint32_t nt_basic_processes(uint64_t buf, uint32_t len, uint64_t rl) {
+  uint32_t need = 48;
+  for (nt_proc *p = nt_procs; p; p = p->next)
+    if (p->nt && !p->done) need += (uint32_t)((48 + 2 * strlen(p->nt->image) + 2 + 7) & ~7ul);
+  if (rl) nt_put32(rl, need);
+  if (len < need) return 0xc0000004u;  // STATUS_INFO_LENGTH_MISMATCH
+  uint8_t *b = calloc(1, need);
+  if (!b) return 0xc000009au;
+  uint32_t at = 0, last = 0;
+  at = 48;  // (the idle process: id 0, no name)
+  for (nt_proc *p = nt_procs; p; p = p->next) {
+    if (!p->nt || p->done) continue;
+    const char *n = strrchr(p->nt->image, '\\');
+    n = n ? n + 1 : p->nt->image;
+    uint32_t nl = (uint32_t)strlen(n), next = at - last;
+    memcpy(b + last, &next, 4);
+    last = at;
+    memcpy(b + at + 8, &p->pid, 8);
+    memcpy(b + at + 16, &p->parent, 8);
+    memcpy(b + at + 24, &p->pid, 8);  // (the sequence number ProcessSequenceNumber gives)
+    uint16_t l16[2] = {(uint16_t)(2 * nl), (uint16_t)(2 * nl + 2)};
+    memcpy(b + at + 32, l16, 4);
+    uint64_t text = buf + at + 48;
+    memcpy(b + at + 40, &text, 8);
+    for (uint32_t i = 0; i < nl; i++) b[at + 48 + 2 * i] = (uint8_t)n[i];
+    at += (48 + 2 * nl + 2 + 7) & ~7u;
+  }
+  uint32_t st = user_write(self->mm, buf, b, need) ? 0xc0000005u : 0;
+  free(b);
+  return st;
 }
 
 void nt_proc_put(nt_proc *p) {
@@ -159,6 +260,7 @@ static void *proc_main(void *arg) {
   }
   nt_lock();
   if (ok) {
+    nt_await_ender();
     nt_stop_others();
     while (nt_others()) nt_nap(100);
   }
@@ -179,15 +281,44 @@ static void *proc_main(void *arg) {
   return NULL;
 }
 
+// the maker's inheritable handles copied to the new process's table, each at its own value, as programs count on:
+// cmd closes, in a pipeline's left side, the pipe's other end by the value it has itself. A standard one's place
+// is the standard descriptor's
+static void inherit_handles(struct nt_task *cn, const nt_inherit *inherit) {
+  struct nt_task *nt = self->nt;
+  for (uint32_t i = 0; i < sizeof nt->handles / sizeof *nt->handles; i++) {
+    nt_handle *o = &nt->handles[i];
+    uint64_t h = 4ull * (i + 1);
+    if (o->kind == NT_NONE || !(o->hflags & 1)) continue;
+    int listed = !inherit->n, std = 0;
+    for (uint32_t k = 0; k < inherit->n && !listed; k++) listed = (inherit->list[k] & ~3ull) == h;
+    if (!listed) continue;
+    for (int k = 0; k < 3; k++) {
+      if ((inherit->std[k] & ~3ull) != h) continue;
+      cn->std_h[k] = h;
+      if (std++) {  // (the same handle again: standard output's and error's)
+        if (cn->std_fd[k] >= 0) close(cn->std_fd[k]);
+        cn->std_fd[k] = -1;
+        continue;
+      }
+      cn->handles[i].kind = NT_STD;
+      cn->handles[i].fd = cn->std_fd[k];
+    }
+    if (!std && nt_handle_copy(o, &cn->handles[i])) memset(&cn->handles[i], 0, sizeof cn->handles[i]);
+    if (cn->handles[i].kind != NT_NONE) cn->handles[i].hflags = o->hflags & 3;
+  }
+}
+
 // a process loaded on a host thread of its own (proc_main), from nt_load's arguments (argv, taken), its C:, host
 // name, registry deltas and token as nt's (its maker's; an exec's, the container's first process's): it, with a
 // reference for the caller, once it is loaded; NULL (*err) if it could not be. fds: its standard descriptors
-// (copied). nt_big held
-nt_proc *nt_spawn(struct nt_task *nt, char **argv, int n, const int fds[3], int suspended, uint64_t pid, uint32_t *err) {
+// (copied); inherit: what it inherits of self's handles (NULL: nothing). nt_big held
+nt_proc *nt_spawn(struct nt_task *nt, char **argv, int n, const int fds[3], const nt_inherit *inherit, int suspended, uint64_t pid, char *dll_dir, uint32_t *err) {
   struct nt_task *cn = calloc(1, sizeof *cn);
   nt_proc *pr = cn ? nt_proc_add(pid, cn) : NULL;
-  if (!pr) { free(cn); for (int i = 0; i < n; i++) free(argv[i]); free(argv); *err = NT_NOMEM; return NULL; }
+  if (!pr) { free(cn); free(dll_dir); for (int i = 0; i < n; i++) free(argv[i]); free(argv); *err = NT_NOMEM; return NULL; }
   cn->proc = pr;
+  pr->parent = nt->pid;
   cn->child = 1;
   cn->root = nt->root;
   cn->debug = nt->debug;
@@ -196,8 +327,15 @@ nt_proc *nt_spawn(struct nt_task *nt, char **argv, int n, const int fds[3], int 
   memcpy(cn->deltas, nt->deltas, sizeof cn->deltas);
   cn->ndeltas = nt->ndeltas;
   cn->system = nt->system;
+  cn->affinity = nt->affinity;
+  cn->dll_dir = dll_dir;
   cn->service = strcasestr(nt->image, "\\services.exe") != NULL;
   for (int i = 0; i < 3; i++) cn->std_fd[i] = fcntl(fds[i], F_DUPFD_CLOEXEC, 10);
+  if (inherit) {
+    inherit_handles(cn, inherit);
+    cn->runtime = inherit->runtime;
+    cn->nruntime = inherit->nruntime;
+  }
   pr->argc = n;
   pr->argv = argv;
   pr->suspended = suspended;
@@ -219,10 +357,6 @@ nt_proc *nt_spawn(struct nt_task *nt, char **argv, int n, const int fds[3], int 
   while (!pr->loaded) nt_nap(-1);
   if (pr->loaded < 0) { nt_proc_put(pr); *err = 0xc0000142u; return NULL; }
   return pr;
-}
-
-static nt_proc *spawn(char **argv, int n, const int fds[3], int suspended, uint64_t pid, uint32_t *err) {
-  return nt_spawn(self->nt, argv, n, fds, suspended, pid, err);
 }
 
 int nt_scm_running;  // services.exe was started (its "started" event is then its own to set)
@@ -255,7 +389,7 @@ static void start_service(const char *name) {
     nt_lsass_pid = pid, nt_reg_set_dword("\\REGISTRY\\MACHINE\\System\\ControlSet001\\Control\\Lsa", "LsaPid", (uint32_t)pid);
   int was = self->nt->system;
   self->nt->system = 1;  // (LocalSystem's, which it gives the processes it starts)
-  nt_proc *pr = spawn(argv, n, fds, 0, pid, &err);
+  nt_proc *pr = nt_spawn(self->nt, argv, n, fds, NULL, 0, pid, NULL, &err);
   self->nt->system = was;
   if (pr) nt_proc_put(pr);
   if (pr && !strcasecmp(name, "services.exe")) nt_scm_running = 1, nt_scm_started = nt_now_ms();
@@ -275,10 +409,12 @@ void nt_start_services(void) {
 }
 
 static uint32_t create(uint64_t *a) {
+  struct nt_task *nt = self->nt;
   uint64_t pp = a[8], info = a[9], attrs = a[10];
   uint32_t tflags = (uint32_t)a[7];
   char image[2048] = "";
-  uint64_t image_info = 0, cid = 0;
+  uint64_t image_info = 0, cid = 0, list[256];
+  nt_inherit inherit = {.list = list};  // (with PROCESS_CREATE_FLAGS_INHERIT_HANDLES)
   if (attrs) {
     uint64_t total = nt_u64(attrs);
     for (uint64_t at = attrs + 8; at + 32 <= attrs + total && at < attrs + 8 + 32 * 64; at += 32) {
@@ -293,6 +429,8 @@ static uint32_t create(uint64_t *a) {
         }
       } else if (id == 0x6) image_info = v;  // PS_ATTRIBUTE_IMAGE_INFO
       else if (id == 0x10003) cid = v;      // PS_ATTRIBUTE_CLIENT_ID
+      else if (id == 0x2000B && size / 8 <= 256 && !user_read(self->mm, v, list, size & ~7ull))
+        inherit.n = (uint32_t)(size / 8);  // PS_ATTRIBUTE_HANDLE_LIST: only these inherited
     }
   }
   if (!*image || !pp) return NT_INVALID;
@@ -350,10 +488,17 @@ static uint32_t create(uint64_t *a) {
   argv[n++] = dupstr(win);
   argv[n] = NULL;
   int fds[3];
+  for (int i = 0; i < 3; i++) inherit.std[i] = nt_u64(pp + 0x20 + 8 * (uint64_t)i);
   for (int i = 0; i < 3; i++) fds[i] = fd_of(nt_u64(pp + 0x20 + 8 * (uint64_t)i), i);
   NT_LOG("  std handles %#llx %#llx %#llx\n", nt_u64(pp + 0x20), nt_u64(pp + 0x28), nt_u64(pp + 0x30));
+  uint16_t runtime[2];  // RuntimeData, a UNICODE_STRING of bytes
+  if (a[6] & 4 && !user_read(self->mm, pp + 0xE0, runtime, 4) && runtime[0]) {
+    inherit.runtime = malloc(runtime[0]);
+    if (inherit.runtime && !user_read(self->mm, nt_u64(pp + 0xE8), inherit.runtime, runtime[0])) inherit.nruntime = runtime[0];
+  }
+  char dir[2048], *dll_dir = nt_u64(pp + 0x58) && !nt_string(pp + 0x50, dir, sizeof dir) ? dupstr(dir) : NULL;
   uint32_t err = 0;
-  nt_proc *pr = spawn(argv, n, fds, tflags & 1, pid, &err);
+  nt_proc *pr = nt_spawn(nt, argv, n, fds, a[6] & 4 ? &inherit : NULL, tflags & 1, pid, dll_dir, &err);
   if (!pr) return err;
   uint64_t ph = nt_new(NT_OBJ, "Process", -1), th = nt_new(NT_OBJ, "Thread", -1);
   if (!ph || !th) { nt_proc_kill(pr, 0xc000009au); nt_proc_put(pr); return 0xc000009au; }

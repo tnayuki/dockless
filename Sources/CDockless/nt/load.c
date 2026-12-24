@@ -179,10 +179,10 @@ static uint64_t params(const char *image, const char *cmd, const char *cwd, char
   char dir[1100];
   snprintf(dir, sizeof dir, "%s%s", cwd, cwd[strlen(cwd) - 1] == '\\' ? "" : "\\");
   const struct { uint32_t field; const char *s; } strs[] = {
-    {0x38, dir}, {0x50, "C:\\Windows\\System32"}, {0x60, image}, {0x70, cmd}, {0xB0, image}, {0xC0, "WinSta0\\Default"}, {0xD0, ""}, {0xE0, ""},
+    {0x38, dir}, {0x50, self->nt->dll_dir}, {0x60, image}, {0x70, cmd}, {0xB0, image}, {0xC0, "WinSta0\\Default"}, {0xD0, ""}, {0xE0, ""},
   };
   uint64_t size = 0x500;
-  for (unsigned i = 0; i < sizeof strs / sizeof *strs; i++) size += i == 0 ? 520 : 2 * strlen(strs[i].s) + 2;
+  for (unsigned i = 0; i < sizeof strs / sizeof *strs; i++) size += i == 0 ? 520 : strs[i].s ? 2 * strlen(strs[i].s) + 2 : 0;
   size = ((size + 0xf) & ~0xfull) + self->nt->nruntime;
   uint64_t p = nt_alloc(0, size, 4, NT_PRIVATE);
   if (!p) return 0;
@@ -193,11 +193,10 @@ static uint64_t params(const char *image, const char *cmd, const char *cwd, char
   // the standard handles are the host's descriptors
   uint64_t console = nt_new(NT_FILE, "\\Device\\ConDrv\\Reference", -1);
   nt_put64(p + 0x10, console ? console : (uint64_t)-1);
-  nt_put64(p + 0x20, NT_STDIN);
-  nt_put64(p + 0x28, NT_STDOUT);
-  nt_put64(p + 0x30, NT_STDERR);
+  for (int i = 0; i < 3; i++) nt_put64(p + 0x20 + 8 * (uint64_t)i, self->nt->std_h[i]);
   uint64_t at = p + 0x500;
   for (unsigned i = 0; i < sizeof strs / sizeof *strs; i++) {
+    if (!strs[i].s) continue;  // (DllPath with no buffer: no SetDllDirectory, so the loader looks in the current directory)
     size_t n = wide_at(at, strs[i].s);
     uint16_t room = (uint16_t)(i == 0 ? 520 : 2 * n + 2);
     nt_put16(p + strs[i].field, (uint16_t)(2 * n));
@@ -212,6 +211,8 @@ static uint64_t params(const char *image, const char *cmd, const char *cwd, char
     nt_put16(p + 0xE2, self->nt->nruntime);
     nt_put64(p + 0xE8, at);
   }
+  free(self->nt->dll_dir);
+  self->nt->dll_dir = NULL;
   free(self->nt->runtime);
   self->nt->runtime = NULL, self->nt->nruntime = 0;
   // CurrentDirectory.Handle: what relative names are opened under
@@ -462,7 +463,10 @@ int nt_load(vtask_t *t, int argc, char **argv, regs_t *start) {
   nt->tid = nt->pid + 4;
   if (!nt->proc && !(nt->proc = nt_proc_add(nt->pid, nt))) return 0;  // (the first process's)
   nt->proc->loaded = 1;
-  for (int fd = 0; fd < 3; fd++) nt_new(NT_STD, NULL, nt->std_fd[fd]);  // NT_STDIN, NT_STDOUT, NT_STDERR
+  for (int i = 0; i < 3; i++) {  // the standard handles: at the maker's values if inherited (nt_spawn), else new ones
+    if (!nt->std_h[i]) nt->std_h[i] = nt_new(NT_STD, NULL, nt->std_fd[i]);
+    if (nt_get(nt->std_h[i])) nt_get(nt->std_h[i])->hflags |= 1;  // (inherited on, as a console's are)
+  }
   nt->start_time = nt_system_time();
   nt->build = nt_build();
   if (!nt->build) { fprintf(stderr, "dockless: no Windows ntdll.dll in the image\n"); return 0; }

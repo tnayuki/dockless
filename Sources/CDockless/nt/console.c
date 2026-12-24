@@ -121,7 +121,7 @@ uint32_t nt_console_open(const char *leaf, uint64_t hp, uint64_t io) {
                                                                                : -1;
   int fd = -1;
   if (kind >= 0) {
-    fd = dup(self->nt->std_fd[kind]);
+    fd = self->nt->std_fd[kind] < 0 ? open("/dev/null", O_RDWR) : dup(self->nt->std_fd[kind]);  // (closed since)
     if (fd < 0) return 0xc000009au;
     fcntl(fd, F_SETFD, FD_CLOEXEC);
   }
