@@ -61,8 +61,8 @@ worker process). ASP.NET (`mcr.microsoft.com/dotnet/framework/aspnet`) compiles 
 request bodies are read (with a length or chunked) and responses flushed in parts. HTTPS bindings
 work (`New-IISSiteBinding`, `netsh http add sslcert`, HttpListener's `https://` prefixes), by address
 or by name (SNI), with a certificate of the container's own LocalMachine store; they need
-`make windows`. A binding IIS is given while it runs is taken up when W3SVC is started again: changes
-to a directory are not told to its watchers yet. A worker process of IIS runs one request at a time, and a
+`make windows`. IIS takes up a binding, a `web.config` or a page changed while it runs, on the Mac in
+a bind mount too (Directory changes, below). A worker process of IIS runs one request at a time, and a
 slow page holds back the others: most likely (seen from outside only) as IIS asks for Windows's license policy
 (`NtQuerySystemInformation(SystemPolicyInformation)`) as it sets up its requests, which dockless has no
 answer to and makes none up for. More worker processes run more requests at once, as an application
@@ -306,6 +306,23 @@ encrypt, or its end. It gives back what it decrypts, which is read as a plain co
 ciphertext to send, and the certificate's details for the requests' HTTP_SSL_INFO. A connection that
 sends no ClientHello, whose port has no binding, or whose handshake takes over 30 seconds is closed.
 If the program ends, its connections are closed, and the next URL starts it again.
+
+### Directory changes
+
+`NtNotifyChangeDirectoryFile` (`nt/notify.c`) is what `ReadDirectoryChangesW`, `FindFirstChangeNotification`,
+.NET's `FileSystemWatcher` and IIS's configuration watch directories with. A container's processes all run in
+one engine, so a change is told where it is done: a file made, renamed, deleted or given other times as that
+happens, its data as the handle that wrote it is closed or flushed. In a bind mount, what the Mac's programs
+change is told by FSEvents (a stream for each watch, without the engine's own changes); a rename there comes as
+a removal and an addition.
+
+A directory handle's first request sets its filter, whether the directories below count, and the size of the
+buffer that keeps changes between one request and the next. More than fits is lost: the next request ends with
+`STATUS_NOTIFY_ENUM_DIR` and no entries, and the watcher lists the directory again. Several requests may be
+pending; each change ends the oldest.
+
+Not told: writes through a mapped section, a directory's own change as an entry is made in it, what the Mac
+changes in a mount below the watched directory, and `ReadDirectoryChangesExW`'s extended entries.
 
 ### Console control events
 

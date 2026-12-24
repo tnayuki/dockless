@@ -165,6 +165,14 @@ int nt_fs_stat(const char *rel, struct stat *st) {
   return nt_fs_find(p, sizeof p, st);
 }
 
+int nt_fs_mounted(const char *rel, char *host, size_t n) {
+  if (!layers()) return -1;
+  char g[4096];
+  snprintf(g, sizeof g, "/%s", rel);
+  struct ovr o;
+  return in_mount(ov_resolve(g, 1, &o), &o) && strlcpy(host, o.host, n) < n ? 0 : -1;
+}
+
 int nt_fs_mkdir(const char *rel) {
   if (!layers()) return mkdirat(self->nt->root, rel, 0755) ? -errno : 0;
   char g[4096];

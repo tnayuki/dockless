@@ -107,8 +107,8 @@ typedef struct nt_handle {
   uint32_t token;  // a token's, if lsass made it (token.c), 1 up
   uint32_t notify;  // FileIoCompletionNotificationInformation's modes (1: no packet for what succeeds at once)
   uint32_t mode;  // as opened (FILE_MODE_INFORMATION's): 0x30 synchronous, its requests done before they return
-  int watching;  // a directory's change watch pending (NtNotifyChangeDirectoryFile): its event, APC context, IOSB
-  uint64_t watch_event, watch_ctx, watch_iosb;
+  int wrote;  // a file's data was written through it: told to those who watch its directory as it is closed
+  void *watch;  // a directory's changes watched (nt/notify.c)
   struct nt_share *share;  // how its file is open and shared (nt/file.c)
   struct nt_pipe *pipe;  // a named pipe's server end (nt/file.c)
   nt_thread *thread;  // a thread of this process's handle
@@ -202,6 +202,7 @@ void nt_cleanup(struct nt_task *nt);
 int nt_fs_find(char *rel, size_t n, struct stat *st);
 int nt_fs_stat(const char *rel, struct stat *st);
 int nt_fs_mkdir(const char *rel);
+int nt_fs_mounted(const char *rel, char *host, size_t n);  // a bind mount's path: its host one; -1 for another
 int nt_fs_open(const char *rel, int flags, uint64_t *base, uint64_t *len);
 int nt_fs_remove(const char *rel);
 int nt_fs_rename(const char *from, const char *to);
@@ -340,6 +341,16 @@ void nt_op_keep(nt_op *op);
 nt_op *nt_op_find(const nt_handle *h, void (*ready)(nt_op *op));
 void nt_op_wait_fd(nt_op *op, int fd, void (*ready)(nt_op *op));
 int nt_op_cancel(nt_handle *h, uint64_t iosb);
+// directory change notifications (nt/notify.c): what is watched for (FILE_NOTIFY_CHANGE_*), what is told
+// (FILE_ACTION_*); paths under C:
+enum { NT_CHANGE_FILE_NAME = 1, NT_CHANGE_DIR_NAME = 2, NT_CHANGE_ATTRIBUTES = 4, NT_CHANGE_SIZE = 8, NT_CHANGE_LAST_WRITE = 0x10 };
+enum { NT_ACTION_ADDED = 1, NT_ACTION_REMOVED, NT_ACTION_MODIFIED, NT_ACTION_RENAMED_OLD, NT_ACTION_RENAMED_NEW };
+void nt_notify(const char *rel, uint32_t action, uint32_t filter);
+void nt_notify_renamed(const char *from, const char *to, int dir);
+uint32_t nt_notify_watch(nt_handle *o, uint64_t *a, int ex);
+int nt_notify_pending(const nt_handle *o);
+void nt_notify_retain(nt_handle *o);
+void nt_notify_closed(nt_handle *o);
 // http.sys (nt/http.c)
 uint32_t nt_http_open(const char *full, uint64_t hp, uint64_t io, uint32_t disp, uint64_t ea, uint32_t ealen);
 uint32_t nt_http_ioctl(nt_handle *o, uint64_t *a);

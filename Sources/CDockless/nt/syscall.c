@@ -166,6 +166,9 @@ int nt_handle_copy(const nt_handle *o, nt_handle *copy) {
   copy->fd = fd;
   nt_afd_retain(copy);
   nt_http_retain(copy);
+  nt_notify_retain(copy);
+  nt_pipe_retain(copy);
+  copy->wrote = 0;  // (the one it was written through tells it)
   if (copy->thread) copy->thread->refs++;
   if (copy->sync) copy->sync->refs++;
   if (copy->proc) copy->proc->refs++;
@@ -929,7 +932,7 @@ static int ready(uint64_t h, int take) {
   if (o->proc) return o->proc->done;
   int con = nt_console_ready(o);
   if (con >= 0) return con;
-  if (o->watching) return 0;  // (a directory whose changes are watched, FindFirstChangeNotification's: at a change)
+  if (nt_notify_pending(o)) return 0;  // (a directory whose changes are watched, FindFirstChangeNotification's: at a change)
   return 1;  // (the objects not kept here, a semaphore's or a timer's: signalled)
 }
 
