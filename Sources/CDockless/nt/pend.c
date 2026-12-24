@@ -1,5 +1,5 @@
 // Requests left pending (STATUS_PENDING) and done later, from another thread or for another process: a pipe's
-// read waiting for data or a server's wait for its client. What a request's end needs is kept
+// read waiting for data, a server's wait for its client, http.sys's receives. What a request's end needs is kept
 // with it (the process's memory, its status block, its event, the completion port its file is tied to), so it is
 // done the same from wherever: the status block written, the event set, a packet posted.
 //

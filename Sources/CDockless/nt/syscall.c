@@ -163,6 +163,7 @@ int nt_handle_copy(const nt_handle *o, nt_handle *copy) {
   *copy = *o;
   copy->fd = fd;
   nt_afd_retain(copy);
+  nt_http_retain(copy);
   if (copy->thread) copy->thread->refs++;
   if (copy->sync) copy->sync->refs++;
   if (copy->proc) copy->proc->refs++;
@@ -400,6 +401,7 @@ static uint32_t factory_wait(uint64_t *a) {
 void nt_close(nt_handle *o) {
   if (o->kind == NT_OBJ && !strcmp(o->path, "WaitCompletionPacket") && o->data) ((nt_waitpkt *)o->data)->active = 0;
   nt_file_closed(o);
+  nt_http_closed(o);
   nt_etw_closed(o);
   nt_afd_release(o);
   if (o->thread) o->thread->refs--;

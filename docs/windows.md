@@ -54,7 +54,18 @@ With the Docker CLI connected to dockless:
 What does not, yet: `docker cp`, tmpfs mounts, a terminal (`-t`), GUI programs, services that need
 drivers or the network beyond the loopback (some fail to start, which the SCM logs and goes past),
 and DiagTrack (telemetry), which fails fast as it starts (a `Windows hard error 0xd0000409` on
-stderr).
+stderr). IIS (`mcr.microsoft.com/windows/servercore/iis`) serves pages through the engine's http.sys
+(below): `docker run -d -p 8080:80` with its own entry point (ServiceMonitor), and the default site
+answers at `http://localhost:8080/` (the first request takes some ten seconds, while WAS starts the
+worker process). ASP.NET (`mcr.microsoft.com/dotnet/framework/aspnet`) compiles and runs its pages:
+request bodies are read (with a length or chunked) and responses flushed in parts. A worker process
+of IIS runs one request at a time, and a slow page holds back the others: most likely (seen from
+outside only) as IIS asks for Windows's license policy
+(`NtQuerySystemInformation(SystemPolicyInformation)`) as it sets up its requests, which dockless has
+no answer to and makes none up for. More worker processes run more requests at once, as an
+application pool's `maxProcesses` sets (`appcmd set apppool DefaultAppPool
+/processModel.maxProcesses:4`), each with an application state and in-process sessions of its own.
+Not yet: HTTPS bindings, HTTP/2, and http.sys's logging and response cache.
 
 Creating, starting and removing containers refuses what a Windows container does not have
 rather than ignoring it.
@@ -99,7 +110,7 @@ the TEB and the process parameters as the kernel lays them out, and starts the t
 ntdll's `LdrInitializeThunk`. From there on, ntdll and everything above it is Windows' own x64
 code, translated by FEXCore. A `syscall` leaves the translated code for the engine, which answers
 it (`nt/syscall.c`): memory and sections (images mapped from their PE, `nt/memory.c`,
-`nt/file.c`), files on C: (`nt/fs.c`) and named pipes, the registry (`nt/reg.c`), threads, events,
+`nt/file.c`), files on C: (`nt/fs.c`) and named pipes, http.sys (`nt/http.c`), the registry (`nt/reg.c`), threads, events,
 completion ports and the other waitable objects (`nt/thread.c`, `nt/syscall.c`), event tracing
 (`nt/etw.c`) and notification states (`nt/wnf.c`), sockets (`nt/afd.c`), the network store and name lookups (`nt/net.c`), the token (ContainerUser,
 `nt/token.c`), and csrss's shared section and API port (`nt/csr.c`). A fault of the translated
@@ -233,6 +244,30 @@ A handle's low two bits are the caller's tags, ignored when it is looked up; an 
 event has bit 0 set sets the event and posts no packet to the file's completion port (as
 GetOverlappedResult's callers ask). A thread pool's wait on a process (RegisterWaitForSingleObject on a
 child) is posted when the process ends, even with no worker waiting.
+
+### http.sys
+
+`\Device\Http` is answered in `nt/http.c`, for the image's own `httpapi.dll`. What httpapi asks
+was learned at this boundary, looking at what it sends: the control channel
+(`\Device\Http\Communication`) makes a server session, URL groups (an id each, their properties
+set; HttpServerBindingProperty binds one to a request queue's handle) and adds their URLs, each with
+its context (IIS's site); a request queue is a file `\Device\Http\ReqQueue\<name>`, made by WAS and
+opened by the worker processes by its name. A URL's port is listened on, on the Mac's loopback as a
+socket of the container's is (at the host's port it is published at, else at that port when it is
+free, else at one the host picks, which the container's own connections to the port are sent to). A thread of the engine's accepts the
+connections and reads the requests; each goes to the queue of the group with the longest URL path it
+falls under (404 when none), to a receive pending on the queue, or kept for the next; and a demand
+start pending on the queue (WAS's) is done when a request finds no receiver, so WAS starts a worker
+process. A receive gets HTTP_REQUEST_V2 (http.h) built in its buffer, the pointers its buffer's
+addresses (a buffer too small gets the size it needs and the request's id, and receives it again by
+the id); a response is HTTP_RESPONSE_V2, its headers and its entity's chunks (from memory, from a
+file handle) written to the connection, with a Date, a Server and a Content-Length (chunked when
+more is to come) when the response has none, and the rest of its entity sent the same way. A
+request's body is read from what the connection has (a chunked one's chunks' data), a read left
+pending till more comes, STATUS_END_OF_FILE at its end; what of it is not read when the request is
+answered is dropped as it comes (a chunked body's connection closed). A wait for a connection's
+end (HttpWaitForDisconnect) is done when it closes. A connection's next request is read once the
+one before is answered.
 
 ### Console control events
 

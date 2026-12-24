@@ -53,6 +53,7 @@ static void port_map(int family, uint16_t guest, uint16_t host) {
   if (k == nports && nports < 256) nports++;
   if (k < 256) ports[k] = (typeof(ports[0])){guest, host, family};
 }
+void nt_afd_port_map(int family, uint16_t guest, uint16_t host) { port_map(family, guest, host); }
 // the container's published ports (-p, the engine's --publish GUEST:HOST): a socket bound at the guest port is
 // bound at the host's, on the Mac's loopback, as a Linux container's is
 static struct { uint16_t guest, host; } published[32];
@@ -61,7 +62,7 @@ void nt_afd_publish(const char *spec) {
   const char *c = strchr(spec, ':');
   if (npublished < 32 && atoi(spec) > 0) published[npublished].guest = (uint16_t)atoi(spec), published[npublished++].host = (uint16_t)atoi(c ? c + 1 : spec);
 }
-static uint16_t afd_published(uint16_t guest) {
+uint16_t nt_afd_published(uint16_t guest) {
   for (int k = 0; k < npublished; k++) if (guest && published[k].guest == guest) return published[k].host;
   return 0;
 }
@@ -386,7 +387,7 @@ static uint32_t ioctl_on(nt_handle *o, afd_t *s, uint64_t *a) {
       else ((struct sockaddr_in6 *)&h)->sin6_addr = in6addr_loopback;
       int one = 1;
       if (nt_u32(in) == 1) setsockopt(o->fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one);  // AFD_SHARE_REUSE
-      if (afd_published(want)) *port_of(&h) = htons(afd_published(want));
+      if (nt_afd_published(want)) *port_of(&h) = htons(nt_afd_published(want));
       int r = bind(o->fd, (struct sockaddr *)&h, hl);
       if (r && want && (errno == EACCES || errno == EADDRINUSE) && port_host(h.ss_family, want) == want) {
         *port_of(&h) = 0;  // (the host's choice, the container's port mapped to it)

@@ -3,7 +3,7 @@
 // --windows`, Sources/CDockless/nt), which finds the program on PATH as CreateProcess does. The rest is
 // a Linux container's: the monitor, the log, wait, attach, stop, rm, exec (a process its engine makes:
 // nt/exec.c). What a Windows container does not have yet (docker cp, tmpfs) is refused rather than half done. Its published ports (TCP's) are given to the engine, whose
-// sockets listen at them on the Mac's loopback. Its bind mounts and volumes (-v HOST:C:\DIR) go on
+// sockets and http.sys listen at them on the Mac's loopback. Its bind mounts and volumes (-v HOST:C:\DIR) go on
 // C: as a Linux container's on its root, at the overlay's path of DIR, lowercased as Windows Server makes it.
 import Darwin
 import Foundation
