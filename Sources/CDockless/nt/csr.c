@@ -49,6 +49,56 @@ uint64_t nt_csr_map(uint64_t want, uint64_t *size) {
   return base;
 }
 
+// win32k's shared information, as USERSRV's connect gives it to user32 (USERCONNECT: its version, then from
+// +8 SHAREDINFO, which user32 copies as it is: the server information, the handle table, its entry size, the
+// display information, the delta of the kernel's view to the process's). There is no win32k here: the blocks are
+// the process's own, read-only, at the same address in both views (no delta). The server information is empty
+// but for the handle table's size (+8, which user32 checks a handle's index against) and the tables between
+// the ANSI and the OEM code page; the handle table's entries are nt/win32k.c's windows.
+#define USER_SI 0x10000      // the server information
+#define USER_DISPLAY 0x1000   // the display information
+#define USER_OEM_ANSI 0x564   // in the server information: each OEM character's ANSI one, and the other way
+#define USER_ANSI_OEM 0x664   // (learned from what CharToOemBuff and OemToCharBuff read of it)
+
+// 256 characters of one code page in another, both single-byte: by the process's code page tables (an .nls
+// file's words: its header's length, ..., after the header the length of what comes before the table from
+// Unicode, then each character's Unicode)
+static void char_table(uint64_t from, uint64_t to, uint64_t at) {
+  uint16_t head = 0, skip = 0, wide[256];
+  uint8_t out[256];
+  if (user_read(self->mm, from, &head, 2) || user_read(self->mm, from + 2 * (head + 1u), wide, sizeof wide)) return;
+  if (user_read(self->mm, to, &head, 2) || user_read(self->mm, to + 2 * head, &skip, 2)) return;
+  for (int i = 0; i < 256; i++)
+    if (user_read(self->mm, to + 2 * (head + skip + 1u) + wide[i], &out[i], 1)) return;
+  user_write(self->mm, at, out, sizeof out);
+}
+static void user_connect(uint64_t uc, uint32_t size) {
+  struct nt_task *nt = self->nt;
+  if (!nt->user_si) {
+    if ((nt->user_si = nt_alloc(0, USER_SI, 4, NT_MAPPED))) {
+      nt_put64(nt->user_si + 8, NT_USER_HANDLES / NT_USER_ENTRY);
+      uint64_t ansi = nt_u64(nt->peb + 0xA0), oem = nt_u64(nt->peb + 0xA8);
+      char_table(oem, ansi, nt->user_si + USER_OEM_ANSI);
+      char_table(ansi, oem, nt->user_si + USER_ANSI_OEM);
+      nt_protect(nt->user_si, USER_SI, 2);
+    }
+    nt->user_he = nt_alloc(0, NT_USER_HANDLES, 2, NT_MAPPED);
+    nt->user_disp = nt_alloc(0, USER_DISPLAY, 2, NT_MAPPED);
+  }
+  uint64_t si = nt->user_si, he = nt->user_he, disp = nt->user_disp;
+  if (!uc || size < 0x38) return;
+  if (self->nt->debug > 1)  // (what the client sent: its non-zero quadwords)
+    for (uint32_t o = 0; o + 8 <= size; o += 8)
+      if (nt_u64(uc + o)) NT_LOG("    connect info +%#x: %#llx\n", o, (unsigned long long)nt_u64(uc + o));
+  nt_put64(uc + 0x08, si);
+  nt_put64(uc + 0x10, he);
+  nt_put32(uc + 0x18, NT_USER_ENTRY);
+  nt_put64(uc + 0x20, disp);
+  nt_put64(uc + 0x28, 0);
+  NT_LOG("  csrss: USERSRV connect (%u bytes): information %#llx, handles %#llx, display %#llx\n", size,
+         (unsigned long long)si, (unsigned long long)he, (unsigned long long)disp);
+}
+
 static uint32_t reply(uint64_t snd, uint64_t rcv, uint64_t plen) {
   uint16_t total = 0;
   user_read(self->mm, snd + 2, &total, 2);
@@ -56,6 +106,8 @@ static uint32_t reply(uint64_t snd, uint64_t rcv, uint64_t plen) {
   NT_LOG("  csrss: API %#x, %u bytes\n", api, total);
   if (self->nt->debug > 1)
     for (uint32_t o = 0; o + 8 <= total; o += 8) NT_LOG("    message +%#x: %#llx\n", o, (unsigned long long)nt_u64(snd + o));
+  // ClientConnect {server id, connection info, its size} to USERSRV (3): user32's, at its start
+  if (api == 0 && total >= 0x54 && nt_u32(snd + 0x40) == 3) user_connect(nt_u64(snd + 0x48), nt_u32(snd + 0x50));
   if (rcv) {
     if (rcv != snd && total <= 0x1000) {
       uint8_t m[0x1000];

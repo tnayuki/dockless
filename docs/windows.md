@@ -23,6 +23,8 @@ With the Docker CLI connected to dockless:
 
 `--platform` may be left out when no Linux image has the name. What works:
 
+- servercore's Windows PowerShell 5.1 (`powershell -NoProfile -Command ...`), on .NET Framework's
+  CLR.
 - `cmd.exe` and the image's console programs (`sort`, `findstr`, `reg`, `xcopy`, `tar`,
   `hostname`, `ipconfig`): `/c` commands, pipes between programs, redirection, files on C:,
   child processes, exit codes. `-i` gives the container's stdin (`cmd.exe` with no arguments reads
@@ -31,7 +33,7 @@ With the Docker CLI connected to dockless:
   `docker wait`, `docker stop`, `docker rm`, `--rm`. Signals (`docker stop`'s, `docker kill -s`'s and
   those `docker run` passes on) reach the program as console control events: SIGINT is Ctrl-C,
   SIGQUIT Ctrl-Break, SIGHUP the console closed and SIGTERM shutdown, so a program with no handler
-  ends at once and one with a handler handles it.
+  ends at once and one with a handler (PowerShell) handles it.
 - The registry: changes last (on C:, so as long as the container does), and the image's layers'
   registry deltas apply, so an image built on Nano Server (`mcr.microsoft.com/dotnet/runtime`'s,
   whose `Path` is in its delta) runs as built. The environment is a logon's, from the registry.
@@ -41,8 +43,8 @@ With the Docker CLI connected to dockless:
   helper threads run, and the thread pool (worker factories, wait completion packets, timers).
 - It also runs without Hypervisor.framework, with `DOCKLESS_TRANSLATE=1`.
 
-What does not, yet: `docker exec`, `docker cp`, mounts and volumes, a terminal (`-t`), Windows
-PowerShell, GUI programs, and services (lsass and the service control manager are not started).
+What does not, yet: `docker exec`, `docker cp`, mounts and volumes, a terminal (`-t`), GUI programs,
+and services (lsass and the service control manager are not started).
 
 Creating, starting and removing containers refuses what a Windows container does not have
 rather than ignoring it.
@@ -93,12 +95,42 @@ completion ports and the other waitable objects (`nt/thread.c`, `nt/syscall.c`),
 `nt/token.c`), and csrss's shared section and API port (`nt/csr.c`). A fault of the translated
 code (an access violation, an illegal instruction, a breakpoint) is raised in the process as the kernel raises
 it: the faulting CONTEXT and its EXCEPTION_RECORD on the thread's stack, the thread resumed in
-ntdll's `KiUserExceptionDispatcher`, so structured exception handling works.
-A fast fail (`int 29h`, `__fastfail`) ends the process with STATUS_STACK_BUFFER_OVERRUN
+ntdll's `KiUserExceptionDispatcher`, so structured exception handling (and .NET's null
+references) works. A fast fail (`int 29h`, `__fastfail`) ends the process with STATUS_STACK_BUFFER_OVERRUN
 (0xC0000409), no handler asked.
 
-win32k is not there: its system calls (win32u's, from 0x1000, named from win32u's exports) fail, and
-so does what needs user32 to start.
+win32k is not run: its system calls (win32u's, from 0x1000, named from win32u's exports) are
+answered in `nt/win32k.c`, and USERSRV's connect gives user32 the shared information (SHAREDINFO
+from USERCONNECT's +8): a server information empty but for the handle table's size and the two
+tables between the ANSI and the OEM code page (256 bytes each at +0x564 and +0x664, by the process's
+code page tables; `CharToOem` and `OemToChar` read them, and `findstr` its arguments through them), the
+handle table, an empty display information. `NtGdiInit2` gives the GDI shared memory (PEB's
+GdiSharedHandleTable): no objects, but two non-zero handles after the handle table (at +0x180140,
+the stock objects' as it looks), which gdi32full reads as user32 starts and without which user32's
+DLL_PROCESS_ATTACH fails. A thread's first call gets its Win32ThreadInfo; the process has one window
+station (WinSta0, visible), registered window messages and window classes get atoms, and any other
+win32k call gets 0 (FALSE, NULL).
+
+There is no window manager, but a window is enough of one for user32 to take it for a window: an
+entry in the handle table (0x20 bytes: its object, its owner, 0, then type 1, flags and uniqueness at
++0x18) and its object in a read-only block of the process's, as win32k's desktop heap is (its handle
+at +0, its procedure at +0x78, its thread's and process's ids at +0x148). That is what user32 reads
+as it validates a handle (`IsWindow`, `GetWindowThreadProcessId`), and `DispatchMessage` calls the
+procedure there; it was learned from user32's reads of the blocks given it. `SetWindowLongPtr` can
+replace the procedure (its old one returned, all 64 bits) and nothing else. Messages are posted only
+(`PostMessage` to a window's thread, `PostThreadMessage`), to the thread's queue of 64;
+`PeekMessage` and `GetMessage` take them (by window and range), `GetQueueStatus` tells of them
+(QS_POSTMESSAGE), and `MsgWaitForMultipleObjects` wakes for one come since the thread last looked
+(any, with MWMO_INPUTAVAILABLE). With that, user32 starts, and so does .NET Framework's CLR in servercore's PowerShell
+(COM needs `\Device\CNG` to open, the CLR a private namespace, the logical processor information,
+and the GAC's IL-only PE32 assemblies mapped as images). The CLR's strong-name check opens RSA
+through bcrypt, which asks the kernel's CNG which provider serves it (KsecDD's ioctl 0x390400: a
+packed block, pointers as offsets from its start); the answer, packed the same way, names Microsoft
+Primitive Provider in bcryptprimitives.dll for whatever algorithm is asked. Schannel asks more of
+it, read from the image's registry (`Control\Cryptography\Configuration` and `Providers`): a context's
+functions (its cipher suites), a provider's registration, NCrypt's providers (Microsoft Software Key
+Storage Provider, Microsoft SSL Protocol Provider). bcrypt hands 0x180 bytes for each answer and asks
+no more, so a longer list is cut to what fits, the registry's first (preferred) entries.
 
 A waiting thread gives its vCPU back when they run short, as the Linux side's waits do, and takes
 one again only as it goes back to its code, not each time it is woken to look again: a VM has 60,
@@ -106,17 +138,19 @@ and a container's processes, all in one engine, have more threads than that, mos
 DLL with static TLS loaded after the process starts (clrjit, gdi32full, combase) gets its block
 through ProcessTlsInformation: each thread's TLS vector (TEB+0x58) takes the new block at the index,
 or a new vector, and the entry is marked taken (flags 1; an entry left 0 is one the loader frees,
-and it hands out no more TLS after that). Every process has a console with no window:
-`\Device\ConDrv` is answered in `nt/console.c` as conhost answers it (the console driver's layouts,
-as Windows Terminal's MIT sources give them). `CONIN$` and `CONOUT$` read and write the host's
-descriptors 0 and 1; the standard handles stay the host's descriptors, which the console says are
-not its own, so programs see their output redirected, as they do under `docker run` without a
-terminal. The console keeps no screen: cells written to it (PowerShell's progress) go nowhere, and
-cells read from it are blanks. `DOCKLESS_WINDOWS_DEBUG` (in the engine's environment) logs to
-stderr: 1 what the engine does (files, keys and objects looked up, long waits, processes and threads
-started) and the system calls that fail, 2 every system call and the return addresses of an
-exception raised (by the images' unwind data), 3 the loader's messages as well (FLG_SHOW_LDR_SNAPS,
-the debugger said to be there, DbgPrint's `int 2d` printed by the engine).
+and it hands out no more TLS after that). The CLR's thread pool reads the processors' times
+(SystemProcessorPerformanceInformation, from the host's ticks).
+
+Every process has a console with no window: `\Device\ConDrv` is answered in `nt/console.c` as
+conhost answers it (the console driver's layouts, as Windows Terminal's MIT sources give them).
+`CONIN$` and `CONOUT$` read and write the host's descriptors 0 and 1; the standard handles stay the
+host's descriptors, which the console says are not its own, so programs see their output redirected,
+as they do under `docker run` without a terminal. The console keeps no screen: cells written to it
+(PowerShell's progress) go nowhere, and cells read from it are blanks. `DOCKLESS_WINDOWS_DEBUG` (in
+the engine's environment) logs to stderr: 1 what the engine does (files, keys and objects looked up,
+long waits, processes and threads started) and the system calls that fail, 2 every system call and
+the return addresses of an exception raised (by the images' unwind data), 3 the loader's messages as
+well (FLG_SHOW_LDR_SNAPS, the debugger said to be there, DbgPrint's `int 2d` printed by the engine).
 `DOCKLESS_WINDOWS_WATCH=SECONDS` prints each process's threads every so often: whether each is in a
 system call, its last one and from where, and how many it has made.
 
@@ -194,6 +228,14 @@ space), as the arm64 engine makes them. One lock is held through every system ca
 stays one process's as it was with one thread; a call that waits (an object, an alert by thread id,
 a completion port, a socket, a child, a read of a pipe) gives it up while it waits.
 
+A waiting thread says what it waits for (an event, a timer, a completion port, a worker factory, a message's
+reply, itself for an alert, an APC or a window message), and what changes that wakes it alone: for a packet
+or a worker's release, one of the threads that wait. An event with a wait packet on it wakes a thread
+waiting on the packet's port, or, with none, any waiting thread of the process, which posts the packet and makes
+the pool a worker. A thread's or a process's end wakes them all. A wait sleeps till the first timer it has to
+do with is due, a second at most; only an event of `WSAEventSelect`'s and the console's input, whose changes no one
+tells of, are looked at every 20 ms (`nt/thread.c`, `nt/syscall.c`).
+
 A socket (`\Device\Afd\Endpoint`) is a host socket. Its requests are done when they are made,
 except a nonblocking connect, which a select, an event or the completion port the socket is tied to
 finds done. A socket the container binds is bound on the Mac's loopback, at the host's port its port is
@@ -205,18 +247,6 @@ Names resolve through a Winsock name provider of dockless's own, `dockless-nsp-x
 the engine puts in the Winsock catalog in place of the DNS one; it asks the engine
 (`\\.\DocklessDns`), which asks the Mac's resolver. Only addresses are looked up: a question for a port's service or an
 address's name finds nothing, at once, and `getnameinfo` gives the numbers.
-
-bcrypt, which `curl` and others open as they start, asks the kernel's CNG which provider serves an
-algorithm (KsecDD's ioctl 0x390400): Microsoft Primitive Provider in bcryptprimitives.dll, and for
-Schannel and NCrypt what the image's registry says (`nt/file.c`).
-
-A waiting thread says what it waits for (an event, a timer, a completion port, a worker factory, a message's
-reply, itself for an alert, an APC or a window message), and what changes that wakes it alone: for a packet
-or a worker's release, one of the threads that wait. An event with a wait packet on it wakes a thread
-waiting on the packet's port, or, with none, any waiting thread of the process, which posts the packet and makes
-the pool a worker. A thread's or a process's end wakes them all. A wait sleeps till the first timer it has to
-do with is due, a second at most; only an event of `WSAEventSelect`'s and the console's input, whose changes no one
-tells of, are looked at every 20 ms (`nt/thread.c`, `nt/syscall.c`).
 
 Nothing here sandboxes untrusted code: a Windows container's processes run with the engine's
 access to the Mac, as dockless's do. `NtQueryLicenseValue` answers that no value is there.

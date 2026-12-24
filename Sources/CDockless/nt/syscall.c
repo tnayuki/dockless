@@ -846,6 +846,8 @@ static int ready(uint64_t h, int take) {
 // a wait for what they may change, the lock given up; with none, as one thread waits (an event no one can set
 // is answered)
 static __thread int wait_alertable;  // the wait in progress is alertable: a user APC queued to the thread ends it
+static __thread int wait_msgs;  // it ends for a message too (MsgWaitForMultipleObjects): 1 one come since, 2 any
+static __thread int64_t wait_ms = INT64_MIN;  // a timeout in milliseconds instead of the NT one (-1 none)
 static uint32_t wait_many(uint32_t n, const uint64_t *hs, int all, uint64_t timeout) {
   for (uint32_t i = 0; i < n; i++) {
     int r = ready(hs[i], 0);
@@ -867,11 +869,12 @@ static uint32_t wait_many(uint32_t n, const uint64_t *hs, int all, uint64_t time
     if (k) keys[nkeys++] = k;
     else if (hs[i] != NT_PROCESS && hs[i] != NT_THREAD) nkeys = 0;
   }
-  int64_t ms = nt_timeout_ms(timeout);
+  int64_t ms = wait_ms != INT64_MIN ? wait_ms : nt_timeout_ms(timeout);
   uint64_t end = nt_now_ms() + (uint64_t)(ms < 0 ? 0 : ms);
   if (self->nt->debug && (ms >= 1000 || ms < 0)) { nt_handle *o0 = nt_get(hs[0]); NT_LOG("  [%llx.%x] wait %lld ms on %s\n", (unsigned long long)self->nt->pid, (unsigned)self->tid, (long long)ms, o0 ? (o0->sync && *o0->sync->name ? o0->sync->name : o0->path) : "?"); }
   for (;;) {
     if (wait_alertable && nt_me()->apcs) return 0xc0;  // STATUS_USER_APC
+    if (wait_msgs && nt_msg_waiting(wait_msgs == 2)) return n;  // (WAIT_OBJECT_0 + n)
     if (all) {
       uint32_t k = 0;
       while (k < n && ready(hs[k], 0) > 0) k++;
@@ -2115,6 +2118,35 @@ static int dispatch(vtask_t *t) {
   } else if ((st = nt_process(name, a)) != NT_UNIMPLEMENTED) {
   } else if ((st = nt_token(name, a)) != NT_UNIMPLEMENTED) {
   } else if ((st = nt_csr(name, a)) != NT_UNIMPLEMENTED) {
+  } else if (!strcmp(name, "NtUserMsgWaitForMultipleObjectsEx")) {
+    // (count, handles, ms, wake mask, flags: 1 wait all, 2 alertable, 4 input available): the handles' wait,
+    // or a posted message's (the only kind queued, nt/win32k.c) if the mask has QS_POSTMESSAGE or
+    // QS_ALLPOSTMESSAGE: one come since the thread last looked, or (4) any; WAIT_OBJECT_0 + i (+ count for a
+    // message), WAIT_TIMEOUT, WAIT_IO_COMPLETION, WAIT_FAILED
+    uint32_t n = (uint32_t)a[0], ms = (uint32_t)a[2];
+    int msgs = a[3] & 0x108 ? a[4] & 4 ? 2 : 1 : 0;
+    uint64_t hs[64];
+    if (n > 64) st = 0xffffffffu;
+    else if (!n) {
+      uint64_t end = nt_now_ms() + ms;
+      st = NT_TIMEOUT;
+      while (ms == 0xffffffffu || nt_now_ms() < end) {
+        if (msgs && nt_msg_waiting(msgs == 2)) { st = 0; break; }
+        if ((a[4] & 2) && nt_me()->apcs) { st = 0xc0; break; }
+        if (self->dead) break;
+        nt_nap_on(time_left(ms == 0xffffffffu ? -1 : (int64_t)ms, end), 1, (const void *[]){nt_me()});
+      }
+    } else {
+      for (uint32_t i = 0; i < n; i++) hs[i] = nt_u64(a[1] + 8 * i);
+      wait_alertable = (int)(a[4] & 2);
+      wait_msgs = msgs;
+      wait_ms = ms == 0xffffffffu ? -1 : ms;
+      st = wait_many(n, hs, (int)(a[4] & 1), 0);
+      wait_ms = INT64_MIN;
+      wait_alertable = wait_msgs = 0;
+      if (st == NT_BAD_HANDLE) st = 0xffffffffu;
+    }
+  } else if ((st = nt_win32k(name, a)) != NT_UNIMPLEMENTED) {
   } else if ((st = nt_files(name, a)) != NT_UNIMPLEMENTED) {
   } else if ((st = nt_registry(name, a)) != NT_UNIMPLEMENTED) {
   } else known = 0;
@@ -2122,7 +2154,8 @@ out:
   if (!known || nt->debug > 1 || (st & 0xc0000000) == 0xc0000000)
     NT_LOG("[%llx.%x] %s%s(%#llx, %#llx, %#llx, %#llx, %#llx, %#llx) = %#x\n", (unsigned long long)nt->pid, (unsigned)t->tid, known ? "" : "unimplemented ", name, a[0], a[1], a[2], a[3], a[4], a[5], st);
   if (!known && !nt->debug) fprintf(stderr, "dockless: unimplemented Windows system call %s (%#x)\n", name, nr);
-  fex_set64(t->fex, 0, st);
+  fex_set64(t->fex, 0, nt_me()->wide ? nt_me()->wide_result : st);
+  nt_me()->wide = 0;
   if (st == 0xc0 && nt_me()->apcs && nt->apc_dispatcher) {  // (NtTestAlert's own status is 0)
     uint8_t fx[512];
     uint32_t ef = fex_state64(t->fex, r, fx);
@@ -2135,6 +2168,7 @@ out:
 // a process's state let go as it ends: its handles closed, its allocations' records, its threads' (those no
 // handle holds), its KUSER_SHARED_DATA no longer kept
 void nt_cleanup_process(struct nt_task *nt) {
+  nt_windows_drop(nt);
   for (unsigned i = 0; i < sizeof nt->handles / sizeof *nt->handles; i++)
     if (nt->handles[i].kind != NT_NONE) nt_close(&nt->handles[i]);
   for (nt_region *r = nt->regions, *n; r; r = n) { n = r->next; free(r); }
