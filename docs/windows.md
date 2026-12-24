@@ -472,3 +472,20 @@ registry deltas and token, with the client's stdin, stdout and stderr, the conta
 exec's over it (Windows' own under both, as for the first), and its working directory (`-w`, else the
 container's). The client exits with its exit code's low byte (127 for a program not found); a signal it is
 sent ends the process. An exec ends with the container.
+
+### Conformance
+
+`.github/workflows/windows-conformance.yml` runs Windows test suites on Windows and on dockless and
+reports the cases that pass on Windows and not on dockless, as the Linux conformance run does for
+gVisor's and LTP's (`scripts/conformance/report.py` compares both). Its suites are libuv's tests
+(`uv_run_tests_a.exe`: files, pipes, sockets, IOCP, processes, the console), cross-built with mingw-w64
+on Linux (`scripts/conformance/windows/build-libuv.sh`), and those of Go's `os`, `os/exec`, `net` and `runtime`
+(`build-go.sh`: threads, exceptions, timers too), each test in a process of its own. The baseline runs in Docker on a windows-2025
+runner, in process isolation, in servercore ltsc2025 pinned by digest (`windows/versions.sh`): Windows
+runs a container in process isolation only when its own build is at least the image's.
+
+Neither side mounts anything, so the run depends on nothing but `docker run -i`:
+`scripts/conformance/windows/run.py` gives the container the suite on its stdin, a tar its `tar.exe`
+unpacks at `C:\c`, and reads the results on its stdout, where the script in the container marks each
+test's begin and end. A test that does not end in time is noted as hung, its container removed, and the
+rest run in a new one.
