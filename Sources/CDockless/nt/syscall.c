@@ -398,13 +398,17 @@ static void port_told(nt_port *p) {
 int nt_poll_own(void) {
   int most = 1000;
   if (!self->nt) return most;
+  nt_control_give();
   // its wait packets on events signalled meanwhile (an overlapped read done from another thread) and on processes
-  // ended (RegisterWaitForSingleObject on a child): posted for a pool with no worker waiting too. (Not its
-  // timers': see above)
+  // ended (RegisterWaitForSingleObject on a child) and on the console's input: posted for a pool with no worker
+  // waiting too. (Not its timers': see above)
   for (nt_waitpkt *w = waitpkts; w; w = w->next) {
     if (!w->active || w->nt != self->nt) continue;
     nt_handle *o = nt_get(w->target);
-    if (!o || !(o->kind == NT_EVENT || (o->kind == NT_OBJ && o->proc)) || ready(w->target, 1) <= 0) continue;
+    if (!o || !(o->kind == NT_EVENT || (o->kind == NT_OBJ && o->proc) || nt_console_ready(o) > 0) || ready(w->target, 1) <= 0) {
+      if (o && (o->kind == NT_EVENT || nt_console_ready(o) >= 0)) most = sleep_for(o, most);
+      continue;
+    }
     waitpkt_post(w);
   }
   for (nt_factory *f = factories; f; f = f->next)
@@ -833,6 +837,8 @@ static int ready(uint64_t h, int take) {
   if (o->kind == NT_EVENT && o->sync && !o->sync->signaled && nt_afd_event_ready(h, 0)) o->sync->signaled = 1;  // (a WSAEventSelect's)
   if (o->sync) return sync_ready(o->sync, take);
   if (o->proc) return o->proc->done;
+  int con = nt_console_ready(o);
+  if (con >= 0) return con;
   return 1;  // (the objects not kept here, a semaphore's or a timer's: signalled)
 }
 
@@ -1584,6 +1590,7 @@ int nt_syscall(vtask_t *t) {
   faults_in_row = 0;
   nt_lock();
   nt_thread *me = nt_me();
+  nt_control_give();
   me->in_call = 1;
   int r = dispatch(t);
   me->in_call = 0;

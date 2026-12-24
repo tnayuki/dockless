@@ -144,6 +144,8 @@ struct nt_task {
   uint64_t peb, teb, ntdll, thunk, start, apiset;
   uint64_t dispatcher;  // ntdll's KiUserExceptionDispatcher, where a fault is handed to the process
   uint64_t apc_dispatcher;  // ntdll's KiUserApcDispatcher, where a user APC is given
+  uint64_t ctrl_routine;  // kernelbase's CtrlRoutine, where a console control event is handed to the process
+  int ctrl_seen;  // the console control events given it so far (nt_ctrl_count's)
   char image[1024];
   char hostname[64];  // the container's (--hostname), the registry's computer name ("" for the image's own)
   char deltas[16][1024];  // the image's layers' registry deltas (--hives DIR each, the lowest first: nt/reg.c)
@@ -262,6 +264,9 @@ uint32_t nt_alert(uint64_t tid);
 int nt_thread_regs(fex_thread *f, uint64_t stack, uint64_t start, uint64_t arg, uint64_t teb);
 const char *nt_nsp_path(void);
 uint32_t nt_nsi_ioctl(uint64_t *a);
+uint32_t nt_console_ioctl(nt_handle *o, uint64_t *a);
+int nt_console_ready(nt_handle *o);  // its input has something to read; -1 for another handle
+uint32_t nt_console_open(const char *leaf, uint64_t hp, uint64_t io);
 uint32_t nt_dns_ioctl(uint64_t *a);
 void nt_port_post(void *port, uint64_t key, uint64_t apc, uint32_t st, uint64_t info);
 void nt_io_done(nt_handle *o, uint64_t *a, uint32_t st);
@@ -315,6 +320,10 @@ void nt_thread_ended(vtask_t *t);  // an NT thread's task ending (vm/task.c)
 void nt_task_run(vtask_t *t, regs_t *r);  // a process's first thread run till it ends (vm/task.c)
 void nt_cleanup_process(struct nt_task *nt);
 void nt_kuser_drop(void *page);
+void nt_control_start(void);  // a server's signals as console control events (nt/thread.c)
+void nt_control_give(void);
+int nt_control_due(vtask_t *t);
+void nt_kick_each(struct nt_task *first);
 int nt_procs_running(void);
 void nt_watch_start(void);  // the processes besides the first still running
 int nt_engine_others(void);  // threads running in other processes or this one besides the caller
