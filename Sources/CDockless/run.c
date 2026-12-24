@@ -4,6 +4,8 @@
 #include <dockless_store.h>
 #include "sys/sys.h"
 #include "vm/vcpu.h"
+#include <sys/resource.h>
+#include <sys/sysctl.h>
 
 static void crash(int sig, siginfo_t *si, void *uc);
 static int mkdirs(const char *path);
@@ -142,8 +144,22 @@ static char **env_or_default(const dkl_options *o) {
   return defenv;
 }
 
+// The engine holds every guest process's descriptors, and its own: the soft limit it was started with (256 under
+// launchd, so in an app's engine) raised to what the Mac lets a process have. A guest's own limit is vm/limits.c's.
+static void raise_nofile(void) {
+  struct rlimit l;
+  int most = 0;
+  size_t n = sizeof most;
+  if (getrlimit(RLIMIT_NOFILE, &l) || sysctlbyname("kern.maxfilesperproc", &most, &n, NULL, 0) || most <= 0) return;
+  rlim_t want = l.rlim_max < (rlim_t)most ? l.rlim_max : (rlim_t)most;
+  if (l.rlim_cur >= want) return;
+  l.rlim_cur = want;
+  setrlimit(RLIMIT_NOFILE, &l);
+}
+
 int dkl_exec(const dkl_options *o, const char *path, char *const argv[]) {
   if (getenv("DOCKLESS_DEBUG")) dkl_debug = 1;
+  raise_nofile();
   char self[1024], selfreal[1024], rootbuf[1024];
   uint32_t sz = sizeof self;
   _NSGetExecutablePath(self, &sz);

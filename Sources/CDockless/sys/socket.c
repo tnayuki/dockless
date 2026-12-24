@@ -95,9 +95,15 @@ static int abs_is(struct abs_ent *a, int fd) {
 }
 // another fd here that has the entry's socket (a dup, one SCM_RIGHTS made), but skip; -1: none
 static int abs_other(struct abs_ent *a, int skip) {
-  for (int fd = 0, top = getdtablesize(); fd < top; fd++)
-    if (fd != skip && abs_is(a, fd)) return fd;
-  return -1;
+  // (the open ones listed: the numbers go up to the engine's limit, over a hundred thousand)
+  int n = proc_pidinfo(getpid(), PROC_PIDLISTFDS, 0, NULL, 0), found = -1;
+  struct proc_fdinfo *fds = n > 0 ? malloc((size_t)n) : NULL;
+  if (!fds) return -1;
+  n = proc_pidinfo(getpid(), PROC_PIDLISTFDS, 0, fds, n) / (int)sizeof *fds;
+  for (int k = 0; found < 0 && k < n; k++)
+    if (fds[k].proc_fdtype == PROX_FDTYPE_SOCKET && fds[k].proc_fd != skip && abs_is(a, fds[k].proc_fd)) found = fds[k].proc_fd;
+  free(fds);
+  return found;
 }
 
 // a name's lock file l (path: the socket file's) let go here: its files gone too if nobody holds it
