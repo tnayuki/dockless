@@ -67,11 +67,11 @@ final class OutBox: @unchecked Sendable {
 
 // ---- healthchecks, run by the server while a container runs: its Healthcheck's test as an exec
 extension API {
-    static func healthTest(_ h: Any) -> [String]? {
+    static func healthTest(_ h: Any, shell: [String] = ["/bin/sh", "-c"]) -> [String]? {
         guard let t = (h as? [String: Any])?["Test"] as? [String], let k = t.first else { return nil }
         switch k {
         case "CMD": return t.count > 1 ? Array(t.dropFirst()) : nil
-        case "CMD-SHELL": return t.count > 1 ? ["/bin/sh", "-c", t[1]] : nil
+        case "CMD-SHELL": return t.count > 1 ? shell + [t[1]] : nil
         default: return nil
         }
     }

@@ -346,4 +346,7 @@ void stats() {
 
 // Set by the engine before it enters its sandbox, which allows this directory.
 void fex_cache_dir(const char *dir) { strlcpy(disk::directory, dir, sizeof disk::directory); }
+
+// What was compiled since the last segment, written now (a process that ends with _exit)
+void fex_cache_flush(void) { disk::flush_at_exit(); }
 const char *fex_cache_path(void) { return disk::directory[0] ? disk::directory : nullptr; }

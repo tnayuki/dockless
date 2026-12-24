@@ -60,6 +60,9 @@ func dispatch(_ args: [String]) -> Int32 {
             print(String(decoding: data, as: UTF8.self))
             return 0
         }
+    case "__winx64":
+        var wargs = rest.map { strdup($0) } + [nil]
+        return dkl_winx64_main(Int32(rest.count), &wargs)
     case "__audio": return dkl_audio_main()
     case "__egress":  // what a container kept in may reach outside, decided and connected (CDockless/egress.c)
         guard rest.count == 1 || rest.count == 2 else { return usage(2) }

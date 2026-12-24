@@ -91,7 +91,7 @@ extension API {
         return [
             "Id": c.id, "Created": c.created, "Path": argv.first ?? "", "Args": Array(argv.dropFirst()), "State": state, "Image": c.imageID,
             "ResolvConfPath": "", "HostnamePath": "", "HostsPath": "\(netDir)/hosts.\(c.short)", "LogPath": c.log, "Name": "/\(c.name)",
-            "RestartCount": c.restartCount, "Driver": "dockless", "Platform": "linux", "MountLabel": "", "ProcessLabel": "", "AppArmorProfile": "",
+            "RestartCount": c.restartCount, "Driver": "dockless", "Platform": c.windows ? "windows" : "linux", "MountLabel": "", "ProcessLabel": "", "AppArmorProfile": "",
             "ExecIDs": execs.values.filter { $0.ctr == c.id && $0.running }.map { $0.id }, "HostConfig": hc,
             "GraphDriver": ["Name": "dockless", "Data": ["MergedDir": c.rootfs]], "Mounts": mountsInfo(c), "Config": c.config,
             "NetworkSettings": [

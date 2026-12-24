@@ -143,7 +143,8 @@ extension API {
         spec.stopSignal = linuxSignal(c.config["StopSignal"] as? String ?? "SIGTERM") ?? 15
         spec.stopTimeout = c.config["StopTimeout"] as? Int ?? 10
         spec.tmpfs = tmpfsDirs(c)
-        if let h = c.config["Healthcheck"] as? [String: Any], let test = healthTest(h) {
+        let shell = c.windows ? c.config["Shell"] as? [String] ?? ["cmd", "/S", "/C"] : ["/bin/sh", "-c"]
+        if let h = c.config["Healthcheck"] as? [String: Any], let test = healthTest(h, shell: shell) {
             let pl = try launch(c, exec: Exec(id: "", ctr: c.id, body: ["Cmd": test]))
             func secs(_ k: String, _ d: Double) -> Double { ((h[k] as? NSNumber)?.doubleValue).map { $0 > 0 ? $0 / 1e9 : d } ?? d }
             spec.probe = MonitorSpec.Probe(
