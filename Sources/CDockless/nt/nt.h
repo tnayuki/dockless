@@ -209,6 +209,7 @@ uint32_t nt_files(const char *name, uint64_t *a);
 void nt_driver_loaded(const char *name, int loaded);  // NtLoadDriver's (a driver object listed in \Driver)
 uint32_t nt_registry(const char *name, uint64_t *a);
 uint32_t nt_reg_read(const char *path, const char *name, void *out, uint32_t cap);
+int nt_reg_subkey(const char *path, uint32_t index, char *out, size_t n);
 int nt_reg_values(const char *path, void (*fn)(const char *name, uint32_t type, const uint8_t *data, uint32_t len, void *arg), void *arg);
 void nt_hives_free(struct nt_task *nt);
 uint32_t nt_build(void);
@@ -285,6 +286,12 @@ void nt_afd_poll(void);
 void nt_afd_retain(nt_handle *o);
 void nt_afd_release(nt_handle *o);
 int nt_afd_event_ready(uint64_t event, int ms);
+uint32_t nt_trace_control(uint64_t *a);  // event tracing (nt/etw.c)
+uint32_t nt_trace_event(uint64_t *a);
+void nt_etw_closed(nt_handle *o);
+void nt_etw_drop(struct nt_task *nt);
+uint32_t nt_wnf(const char *call, uint64_t *a);  // notification states (nt/wnf.c)
+void nt_wnf_drop(struct nt_task *nt);
 uint32_t nt_token(const char *name, uint64_t *a);
 uint32_t nt_process(const char *name, uint64_t *a);
 int nt_image_info_file(const char *rel, uint8_t q[0x40]);

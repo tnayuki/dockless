@@ -376,6 +376,7 @@ static uint32_t factory_wait(uint64_t *a) {
 void nt_close(nt_handle *o) {
   if (o->kind == NT_OBJ && !strcmp(o->path, "WaitCompletionPacket") && o->data) ((nt_waitpkt *)o->data)->active = 0;
   nt_file_closed(o);
+  nt_etw_closed(o);
   nt_afd_release(o);
   if (o->thread) o->thread->refs--;
   if (o->sync) nt_sync_put(o->sync);
@@ -759,6 +760,7 @@ static int ready(uint64_t h, int take) {
   if (o->kind == NT_EVENT && o->sync && !o->sync->signaled && nt_afd_event_ready(h, 0)) o->sync->signaled = 1;  // (a WSAEventSelect's)
   if (o->sync) return sync_ready(o->sync, take);
   if (o->proc) return o->proc->done;
+  if (o->watching) return 0;  // (a directory whose changes are watched, FindFirstChangeNotification's: at a change)
   return 1;  // (the objects not kept here, a semaphore's or a timer's: signalled)
 }
 
@@ -1171,7 +1173,7 @@ static uint32_t query_system(uint64_t *a) {
       uint8_t q[0x178] = {0};
       uint32_t pages = (uint32_t)(mem / 4096), v[3] = {pages / 2, pages / 8, pages};
       memcpy(q + 0x2c, v, sizeof v);
-      return answer(buf, len, rl, q, sizeof q);
+      return answer(buf, len, rl, q, len >= 0x138 && len < sizeof q ? len : sizeof q);  // (the older, shorter one too)
     }
     case 44: case 102: {  // SystemCurrentTimeZoneInformation, SystemTimeZoneInformation
       uint8_t q[0x1b0] = {0};
@@ -1197,6 +1199,11 @@ static uint32_t query_system(uint64_t *a) {
       memset(q, 0, sizeof q);
       q[0] = 10;
       arc4random_buf(q + 0x3c8, sizeof q - 0x3c8);
+      return answer(buf, len, rl, q, sizeof q);
+    }
+    case 182: {  // SystemMemoryUsageInformation (GlobalMemoryStatusEx's): physical, available, resident available,
+                 // committed, shared, the commit's limit and its peak, in bytes, as SystemPerformanceInformation has them
+      uint64_t q[7] = {mem, mem / 2, mem / 2, mem / 8, 0, mem, mem / 8};
       return answer(buf, len, rl, q, sizeof q);
     }
     case 184: { uint64_t q[3] = {mem, 0x1000, mem - 1}; return answer(buf, len, rl, q, sizeof q); }
@@ -1614,15 +1621,16 @@ static int dispatch(vtask_t *t) {
     nt_put64(a[1], 10000000);
     st = 0;
   } else if (!strcmp(name, "NtQuerySystemTime")) { nt_put64(a[0], nt_system_time()); st = 0; }
+  else if (!strcmp(name, "NtTraceControl")) st = nt_trace_control(a);
   else if (!strcmp(name, "NtFlushInstructionCache") || !strcmp(name, "NtFlushProcessWriteBuffers") ||
-           !strcmp(name, "NtTraceControl") || !strcmp(name, "NtSetTimerResolution") ||
+           !strcmp(name, "NtSetTimerResolution") ||
            !strcmp(name, "NtRegisterThreadTerminatePort") || !strcmp(name, "NtSetEventBoostPriority")) st = 0;
   else if (!strcmp(name, "NtQueryDefaultLocale") || !strcmp(name, "NtQueryDefaultUILanguage") || !strcmp(name, "NtQueryInstallUILanguage")) {
     if (!strcmp(name, "NtQueryDefaultLocale")) nt_put32(a[1], 0x409);
     else nt_put16(a[0], 0x409);
     st = 0;
   } else if (!strcmp(name, "NtQueryDebugFilterState")) st = nt->debug > 2;  // (debug level 3: DbgPrint's output let through)
-  else if (!strcmp(name, "NtTraceEvent")) st = 0;
+  else if (!strcmp(name, "NtTraceEvent")) st = nt_trace_event(a);
   else if (!strcmp(name, "NtAllocateLocallyUniqueId")) {
     static uint64_t luid = 0x10000;
     nt_put64(a[0], luid++);
@@ -1661,11 +1669,11 @@ static int dispatch(vtask_t *t) {
       st = wait_many(n, hs, (uint32_t)a[2] == 0, a[4]);
       wait_alertable = 0;
     }
-  } else if (strstr(name, "Wnf")) st = 0;
+  } else if (strstr(name, "Wnf")) st = nt_wnf(name, a);
   else if (!strcmp(name, "NtPowerInformation") && a[0] == 58 && a[3] && a[4] >= 8) {
     // PowerSettingNotificationName (a power setting's GUID): the WNF state its changes are published in. A
-    // name of its own, from the GUID; nothing is ever published (the WNF calls are said done)
-    uint64_t wnf = 0x41c64e6da3bc0075ull ^ (a[1] && a[2] >= 16 ? nt_u64(a[1]) ^ nt_u64(a[1] + 8) : 0);
+    // well-known name of its own (nt/wnf.c), from the GUID; nothing is ever published
+    uint64_t wnf = 0x41c64e6da3bc0075ull ^ (a[1] && a[2] >= 16 ? (nt_u64(a[1]) ^ nt_u64(a[1] + 8)) << 11 : 0);
     st = user_write(t->mm, a[3], &wnf, 8) ? NT_FAULT : 0;
   } else if (!strcmp(name, "NtPowerInformation") && a[0] == 59 && a[1] && a[2] >= 16 && a[3] && a[4] >= 24) {
     // GetPowerSettingValue (a setting's GUID): POWERBROADCAST_SETTING {GUID, length, data}. Every setting a
@@ -1994,6 +2002,8 @@ out:
 // a process's state let go as it ends: its handles closed, its allocations' records, its threads' (those no
 // handle holds), its KUSER_SHARED_DATA no longer kept
 void nt_cleanup_process(struct nt_task *nt) {
+  nt_etw_drop(nt);
+  nt_wnf_drop(nt);
   nt_windows_drop(nt);
   for (unsigned i = 0; i < sizeof nt->handles / sizeof *nt->handles; i++)
     if (nt->handles[i].kind != NT_NONE) nt_close(&nt->handles[i]);

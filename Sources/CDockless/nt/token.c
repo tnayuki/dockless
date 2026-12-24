@@ -126,12 +126,12 @@ static uint32_t query(const made_t *t, uint32_t cls, uint64_t b, uint32_t len, u
     case 3: {  // TokenPrivileges: a standard user's, change notify enabled; LocalSystem's, all of them enabled
       static const uint32_t privs[] = {19, 23, 25, 33, 34};
       if (SYS) {
-        u32(&o, 0, 34);
-        for (uint32_t i = 0; i < 34; i++) {
+        u32(&o, 0, 35);  // (2, create token, to 36, delegate session user impersonate)
+        for (uint32_t i = 0; i < 35; i++) {
           u32(&o, 4 + 12 * i, i + 2);
           u32(&o, 12 + 12 * i, 3);
         }
-        o.n = 4 + 12 * 34;
+        o.n = 4 + 12 * 35;
         break;
       }
       u32(&o, 0, 5);
