@@ -98,8 +98,8 @@ ntdll's `LdrInitializeThunk`. From there on, ntdll and everything above it is Wi
 code, translated by FEXCore. A `syscall` leaves the translated code for the engine, which answers
 it (`nt/syscall.c`): memory and sections (images mapped from their PE, `nt/memory.c`,
 `nt/file.c`), files on C: (`nt/fs.c`) and named pipes, the registry (`nt/reg.c`), threads, events,
-completion ports and the other waitable objects (`nt/thread.c`, `nt/syscall.c`), sockets
-(`nt/afd.c`), the network store and name lookups (`nt/net.c`), the token (ContainerUser,
+completion ports and the other waitable objects (`nt/thread.c`, `nt/syscall.c`), event tracing
+(`nt/etw.c`) and notification states (`nt/wnf.c`), sockets (`nt/afd.c`), the network store and name lookups (`nt/net.c`), the token (ContainerUser,
 `nt/token.c`), and csrss's shared section and API port (`nt/csr.c`). A fault of the translated
 code (an access violation, an illegal instruction, a breakpoint) is raised in the process as the kernel raises
 it: the faulting CONTEXT and its EXCEPTION_RECORD on the thread's stack, the thread resumed in
@@ -261,8 +261,27 @@ SCM's own checks (a caller in the SERVICE group: the SCM's children are; `NtAcce
 `NtAccessCheckByType` otherwise grant what is asked) pass as they would. Drivers are said loaded
 (`NtLoadDriver`; the Mac is the kernel) and listed in `\Driver` and `\FileSystem`, where the SCM
 looks for a driver's object after it loads one (missing, the driver's service counts as failed, and so
-do those that depend on it: nsi, the Container Execution Agent, IIS's). A service that fails to start is logged by the SCM, which
-goes on with the next.
+do those that depend on it: nsi, the Container Execution Agent, IIS's). A service that fails to start is
+logged by the SCM, which goes on with the next.
+
+A service with a trigger (KeyIso, gpsvc: a call to its RPC interface) starts as something asks for it.
+The endpoint mapper holds the client's call and writes an ETW event with the interface's id; the event
+reaches the broker's session, UBPM, whose consumer has the SCM start the service. The engine's part is
+the kernel's:
+
+- Event tracing (`nt/etw.c`): the sessions, started by a program or, those of the registry's
+  `WMI\Autologger` with `Start` 1, by the engine before the first request (the event log's); what each
+  enables, kept by provider id and told to the processes which register it (a packet each, taken as the
+  process's event is set); and `NtTraceEvent`'s events, given to a session's real-time consumer. The
+  consumer lends memory of its own: a flush writes the events there in the kernel's buffers, puts them on
+  the consumer's list and sets its event, once the consumer has given all of the last flush's back. A
+  buffer marked empty ends each flush, as the consumer holds the events, to order them, until it sees one.
+- Notification states (`nt/wnf.c`): the SCM makes one for each service, which its trigger publishes, and
+  the brokers subscribe to theirs. A process is told by an event, and takes the changes one by one.
+
+Not done: log files, the providers an autologger's key lists, classic (MOF) and the security log's
+events, a second consumer of a session, a state's security descriptor. Triggers on a device's arrival do
+not register, as there is no plug and play.
 
 COM in a single-threaded apartment connects to RPCSS (`ILocalObjectExporter`, which wants the
 thread's desktop: WinSta0's Default) and waits for its calls with

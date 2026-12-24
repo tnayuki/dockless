@@ -991,6 +991,12 @@ uint32_t nt_registry(const char *name, uint64_t *a) {
   return NT_UNIMPLEMENTED;
 }
 
+// the name of a key's subkey, by its index: 0 when there is none
+int nt_reg_subkey(const char *path, uint32_t index, char *out, size_t n) {
+  regkey_t k;
+  return resolve(path, &k, 0) && subkey_name(&k, index, out, n);
+}
+
 // a key's values as the process sees them (the hives', the deltas', the container's), each given to fn: 0, or -1
 // when the key is not there
 int nt_reg_values(const char *path, void (*fn)(const char *name, uint32_t type, const uint8_t *data, uint32_t len, void *arg), void *arg) {
