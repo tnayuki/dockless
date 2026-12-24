@@ -65,6 +65,44 @@ static int relocate(uint8_t *m, uint32_t size, uint32_t dir, uint32_t len, uint6
   return 0;
 }
 
+// iphlpapi's ICMP functions, forwarded to dockless's own (windows/guest/icmp.c; nt/net.c): Microsoft's wait for the
+// answer through the NSI service's RPC interface, in the kernel's network stack there. Forwarders are what an export
+// table has for functions another DLL has; they must lie within the table, so it is copied, with them, to the pages
+// (ICMP_PAGES) added after the image (at)
+#define ICMP_PAGES 0x4000u
+static void forward_icmp(uint8_t *m, uint32_t at, uint8_t *dir) {
+  static const char *const own[] = {"IcmpCreateFile", "Icmp6CreateFile", "IcmpCloseHandle", "IcmpSendEcho", "IcmpSendEcho2",
+                                    "IcmpSendEcho2Ex", "Icmp6SendEcho2", "IcmpParseReplies", "Icmp6ParseReplies"};
+  uint32_t old = r32(dir), len = r32(dir + 4), used;
+  if (len < 40 || old > at || len > at - old) return;
+  uint8_t *d = m + at;
+  uint32_t nf = r32(m + old + 20), nn = r32(m + old + 24), names = r32(m + old + 32), ords = r32(m + old + 36);
+  uint32_t funcs = r32(m + old + 28), table = (len + 3) & ~3u;
+  if (nf > at / 4 || nn > at / 4 || funcs > at - 4 * nf || names > at - 4 * nn || ords > at - 2 * nn) return;
+  used = table + 4 * nf;
+  if (used + sizeof own / sizeof *own * 48 > ICMP_PAGES) return;
+  memcpy(d, m + old, len);
+  for (uint32_t i = 0; i < nf; i++) {
+    uint32_t rva = r32(m + funcs + 4 * i);
+    if (rva >= old && rva - old < len) rva += at - old;  // (a forwarder it has)
+    memcpy(d + table + 4 * i, &rva, 4);
+  }
+  for (uint32_t i = 0; i < nn; i++) {
+    uint32_t s = r32(m + names + 4 * i), ord = r16(m + ords + 2 * i);
+    if (s >= at || ord >= nf) continue;
+    for (unsigned k = 0; k < sizeof own / sizeof *own; k++) {
+      if (strncmp((char *)m + s, own[k], at - s)) continue;
+      uint32_t rva = at + used;
+      memcpy(d + table + 4 * ord, &rva, 4);
+      used += (uint32_t)snprintf((char *)d + used, 48, "dockless-icmp.%s", own[k]) + 1;
+    }
+  }
+  uint32_t v = at + table;
+  memcpy(d + 28, &v, 4);
+  memcpy(dir, &at, 4);
+  memcpy(dir + 4, &used, 4);
+}
+
 // where an image goes when its preferred base is taken: a 16 MB slot picked by its name's hash, high in the
 // address space, and the next free one after it. The same image lands at the same address run after run (no
 // matter in what order the threads allocated before it), so the x86 translations kept across runs find it
@@ -102,6 +140,8 @@ uint64_t nt_pe(const uint8_t *f, uint64_t n, const char *name, uint64_t *entry) 
   uint64_t pref = pe32 ? r32(oh + 28) : r64(oh + 24);
   uint32_t size = r32(oh + 56), hdr = r32(oh + 60);
   if (hdr > n || hdr > size || hdr < e + 24 + opt || size > (256 << 20)) goto done;
+  uint32_t own = !pe32 && !strcasecmp(name, NT_SYS "iphlpapi.dll") && !(size & 0xfff) && nt_icmp_path() ? size : 0;
+  if (own) size += ICMP_PAGES;
   m = calloc(1, size);
   if (!m) goto done;
   memcpy(m, f, hdr);
@@ -113,6 +153,10 @@ uint64_t nt_pe(const uint8_t *f, uint64_t n, const char *name, uint64_t *entry) 
     if (va > size || len > size - va || vsz > size - va || raw > n || len > n - raw) goto done;
     memcpy(m + va, f + raw, len);
     if (!memcmp(s, ".apiset", 8)) api = va;
+  }
+  if (own) {
+    memcpy(m + e + 24 + 56, &size, 4);
+    forward_icmp(m, own, m + (dirs - f));
   }
   base = nt_alloc(pref, size, 4, NT_IMAGE);
   if (!base) base = image_slot(name, size);

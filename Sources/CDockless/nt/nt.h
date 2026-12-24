@@ -299,6 +299,8 @@ uint32_t nt_wait_alert(uint64_t timeout);
 uint32_t nt_alert(uint64_t tid);
 int nt_thread_regs(fex_thread *f, uint64_t stack, uint64_t start, uint64_t arg, uint64_t teb);
 const char *nt_nsp_path(void);
+const char *nt_icmp_path(void);
+uint32_t nt_icmp_ioctl(nt_handle *o, uint64_t *a);
 uint32_t nt_nsi_ioctl(uint64_t *a);
 uint32_t nt_console_ioctl(nt_handle *o, uint64_t *a);
 int nt_console_ready(nt_handle *o);  // its input has something to read; -1 for another handle
@@ -323,8 +325,8 @@ typedef struct nt_op {
   uint64_t key, apc, iosb, buf, id;
   uint32_t len, flags;
   short events;    // what fd is polled for (POLLIN)
-  uint64_t rest;   // (nt_now_ms) not polled before then
   uint64_t until;  // (nt_now_ms) ready is called by then, readable or not (0: no limit)
+  uint64_t rest;   // (nt_now_ms) not polled before then
   void (*ready)(struct nt_op *op);  // fd readable (nt_op_wait_fd)
   void (*cancel)(struct nt_op *op);  // before it is done cancelled: off a module's list
   void *data;
