@@ -45,6 +45,13 @@ typedef struct nt_thread {
   uint64_t imp_pid;  // whose token it impersonates: a client process (an ALPC message's sender), 0 its own
   int impersonating;  // a token set on it (NtSetInformationThread's ThreadImpersonationToken): NtOpenThreadToken's
   struct nt_apc *apcs;  // user APCs queued to it, given in its next alertable wait (NtQueueApcThread)
+  // its message queue (win32k's posted messages, oldest first from msg_head), and whether one came since it
+  // last looked (what MsgWaitForMultipleObjects wakes for)
+  struct nt_msg { uint64_t hwnd, wparam, lparam; uint32_t msg, time; } msgs[64];
+  uint32_t msg_head, msg_count;
+  int msg_new;
+  int wide;  // its system call's result is wide_result, all 64 bits (a win32k call's LONG_PTR), not the status
+  uint64_t wide_result;
 } nt_thread;
 
 // a user APC: the routine and its three arguments, as KiUserApcDispatcher calls it
@@ -128,6 +135,7 @@ struct nt_task {
   struct { uint32_t type, id; uint64_t base, size; } nls[16];  // the code pages' tables mapped (nt/file.c)
   int nnls, kernelbase_seen;
   uint64_t locale;
+  uint64_t gdi_table, user_si, user_he, user_disp, user_wnd, winsta, desktop;  // win32k's blocks (the windows' objects among them), window station and desktop (nt/win32k.c, nt/csr.c)
   char root_path[1024];
   uint32_t status, cookie, build;
   uint64_t pid, tid, start_time, start_address;
@@ -208,6 +216,11 @@ void nt_file_closed(nt_handle *o);
 uint64_t nt_system_time(void);
 uint64_t nt_interrupt_time(void);
 uint32_t nt_csr(const char *name, uint64_t *a);
+uint32_t nt_win32k(const char *name, uint64_t *a);  // win32k's calls (nt/win32k.c)
+#define NT_USER_HANDLES 0x10000  // win32k's handle table, as user32 sees it (nt/csr.c), and an entry's size
+#define NT_USER_ENTRY 0x20
+void nt_windows_drop(struct nt_task *nt);  // a process's windows forgotten as it ends
+int nt_msg_waiting(int any);  // a message for the thread: one come since it last looked, or (any) any queued
 extern pthread_mutex_t nt_big;
 void nt_wake(void);
 void nt_unlock(void);
