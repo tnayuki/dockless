@@ -2053,7 +2053,8 @@ void sys_dispatch(ctx_t *c) {
       uint64_t nd;
       int node = tmp_node((uint64_t)st.st_dev, st.st_ino, &nd);
       if (node) { *(uint16_t *)(o + 28) = (uint16_t)((*(uint16_t *)(o + 28) & 07777) | node); *(uint32_t *)(o + 128) = (uint32_t)(nd >> 8) & 0xfff; *(uint32_t *)(o + 132) = (uint32_t)((nd & 0xff) | ((nd >> 12) & 0xfff00)); }
-      *(uint32_t *)(o + 136) = major(st.st_dev); *(uint32_t *)(o + 140) = minor(st.st_dev);
+      dev_t dev = proc_dev(st.st_dev, byfd ? NULL : p1, (int)A0);
+      *(uint32_t *)(o + 136) = major(dev); *(uint32_t *)(o + 140) = minor(dev);
       r = copy_to_guest(A4, o, sizeof o); break;
     }
     default: {

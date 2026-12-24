@@ -680,7 +680,8 @@ void stat_d2l(const struct stat *s, struct lstat *l, const char *path, int fd) {
   memset(l, 0, sizeof *l);
   int have = dk_xattrs(s, path, fd);  // one listing for both
   if ((have & 4) && stat_ns(s, l, path, fd)) return;
-  l->dev = dev_d2l(s->st_dev); l->ino = s->st_ino; l->mode = guest_mode_m(s, path, fd, have); l->nlink = memfd_unnamed_at(path, fd) ? 0 : s->st_nlink;
+  l->dev = dev_d2l(proc_dev(s->st_dev, path, fd)); l->ino = s->st_ino;
+  l->mode = guest_mode_m(s, path, fd, have); l->nlink = memfd_unnamed_at(path, fd) ? 0 : s->st_nlink;
   guest_owner_m(s, path, fd, &l->uid, &l->gid, have); l->rdev = rdev_d2l64(s->st_rdev); l->size = s->st_size;
   l->blksize = s->st_blksize; l->blocks = s->st_blocks;
   int minor = snd_minor(s->st_dev, s->st_ino);

@@ -38,7 +38,10 @@ use files directly on the Mac and release its memory when it exits.
   Private chunks use copy-on-write across `fork`. Shared anonymous mappings,
   files and SysV segments share backing objects.
 - **Processes.** The [engine](../Sources/CDockless/vm) manages guest threads,
-  processes, signals, timers, job control, file descriptors and `/proc`. Faults
+  processes, signals, timers, job control, file descriptors and `/proc`.
+  The generated files in `/proc` have their own filesystem device number,
+  so a walk of the root with `find / -xdev` skips the changing process tree.
+  Following a link out of `/proc` gives the target's device number. Faults
   can reach programs as signals, which matters for JITs and CPU feature probes.
   [Record locks and `flock`](../Sources/CDockless/vm/reclock.c) are the engine's
   own, so a container's processes exclude each other as on Linux, and a host

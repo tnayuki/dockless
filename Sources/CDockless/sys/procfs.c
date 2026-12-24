@@ -7,12 +7,14 @@ static FILE *open_private(const char *path);
 // The files programs commonly read, written fresh on each lookup into a per-process directory.
 char dkl_exe_guest[4096] = {0};  // the guest path being run, for /proc/self/exe
 char proc_dir[256] = {0};
+static size_t proc_len;
 static pthread_mutex_t proc_mu = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t idle = PTHREAD_COND_INITIALIZER;
 static int closing, active;
 
 void dkl_test_proc_reset(void) {
   closing = 0;
+  __atomic_store_n(&proc_len, 0, __ATOMIC_RELEASE);
   proc_dir[0] = 0;
 }
 
@@ -88,8 +90,28 @@ static int make_proc_dir(void) {
   char tmpl[256];
   if (snprintf(tmpl, sizeof tmpl, "%s/proc-%d-XXXXXX", base, getpid()) >= (int)sizeof tmpl) return 0;
   if (!mkdtemp(tmpl)) { DBG("proc dir %s: %s\n", tmpl, strerror(errno)); return 0; }
-  strlcpy(proc_dir, tmpl, sizeof proc_dir);
+  size_t len = strlcpy(proc_dir, tmpl, sizeof proc_dir);
+  __atomic_store_n(&proc_len, len, __ATOMIC_RELEASE);
   return 1;
+}
+
+// /proc is a filesystem of its own even when its generated files and the root share a volume.
+// Use the resolved file: following a link out of /proc gives the target's device. /dev/fd/N is
+// the host's spelling of a followed /proc/pid/fd link.
+dev_t proc_dev(dev_t dev, const char *path, int fd) {
+  size_t n = __atomic_load_n(&proc_len, __ATOMIC_ACQUIRE);
+  if (!n) return dev;
+  char buf[PATH_MAX];
+  if (path && !strncmp(path, "/dev/fd/", 8)) { fd = atoi(path + 8); path = NULL; }
+  if (!path) {
+    if (fcntl(fd, F_GETPATH, buf) < 0) return dev;
+    path = buf;
+  }
+  if (strncmp(path, proc_dir, n)) return dev;
+  const char *p = path + n;
+  if (!*p || (*p == '/' && strncmp(p, "/cpu-", 5)) || !strncmp(p, "-threads/", 9))
+    return makedev(0, 66);  // after the root and the 64 possible tmpfs mounts
+  return dev;
 }
 
 // PID 1 can exit while another thread is still populating the tree.

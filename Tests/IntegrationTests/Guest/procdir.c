@@ -1,5 +1,6 @@
 // /proc by its other names (/proc/, /proc/., from a working directory in it), and the order it lists: what is
 // no process first, then the processes by number, as a process's descriptors are
+#define _GNU_SOURCE
 #include <ctype.h>
 #include <dirent.h>
 #include <errno.h>
@@ -10,6 +11,7 @@
 #include <string.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
+#include <sys/sysmacros.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -34,6 +36,27 @@ static void list(const char *d, int mine) {
   }
   closedir(p);
   printf(" %s=%d%d%d%d%d", d, n > 0, rise, !late, found, dots);
+}
+
+// A walk of one filesystem stops at /proc. A link followed out of it names the target's filesystem.
+static int proc_device(void) {
+  struct stat root, proc, s;
+  struct statx x;
+  if (stat("/", &root) || stat("/proc", &proc) || proc.st_dev == root.st_dev) return 1;
+  if (lstat("/proc/self", &s) || s.st_dev != proc.st_dev || stat("/proc/self", &s) || s.st_dev != proc.st_dev) return 2;
+  if (stat("/proc/self/root", &s) || s.st_dev != root.st_dev) return 3;
+  int d = open("/proc", O_DIRECTORY | O_RDONLY);
+  if (d < 0 || fstat(d, &s) || s.st_dev != proc.st_dev) return 4;
+  int f = openat(d, "uptime", O_RDONLY);
+  if (f < 0 || fstatat(d, "uptime", &s, 0) || s.st_dev != proc.st_dev || fstat(f, &s) || s.st_dev != proc.st_dev) return 5;
+  char via[64];
+  snprintf(via, sizeof via, "/proc/self/fd/%d", f);
+  if (stat(via, &s) || s.st_dev != proc.st_dev) return 6;
+  if (statx(d, "self/status", 0, STATX_BASIC_STATS, &x) || makedev(x.stx_dev_major, x.stx_dev_minor) != proc.st_dev) return 7;
+  if (statx(f, "", AT_EMPTY_PATH, STATX_BASIC_STATS, &x) || makedev(x.stx_dev_major, x.stx_dev_minor) != proc.st_dev) return 8;
+  close(f);
+  close(d);
+  return 0;
 }
 
 static int virtual_names(void) {
@@ -65,6 +88,8 @@ static int virtual_names(void) {
 int main(void) {
   int failure = virtual_names();
   if (failure) { fprintf(stderr, "virtual names failed at %d\n", failure); return 1; }
+  failure = proc_device();
+  if (failure) { fprintf(stderr, "proc device failed at %d\n", failure); return 1; }
   pid_t kids[12];
   setvbuf(stdout, NULL, _IONBF, 0);
   for (int k = 0; k < 12; k++) if (!(kids[k] = fork())) { pause(); _exit(0); }
