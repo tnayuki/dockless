@@ -531,6 +531,9 @@ public enum Store {
             for c in chainIDs(d) { chains.insert(String(c.dropFirst(7))) }
             for x in d { layerIDs.insert(String(x.dropFirst(7))) }
         }
+        let windows = WindowsImage.liveChains()  // (windows/amd64 images', apart from Linux's i/)
+        chains.formUnion(windows.chains)
+        layerIDs.formUnion(windows.layers)
         for c in (try? FileManager.default.contentsOfDirectory(atPath: "\(home)/c")) ?? [] {
             let lw = ((try? String(contentsOfFile: "\(home)/c/\(c)/lower", encoding: .utf8)) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
             guard !lw.isEmpty else { continue }

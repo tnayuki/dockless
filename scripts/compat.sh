@@ -13,7 +13,7 @@
 #   COMPAT_RM=1                 remove each image once checked (one on disk at a time)
 #   TIMEOUT=600, TRIES=30       seconds a test may take; retry.sh's tries (amd64: 1800 and 90)
 #   SLEEP=2                     seconds between tries, mysql's and mariadb's own too (amd64: 5)
-#   SHARD=0/2                   every second image from the first, perms with the first shard (compat.yml's jobs)
+#   SHARD=0/5                   every fifth image from the first, perms with the first shard (compat.yml's jobs)
 #   TESTS="postgres-basics"     only those of the images' tests (their rows then of those alone)
 #   make compat-clean           the store gone (scripts/compat.sh --clean)
 #

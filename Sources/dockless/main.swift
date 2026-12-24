@@ -23,6 +23,8 @@ func usage(_ code: Int32) -> Int32 {
           dockless unsupported [--json] CONTAINER
                                        what the container asked for that dockless lacks or only
                                        approximates: its results may not be Linux's
+          dockless manifest IMAGE OS/ARCH [OS_VERSION]
+                                       a registry manifest and its platform, without the layers
           dockless version
         """)
     return code
@@ -49,6 +51,15 @@ func dispatch(_ args: [String]) -> Int32 {
     case "service": return command(1) { try Service.main(rest) }
     case "egress": return command(1) { try Egress.main(rest) }
     case "unsupported": return command(1) { try Unsupported.main(rest) }
+    case "manifest":
+        guard (2...3).contains(rest.count) else { return usage(2) }
+        let parts = rest[1].split(separator: "/", omittingEmptySubsequences: false)
+        guard parts.count == 2, parts.allSatisfy({ !$0.isEmpty }) else { return usage(2) }
+        return command(1) {
+            let data = try Registry.inspectManifest(rest[0], os: String(parts[0]), arch: String(parts[1]), version: rest.count == 3 ? rest[2] : nil)
+            print(String(decoding: data, as: UTF8.self))
+            return 0
+        }
     case "__audio": return dkl_audio_main()
     case "__egress":  // what a container kept in may reach outside, decided and connected (CDockless/egress.c)
         guard rest.count == 1 || rest.count == 2 else { return usage(2) }

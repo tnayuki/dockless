@@ -51,18 +51,15 @@ jobs:
           path: bin/dockless
           key: ${{ steps.cache.outputs.cache-primary-key }}
 
-      - name: zig, for docker-init
-        # (it takes a mirror at random, and waits long for one that does not answer)
-        timeout-minutes: 10
-        uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29  # v2.2.1
-        with:
-          version: 0.17.1
-          use-cache: false
-
-      - name: docker-init
+      - name: docker-init, built with zig
         # (tests run containers with --init)
         run: |
-          scripts/build-init.sh bin
+          set -euo pipefail
+          zig=zig-aarch64-macos-0.17.1
+          curl -fsSL -o "$RUNNER_TEMP/$zig.tar.xz" "https://ziglang.org/download/0.17.1/$zig.tar.xz"
+          echo "75f1bc7a1e9852f17ec9a0c1895f767c4ec56d46bc8a834920eece1d0359dd8d  $RUNNER_TEMP/$zig.tar.xz" | shasum -a 256 -c -
+          tar -xJf "$RUNNER_TEMP/$zig.tar.xz" -C "$RUNNER_TEMP"
+          PATH="$RUNNER_TEMP/$zig:$PATH" scripts/build-init.sh bin
           # (an artifact keeps no modes: a tar does)
           tar -cf bin.tar bin/dockless bin/docker-init
 
@@ -78,13 +75,12 @@ jobs:
       fail-fast: false
       matrix:
         arch: ${{ fromJSON(inputs.arch == 'both' && '["arm64", "amd64"]' || format('["{0}"]', inputs.arch)) }}
-        # SHARDS of them, one when only some images run: few, since five macOS jobs run at a time and each may
-        # wait long for a runner (amd64's take up to an hour or so, mongo alone half of it)
-        shard: ${{ fromJSON(inputs.images && '[0]' || '[0, 1]') }}
+        # SHARDS of them, one when only some images run
+        shard: ${{ fromJSON(inputs.images && '[0]' || '[0, 1, 2, 3, 4]') }}
     runs-on: xcode-27
     timeout-minutes: 180
     env:
-      SHARDS: ${{ inputs.images && 1 || 2 }}
+      SHARDS: ${{ inputs.images && 1 || 5 }}
     steps:
       - uses: actions/checkout@v7
 

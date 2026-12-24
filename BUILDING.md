@@ -145,7 +145,7 @@ on a Mac checks these programs under it. `.github/workflows/compat.yml`, started
 architectures' images under the translator:
 
 ```sh
-gh workflow run compat.yml --ref BRANCH                          # all of them, in two jobs an architecture
+gh workflow run compat.yml --ref BRANCH                          # all of them, in five jobs an architecture
 gh workflow run compat.yml --ref BRANCH -f arch=amd64            # the amd64 ones alone
 gh workflow run compat.yml --ref BRANCH -f images='redis php'    # the ones whose name matches
 ```

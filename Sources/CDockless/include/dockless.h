@@ -59,6 +59,8 @@ __attribute__((visibility("default"))) int dkl_sandboxed(void);
 // A layer's tar (BLOB: gzip, zstd or plain; DIFFID: its uncompressed digest, hex) on PARENT (a chain's
 // table, or NULL): its data at layers/DIFFID beside OUT's directory, the chain's table at OUT.
 __attribute__((visibility("default"))) int dkl_layer_import(const char *parent, const char *blob, const char *diffid, const char *out, char *err, size_t errlen);
+// a windows/amd64 layer: Files/ as the tree, Hives/'s files written into the directory hives (sys/index.c)
+__attribute__((visibility("default"))) int dkl_windows_layer_import(const char *parent, const char *blob, const char *diffid, const char *out, const char *hives, char *err, size_t errlen);
 // The lower table for a root without an image chain: / alone, no blobs.
 __attribute__((visibility("default"))) int dkl_empty_index(const char *path);
 // 1 when PATH is a chain's table of the format this dockless reads (0.2's, with layers not laid out in
