@@ -1,0 +1,10 @@
+EXPORTS
+  IcmpCreateFile
+  Icmp6CreateFile
+  IcmpCloseHandle
+  IcmpSendEcho
+  IcmpSendEcho2
+  IcmpSendEcho2Ex
+  Icmp6SendEcho2
+  IcmpParseReplies
+  Icmp6ParseReplies
