@@ -903,6 +903,8 @@ static uint32_t create(uint64_t *a, int open_only) {
     nt_iosb(io, 0, 1);
     return 0;
   }
+  if (kind == P_DEVICE && !strncasecmp(full, "\\Device\\Http\\", 13))  // http.sys (nt/http.c)
+    return nt_http_open(full, hp, io, disp, open_only ? 0 : a[9], open_only ? 0 : (uint32_t)a[10]);
   if (kind == P_DEVICE && !strncasecmp(full, "\\Device\\Afd", 11) && (!full[11] || full[11] == '\\'))  // a socket
     return nt_afd_open(full, hp, io, open_only ? 0 : a[9], open_only ? 0 : (uint32_t)a[10]);
   if (kind != P_FILE) {
@@ -1958,6 +1960,7 @@ uint32_t nt_files(const char *name, uint64_t *a) {
       nt_io_done(o, a, st);
       return st;
     }
+    if (!strcmp(name, "NtDeviceIoControlFile") && nt_http_is(o)) return nt_http_ioctl(o, a);
     if (!strcmp(name, "NtDeviceIoControlFile") && !strcmp(o->path, "\\Device\\Nsi")) return nt_nsi_ioctl(a);
     if (!strcmp(name, "NtDeviceIoControlFile") && !strncmp(o->path, "\\Device\\ConDrv", 14)) return nt_console_ioctl(o, a);
     if (!strcmp(name, "NtDeviceIoControlFile") && !strcmp(o->path, "\\Device\\MountPointManager") && (uint32_t)a[5] == 0x6d0030) {

@@ -308,7 +308,9 @@ void nt_io_done(nt_handle *o, uint64_t *a, uint32_t st);
 uint32_t nt_afd_open(const char *name, uint64_t hp, uint64_t io, uint64_t ea, uint32_t ealen);
 uint32_t nt_afd_ioctl(nt_handle *o, uint64_t *a);
 int nt_afd_is(const nt_handle *o);
+void nt_afd_port_map(int family, uint16_t guest, uint16_t host);
 void nt_afd_publish(const char *spec);  // --publish GUEST:HOST
+uint16_t nt_afd_published(uint16_t guest);  // the host's port the guest's is published at, 0 none  // a port of the container's, where it is on the host
 // a request left pending, done later from any thread (nt/pend.c)
 typedef struct nt_op {
   struct nt_op *next, *qnext;  // all pending requests'; a module's own list's
@@ -338,6 +340,12 @@ void nt_op_keep(nt_op *op);
 nt_op *nt_op_find(const nt_handle *h, void (*ready)(nt_op *op));
 void nt_op_wait_fd(nt_op *op, int fd, void (*ready)(nt_op *op));
 int nt_op_cancel(nt_handle *h, uint64_t iosb);
+// http.sys (nt/http.c)
+uint32_t nt_http_open(const char *full, uint64_t hp, uint64_t io, uint32_t disp, uint64_t ea, uint32_t ealen);
+uint32_t nt_http_ioctl(nt_handle *o, uint64_t *a);
+int nt_http_is(const nt_handle *o);
+void nt_http_retain(nt_handle *o);
+void nt_http_closed(nt_handle *o);
 void nt_afd_poll(void);
 void nt_afd_retain(nt_handle *o);
 void nt_afd_release(nt_handle *o);
