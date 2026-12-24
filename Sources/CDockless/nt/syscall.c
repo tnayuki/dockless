@@ -233,14 +233,13 @@ static uint32_t remove_completion(int ex, uint64_t *a) {
   int64_t ms = nt_timeout_ms(a[4]);
   uint64_t end = nt_now_ms() + (uint64_t)(ms < 0 ? 0 : ms);
   for (uint64_t start = nt_now_ms(); !p->n;) {
-    nt_afd_poll();
     waits_poll(p);
     if (p->n) break;
     if (self->dead) return 0xc000004bu;  // STATUS_THREAD_IS_TERMINATING
     if (!p->handles) return 0x80;  // STATUS_ABANDONED_WAIT_0
     if (ms >= 0 && nt_now_ms() >= end) return 0x102;  // STATUS_TIMEOUT
     if (ms < 0 && !nt_others() && nt_now_ms() - start > 600000) return 0x102;  // (nothing that could post: not forever)
-    nt_nap_on(port_sleep(p, 10), 2, (const void *[]){p, nt_me()});
+    nt_nap_on(port_sleep(p, time_left(ms, end)), 2, (const void *[]){p, nt_me()});
   }
   uint32_t max = ex ? (uint32_t)a[2] : 1, k = 0;
   for (; k < max && p->n; k++) {

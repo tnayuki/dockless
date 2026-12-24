@@ -451,8 +451,10 @@ static int pipe_of(uint64_t oa, char *out, size_t n) {
 // 32-bit length and its bytes on the stream, read a message at a time (one longer than the buffer read in parts,
 // STATUS_BUFFER_OVERFLOW till its last). The processes that made the pipe and opened it (0: none yet)
 // (nowait: PIPE_NOWAIT, a mode of the end's; writes: requests not all written yet; owed: what is left of a message
-// whose write was cancelled in its middle, sent before the next)
-static struct { ino_t ino; int message, nowait, writes; uint32_t left; uint64_t server, client; uint8_t *owed; size_t nowed; } pipe_ends[4096];
+// whose write was cancelled in its middle, sent before the next; bytes: a message pipe's read as bytes, whatever
+// messages they came in; unbuffered: no quota for what this end writes, a write done as the other end (peer) has
+// read it: sent and taken, the bytes written here and those read here)
+static struct { ino_t ino; int message, bytes, nowait, writes, peer, unbuffered; uint32_t left; uint64_t sent, taken; uint64_t server, client; uint8_t *owed; size_t nowed; } pipe_ends[4096];
 static int npipe_ends;
 static int pipe_end_of(int fd) {
   struct stat st;
@@ -477,6 +479,7 @@ static void pipe_end_add(int fd, int message, uint32_t room) {
   ino_t ino = pipe_ends[k].ino;
   memset(&pipe_ends[k], 0, sizeof pipe_ends[k]);
   pipe_ends[k].ino = ino, pipe_ends[k].message = message, pipe_ends[k].server = self->nt->pid;
+  pipe_ends[k].bytes = 1, pipe_ends[k].peer = -1;
 }
 // what of a message pipe's next message fits len, into b: its bytes (0 for an empty message), -1 and errno
 // (EAGAIN: no whole message there), -2 at the pipe's end; *more when some of the message is left
@@ -495,6 +498,7 @@ static ssize_t msg_read(int k, int fd, uint8_t *b, size_t len, int *more) {
       return -1;
     }
     recv(fd, &n, 4, 0);
+    pipe_ends[k].taken += 4;
     if (!n) return 0;
     pipe_ends[k].left = n;
   }
@@ -502,6 +506,7 @@ static ssize_t msg_read(int k, int fd, uint8_t *b, size_t len, int *more) {
   ssize_t r = want ? recv(fd, b, want, MSG_WAITALL) : 0;
   if (r <= 0 && want) return -2;
   pipe_ends[k].left -= (uint32_t)r;
+  pipe_ends[k].taken += (uint64_t)r;
   *more = pipe_ends[k].left > 0;
   return r;
 }
@@ -531,13 +536,27 @@ typedef struct pipe_out {
   size_t at, total;
   uint32_t len;  // what it is done with
   int end;
+  uint64_t mark;  // an unbuffered end's: how much its peer has read once it has read this
+  nt_op *op;
+  struct pipe_out *next;
 } pipe_out;
-static void pipe_wrote(nt_op *op, uint32_t st, uint64_t n) {
-  pipe_out *w = op->data;
+static pipe_out *unread;  // those all sent, their reader still to come
+static void pipe_out_free(pipe_out *w) {
+  for (pipe_out **p = &unread; *p; p = &(*p)->next) if (*p == w) { *p = w->next; break; }
   pipe_ends[w->end].writes--;
   free(w->m);
   free(w);
+}
+static void pipe_wrote(nt_op *op, uint32_t st, uint64_t n) {
+  pipe_out_free(op->data);
   nt_op_done(op, st, n);
+}
+// end k has read: the writes of its peer's that waited for that done
+static void pipe_taken(int k) {
+  for (pipe_out *w = unread, *next; w; w = next) {
+    next = w->next;
+    if (pipe_ends[w->end].peer == k && w->mark <= pipe_ends[k].taken) pipe_wrote(w->op, 0, w->len);
+  }
 }
 static void pipe_write_cancel(nt_op *op) {
   pipe_out *w = op->data;
@@ -548,20 +567,31 @@ static void pipe_write_cancel(nt_op *op) {
     if ((pipe_ends[k].owed = malloc(pipe_ends[k].nowed + 1))) memcpy(pipe_ends[k].owed, w->m + w->at, pipe_ends[k].nowed);
     else pipe_ends[k].nowed = 0;
   }
-  pipe_ends[k].writes--;
-  free(w->m);
-  free(w);
+  pipe_out_free(w);
+}
+// a write all sent, of an end with no buffer: done when it is read (polled till then for its reader's end alone)
+static void pipe_unread(nt_op *op) {
+  pipe_out *w = op->data;
+  int peer = pipe_ends[w->end].peer;
+  w->mark = pipe_ends[w->end].sent;
+  if (peer < 0 || pipe_ends[peer].taken >= w->mark) { pipe_wrote(op, 0, w->len); return; }
+  w->op = op;
+  w->next = unread, unread = w;
+  op->events = 0;
 }
 static void pipe_write_ready(nt_op *op) {
   pipe_out *w = op->data;
+  if (w->op) { pipe_wrote(op, 0xc00000b1u, 0); return; }  // (its reader gone, that much unread)
   while (w->at < w->total) {
     ssize_t r = send(op->fd, w->m + w->at, w->total - w->at, 0);
     if (r < 0 && errno == EINTR) continue;
     if (r < 0 && (errno == EAGAIN || errno == ENOBUFS)) return;
     if (r <= 0) { pipe_wrote(op, 0xc00000b1u, 0); return; }  // STATUS_PIPE_CLOSING
     w->at += (size_t)r;
+    pipe_ends[w->end].sent += (uint64_t)r;
   }
-  pipe_wrote(op, 0, w->len);
+  if (pipe_ends[w->end].unbuffered) pipe_unread(op);
+  else pipe_wrote(op, 0, w->len);
 }
 // len bytes at buf written: STATUS_PENDING when they do not fit and the request can wait (later), else its status
 // and what it wrote (*done), the thread waiting for the room
@@ -582,9 +612,11 @@ static uint32_t pipe_write(nt_handle *o, uint64_t *a, uint64_t buf, uint32_t len
     if (r < 0 && (errno == EAGAIN || errno == ENOBUFS)) break;
     if (r <= 0) { free(m); return 0xc00000b1u; }  // STATUS_PIPE_CLOSING
     at += (size_t)r;
+    pipe_ends[k].sent += (uint64_t)r;
   }
   *done = len;
-  if (at == total && (total || !pipe_ends[k].writes)) { free(m); return 0; }
+  int wait = pipe_ends[k].unbuffered && !pipe_ends[k].nowait && total;  // (till it is read)
+  if (at == total && !wait && (total || !pipe_ends[k].writes)) { free(m); return 0; }
   if (pipe_ends[k].nowait) {  // (as much as fits; a message whole or not at all)
     if (at < head) *done = 0;
     else if (!message) *done = at - head;
@@ -599,11 +631,17 @@ static uint32_t pipe_write(nt_handle *o, uint64_t *a, uint64_t buf, uint32_t len
   pipe_out *w = op ? calloc(1, sizeof *w) : NULL;
   if (!w) { free(m); free(op); return NT_NOMEM; }
   nt_op_result r = {0};
-  *w = (pipe_out){m, at, total, len, k};
+  *w = (pipe_out){.m = m, .at = at, .total = total, .len = len, .end = k};
   pipe_ends[k].writes++;
   op->data = w;
   op->cancel = pipe_write_cancel;
   op->events = POLLOUT;
+  if (at == total && total) {
+    op->wait = &r;
+    pipe_unread(op);
+    if (r.done) return 0;
+    op->wait = NULL;
+  }
   nt_op_wait_fd(op, o->fd, pipe_write_ready);
   if (later) return NT_PENDING;
   return nt_op_wait(op, &r, done);
@@ -616,6 +654,8 @@ static int pipe_pair(nt_pipe *s, int off) {
   fcntl(sv[0], F_SETFD, FD_CLOEXEC);
   fcntl(sv[1], F_SETFD, FD_CLOEXEC);
   for (int i = 0; i < 2; i++) pipe_end_add(sv[i], s->type == 1, s->in > s->out ? s->in : s->out);  // FILE_PIPE_MESSAGE_TYPE
+  int k = pipe_end_of(sv[0]), c = pipe_end_of(sv[1]);  // (what the server writes in the out quota, the client in the in one)
+  if (k >= 0 && c >= 0) pipe_ends[k].peer = c, pipe_ends[c].peer = k, pipe_ends[k].unbuffered = !s->out, pipe_ends[c].unbuffered = !s->in;
   pipe_end *e = calloc(1, sizeof *e), **p = &pipes;
   strlcpy(e->name, s->name, sizeof e->name);
   e->fd = sv[1], e->srv = s, e->off = off, e->end = pipe_end_of(sv[0]);
@@ -665,10 +705,10 @@ static uint32_t create_pipe(uint64_t *a) {
   nt_get(h)->pipe = s;
   nt_get(h)->mode = (uint32_t)a[6] & 0x30;
   int k = pipe_end_of(fd);
-  if (k >= 0) pipe_ends[k].nowait = (uint32_t)a[9] == 1;
+  if (k >= 0) pipe_ends[k].nowait = (uint32_t)a[9] == 1, pipe_ends[k].bytes = (uint32_t)a[8] != 1;  // FILE_PIPE_MESSAGE_MODE
   nt_put64(a[0], h);
   nt_iosb(a[3], 0, 2);
-  NT_LOG("  pipe %s made\n", name);
+  NT_LOG("  pipe %s made (quotas %u in, %u out)\n", name, s->in, s->out);
   return 0;
 }
 
@@ -755,13 +795,13 @@ static uint32_t pipe_disconnect(nt_handle *o, uint64_t *a) {
     }
     for (nt_op *op; (op = nt_op_find(o, pipe_ready));) nt_op_done(op, 0xc00000b0u, 0);  // STATUS_PIPE_DISCONNECTED
     for (nt_op *op; (op = nt_op_find(o, pipe_write_ready));) pipe_wrote(op, 0xc00000b0u, 0);
-    int k = pipe_end_of(o->fd), nowait = k >= 0 && pipe_ends[k].nowait, fd = pipe_pair(o->pipe, 1);
+    int k = pipe_end_of(o->fd), nowait = k >= 0 && pipe_ends[k].nowait, bytes = k >= 0 && pipe_ends[k].bytes, fd = pipe_pair(o->pipe, 1);
     if (fd < 0) return status_of(-fd);
     shutdown(o->fd, SHUT_RDWR);
     dup2(fd, o->fd);
     fcntl(o->fd, F_SETFD, FD_CLOEXEC);
     close(fd);
-    if ((k = pipe_end_of(o->fd)) >= 0) pipe_ends[k].nowait = nowait;
+    if ((k = pipe_end_of(o->fd)) >= 0) pipe_ends[k].nowait = nowait, pipe_ends[k].bytes = bytes;
   }
   nt_iosb(a[4], 0, 0);
   return 0;
@@ -802,7 +842,7 @@ static uint32_t pipe_query(nt_handle *o, uint32_t cls, uint8_t *b) {
   uint32_t v[10] = {0}, n;
   if (k < 0) return 0;
   if (cls == 23) {
-    v[0] = (uint32_t)pipe_ends[k].message, v[1] = (uint32_t)pipe_ends[k].nowait;
+    v[0] = pipe_ends[k].message && !pipe_ends[k].bytes, v[1] = (uint32_t)pipe_ends[k].nowait;
     memcpy(b, v, 8);
     return 8;
   }
@@ -858,14 +898,24 @@ static void pipe_ready(nt_op *op) {
     char c;
     ssize_t n = recv(op->fd, &c, 1, MSG_DONTWAIT | MSG_PEEK);
     if (n < 0 && errno == EAGAIN) return;
-    nt_op_done(op, n <= 0 ? 0xc000014bu : k >= 0 ? 0x80000005u : 0, 0);
+    nt_op_done(op, n <= 0 ? 0xc000014bu : k >= 0 && !pipe_ends[k].bytes ? 0x80000005u : 0, 0);
     return;
   }
   ssize_t r = k >= 0 ? msg_read(k, op->fd, tmp, len, &more) : recv(op->fd, tmp, len, MSG_DONTWAIT);
   if (r == -1 && errno == EAGAIN) { op->rest = k >= 0 ? nt_now_ms() + 1 : 0; return; }  // (a message's rest to come)
+  while (k >= 0 && pipe_ends[k].bytes) {  // (as bytes: as many messages' as there are and fit)
+    int whole = !more;
+    more = 0;
+    ssize_t m = whole && r >= 0 && (size_t)r < len ? msg_read(k, op->fd, tmp + r, len - (size_t)r, &more) : -1;
+    if (m <= 0) { more = 0; break; }
+    r += m;
+  }
+  int end = pipe_end_of(op->fd);
+  if (k < 0 && end >= 0 && r > 0) pipe_ends[end].taken += (uint64_t)r;
   if (r > 0 && user_write(op->mm, op->buf, tmp, (size_t)r)) { nt_op_done(op, NT_FAULT, 0); return; }
   if (k < 0 && r == 0) r = -2;
   nt_op_done(op, r < 0 ? 0xc000014bu : more ? 0x80000005u : 0, r > 0 ? (uint64_t)r : 0);  // (STATUS_PIPE_BROKEN)
+  if (end >= 0) pipe_taken(end);
 }
 
 // ---- sharing: the files open now, the container's processes' all, each with what it was opened for and what it lets
@@ -1087,6 +1137,43 @@ static uint32_t create(uint64_t *a, int open_only) {
   nt_iosb(io, 0, info);
   NT_LOG("  opened %s as %#llx\n", rel, h);
   return 0;
+}
+
+// an AF_UNIX socket's name, a file with a reparse point: the entry it is (make: made, -EEXIST if there is one), as
+// st. The name is a program's to Winsock, so what Win32 does to one is done here: the current directory, "." and ".."
+#define UNIX_TAG 0x80000023u  // IO_REPARSE_TAG_AF_UNIX
+int nt_file_socket(const char *name, int make, struct stat *st) {
+  char full[4096], at[2048] = "", rel[2048];
+  if (!strncmp(name, "\\\\?\\", 4)) name += 4;
+  if (isalpha((unsigned char)name[0]) && name[1] == ':') strlcpy(full, name, sizeof full);
+  else if (*name == '\\' || *name == '/') snprintf(full, sizeof full, "C:%s", name);
+  else {
+    char cwd[2048];
+    if (nt_string(nt_u64(self->nt->peb + 0x20) + 0x38, cwd, sizeof cwd)) return -EINVAL;  // ProcessParameters->CurrentDirectory
+    snprintf(full, sizeof full, "%s\\%s", cwd, name);
+  }
+  if (nt_relative(full, rel, sizeof rel)) return -ENOENT;
+  char *rest = rel, *c;
+  while ((c = strsep(&rest, "/"))) {
+    char *up = strrchr(at, '/');
+    if (!*c || !strcmp(c, ".")) continue;
+    if (!strcmp(c, "..")) { if (up) *up = 0; else *at = 0; continue; }
+    for (const char *k = c; *k; k++) if ((unsigned char)*k < 32 || strchr("<>\"|?*:", *k)) return -EINVAL;
+    if (*at) strlcat(at, "/", sizeof at);
+    if (strlcat(at, c, sizeof at) >= sizeof at) return -ENAMETOOLONG;
+  }
+  if (!*at) return -EEXIST;
+  int e = nt_fs_entry(at, sizeof at, st);
+  if (!make) return e ? e : S_ISLNK(st->st_mode) && st->st_gen == UNIX_TAG ? 0 : -EINVAL;
+  if (e != -ENOENT) return e ? e : -EEXIST;
+  uint64_t base, len;
+  int fd = nt_fs_open(at, O_CREAT | O_EXCL | O_RDWR, &base, &len);
+  if (fd < 0) return fd;
+  close(fd);
+  uint32_t data[2] = {UNIX_TAG, 0};
+  if ((e = nt_fs_set_reparse(at, (uint8_t *)data, sizeof data, 0))) return e;
+  nt_notify(at, NT_ACTION_ADDED, NT_CHANGE_FILE_NAME);
+  return nt_fs_entry(at, sizeof at, st);
 }
 
 static uint32_t attributes_of(uint64_t oa, uint64_t out, int full) {
@@ -1494,10 +1581,11 @@ static uint32_t set_file(nt_handle *o, uint64_t *a) {
       nt_notify(o->path, NT_ACTION_MODIFIED, NT_CHANGE_LAST_WRITE);
       break;
     }
-    case 23: {  // FilePipeInformation {read mode (as its type's), completion mode: 1 PIPE_NOWAIT}
+    case 23: {  // FilePipeInformation {read mode: 1 by messages (a message pipe's), completion mode: 1 PIPE_NOWAIT}
       if (o->kind != NT_STD) return NT_INVALID;
       int k = pipe_end_of(o->fd);
-      if (k >= 0) pipe_ends[k].nowait = nt_u32(buf + 4) == 1;
+      if (k >= 0 && nt_u32(buf) == 1 && !pipe_ends[k].message) return NT_INVALID;
+      if (k >= 0) pipe_ends[k].bytes = nt_u32(buf) != 1, pipe_ends[k].nowait = nt_u32(buf + 4) == 1;
       break;
     }
     case 10: case 65: case 11: case 72: {  // FileRenameInformation(Ex), FileLinkInformation(Ex): ReplaceIfExists/Flags,
@@ -2160,7 +2248,18 @@ uint32_t nt_files(const char *name, uint64_t *a) {
     if (!strcmp(name, "NtSetInformationFile") && (uint32_t)a[4] == 30) {  // FileCompletionInformation: {port, key}
       nt_handle *p = nt_get(nt_u64(a[2]));
       if (!p || p->kind != NT_OBJ || strcmp(p->path, "IoCompletion")) return NT_BAD_HANDLE;
+      if (o->port) return NT_INVALID;  // (one port alone)
       o->port = p->data;
+      o->key = nt_u64(a[2] + 8);
+      nt_iosb(a[1], 0, 0);
+      return 0;
+    }
+    if (!strcmp(name, "NtSetInformationFile") && (uint32_t)a[4] == 61) {  // FileReplaceCompletionInformation: another, or none
+      uint64_t to = nt_u64(a[2]);
+      nt_handle *p = to ? nt_get(to) : NULL;
+      if (to && (!p || p->kind != NT_OBJ || strcmp(p->path, "IoCompletion"))) return NT_BAD_HANDLE;
+      if (nt_op_find(o, NULL)) return NT_INVALID;  // (not while a request is pending)
+      o->port = p ? p->data : NULL;
       o->key = nt_u64(a[2] + 8);
       nt_iosb(a[1], 0, 0);
       return 0;

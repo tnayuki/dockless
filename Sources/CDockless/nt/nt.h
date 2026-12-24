@@ -259,6 +259,7 @@ uint32_t nt_build(void);
 int nt_cpus(void);
 int nt_relative(const char *win, char *out, size_t n);
 void nt_file_closed(nt_handle *o);
+int nt_file_socket(const char *name, int make, struct stat *st);  // an AF_UNIX socket's name
 void nt_file_name(nt_handle *o, char *out, size_t n);  // its path from its volume's root ("\Windows\x.dll")
 void nt_pipe_retain(nt_handle *o);
 void nt_share_retain(nt_handle *o);
@@ -376,7 +377,6 @@ typedef struct { uint8_t hash[64]; uint32_t hash_len, flags; uint16_t store[128]
 uint32_t nt_http_config(uint32_t code, uint64_t in, uint32_t inlen, uint64_t out, uint32_t outlen, uint64_t *info);
 struct sockaddr_storage;
 int nt_ssl_binding(const struct sockaddr_storage *local, uint16_t port, const char *sni, nt_ssl_bind *b);
-void nt_afd_poll(void);
 void nt_afd_retain(nt_handle *o);
 void nt_afd_release(nt_handle *o);
 int nt_afd_event_ready(uint64_t event, int ms);

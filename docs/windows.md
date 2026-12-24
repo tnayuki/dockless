@@ -195,8 +195,9 @@ directory, environment, standard handles and token. Its maker's inheritable hand
 it at the same values if it is made to inherit, which `cmd` counts on: it closes, in a pipeline's left
 side, the pipe's other end by the value it has itself. Named objects (events, semaphores, mutants,
 timers, sections, ALPC ports) are one namespace, and a process's handle to another process or its
-threads reaches it: memory calls on another process, its threads' contexts, suspension, handles
-duplicated into it. An image whose preferred base is taken lands in a 16 MB slot its name's hash
+threads (NtOpenThread, by its id) reaches it: memory calls on another process, views of a page file's section, its
+threads' contexts, suspension, handles duplicated into it. A process's affinity (SetProcessAffinityMask) is kept, told
+and given to those it makes, not applied: the Mac schedules the threads. An image whose preferred base is taken lands in a 16 MB slot its name's hash
 picks, so it is at the same address run after run, and FEXCore's translations, kept on disk across
 runs ([x86.md](x86.md)), find it again.
 
@@ -236,7 +237,9 @@ pipe's they stand for (`lsarpc` and `samr` are `lsass`). FSCTL_PIPE_TRANSCEIVE w
 RPC's clients do, and FSCTL_PIPE_IMPERSONATE gives the server's thread its client's token. A message pipe's
 messages (PIPE_TYPE_MESSAGE) keep their bounds: each is a length and its bytes on the stream, read a
 message at a time; one longer than the buffer is read in parts, STATUS_BUFFER_OVERFLOW till its
-last, and FSCTL_PIPE_PEEK tells how much is left of it. An overlapped read (an event or a completion
+last, and FSCTL_PIPE_PEEK tells how much is left of it; an end in byte read mode (a client's, till it says
+PIPE_READMODE_MESSAGE) reads the messages' bytes with no bounds. What an end writes with no quota for it (a pipe
+made with buffers of size 0) is done when the other end has read it. An overlapped read (an event or a completion
 port to tell) with nothing to read, or a write the pipe has no room for, is left pending (`nt/pend.c`):
 a thread of the engine's polls the descriptors of such requests and does each when it can be, a handle's
 oldest first, writing the process's status block, setting its event and posting its completion packet
@@ -248,13 +251,26 @@ A file handle keeps the access it was opened with: a read without FILE_READ_DATA
 FILE_WRITE_DATA, is refused (STATUS_ACCESS_DENIED), and a handle with only FILE_APPEND_DATA writes at the
 file's end whatever offset it is given. A directory's handle has no data (STATUS_INVALID_DEVICE_REQUEST).
 A name with a wildcard, `<>"|`, a control character or a colon (no alternate data streams) is not a
-file's (STATUS_OBJECT_NAME_INVALID). Sharing modes hold among the container's processes: an open another's
+file's (STATUS_OBJECT_NAME_INVALID), nor is a whole one with `.` or `..` in it (`\\?\C:\a\.\b`; Win32 resolves
+them before). A name that ends in a separator is a directory's alone: a file's is refused
+(STATUS_NOT_A_DIRECTORY), also at the end of a link whose target is written so or of a junction. Sharing modes hold among the container's processes: an open another's
 does not share is refused (STATUS_SHARING_VIOLATION); a program being run or a DLL loaded is not counted as
 an open. FileBasicInformation sets the access and write times (on the host
-file, copied up, or in the name store for what has none); FileLinkInformation makes a hard link. A view
+file, copied up, or in the name store for what has none) and the read-only attribute, which is the mode without
+its owner's write bit, so Linux's tools see it too: such a file is not opened to be written
+(STATUS_ACCESS_DENIED), deleted (STATUS_CANNOT_DELETE) or replaced, but where the request says to ignore it. A
+mount keeps it for its files, not for directories. Every file has the archive attribute; the others are not kept.
+FileLinkInformation makes a hard link of a file. A view
 of a file's section is a copy of its pages; a writable one's changed pages go back to the file when it is
 flushed (FlushViewOfFile) and unmapped, and a writable section longer than its file lengthens it. Two
-processes' views of one file are not shared.
+processes' views of one file are not shared. A section of the page file is one memory (a shared object, as Linux's
+MAP_SHARED has) that all its views show, at any address and in any process, as long as a handle or a view of it
+is there; all of it is committed from the start (SEC_RESERVE's too). A copy-on-write view (FILE_MAP_COPY) is a copy made
+as it is mapped: what other views write later is not seen in it.
+
+A rename may be relative to a directory's handle, and change only a name's case. A directory is not replaced by
+one, except an empty one by another directory with FILE_RENAME_POSIX_SEMANTICS. OBJ_DONT_REPARSE refuses a name
+with a link on its way or at its end (STATUS_REPARSE_POINT_ENCOUNTERED).
 
 A reparse point (`mklink`, junctions) is a symbolic link of the name store's, or of the host's in a mount, so
 the lookups follow it as they do the image's links; a target written in another case is looked for in any.
@@ -262,10 +278,18 @@ The data it was made with is kept beside it in an extended attribute (`user.dock
 the image's gets data made up from its target. A reparse point with a tag of neither kind leads nowhere
 (STATUS_IO_REPARSE_TAG_NOT_HANDLED) and can be read back; one on a file with data in it is not made.
 
+C: is the one volume, `\\?\Volume{12345678-0000-0000-0000-100000000000}\` by its own name, which the mount manager's
+device tells (IOCTL_MOUNTMGR_QUERY_POINTS; `mountvol C: /L`). The volume itself (`\\.\C:`) is not opened for its data
+(STATUS_ACCESS_DENIED, as to one who is no administrator). It says that it supports object ids and opening by file
+id, for programs take that as directory listings having the files' ids, which they do; neither can be asked for.
+Paths are up to 1023 bytes long.
+
 Job objects (`nt/job.c`) hold their processes and limits; of the limits only
 JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE acts (the job's other processes ended when its last handle closes),
 the rest read back as set.
 
+A completion port's last handle closed ends the waits on it (STATUS_ABANDONED_WAIT_0). A file is tied to one port
+alone; FileReplaceCompletionInformation gives it another, or none, while no request of its is pending.
 A handle's low two bits are the caller's tags, ignored when it is looked up; an overlapped request whose
 event has bit 0 set sets the event and posts no packet to the file's completion port (as
 GetOverlappedResult's callers ask). A thread pool's wait on a process (RegisterWaitForSingleObject on a
@@ -429,16 +453,25 @@ the pool a worker. A thread's or a process's end wakes them all. A wait sleeps t
 do with is due, a second at most; only an event of `WSAEventSelect`'s and the console's input, whose changes no one
 tells of, are looked at every 20 ms (`nt/thread.c`, `nt/syscall.c`).
 
-A socket (`\Device\Afd\Endpoint`) is a host socket. Its requests are done when they are made,
-except a nonblocking connect, which a select, an event or the completion port the socket is tied to
-finds done. `\Device\Nsi` answers as a machine with only a loopback interface.
+A socket (`\Device\Afd\Endpoint`) is a host socket. A request that can be done is done when it is made;
+an overlapped one that cannot (a receive, a send, a connect, `AcceptEx`, a poll) is left pending as a pipe's
+is, and a connect that is not overlapped is found done by a select or an event. `\Device\Nsi` answers as a machine with only a loopback interface.
+
+A UNIX socket has no name on the Mac: the engine finds who listens at one. A name is a file with Windows's own reparse
+point, relative to the program's current directory, or, with a NUL first, no file. A connection is a pair of host sockets,
+one end kept with the listener until it is accepted; the listener's own descriptor is readable while one waits. So a UNIX
+socket spans one container, also when its file is in a mount.
 
 The network is a Linux container's (`sys/net.c`, [architecture.md](architecture.md#security)). A container has an address
 in 10.89.0.0/16. A socket it binds is on the Mac's loopback (on every address for `-p 0.0.0.0:...`), at the port `-p`
 publishes or one the host picks, and
 is recorded for the containers that may connect to it. A connection to the container's own loopback finds only the
 container's own ports, not the Mac's: those are at `host.docker.internal`. A datagram to one nothing holds goes nowhere.
-A port Windows is to pick is a free one of the container's from 49152 up. IPv4's port and IPv6's are bound apart.
+A port Windows is to pick is a free one of the container's from 49152 up. IPv4's port and IPv6's are bound apart,
+but for a dual-stack socket's at `[::]` (IPV6_V6ONLY off), which holds both and has IPv4's peers as mapped addresses.
+An IPv4 multicast group is the engine's: which sockets joined it, and from which source, is kept there, and a datagram
+to it goes to each at its own port, with nothing joined on the Mac. So a group spans one container; a datagram also
+goes to the Mac's network when the container may reach it, but none comes from there. IPv6's groups are not there.
 
 The engine enters the Linux engine's Seatbelt profile before it reads the image. The profile also lets it read
 the registry deltas (`--hives`) and the guest programs beside `bin/dockless`, and ask the Mac's resolver.
@@ -451,7 +484,8 @@ Names resolve through a Winsock name provider of dockless's own, `dockless-nsp-x
 (`windows/guest/nsp.c`, built by `make windows` beside `bin/dockless`, with no C runtime), which
 the engine puts in the Winsock catalog in place of the DNS one; it asks the engine
 (`\\.\DocklessDns`), which looks in the container's hosts file (its own name, the containers it shares a network with,
-`host.docker.internal`) and then asks the Mac's resolver. Only addresses are looked up: a question for a port's service
+`host.docker.internal`) and then asks the Mac's resolver. It also answers `gethostname` with the DNS host
+name (`hostname`; `COMPUTERNAME` is the NetBIOS one, in capitals). Only addresses are looked up: a question for a port's service
 or an address's name finds nothing, at once, and `getnameinfo` gives the numbers.
 
 `ping`, `tracert`, .NET's `Ping` and WMI's `Win32_PingStatus` (`Test-Connection`) use iphlpapi's ICMP functions
