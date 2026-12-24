@@ -17,6 +17,7 @@
 // out on it at a device, \\.\DocklessTls, and gives back what it decrypts, which is read here as a plain
 // connection's data is.
 #include "nt.h"
+#include "../sys/sys.h"
 #include <arpa/inet.h>
 #include <netinet/in.h>
 #include <poll.h>
@@ -97,7 +98,7 @@ typedef struct http_tls {
   http_out out;  // plaintext to go out
 } http_tls;
 
-static struct { int fd, tls; uint16_t guest, host; } listeners[32];  // (IPv4's and IPv6's loopback each)
+static struct { int fd, tls; uint16_t guest; } listeners[32];  // (IPv4's and IPv6's loopback each)
 static int nlisteners;
 static http_conn *conns;
 static http_tls *tlses;
@@ -862,8 +863,9 @@ static void *serve(void *arg) {
   return NULL;
 }
 
-// a listening socket on the family's loopback, at port (0: one the host picks): its descriptor, -1
-static int listener(int family, uint16_t port, uint16_t *got) {
+// a listening socket of the family's at the container's port (net_bind: on the Mac's loopback, at the published port
+// or one the host picks, recorded for the containers that may reach it): its descriptor, -1
+static int listener(int family, uint16_t port) {
   int fd = socket(family, SOCK_STREAM, 0);
   if (fd < 0) return -1;
   fcntl(fd, F_SETFD, FD_CLOEXEC);
@@ -872,46 +874,35 @@ static int listener(int family, uint16_t port, uint16_t *got) {
   struct sockaddr_storage a = {0};
   socklen_t al;
   if (family == AF_INET6) {
-    struct sockaddr_in6 *v = (void *)&a;
-    *v = (struct sockaddr_in6){.sin6_len = sizeof *v, .sin6_family = AF_INET6, .sin6_port = htons(port), .sin6_addr = in6addr_loopback};
+    *(struct sockaddr_in6 *)&a = (struct sockaddr_in6){.sin6_len = sizeof(struct sockaddr_in6), .sin6_family = AF_INET6, .sin6_port = htons(port)};
     setsockopt(fd, IPPROTO_IPV6, IPV6_V6ONLY, &one, sizeof one);
-    al = sizeof *v;
+    al = sizeof(struct sockaddr_in6);
   } else {
-    struct sockaddr_in *v = (void *)&a;
-    *v = (struct sockaddr_in){.sin_len = sizeof *v, .sin_family = AF_INET, .sin_port = htons(port), .sin_addr.s_addr = htonl(INADDR_LOOPBACK)};
-    al = sizeof *v;
+    *(struct sockaddr_in *)&a = (struct sockaddr_in){.sin_len = sizeof(struct sockaddr_in), .sin_family = AF_INET, .sin_port = htons(port)};
+    al = sizeof(struct sockaddr_in);
   }
-  if (bind(fd, (struct sockaddr *)&a, al) || listen(fd, 64)) { close(fd); return -1; }
-  getsockname(fd, (struct sockaddr *)&a, &al);
-  *got = ntohs(family == AF_INET6 ? ((struct sockaddr_in6 *)&a)->sin6_port : ((struct sockaddr_in *)&a)->sin_port);
+  if (nt_afd_claim(family, 1, port)) { close(fd); return -1; }
+  if (net_bind(fd, &a, al) || listen(fd, 64)) { nt_afd_unclaim(family, 1, port); close(fd); return -1; }
+  net_listening(fd);
   return fd;
 }
 
-// a port listened on for a URL, on IPv4's loopback and IPv6's (the guest's port: the host's it is published at,
-// else the same when it is free, else one the host picks; the same for both when it can be)
+// a port listened on for a URL, on IPv4 and IPv6
 static int listen_on(uint16_t guest, int tls) {
   if (tls) tls_start();
   for (int k = 0; k < nlisteners; k++) if (listeners[k].guest == guest) return 0;
   if (nlisteners + 2 > 32) return -1;
-  uint16_t host = 0, host6 = 0, pub = nt_afd_published(guest);
-  int fd = listener(AF_INET, pub ? pub : guest, &host);
-  if (fd < 0) fd = listener(AF_INET, 0, &host);
+  int fd = listener(AF_INET, guest), fd6 = fd < 0 ? -1 : listener(AF_INET6, guest);
   if (fd < 0) return -1;
-  int fd6 = listener(AF_INET6, host, &host6);
-  if (fd6 < 0) fd6 = listener(AF_INET6, 0, &host6);
-  nt_afd_port_map(AF_INET, guest, host);
   listeners[nlisteners].tls = tls;
   listeners[nlisteners].fd = fd;
-  listeners[nlisteners].guest = guest;
-  listeners[nlisteners++].host = host;
+  listeners[nlisteners++].guest = guest;
   if (fd6 >= 0) {
-    nt_afd_port_map(AF_INET6, guest, host6);
     listeners[nlisteners].tls = tls;
     listeners[nlisteners].fd = fd6;
-    listeners[nlisteners].guest = guest;
-    listeners[nlisteners++].host = host6;
+    listeners[nlisteners++].guest = guest;
   }
-  HLOG("  http listening on port %u (the host's %u)\n", guest, host);
+  HLOG("  http listening on port %u\n", guest);
   if (wake_fd[0] < 0) {
     if (pipe(wake_fd)) return -1;
     fcntl(wake_fd[0], F_SETFD, FD_CLOEXEC);

@@ -344,6 +344,24 @@ enum Wire {
         #expect(Wire.call("POST", "/networks/unit-in/disconnect", ["Container": "unit-k2"]).status == 200)
         #expect(try reach(b) == [] && reach(a) == [])
 
+        // a Windows container the same way, before the program: kept in, or its TCP ports published; not on a network with
+        // a list of allowed hosts
+        for id in [none, open] {
+            let c = try #require(API.containers[id])
+            c.hostConfig["DklOS"] = "windows"
+            let options = try args(id).prefix { $0 != "--windows" }
+            #expect(options.contains("--no-outbound") == (id == none) && options.contains("-p") == (id == open))
+            #expect(options.contains("--net") && options.contains(c.ip) && options.contains("hosts.\(c.short)"))
+        }
+        #expect(Wire.call("POST", "/networks/create", ["Name": "unit-wl", "Options": ["dockless.egress.allow": "a.test"]]).status == 201)
+        #expect(Wire.call("POST", "/networks/unit-wl/connect", ["Container": "unit-k3"]).status == 400)
+        #expect(throws: APIError.self) { try API.windowsNetworks(["bridge", "unit-wl"]) }
+        API.containers[shares]?.hostConfig["DklOS"] = "windows"  // (on unit-k1's network)
+        #expect(Wire.call("POST", "/networks/unit-wl/connect", ["Container": "unit-k1"]).status == 400)
+        API.containers[shares]?.hostConfig["DklOS"] = nil
+        #expect(Wire.call("DELETE", "/networks/unit-wl").status == 204)
+        for id in [none, open] { API.containers[id]?.hostConfig["DklOS"] = nil }
+
         // none goes with no other
         #expect(Wire.call("POST", "/networks/unit-out/connect", ["Container": "unit-k0"]).status == 403)
         #expect(Wire.call("POST", "/networks/none/connect", ["Container": "unit-k1"]).status == 403)

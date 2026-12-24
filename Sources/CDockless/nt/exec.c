@@ -118,10 +118,11 @@ static void *accepting(void *arg) {
   }
 }
 
-// with --accept-execs, once the first process is loaded (its template set): the socket bound and execs taken
+// with --accept-execs, once the first process is loaded (its template set): execs taken on the socket, bound before the
+// sandbox (run.c)
 void nt_exec_start(struct nt_task *f) {
   first = f;
-  if (vm_exec_listen() || vm_exec_fd() < 0) return;
+  if (vm_exec_fd() < 0) return;
   pthread_t th;
   if (!pthread_create(&th, NULL, accepting, (void *)(intptr_t)vm_exec_fd())) pthread_detach(th);
 }

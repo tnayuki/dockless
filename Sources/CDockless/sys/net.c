@@ -112,6 +112,31 @@ static int reg_rev(const char *proto, int hport, uint32_t *addr, int *vport, uin
   if (!reg_live(pid, rec)) { unlink(p); return -1; }
   *addr = a; *vport = vp; if (vip) *vip = ip; return 0;
 }
+// a bound socket's port on the host, for net_closed: of an IPv6-alone socket negative
+int net_port(int fd) {
+  struct sockaddr_storage at;
+  socklen_t l = sizeof at;
+  int only = 0;
+  if (getsockname(fd, (void *)&at, &l)) return 0;
+  if (at.ss_family != AF_INET6) return ntohs(((struct sockaddr_in *)&at)->sin_port);
+  l = sizeof only;
+  int port = ntohs(((struct sockaddr_in6 *)&at)->sin6_port);
+  return !getsockopt(fd, IPPROTO_IPV6, IPV6_V6ONLY, &only, &l) && only ? -port : port;
+}
+// the last descriptor of a socket bound at that port closes: nothing is sent to it from now on. (Its other
+// record stays: a TCP one's connections, and datagrams it sent that wait to be read, tell their address by it)
+void net_closed(int udp, int port) {
+  if (!net_dir[0] || !port) return;
+  const char *proto = udp ? port < 0 ? "udp6" : "udp" : port < 0 ? "tcp6" : "tcp";
+  int hport = port < 0 ? -port : port, vport, at, pid;
+  uint32_t a, vip;
+  if (reg_rev(proto, hport, &a, &vport, &vip)) return;
+  char ip[16], p[1200], v[96];
+  ipstr(vip, ip);
+  snprintf(p, sizeof p, "%s/ports/%s-%s-%d", net_dir, proto, ip, vport);
+  if (vip != my_ip || reg_read(p, v, sizeof v) || sscanf(v, "%d %d", &at, &pid) != 2 || at != hport || pid != getpid()) return;
+  unlink(p);
+}
 // Linux routes a destination of 0.0.0.0 or :: to this host. Do this before
 // an IPv4 destination is mapped for a converted host socket.
 void any_to_loopback(struct sockaddr_storage *ss) {
@@ -256,9 +281,26 @@ static void sender(int fd, uint32_t to) {
     if (!getsockname(fd, (void *)&me, &l2)) note(ntohs(v6 ? ((struct sockaddr_in6 *)&me)->sin6_port : ((struct sockaddr_in *)&me)->sin_port), 0);
   }
 }
+// for the Windows engine (nt/net.c), whose lookups and pings are no socket of the guest's: whether the outside is
+// closed to it, and where an echo request goes, the containers and the Mac all answering at the loopback
+int net_kept_in(void) { return closed || (net_dir[0] && kept_in(-1)); }
+static int engine_at(uint32_t a);
+int net_echo_dest(struct sockaddr_storage *ss) {
+  uint32_t a;
+  if (ss->ss_family == AF_INET6) return IN6_IS_ADDR_LOOPBACK(&((struct sockaddr_in6 *)ss)->sin6_addr) || !net_kept_in() ? 0 : -ENETUNREACH_L;
+  a = ntohl(((struct sockaddr_in *)ss)->sin_addr.s_addr);
+  if (a >> 24 == 127) return 0;
+  if (!net_dir[0] || (a != HOST_GATEWAY && !is_vnet(a))) return net_kept_in() ? -ENETUNREACH_L : 0;
+  if (a == HOST_GATEWAY ? net_kept_in() : !reach_ok(-1, a)) return -ENETUNREACH_L;
+  if (a != HOST_GATEWAY && a != my_ip && !engine_at(a)) return -113;  // (EHOSTUNREACH)
+  ((struct sockaddr_in *)ss)->sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+  return 0;
+}
 // where a datagram for nobody goes in a container kept in: the discard port, not the port asked for, which
 // on the Mac's loopback may be a program of the Mac's (its resolver)
 #define NOBODY 9
+// a Windows container's datagrams for nobody go there too, kept in or not (run.c)
+int net_datagrams_kept;
 // a container kept in, to an address outside or the Mac's: on loopback to the helper that decides (egress.c),
 // which is told where this socket is to go by its port; its name server's datagrams; else not reached
 static int outside(int fd, struct sockaddr_storage *ss, uint32_t a, int port) {
@@ -346,7 +388,7 @@ int net_dest(int fd, struct sockaddr_storage *ss) {
     int hp = reg_get(sock_proto(fd), a, ntohs(s6->sin6_port));
     if (hp < 0 && strcmp(sock_proto(fd), "udp")) return -111;
     if (hp < 0) {  // a UDP connect sends nothing (musl probes families this way)
-      if (!kept_in(fd)) return 0;
+      if (!net_datagrams_kept && !kept_in(fd)) return 0;
       hp = a == my_ip && answers(fd, ntohs(s6->sin6_port), IN6_IS_ADDR_LOOPBACK(&s6->sin6_addr)) ? ntohs(s6->sin6_port) : NOBODY;
       if (IN6_IS_ADDR_LOOPBACK(&s6->sin6_addr)) { s6->sin6_port = htons(hp); return 0; }
     }
@@ -367,7 +409,7 @@ int net_dest(int fd, struct sockaddr_storage *ss) {
   sender(fd, target);
   int hp = reg_get(sock_proto(fd), target, vp);
   if (hp < 0 && strcmp(sock_proto(fd), "udp")) return -111;
-  if (hp < 0) { if (!kept_in(fd)) return 0; hp = target == my_ip && answers(fd, vp, 0) ? vp : NOBODY; }  // as above
+  if (hp < 0) { if (!net_datagrams_kept && !kept_in(fd)) return 0; hp = target == my_ip && answers(fd, vp, 0) ? vp : NOBODY; }  // as above
   s->sin_addr.s_addr = htonl(0x7f000001); s->sin_port = htons(hp);
   return 0;
 }
@@ -497,6 +539,23 @@ static uint64_t start_time(pid_t pid) {
   if (proc_pidinfo(pid, PROC_PIDTBSDINFO, 0, &bi, sizeof bi) != sizeof bi) return 0;
   return bi.pbi_start_tvsec * 1000000 + bi.pbi_start_tvusec;
 }
+// whether a container runs at an address: known once it has listened (net_listening)
+static int engine_at(uint32_t a) {
+  char dir[1100], prefix[40], ip[16];
+  ipstr(a, ip);
+  snprintf(dir, sizeof dir, "%s/engines", net_dir);
+  int pl = snprintf(prefix, sizeof prefix, "%s-", ip), found = 0;
+  DIR *d = opendir(dir);
+  struct dirent *e;
+  while (d && !found && (e = readdir(d))) {
+    int pid;
+    unsigned long long rec;
+    if (strncmp(e->d_name, prefix, (size_t)pl) || strchr(e->d_name + pl, '.')) continue;
+    found = sscanf(e->d_name + pl, "%d-%llu", &pid, &rec) == 2 && pid > 0 && start_time(pid) == rec;
+  }
+  if (d) closedir(d);
+  return found;
+}
 void net_listening(int fd) {
   if (!net_dir[0]) return;
   // one left on the wildcard as bound (port 0: net_bind's client socket, or none bound at all) listening now:
@@ -507,8 +566,10 @@ void net_listening(int fd) {
   if (!getsockname(fd, (void *)&got, &gl)) {
     int port = got.ss_family == AF_INET ? ntohs(((struct sockaddr_in *)&got)->sin_port) : got.ss_family == AF_INET6 ? ntohs(((struct sockaddr_in6 *)&got)->sin6_port) : 0;
     int any = got.ss_family == AF_INET ? !((struct sockaddr_in *)&got)->sin_addr.s_addr : got.ss_family == AF_INET6 && IN6_IS_ADDR_UNSPECIFIED(&((struct sockaddr_in6 *)&got)->sin6_addr);
-    uint32_t a; int vp;
-    if (port && any && reg_rev(sock_proto(fd), port, &a, &vp, NULL)) reg_put(sock_proto(fd), my_ip, 0, port, port);
+    uint32_t a, vip; int vp;
+    // (a record there may be a closed socket's, whose port on the host this one got: net_closed. One published on
+    // every address is on the wildcard too, as net_bind recorded it)
+    if (port && any && !any_port(port) && (reg_rev(sock_proto(fd), port, &a, &vp, &vip) || vip != my_ip || vp != port || reg_get(sock_proto(fd), my_ip, port) != port)) reg_put(sock_proto(fd), my_ip, 0, port, port);
   }
   if (listened) return;
   uint64_t st = start_time(getpid());
