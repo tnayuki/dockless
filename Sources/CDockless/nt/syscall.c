@@ -336,6 +336,12 @@ static uint32_t factory_wait(uint64_t *a) {
   nt_factory *f = factory_of(a[0]);
   if (!f) return NT_BAD_HANDLE;
   nt_port *p = f->port;
+  // the deferred work {ALPC message to send, its port, its send flags, flags}: the message sent first when flag 1
+  // says it's there (an RPC reply, the worker's call done)
+  if (a[4] && (nt_u32(a[4] + 20) & 1) && nt_u64(a[4])) {
+    uint32_t sst = nt_alpc_send(nt_u64(a[4] + 8), nt_u32(a[4] + 16), nt_u64(a[4]));
+    if (sst && self->nt->debug) NT_LOG("  deferred ALPC send: %#x\n", sst);
+  }
   if (f->starting) f->starting--;
   f->idle++;
   while (!p->n && !f->releases && !self->dead) {
@@ -374,6 +380,7 @@ void nt_close(nt_handle *o) {
   if (o->thread) o->thread->refs--;
   if (o->sync) nt_sync_put(o->sync);
   if (o->proc) nt_proc_put(o->proc);
+  if (o->alpc) nt_alpc_close(o);
   if (o->fd > 2) close(o->fd);
   free(o->list);
   memset(o, 0, sizeof *o);
@@ -494,6 +501,16 @@ nt_sync *nt_sync_new(int type, const char *name, int *existed) {
   return s;
 }
 
+// the container's system still starting: the SCM started beside the first process and its automatic services
+// not all started yet (SC_AutoStartComplete not set), what a Windows machine has finished before anyone logs on.
+// A minute at most (an SCM that never gets there)
+int nt_system_starting(void) {
+  if (!nt_scm_running || nt_now_ms() - nt_scm_started > 60000) return 0;
+  for (nt_sync *s = named; s; s = s->next)
+    if (!strcasecmp(s->name, "\\BaseNamedObjects\\SC_AutoStartComplete")) return !s->signaled;
+  return 1;
+}
+
 void nt_sync_put(nt_sync *s) {
   if (--s->refs > 0) return;
   for (nt_sync **p = &named; *p; p = &(*p)->next)
@@ -535,13 +552,25 @@ static uint32_t open_named(uint64_t *a, int type) {
     return 0;
   }
   // the service control manager's "started" event, which OpenSCManager waits for (three minutes) before it
-  // calls the SCM: there, and set, so the call that follows fails at once, as there is no SCM
+  // calls the SCM: there, and set, so the call that follows fails at once, when there is no SCM; not set when
+  // services.exe runs (its own, which it sets once it is ready)
   const char *leaf = strrchr(name, '\\');
   if (type == NT_EVENT_OBJ && leaf && !strcasecmp(leaf, "\\SvcctrlStartEvent_A3752DX")) {
     nt_sync *s = nt_sync_new(NT_EVENT_OBJ, name, NULL);
     if (!s) return 0xc000009a;
-    s->signaled = 1;  // (a notification event: it stays set)
-    s->refs++;  // (kept)
+    s->signaled = !nt_scm_running;  // (a notification event: it stays set)
+    s->refs++;  // (kept, as the SCM keeps it)
+    uint64_t h = sync_handle(s);
+    if (!h) return 0xc000009a;
+    nt_put64(a[0], h);
+    return 0;
+  }
+  // the event wininit makes before it starts lsass, which lsass sets once it is ready: there, not set, for an
+  // lsass started without wininit
+  if (type == NT_EVENT_OBJ && !strcasecmp(name, "\\SECURITY\\LSA_AUTHENTICATION_INITIALIZED")) {
+    nt_sync *s = nt_sync_new(NT_EVENT_OBJ, name, NULL);
+    if (!s) return 0xc000009a;
+    s->refs++;  // (kept, as wininit keeps it)
     uint64_t h = sync_handle(s);
     if (!h) return 0xc000009a;
     nt_put64(a[0], h);
@@ -1823,6 +1852,7 @@ static int dispatch(vtask_t *t) {
         if (copy.thread) copy.thread->refs++;
         if (copy.sync) copy.sync->refs++;
         if (copy.proc) copy.proc->refs++;
+        nt_alpc_retain(&copy);
         copy.list = NULL;
         copy.nlist = 0;
         *n = copy;
@@ -1892,11 +1922,15 @@ static int dispatch(vtask_t *t) {
   } else if (!strcmp(name, "NtGetMUIRegistryInfo")) st = 0xc0000225;
   else if (!strcmp(name, "NtSetUuidSeed")) st = 0;  // (RPCSS's node id for the UUIDs it makes: taken)
   else if (!strcmp(name, "NtIsUILanguageComitted")) st = 0;
-  else if (!strcmp(name, "NtOpenThread") || !strcmp(name, "NtOpenProcess")) {
-    // a process by client id (any of the engine's), or one of this process's threads: a handle to the object
-    int thread = name[6] == 'T';
-    uint64_t want = nt_u64(a[3] + (thread ? 8 : 0));
+  else if (!strcmp(name, "NtOpenThread") || !strcmp(name, "NtOpenProcess") || !strcmp(name, "NtAlpcOpenSenderProcess") ||
+           !strcmp(name, "NtAlpcOpenSenderThread")) {
+    // a process by client id (any of the engine's), or one of this process's threads: a handle to the object;
+    // NtAlpcOpenSender*'s (h, port, message, flags, access, attributes): the message's sender's (its client id
+    // at +8)
+    int thread = name[6] == 'T' || !strcmp(name, "NtAlpcOpenSenderThread");
+    uint64_t want = name[2] == 'A' ? nt_u64(a[2] + 8 + (thread ? 8 : 0)) : nt_u64(a[3] + (thread ? 8 : 0));
     nt_thread *th = thread ? nt_thread_of(want) : NULL;
+    if (thread && !th && name[2] == 'A') th = nt_thread_anywhere(want);
     nt_proc *pr = thread ? NULL : nt_proc_of(want);
     if (thread ? !th : !pr) st = 0xc000000bu;  // STATUS_INVALID_CID
     else {
@@ -1908,6 +1942,7 @@ static int dispatch(vtask_t *t) {
     }
   } else if ((st = nt_process(name, a)) != NT_UNIMPLEMENTED) {
   } else if ((st = nt_token(name, a)) != NT_UNIMPLEMENTED) {
+  } else if ((st = nt_alpc(name, a)) != NT_UNIMPLEMENTED) {
   } else if ((st = nt_csr(name, a)) != NT_UNIMPLEMENTED) {
   } else if (!strcmp(name, "NtUserMsgWaitForMultipleObjectsEx")) {
     // (count, handles, ms, wake mask, flags: 1 wait all, 2 alertable, 4 input available): the handles' wait,

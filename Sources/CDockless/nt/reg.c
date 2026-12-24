@@ -399,6 +399,9 @@ static void journal_add(uint8_t kind, const char *key, const char *name, uint32_
   free(r);
 }
 
+// a DWORD value written as a process writes one (the engine's own: what wininit writes for lsass)
+void nt_reg_set_dword(const char *key, const char *name, uint32_t v) { journal_add('V', key, name, 4, &v, 4); }
+
 // ---- the image's registry deltas: a Windows layer's Hives/ (Software_Delta and the like), differencing hives
 // over the one below, read into the overlay when the process starts, the lowest layer first. Their keys carry
 // layer semantics (the key node's byte at 0x0D, its low two bits: 1 a tombstone, which hides the key below;

@@ -101,6 +101,7 @@ typedef struct {
   nt_thread *thread;  // a thread of this process's handle
   nt_sync *sync;  // an event's, semaphore's, mutant's or timer's
   struct nt_proc *proc;  // a process's
+  struct alpc_port *alpc;  // an ALPC port's (nt/alpc.c)
 } nt_handle;
 typedef struct nt_dent { char name[256]; struct stat st; } nt_dent;
 void nt_event_set(nt_handle *o, int state);  // an event handle's state (an I/O's done); other handles ignored
@@ -297,11 +298,21 @@ void nt_thread_ended(vtask_t *t);  // an NT thread's task ending (vm/task.c)
 void nt_task_run(vtask_t *t, regs_t *r);  // a process's first thread run till it ends (vm/task.c)
 void nt_cleanup_process(struct nt_task *nt);
 void nt_kuser_drop(void *page);
+uint32_t nt_alpc_send(uint64_t port, uint32_t flags, uint64_t msg);
+uint32_t nt_alpc(const char *name, uint64_t *a);
+void nt_alpc_close(nt_handle *o);
+void nt_alpc_retain(nt_handle *o);
+void nt_start_services(void);
 void nt_control_start(void);  // a server's signals as console control events (nt/thread.c)
 void nt_control_give(void);
 int nt_control_due(vtask_t *t);
 void nt_kick_each(struct nt_task *first);
+int nt_system_starting(void);  // automatic services still starting (nt/syscall.c)
+extern uint64_t nt_scm_started, nt_lsass_pid;  // when services.exe started; lsass.exe's id (nt/process.c)
+extern int nt_scm_running;  // services.exe started beside the first process (nt/process.c)
+extern void nt_reg_set_dword(const char *key, const char *name, uint32_t v);
 int nt_procs_running(void);
+nt_thread *nt_thread_anywhere(uint64_t tid);
 void nt_watch_start(void);  // the processes besides the first still running
 int nt_engine_others(void);  // threads running in other processes or this one besides the caller
 int nt_release_part(uint64_t addr, uint64_t len);

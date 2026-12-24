@@ -26,6 +26,15 @@ nt_proc *nt_proc_of(uint64_t pid) {
   return NULL;
 }
 
+// a thread of any of the engine's processes, by its id (a message's sender's, which NtAlpcOpenSenderThread opens)
+nt_thread *nt_thread_anywhere(uint64_t tid) {
+  for (nt_proc *p = nt_procs; p; p = p->next)
+    if (p->nt && !p->done)
+      for (int k = 0; k < p->nt->nthreads; k++)
+        if (p->nt->threads[k]->tid == tid && !p->nt->threads[k]->done) return p->nt->threads[k];
+  return NULL;
+}
+
 // (nt_big held) a running thread of each of the container's processes (first, the first's, and the others not
 // the services') kicked out of its code, to look at what it is to do between blocks (nt/thread.c's events)
 static void kick_one(struct nt_task *nt) {
@@ -209,6 +218,55 @@ static nt_proc *spawn(char **argv, int n, const int fds[3], int suspended, uint6
   while (!pr->loaded) nt_nap(-1);
   if (pr->loaded < 0) { nt_proc_put(pr); *err = 0xc0000142u; return NULL; }
   return pr;
+}
+
+int nt_scm_running;  // services.exe was started (its "started" event is then its own to set)
+uint64_t nt_scm_started;  // (nt_now_ms) when
+uint64_t nt_lsass_pid;    // lsass.exe's process id
+
+// one of the system's processes (lsass.exe, services.exe), beside the container's first; none if the image has
+// no such file (nanoserver's own set)
+static void start_service(const char *name) {
+  char rel[300];
+  struct stat st;
+  snprintf(rel, sizeof rel, "Windows/System32/%s", name);
+  if (nt_fs_find(rel, sizeof rel, &st) || !S_ISREG(st.st_mode)) return;
+  char **argv = calloc(8, sizeof *argv), num[32];
+  uint64_t pid = nt_new_id();
+  nt_new_id();
+  snprintf(num, sizeof num, "%#llx", (unsigned long long)pid);
+  int n = 0;
+  argv[n++] = dupstr("--cwd");
+  argv[n++] = dupstr("C:\\Windows\\system32");
+  argv[n++] = dupstr("--pid");
+  argv[n++] = dupstr(num);
+  char exe[256];
+  snprintf(exe, sizeof exe, "C:\\Windows\\system32\\%s", name);
+  argv[n++] = dupstr(exe);
+  int null = open("/dev/null", O_RDWR | O_CLOEXEC), fds[3] = {null, 2, 2};
+  uint32_t err = 0;
+  nt_lock();
+  if (!strcasecmp(name, "lsass.exe"))  // (its process id, which wininit writes before lsass reads it)
+    nt_lsass_pid = pid, nt_reg_set_dword("\\REGISTRY\\MACHINE\\System\\ControlSet001\\Control\\Lsa", "LsaPid", (uint32_t)pid);
+  int was = self->nt->system;
+  self->nt->system = 1;  // (LocalSystem's, which it gives the processes it starts)
+  nt_proc *pr = spawn(argv, n, fds, 0, pid, &err);
+  self->nt->system = was;
+  if (pr) nt_proc_put(pr);
+  if (pr && !strcasecmp(name, "services.exe")) nt_scm_running = 1, nt_scm_started = nt_now_ms();
+  nt_unlock();
+  close(null);
+  NT_LOG("  %s: %s (%#x)\n", name, pr ? "started" : "not started", err);
+}
+
+// the system's processes beside the first, as LocalSystem, as a Windows container starts them: lsass (logons,
+// tokens) and the service control manager, which starts the image's automatic services (RPCSS among them, which
+// COM needs). DOCKLESS_WINDOWS_SERVICES: "0" none, or the exes (in System32, by commas) instead
+void nt_start_services(void) {
+  const char *what = getenv("DOCKLESS_WINDOWS_SERVICES");
+  char list[512];
+  strlcpy(list, what && strchr(what, '.') ? what : "lsass.exe,services.exe", sizeof list);
+  for (char *save = NULL, *name = strtok_r(list, ",", &save); name; name = strtok_r(NULL, ",", &save)) start_service(name);
 }
 
 static uint32_t create(uint64_t *a) {
