@@ -78,12 +78,13 @@ jobs:
       fail-fast: false
       matrix:
         arch: ${{ fromJSON(inputs.arch == 'both' && '["arm64", "amd64"]' || format('["{0}"]', inputs.arch)) }}
-        # SHARDS of them, one when only some images run
-        shard: ${{ fromJSON(inputs.images && '[0]' || '[0, 1, 2, 3, 4]') }}
+        # SHARDS of them, one when only some images run: few, since five macOS jobs run at a time and each may
+        # wait long for a runner (amd64's take up to an hour or so, mongo alone half of it)
+        shard: ${{ fromJSON(inputs.images && '[0]' || '[0, 1]') }}
     runs-on: xcode-27
     timeout-minutes: 180
     env:
-      SHARDS: ${{ inputs.images && 1 || 5 }}
+      SHARDS: ${{ inputs.images && 1 || 2 }}
     steps:
       - uses: actions/checkout@v7
 
