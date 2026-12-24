@@ -18,6 +18,7 @@
 #define NT_LENGTH 0xc0000004u
 #define NT_FAULT 0xc0000005u
 #define NT_UNIMPLEMENTED 0xc0000002u
+#define NT_PENDING 0x103u
 #define NT_NOMEM 0xc0000017u
 #define NT_LOG(...) do { if (self->nt->debug) fprintf(stderr, __VA_ARGS__); } while (0)
 
@@ -262,6 +263,8 @@ uint32_t nt_wait_alert(uint64_t timeout);
 uint32_t nt_alert(uint64_t tid);
 int nt_thread_regs(fex_thread *f, uint64_t stack, uint64_t start, uint64_t arg, uint64_t teb);
 const char *nt_nsp_path(void);
+const char *nt_icmp_path(void);
+uint32_t nt_icmp_ioctl(nt_handle *o, uint64_t *a);
 uint32_t nt_nsi_ioctl(uint64_t *a);
 uint32_t nt_console_ioctl(nt_handle *o, uint64_t *a);
 uint32_t nt_console_open(const char *leaf, uint64_t hp, uint64_t io);
@@ -284,6 +287,7 @@ typedef struct nt_op {
   void *port;
   uint64_t key, apc, iosb, buf, id;
   uint32_t len, flags;
+  uint64_t until;  // (nt_now_ms) ready is called by then, readable or not (0: no limit)
   void (*ready)(struct nt_op *op);  // fd readable (nt_op_wait_fd)
   void (*cancel)(struct nt_op *op);  // before it is done cancelled: off a module's list
   void *data;

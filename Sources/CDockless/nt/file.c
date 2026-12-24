@@ -625,7 +625,8 @@ static uint32_t create(uint64_t *a, int open_only) {
   }
   // the network store interface, and the device the Winsock name provider looks names up with (nt/net.c)
   const char *dev = !strcasecmp(full, "\\??\\Nsi") || !strcasecmp(full, "\\Device\\Nsi") || !strcasecmp(full, "\\GLOBAL??\\Nsi") ? "\\Device\\Nsi"
-                  : !strcasecmp(full, "\\??\\DocklessDns") ? "\\Device\\DocklessDns" : NULL;
+                  : !strcasecmp(full, "\\??\\DocklessDns") ? "\\Device\\DocklessDns"
+                  : !strcasecmp(full, "\\??\\DocklessIcmp") ? "\\Device\\DocklessIcmp" : NULL;
   if (dev) {
     uint64_t h = nt_new(NT_FILE, dev, -1);
     if (!h) return 0xc000009au;
@@ -1384,8 +1385,8 @@ uint32_t nt_files(const char *name, uint64_t *a) {
     uint64_t base = 0, len = 0;
     int fd = -1;
     snprintf(path, sizeof path, NT_SYS "%s", rel);
-    const char *nsp = !strcasecmp(rel, "dockless-nsp.dll") ? nt_nsp_path() : NULL;
-    if (nsp && !stat(nsp, &st) && (fd = open(nsp, O_RDONLY | O_CLOEXEC)) >= 0) len = (uint64_t)st.st_size;  // (the engine's own: nt/net.c)
+    const char *own = !strcasecmp(rel, "dockless-nsp.dll") ? nt_nsp_path() : !strcasecmp(rel, "dockless-icmp.dll") ? nt_icmp_path() : NULL;
+    if (own && !stat(own, &st) && (fd = open(own, O_RDONLY | O_CLOEXEC)) >= 0) len = (uint64_t)st.st_size;  // (the engine's own: nt/net.c)
     else if (!nt_fs_find(path, sizeof path, &st) && S_ISREG(st.st_mode)) fd = nt_fs_open(path, O_RDONLY, &base, &len);
     // Nano Server keeps kernel32, advapi32 and the like only as reverse forwarders. Its kernel32 has no
     // BaseThreadInitThunk, so the lookup ntdll makes before anything else at process start has to miss,
@@ -1594,6 +1595,7 @@ uint32_t nt_files(const char *name, uint64_t *a) {
     if (!strcmp(name, "NtDeviceIoControlFile") && !strcmp(o->path, "\\Device\\Nsi")) return nt_nsi_ioctl(a);
     if (!strcmp(name, "NtDeviceIoControlFile") && !strncmp(o->path, "\\Device\\ConDrv", 14)) return nt_console_ioctl(o, a);
     if (!strcmp(name, "NtDeviceIoControlFile") && !strcmp(o->path, "\\Device\\DocklessDns")) return nt_dns_ioctl(a);
+    if (!strcmp(name, "NtDeviceIoControlFile") && !strcmp(o->path, "\\Device\\DocklessIcmp")) return nt_icmp_ioctl(o, a);
     if (!strcmp(name, "NtDeviceIoControlFile") && !strcmp(o->path, "\\Device\\DocklessTls")) return nt_tls_ioctl(a);
     if (!strcmp(name, "NtDeviceIoControlFile") && (!strcmp(o->path, "\\Device\\KsecDD") || !strcasecmp(o->path, "\\Device\\CNG"))) {
       // (h, event, apc, context, iosb, code, in, in length, out, out length)

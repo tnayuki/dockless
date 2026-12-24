@@ -50,19 +50,24 @@ static void *poller(void *arg) {
     struct pollfd p[256];
     nt_op *of[256];
     int n = 0;
+    uint64_t next = nt_now_ms() + 1000;
     nt_lock();
     p[n] = (struct pollfd){wake_fd[0], POLLIN, 0}, of[n++] = NULL;
     for (nt_op *op = ops; op && n < 256; op = op->next)
-      if (op->fd >= 0 && op->ready) p[n] = (struct pollfd){op->fd, POLLIN, 0}, of[n++] = op;
+      if (op->fd >= 0 && op->ready) {
+        p[n] = (struct pollfd){op->fd, POLLIN, 0}, of[n++] = op;
+        if (op->until && op->until < next) next = op->until;
+      }
     nt_unlock();
-    if (poll(p, (nfds_t)n, 1000) <= 0) continue;
+    uint64_t now = nt_now_ms();
+    if (poll(p, (nfds_t)n, next > now ? (int)(next - now) : 0) < 0) continue;
+    now = nt_now_ms();
     nt_lock();
     if (p[0].revents) { char b[64]; (void)read(wake_fd[0], b, sizeof b); }
     for (int i = 1; i < n; i++) {
-      if (!p[i].revents) continue;
       nt_op *op = ops;  // (still pending: not cancelled meanwhile)
       while (op && op != of[i]) op = op->next;
-      if (op && op->fd == p[i].fd) op->ready(op);
+      if (op && op->fd == p[i].fd && (p[i].revents || (op->until && now >= op->until))) op->ready(op);
     }
     nt_unlock();
   }

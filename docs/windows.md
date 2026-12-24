@@ -410,6 +410,17 @@ Names resolve through a Winsock name provider of dockless's own, `dockless-nsp-x
 the engine puts in the Winsock catalog in place of the DNS one; it asks the engine
 (`\\.\DocklessDns`), which asks the Mac's resolver.
 
+`ping`, `tracert`, .NET's `Ping` and WMI's `Win32_PingStatus` (`Test-Connection`) use iphlpapi's ICMP functions
+(`IcmpSendEcho` and its kin), which on Windows are answered by the kernel's network stack through the NSI service's
+RPC interface. Here they are `dockless-icmp-x86_64.dll`'s (`windows/guest/icmp.c`, built as the name provider is):
+`nt/pe.c`, as it maps `iphlpapi.dll`, makes its exports of them forwarders to that DLL (without it they stay
+Microsoft's, which fail). It asks the engine (`\\.\DocklessIcmp`, `nt/net.c`), which sends the echo, IPv4's or
+IPv6's, on an unprivileged ICMP socket of the Mac's, and fills the caller's reply buffer in when the answer, an error
+about it (unreachable, TTL expired) or the end of the time comes. macOS does not mark such packets not to be
+fragmented: with `ping -f`, one larger than the interface's MTU is told as too big, but a smaller MTU on the way is
+not found. IP options (`ping -r`, `-s`) are refused. The thread pool's workers wait alertably, so an APC queued to
+one while it did a work item runs, which is how the WMI provider is told of its answer.
+
 Nothing here sandboxes untrusted code: a Windows container's processes run with the engine's
 access to the Mac, as dockless's do. `NtQueryLicenseValue` answers that no value is there.
 

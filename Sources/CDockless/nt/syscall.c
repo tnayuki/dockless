@@ -50,7 +50,6 @@ static void unwind_bt(const uint64_t *r) {
 #include <mach/mach.h>
 
 #define NT_INFO_LENGTH 0xc0000004u
-#define NT_PENDING 0x103u
 #define NT_TIMEOUT 0x102u
 
 static int cpus(void) {
@@ -372,6 +371,7 @@ static uint32_t factory_wait(uint64_t *a) {
   if (f->starting) f->starting--;
   f->idle++;
   while (!p->n && !f->releases && !self->dead) {
+    if (nt_me()->apcs) { f->idle--; return 0xc0; }  // STATUS_USER_APC: what was queued to it while it did a work item
     waits_poll(p);
     if (!p->n) nt_nap(20);
   }
