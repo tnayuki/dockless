@@ -1,0 +1,294 @@
+name: Windows conformance
+
+# Windows suites (libuv's tests, and those of some of Go's standard packages, amd64), each run on Windows, as the
+# baseline (Docker on a windows-2025 runner, process isolation), and on dockless under the translator on a hosted
+# macOS runner, in the same servercore image; the report counts the cases that pass on Windows and not on dockless
+# (scripts/conformance/windows, scripts/conformance/report.py). A report, not a gate: the run fails only
+# when a suite cannot be built or run. The schedule runs only on the default branch; elsewhere a push of
+# this file or the scripts runs it.
+on:
+  push:
+    paths:
+      - .github/workflows/windows-conformance.yml
+      - scripts/conformance/windows/**
+      - scripts/conformance/report.py
+  schedule:
+    - cron: '0 19 * * *'  # 04:00 in Japan, after the Linux run
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: windows-conformance-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  # a suite's shards of the dockless job (its matrix lists 0 to DOCKLESS_SHARDS-1); Windows runs in one
+  DOCKLESS_SHARDS: 2
+
+jobs:
+  suite:
+    name: Build ${{ matrix.suite }}
+    strategy:
+      fail-fast: false
+      matrix:
+        suite: [libuv, go]
+    # (libuv's CI builds on 26.04 for its newer mingw-w64)
+    runs-on: ubuntu-26.04
+    timeout-minutes: 60
+    # by the suite's name, the cache key the other jobs restore it by: hashFiles on the Windows runner, whose
+    # checkout has CRLF line ends, would hash other bytes
+    outputs:
+      libuv: ${{ steps.key.outputs.libuv }}
+      go: ${{ steps.key.outputs.go }}
+    env:
+      SUITE: ${{ matrix.suite }}
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: The built suite, from an earlier run
+        id: cache
+        uses: actions/cache/restore@v4
+        with:
+          path: suite.tar.zst
+          enableCrossOsArchive: true
+          key: windows-conformance-${{ matrix.suite }}-${{ hashFiles('scripts/conformance/windows/versions.sh', format('scripts/conformance/windows/build-{0}.sh', matrix.suite)) }}
+
+      - name: Its key
+        id: key
+        run: echo "$SUITE=${{ steps.cache.outputs.cache-primary-key }}" >> "$GITHUB_OUTPUT"
+
+      - name: Build
+        if: steps.cache.outputs.cache-hit != 'true'
+        run: |
+          if [ "$SUITE" = libuv ]; then
+            sudo apt-get update -qq
+            sudo apt-get install -y -qq mingw-w64 ninja-build cmake >/dev/null
+          fi
+          scripts/conformance/windows/build-$SUITE.sh "$RUNNER_TEMP/suite"
+          tar -C "$RUNNER_TEMP/suite" -cf - . | zstd -q -T0 -10 -o suite.tar.zst
+          ls -lh suite.tar.zst
+
+      - name: Keep the built suite
+        if: steps.cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: suite.tar.zst
+          enableCrossOsArchive: true
+          key: ${{ steps.cache.outputs.cache-primary-key }}
+
+      # (also as an artifact: a failure is looked into with the very test program, run in a container by hand)
+      - uses: actions/upload-artifact@v4
+        with:
+          name: suite-${{ matrix.suite }}
+          path: suite.tar.zst
+
+  windows:
+    name: Windows ${{ matrix.suite }}
+    needs: suite
+    strategy:
+      fail-fast: false
+      matrix:
+        suite: [libuv, go]
+    runs-on: windows-2025
+    timeout-minutes: 90
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: The built suite
+        uses: actions/cache/restore@v4
+        with:
+          path: suite.tar.zst
+          enableCrossOsArchive: true
+          key: ${{ needs.suite.outputs[matrix.suite] }}
+          fail-on-cache-miss: true
+
+      # (a runner's Docker may not be up yet when its first step runs)
+      - name: Docker, up
+        shell: pwsh
+        run: |
+          foreach ($i in 1..60) {
+            docker version *> $null
+            if ($LASTEXITCODE -eq 0) { exit 0 }
+            if ((Get-Service docker).Status -eq 'Stopped') { Start-Service docker -ErrorAction Continue }
+            Start-Sleep 3
+          }
+          Get-Service docker
+          docker version
+          exit 1
+
+      - name: Run
+        timeout-minutes: 60
+        env:
+          # (process isolation, or no run: a hosted runner has no Hyper-V to fall back on, and the image's build
+          # must not be past the runner's)
+          DOCKER_RUN: --isolation=process
+        run: |
+          mkdir -p suite results
+          zstd -dc suite.tar.zst | tar -C suite -xf -
+          cmd //c ver > results/host.txt
+          docker version >> results/host.txt
+          python scripts/conformance/windows/run.py ${{ matrix.suite }} suite results
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: results-${{ matrix.suite }}-amd64-windows-0
+          path: results
+
+  dockless-build:
+    name: Build dockless
+    runs-on: xcode-27
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: dockless, from an earlier run
+        id: cache
+        uses: actions/cache/restore@v4
+        with:
+          path: bin/dockless
+          key: conformance-dockless-${{ hashFiles('Sources/**', 'Package.swift', 'Package.resolved', 'Makefile', 'signing/**') }}
+
+      - name: Build
+        if: steps.cache.outputs.cache-hit != 'true'
+        run: make release
+
+      - name: Keep dockless
+        if: steps.cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: bin/dockless
+          key: ${{ steps.cache.outputs.cache-primary-key }}
+
+  dockless:
+    name: dockless ${{ matrix.suite }} ${{ matrix.shard }}
+    # after Windows: only what passed there runs here (a suite whose run there failed does not keep the others from it)
+    needs: [suite, windows, dockless-build]
+    if: ${{ !cancelled() && needs.dockless-build.result == 'success' && needs.suite.result == 'success' }}
+    strategy:
+      fail-fast: false
+      matrix:
+        suite: [libuv, go]
+        shard: [0, 1]
+    runs-on: xcode-27
+    timeout-minutes: 300
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: dockless
+        uses: actions/cache/restore@v4
+        with:
+          path: bin/dockless
+          key: conformance-dockless-${{ hashFiles('Sources/**', 'Package.swift', 'Package.resolved', 'Makefile', 'signing/**') }}
+          fail-on-cache-miss: true
+
+      - name: The built suite
+        uses: actions/cache/restore@v4
+        with:
+          path: suite.tar.zst
+          enableCrossOsArchive: true
+          key: ${{ needs.suite.outputs[matrix.suite] }}
+          fail-on-cache-miss: true
+
+      - name: What passed on Windows
+        uses: actions/download-artifact@v4
+        with:
+          pattern: results-${{ matrix.suite }}-amd64-windows-*
+          path: windows-results
+
+      - name: dockless serve, under the translator
+        # A hosted runner is a VM without nested virtualization: no Hypervisor.framework.
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/suite"
+          zstd -dc suite.tar.zst | tar -C "$RUNNER_TEMP/suite" -xf -
+          sh scripts/fetch-docker-tools.sh "$RUNNER_TEMP/tools"
+          export DOCKLESS_HOME="$RUNNER_TEMP/dockless-home" DOCKLESS_TRANSLATE=1
+          mkdir -p "$DOCKLESS_HOME"
+          nohup bin/dockless serve --socket "$RUNNER_TEMP/d.sock" --idle 36000 > "$RUNNER_TEMP/serve.log" 2>&1 &
+          for _ in $(seq 100); do [ -S "$RUNNER_TEMP/d.sock" ] && break; sleep 0.1; done
+          [ -S "$RUNNER_TEMP/d.sock" ] || { cat "$RUNNER_TEMP/serve.log"; exit 1; }
+          echo "DOCKER_HOST=unix://$RUNNER_TEMP/d.sock" >> "$GITHUB_ENV"
+          echo "DOCKER_CONFIG=$RUNNER_TEMP/tools/config" >> "$GITHUB_ENV"
+          echo "$RUNNER_TEMP/tools" >> "$GITHUB_PATH"
+          mkdir -p "$RUNNER_TEMP/passing"
+          python3 scripts/conformance/report.py --passing ${{ matrix.suite }} amd64 windows-results "$RUNNER_TEMP/passing/passing.txt"
+          echo "PASSING=$RUNNER_TEMP/passing/passing.txt" >> "$GITHUB_ENV"
+
+      - name: Run
+        env:
+          # the translator is several times slower than Windows, and a container starts its services first; libuv's
+          # runner ends a test past its own timeout (UV_TEST_TIMEOUT_MULTIPLIER times it), so one that goes on
+          # past TIMEOUT has hung the runner (a Go test ends itself after 170 s: run-go.cmd)
+          TIMEOUT: '180'
+          STARTUP: '1800'
+          UV_TEST_TIMEOUT_MULTIPLIER: '5'
+        run: |
+          python3 scripts/conformance/windows/run.py ${{ matrix.suite }} "$RUNNER_TEMP/suite" results ${{ matrix.shard }} "$DOCKLESS_SHARDS"
+          bin/dockless version > results/host.txt
+
+      - name: The server's log
+        if: always()
+        run: cp "$RUNNER_TEMP/serve.log" results/serve.log 2>/dev/null || true
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: results-${{ matrix.suite }}-amd64-dockless-${{ matrix.shard }}
+          path: results
+
+  report:
+    name: Report
+    needs: [windows, dockless]
+    if: always()
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      issues: write
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: results-*
+          path: results
+
+      - name: Compare
+        run: |
+          python3 scripts/conformance/report.py results report
+          cat report/report.md >> "$GITHUB_STEP_SUMMARY"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: report
+          path: report
+
+      - name: The report, on its issue
+        # (the nightly run's, on the default branch: one open issue labelled windows-conformance-report, its
+        # description replaced each night)
+        if: github.event_name != 'push' && github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          python3 - "$RUN" > body.md <<'PY'
+          import sys
+          md = open("report/report.md").read()
+          head = f"The nightly run's report, {sys.argv[1]} (every case in its report artifact's report.json).\n\n"
+          limit = 65000 - len(head) - 200  # an issue's description holds 65536 characters
+          if len(md) > limit:
+              md = md[:md.rfind("\n", 0, limit)] + "\n\n… cut here: the rest is in the run's report artifact.\n"
+          print(head + md)
+          PY
+          gh label create windows-conformance-report --color ededed --description "The nightly Windows conformance report" 2>/dev/null || true
+          n=$(gh issue list --label windows-conformance-report --state open --json number --jq '.[0].number')
+          if [ -n "$n" ]; then
+            gh issue edit "$n" --body-file body.md
+          else
+            gh issue create --title "Windows conformance: the nightly report" --label windows-conformance-report --body-file body.md
+          fi
