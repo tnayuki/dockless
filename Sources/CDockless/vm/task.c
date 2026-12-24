@@ -628,6 +628,7 @@ static void task_run(vtask_t *t) {
     if (t->dead) return;
     if (t->nt) {  // (NtSuspendThread: stopped between blocks, where its state is whole)
       nt_go_on(t);
+      if (nt_control_due(t)) { nt_lock(); nt_control_give(); nt_unlock(); }  // (a console control event: kicked)
       if (t->ntt && __atomic_load_n(&t->ntt->suspend, __ATOMIC_ACQUIRE) && t->fex) {
         if (!spilled) fex_poll(t->fex);
         else { nt_park(t); goto resume; }
@@ -715,6 +716,7 @@ int dkl_winx64_main(int argc, char **argv) {
   t->nt->debug = getenv("DOCKLESS_WINDOWS_DEBUG") ? atoi(getenv("DOCKLESS_WINDOWS_DEBUG")) : 0;
   if (nt_load(t, argc - 1, argv + 1, &r)) {
     nt_watch_start();
+    nt_control_start();
     vcpu_take(t, &r);
     task_run(t);
     vcpu_give(t);

@@ -55,7 +55,7 @@ void nt_go_on(vtask_t *t) {
 
 // a wait for a descriptor to be ready for what is asked (POLLIN, POLLOUT), the lock given up meanwhile, up to ms
 // (-1: as long as it takes): its revents, 0 at the time, -1 on an error or as the thread ends. What the process is
-// to do while it waits is done, as in nt_nap
+// to do while it waits is done, as in nt_nap (a console control event given: a kick ends the poll)
 int nt_wait_fd(int fd, short what, int ms) {
   struct pollfd p = {fd, what, 0};
   uint64_t end = nt_now_ms() + (uint64_t)(ms < 0 ? 0 : ms);
@@ -404,4 +404,59 @@ int nt_thread_list(uint64_t *tids, uint64_t *starts, int max) {
   for (int k = 0; k < nthreads && n < max; k++)
     if (!threads[k]->done) tids[n] = threads[k]->tid, starts[n] = threads[k]->start, n++;
   return n;
+}
+
+// ---- console control events: what Docker's signals are to a Windows container (docker run's, passed on, and
+// docker kill's, on the server's control fd: Linux signal numbers, a line each). SIGINT is Ctrl-C, SIGQUIT
+// Ctrl-Break, SIGHUP the console closed and SIGTERM (docker stop's) shutdown. As csrss gives one, each of the
+// container's processes on the console (not the services) gets a new thread at kernelbase's CtrlRoutine, which
+// calls the handlers the process set, or ends it (STATUS_CONTROL_C_EXIT) if none takes it
+static int ctrl_count, ctrl_event;
+static struct nt_task *first_nt;  // the container's first process's (not among nt/process.c's)
+
+static void *control_reader(void *arg) {
+  int fd = (int)(intptr_t)arg;
+  char b[256], line[32];
+  size_t n = 0;
+  for (;;) {
+    ssize_t k = read(fd, b, sizeof b);
+    if (k < 0 && errno == EINTR) continue;
+    if (k <= 0) break;
+    for (ssize_t i = 0; i < k; i++) {
+      if (b[i] != '\n') { if (n + 1 < sizeof line) line[n++] = b[i]; continue; }
+      line[n] = 0;
+      n = 0;
+      int sig = atoi(line), ev = sig == 2 ? 0 : sig == 3 ? 1 : sig == 1 ? 2 : sig == 15 ? 6 : -1;
+      if (ev < 0) continue;  // (SIGKILL: the server ends the engine itself)
+      nt_lock();
+      ctrl_event = ev;
+      ctrl_count++;
+      nt_wake();
+      // and a thread of each process kicked out of its code, for one that makes no system call (a loop)
+      nt_kick_each(first_nt);
+      nt_unlock();
+    }
+  }
+  close(fd);
+  return NULL;
+}
+
+void nt_control_start(void) {
+  if (dkl_control_fd < 0) return;
+  first_nt = self->nt;
+  fcntl(dkl_control_fd, F_SETFD, FD_CLOEXEC);
+  pthread_t t;
+  if (!pthread_create(&t, NULL, control_reader, (void *)(intptr_t)dkl_control_fd)) pthread_detach(t);
+}
+
+int nt_control_due(vtask_t *t) { return t->nt && t->nt->ctrl_seen != __atomic_load_n(&ctrl_count, __ATOMIC_RELAXED); }
+
+// (in a thread of the process, nt_big held) the event not yet given it, given
+void nt_control_give(void) {
+  struct nt_task *nt = self->nt;
+  if (nt->ctrl_seen == ctrl_count) return;
+  nt->ctrl_seen = ctrl_count;  // (one before its kernelbase was there, or a service's: not for it)
+  if (nt->system || !nt->ctrl_routine) return;
+  nt_new_thread(nt->ctrl_routine, (uint64_t)ctrl_event, 0, 0, 0);
+  NT_LOG("  [%llx] console control event %d\n", (unsigned long long)nt->pid, ctrl_event);
 }

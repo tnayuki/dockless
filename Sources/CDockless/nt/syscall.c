@@ -313,6 +313,7 @@ static void factory_release(nt_factory *f) {
 }
 void nt_poll_own(void) {
   if (!self->nt) return;
+  nt_control_give();
   // its wait packets on events signalled meanwhile (an overlapped read done from another thread) and on processes
   // ended (RegisterWaitForSingleObject on a child): posted for a pool with no worker waiting too. (Not its
   // timers': see above)
@@ -1413,6 +1414,7 @@ int nt_syscall(vtask_t *t) {
   faults_in_row = 0;
   nt_lock();
   nt_thread *me = nt_me();
+  nt_control_give();
   me->in_call = 1;
   int r = dispatch(t);
   me->in_call = 0;

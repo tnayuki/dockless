@@ -595,6 +595,17 @@ static uint32_t create(uint64_t *a, int open_only) {
   uint32_t access = (uint32_t)a[1];
   uint32_t ps = open_pipe(hp, oa, io);
   if (ps != NT_UNIMPLEMENTED) return ps;
+  {  // the console's objects (nt/console.c): under the connection's handle, or by their names
+    char nm[512] = "";
+    uint64_t dh = nt_u64(oa + 8);
+    nt_handle *d = dh ? nt_get(dh) : NULL;
+    if (!nt_string(nt_u64(oa + 0x10), nm, sizeof nm)) {
+      if (d && !strncasecmp(d->path, "\\Device\\ConDrv", 14)) return nt_console_open(*nm == '\\' ? nm + 1 : nm, hp, io);
+      if (!strncasecmp(nm, "\\Device\\ConDrv\\", 15)) return nt_console_open(nm + 15, hp, io);
+      if (!strcasecmp(nm, "\\??\\CONOUT$")) return nt_console_open("CurrentOut", hp, io);
+      if (!strcasecmp(nm, "\\??\\CONIN$")) return nt_console_open("CurrentIn", hp, io);
+    }
+  }
   char rel[2048], full[2048];
   int kind = nt_path(oa, rel, sizeof rel, full, sizeof full);
   if (kind < 0) return NT_INVALID;
@@ -605,17 +616,6 @@ static uint32_t create(uint64_t *a, int open_only) {
                            !strcasecmp(full, "\\Device\\DeviceApi\\CMApi"))) {
     uint64_t h = nt_new(NT_FILE, full, -1);
     if (!h) return 0xc000009au;
-    nt_put64(hp, h);
-    nt_iosb(io, 0, 1);
-    return 0;
-  }
-  // CONIN$ and CONOUT$: the process has no console (detached), so the host's descriptors 0 and 1 stand in, as
-  // the standard handles do
-  if (!strcasecmp(full, "\\??\\CONOUT$") || !strcasecmp(full, "\\??\\CONIN$")) {
-    int fd = dup(full[5] == 'O' || full[5] == 'o' ? 1 : 0);
-    if (fd >= 0) fcntl(fd, F_SETFD, FD_CLOEXEC);
-    uint64_t h = fd >= 0 ? nt_new(NT_STD, full + 4, fd) : 0;
-    if (!h) return fd < 0 ? status_of(errno) : 0xc000009au;
     nt_put64(hp, h);
     nt_iosb(io, 0, 1);
     return 0;
@@ -814,7 +814,7 @@ static uint32_t rw(nt_handle *o, uint64_t *a, int writing) {
         if (nt_wait_fd(fd, POLLIN, -1) < 0 && self->dead) return 0xc000004bu;  // STATUS_THREAD_IS_TERMINATING
         if (o->fd != fd) return NT_BAD_HANDLE;  // (closed meanwhile)
         nt_unlock();
-      }  // (a pipe's: the other threads go on meanwhile)
+      }  // (a pipe's or the console's: the other threads go on meanwhile)
       r = off >= 0 ? pread(o->fd, tmp, k, (int64_t)o->base + off + (int64_t)done) : read(o->fd, tmp, k);
       if (off < 0) nt_lock();
       if (r > 0 && user_write(self->mm, buf + done, tmp, (size_t)r)) return NT_FAULT;
@@ -1546,6 +1546,7 @@ uint32_t nt_files(const char *name, uint64_t *a) {
       return st;
     }
     if (!strcmp(name, "NtDeviceIoControlFile") && !strcmp(o->path, "\\Device\\Nsi")) return nt_nsi_ioctl(a);
+    if (!strcmp(name, "NtDeviceIoControlFile") && !strncmp(o->path, "\\Device\\ConDrv", 14)) return nt_console_ioctl(o, a);
     if (!strcmp(name, "NtDeviceIoControlFile") && !strcmp(o->path, "\\Device\\DocklessDns")) return nt_dns_ioctl(a);
     if (!strcmp(name, "NtDeviceIoControlFile") && (!strcmp(o->path, "\\Device\\KsecDD") || !strcasecmp(o->path, "\\Device\\CNG"))) {
       // (h, event, apc, context, iosb, code, in, in length, out, out length)

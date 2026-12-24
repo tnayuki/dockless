@@ -26,6 +26,21 @@ nt_proc *nt_proc_of(uint64_t pid) {
   return NULL;
 }
 
+// (nt_big held) a running thread of each of the container's processes (first, the first's, and the others not
+// the services') kicked out of its code, to look at what it is to do between blocks (nt/thread.c's events)
+static void kick_one(struct nt_task *nt) {
+  if (!nt || nt->system) return;
+  for (int k = 0; k < nt->nthreads; k++) {
+    nt_thread *th = nt->threads[k];
+    if (th->t && !th->done && !th->t->dead) { kick(th->t); return; }
+  }
+}
+void nt_kick_each(struct nt_task *first) {
+  kick_one(first);
+  for (nt_proc *p = nt_procs; p; p = p->next)
+    if (!p->done) kick_one(p->nt);
+}
+
 int nt_procs_running(void) {
   int n = 0;
   for (nt_proc *p = nt_procs; p; p = p->next) n += p->nt && !p->done && p->nt->child;

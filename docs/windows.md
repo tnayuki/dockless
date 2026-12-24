@@ -28,7 +28,10 @@ With the Docker CLI connected to dockless:
   child processes, exit codes. `-i` gives the container's stdin (`cmd.exe` with no arguments reads
   commands from it).
 - `-e`, `-w`, `--hostname` (the computer name the registry reports), `-d`, `docker logs`,
-  `docker wait`, `docker stop`, `docker rm`, `--rm`.
+  `docker wait`, `docker stop`, `docker rm`, `--rm`. Signals (`docker stop`'s, `docker kill -s`'s and
+  those `docker run` passes on) reach the program as console control events: SIGINT is Ctrl-C,
+  SIGQUIT Ctrl-Break, SIGHUP the console closed and SIGTERM shutdown, so a program with no handler
+  ends at once and one with a handler handles it.
 - The registry: changes last (on C:, so as long as the container does), and the image's layers'
   registry deltas apply, so an image built on Nano Server (`mcr.microsoft.com/dotnet/runtime`'s,
   whose `Path` is in its delta) runs as built. The environment is a logon's, from the registry.
@@ -38,9 +41,8 @@ With the Docker CLI connected to dockless:
   helper threads run, and the thread pool (worker factories, wait completion packets, timers).
 - It also runs without Hypervisor.framework, with `DOCKLESS_TRANSLATE=1`.
 
-What does not, yet: `docker exec`, `docker cp`, mounts and volumes, a terminal (`-t`), Docker's
-signals (`docker stop` ends the container once its time is up), Windows PowerShell, GUI programs,
-and services (lsass and the service control manager are not started).
+What does not, yet: `docker exec`, `docker cp`, mounts and volumes, a terminal (`-t`), Windows
+PowerShell, GUI programs, and services (lsass and the service control manager are not started).
 
 Creating, starting and removing containers refuses what a Windows container does not have
 rather than ignoring it.
@@ -102,12 +104,15 @@ and a container's processes, all in one engine, have more threads than that, mos
 DLL with static TLS loaded after the process starts (clrjit, gdi32full, combase) gets its block
 through ProcessTlsInformation: each thread's TLS vector (TEB+0x58) takes the new block at the index,
 or a new vector, and the entry is marked taken (flags 1; an entry left 0 is one the loader frees,
-and it hands out no more TLS after that).
-
-A process has no console (it is started as a detached one): the standard handles, and `CONIN$` and
-`CONOUT$`, are the host's descriptors. `DOCKLESS_WINDOWS_DEBUG` (in the engine's environment) logs
-to stderr: 1 what the engine does (files, keys and objects looked up, long waits, processes and
-threads started) and the system calls that fail, 2 every system call and the return addresses of an
+and it hands out no more TLS after that). Every process has a console with no window:
+`\Device\ConDrv` is answered in `nt/console.c` as conhost answers it (the console driver's layouts,
+as Windows Terminal's MIT sources give them). `CONIN$` and `CONOUT$` read and write the host's
+descriptors 0 and 1; the standard handles stay the host's descriptors, which the console says are
+not its own, so programs see their output redirected, as they do under `docker run` without a
+terminal. The console keeps no screen: cells written to it (PowerShell's progress) go nowhere, and
+cells read from it are blanks. `DOCKLESS_WINDOWS_DEBUG` (in the engine's environment) logs to
+stderr: 1 what the engine does (files, keys and objects looked up, long waits, processes and threads
+started) and the system calls that fail, 2 every system call and the return addresses of an
 exception raised (by the images' unwind data), 3 the loader's messages as well (FLG_SHOW_LDR_SNAPS,
 the debugger said to be there, DbgPrint's `int 2d` printed by the engine).
 `DOCKLESS_WINDOWS_WATCH=SECONDS` prints each process's threads every so often: whether each is in a
@@ -151,6 +156,15 @@ A handle's low two bits are the caller's tags, ignored when it is looked up; an 
 event has bit 0 set sets the event and posts no packet to the file's completion port (as
 GetOverlappedResult's callers ask). A thread pool's wait on a process (RegisterWaitForSingleObject on a
 child) is posted when the process ends, even with no worker waiting.
+
+### Console control events
+
+The server's control descriptor (`--control-fd`: a Linux signal number per line) is read by a thread
+of the engine. An event is given as csrss gives one: each of the container's processes on the console
+(the first and those it starts, not the services) gets a new thread at kernelbase's `CtrlRoutine`
+(found among its exports when kernelbase is mapped), with the event as its argument, which calls the
+process's handlers or ends it. A process takes the event at its next system call or wait, or, when it
+makes none (a loop), at the next block after a kick, as a thread being suspended stops.
 
 ### Known DLLs, the registry and sockets
 
