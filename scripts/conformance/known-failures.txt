@@ -19,21 +19,9 @@ pselect01 flaky
 pselect01_64 flaky
 select02 flaky
 
-connect02 arm64 amd64 386
-epoll_wait06 arm64 amd64 386
-epoll_wait16 arm64 amd64 386
 fcntl40 arm64 amd64 386
 fcntl40_64 arm64 amd64 386
-fork05 386
-ioctl10 arm64 amd64 386
-ioctl_pidfd01 arm64 amd64 386
-lseek11 arm64 amd64 386
 madvise12 arm64 amd64 386
-memfd_create04 arm64 amd64 386
-mlock201 arm64 amd64 386
-modify_ldt01 386
-modify_ldt02 386
-prctl10 amd64 386
 sendto02 arm64 amd64 386
 setsockopt02 arm64 amd64 386
 setsockopt10 arm64 amd64 386
