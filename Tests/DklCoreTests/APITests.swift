@@ -734,6 +734,14 @@ enum Wire {
         let dir = TestEnv.dir("unrelated")
         let path = dir + "/dockless"
         try FileManager.default.copyItem(atPath: "/bin/sleep", toPath: path)
+        // macOS kills a copy of its own binary soon after the launch (a launch constraint) unless it is signed anew
+        let sign = Process()
+        sign.executableURL = URL(fileURLWithPath: "/usr/bin/codesign")
+        sign.arguments = ["-f", "-s", "-", path]
+        sign.standardError = FileHandle.nullDevice
+        try sign.run()
+        sign.waitUntilExit()
+        try #require(sign.terminationStatus == 0)
         let argv = [strdup(dir), strdup("30"), nil]
         defer { argv.forEach { free($0) } }
         var pid: pid_t = 0
@@ -745,7 +753,8 @@ enum Wire {
         var spec = MonitorSpec(args: [dir, "/usr/bin/true"], env: [], cwd: dir, log: dir + "/log", state: dir + "/state", socket: API.socketPath(UUID().uuidString))
         spec.rootfs = dir
         #expect(Monitor(spec).run() == 0)
-        #expect(waitpid(pid, nil, WNOHANG) == 0)
+        var status: Int32 = 0
+        #expect(waitpid(pid, &status, WNOHANG) == 0, "wait status \(status)")
     }
 
     @Test func logResumesAtAnIncompleteRecord() throws {
