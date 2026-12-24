@@ -108,10 +108,10 @@ void nt_op_keep(nt_op *op) {
   *p = op;
 }
 
-// the handle's oldest pending request that ready is to end (NULL: none)
+// the handle's oldest pending request that ready is to end (any, for a NULL one); NULL: none
 nt_op *nt_op_find(const nt_handle *h, void (*ready)(nt_op *op)) {
   nt_op *op = ops;
-  while (op && !(op->h == h && op->ready == ready)) op = op->next;
+  while (op && !(op->h == h && (!ready || op->ready == ready))) op = op->next;
   return op;
 }
 
