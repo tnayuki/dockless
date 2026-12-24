@@ -1,6 +1,6 @@
 // Threads: each NT thread a task of its own (a host thread, and a FEX thread on the process's address space),
 // as zake makes them. One lock, nt_big, is held through every system call: the NT state (the handles, the
-// registry's overlay) is the process's, as it was with one thread. A call that waits gives the
+// registry's overlay, the sockets) is the process's, as it was with one thread. A call that waits gives the
 // lock up while it waits (nt_nap), and a change a waiter may be waiting for wakes the waiters (nt_wake), who
 // look again.
 #include "nt.h"
@@ -26,8 +26,8 @@ void nt_wake(void) { pthread_cond_broadcast(&changed); }
 void nt_unlock(void) { pthread_mutex_unlock(&nt_big); }
 void nt_lock(void) { pthread_mutex_lock(&nt_big); }
 
-// a wait of up to ms (-1: till a change), the lock given up meanwhile. (A change no one wakes for is
-// looked for again after a second at most.) A vCPU given up meanwhile is taken again only as the thread
+// a wait of up to ms (-1: till a change), the lock given up meanwhile. (A change no one wakes for, a socket's
+// say, is looked for again after a second at most.) A vCPU given up meanwhile is taken again only as the thread
 // goes back to its code (nt_go_on): a wake has every waiter look again, and most of them wait on
 void nt_nap(int ms) {
   nt_poll_own();  // (the process's wait packets and worker factories, while its thread waits)

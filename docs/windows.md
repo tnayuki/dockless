@@ -32,13 +32,15 @@ With the Docker CLI connected to dockless:
 - The registry: changes last (on C:, so as long as the container does), and the image's layers'
   registry deltas apply, so an image built on Nano Server (`mcr.microsoft.com/dotnet/runtime`'s,
   whose `Path` is in its delta) runs as built. The environment is a logon's, from the registry.
-- Threads (each NT thread a thread of the engine), so programs that wait on helper
-  threads run, and the thread pool (worker factories, wait completion packets, timers).
+- Outbound networking: TCP to the Mac's network, and host names resolved as the Mac resolves them
+  (`curl http://example.com/`). UDP sockets are there but not yet tried with a program.
+- Threads (each NT thread a thread of the engine), so programs that resolve names or wait on
+  helper threads run, and the thread pool (worker factories, wait completion packets, timers).
 - It also runs without Hypervisor.framework, with `DOCKLESS_TRANSLATE=1`.
 
-What does not, yet: networking, `docker exec`, `docker cp`, mounts and volumes, a terminal (`-t`),
-Docker's signals (`docker stop` ends the container once its time is up), Windows PowerShell, GUI
-programs, and services (lsass and the service control manager are not started).
+What does not, yet: `docker exec`, `docker cp`, mounts and volumes, a terminal (`-t`), Docker's
+signals (`docker stop` ends the container once its time is up), Windows PowerShell, GUI programs,
+and services (lsass and the service control manager are not started).
 
 Creating, starting and removing containers refuses what a Windows container does not have
 rather than ignoring it.
@@ -84,7 +86,8 @@ ntdll's `LdrInitializeThunk`. From there on, ntdll and everything above it is Wi
 code, translated by FEXCore. A `syscall` leaves the translated code for the engine, which answers
 it (`nt/syscall.c`): memory and sections (images mapped from their PE, `nt/memory.c`,
 `nt/file.c`), files on C: (`nt/fs.c`) and named pipes, the registry (`nt/reg.c`), threads, events,
-completion ports and the other waitable objects (`nt/thread.c`, `nt/syscall.c`), the token (ContainerUser,
+completion ports and the other waitable objects (`nt/thread.c`, `nt/syscall.c`), sockets
+(`nt/afd.c`), the network store and name lookups (`nt/net.c`), the token (ContainerUser,
 `nt/token.c`), and csrss's shared section and API port (`nt/csr.c`). A fault of the translated
 code (an access violation, an illegal instruction) is raised in the process as the kernel raises
 it: the faulting CONTEXT and its EXCEPTION_RECORD on the thread's stack, the thread resumed in
@@ -149,7 +152,7 @@ event has bit 0 set sets the event and posts no packet to the file's completion 
 GetOverlappedResult's callers ask). A thread pool's wait on a process (RegisterWaitForSingleObject on a
 child) is posted when the process ends, even with no worker waiting.
 
-### Known DLLs, the registry and threads
+### Known DLLs, the registry and sockets
 
 Nano Server keeps kernel32, advapi32 and the like only as reverse forwarders
 (`System32/forwarders`). The engine serves them as known DLLs, except kernel32 for ntdll's lookup at
@@ -171,7 +174,22 @@ with the container's `-e` over it.
 Each NT thread is an engine thread (a task with a FEXCore thread of its own on the process's address
 space), as the arm64 engine makes them. One lock is held through every system call, so the NT state
 stays one process's as it was with one thread; a call that waits (an object, an alert by thread id,
-a completion port, a child, a read of a pipe) gives it up while it waits.
+a completion port, a socket, a child, a read of a pipe) gives it up while it waits.
+
+A socket (`\Device\Afd\Endpoint`) is a host socket. Its requests are done when they are made,
+except a nonblocking connect, which a select, an event or the completion port the socket is tied to
+finds done. A socket the container binds is bound on the Mac's loopback, at the host's port its port is
+published at (`-p`, given the engine as `--publish GUEST:HOST`), else at its own when that is free, else
+at one the host picks (the container's connections to its port sent there); one that connects out
+goes through the Mac's routing. `\Device\Nsi` answers as a machine with only a loopback interface.
+Names resolve through a Winsock name provider of dockless's own, `dockless-nsp-x86_64.dll`
+(`windows/guest/nsp.c`, built by `make windows` beside `bin/dockless`, with no C runtime), which
+the engine puts in the Winsock catalog in place of the DNS one; it asks the engine
+(`\\.\DocklessDns`), which asks the Mac's resolver.
+
+bcrypt, which `curl` and others open as they start, asks the kernel's CNG which provider serves an
+algorithm (KsecDD's ioctl 0x390400): Microsoft Primitive Provider in bcryptprimitives.dll, and for
+Schannel and NCrypt what the image's registry says (`nt/file.c`).
 
 Nothing here sandboxes untrusted code: a Windows container's processes run with the engine's
 access to the Mac, as dockless's do. `NtQueryLicenseValue` answers that no value is there.

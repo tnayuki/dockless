@@ -13,6 +13,215 @@
 #define NT_NO_MORE 0x80000006u
 #define NT_NO_SUCH 0xc000000fu
 
+// BCryptResolveProviders, as bcrypt asks KsecDD (CNG): a packed parameter block (0x1A2B3C4D first; pointers are
+// offsets from its start, all ones for NULL: +0x10 the interface, +0x18 the algorithm's name (none: all of the
+// interface's), +0x20 the provider's),
+// answered with a packed CRYPT_PROVIDER_REFS in the same form naming the one provider there is, Microsoft
+// Primitive Provider in bcryptprimitives.dll (Schannel's: Microsoft SSL Protocol Provider), for the algorithm
+// asked for
+static uint32_t cng_interface(const char *alg) {
+  static const struct { const char *name; uint32_t iface; } map[] = {
+    {"AES", 1}, {"DES", 1}, {"DESX", 1}, {"3DES", 1}, {"3DES_112", 1}, {"RC2", 1}, {"RC4", 1}, {"XTS-AES", 1},
+    {"MD2", 2}, {"MD4", 2}, {"MD5", 2}, {"SHA1", 2}, {"SHA256", 2}, {"SHA384", 2}, {"SHA512", 2}, {"AES-CMAC", 2},
+    {"AES-GMAC", 2}, {"RSA", 3}, {"DH", 4}, {"ECDH", 4}, {"ECDH_P256", 4}, {"ECDH_P384", 4}, {"ECDH_P521", 4},
+    {"DSA", 5}, {"ECDSA", 5}, {"ECDSA_P256", 5}, {"ECDSA_P384", 5}, {"ECDSA_P521", 5}, {"RSA_SIGN", 5}, {"RNG", 6},
+    {"FIPS186DSARNG", 6}, {"DUALECRNG", 6}, {"SP800_108_CTR_HMAC", 7}, {"SP800_56A_CONCAT", 7}, {"PBKDF2", 7},
+    {"CAPI_KDF", 7}, {"TLS1_1_KDF", 7}, {"TLS1_2_KDF", 7}, {"HKDF", 7}};
+  for (size_t i = 0; i < sizeof map / sizeof *map; i++)
+    if (!strcasecmp(alg, map[i].name)) return map[i].iface;
+  return 0;
+}
+
+// a packed string in a KsecDD request (an offset from its start, all ones for none), as ASCII: its length
+static size_t cng_string(uint64_t in, uint32_t inlen, uint64_t at, char *out, size_t n) {
+  size_t i = 0;
+  out[0] = 0;
+  for (; at != ~0ull && i + 1 < n && at + 2 * i + 2 <= inlen; i++) {
+    uint16_t c = (uint16_t)nt_u32(in + at + 2 * i);
+    if (!c || c > 0x7e) break;
+    out[i] = (char)c, out[i + 1] = 0;
+  }
+  return i;
+}
+
+// an answer that is a list of strings ({count, pointer to the pointers}, packed: CRYPT_CONTEXT_FUNCTIONS,
+// CRYPT_CONTEXT_FUNCTION_PROVIDERS): strings one after another, each NUL-terminated
+static uint32_t cng_strings(const char *list, uint32_t count, uint64_t out, uint32_t outlen, uint64_t iosb) {
+  // as many as the buffer holds, the first first (the registry's order, the preferred first): bcrypt gives 0x180
+  // bytes and asks no more, however it is answered (a list longer than that: an unknown protocol)
+  uint32_t chars = 0, fit = 0;
+  const char *p = list;
+  for (; fit < count; fit++) {
+    uint32_t c = chars + (uint32_t)strlen(p) + 1;
+    if (0x10 + 8 * (fit + 1) + 2 * c > outlen) break;
+    chars = c;
+    p += strlen(p) + 1;
+  }
+  if (fit < count) NT_LOG("  CNG: %u of %u strings fit in %u bytes\n", fit, count, outlen);
+  count = fit;
+  uint32_t at = 0x10 + 8 * count, need = at + 2 * chars;
+  if (!count) return 0xc0000023u;
+  uint8_t *b = calloc(1, need);
+  if (!b) return 0xc000009au;
+  uint64_t q = 0x10;
+  memcpy(b, &count, 4);
+  memcpy(b + 8, &q, 8);
+  p = list;
+  for (uint32_t i = 0; i < count; i++) {
+    q = at;
+    memcpy(b + 0x10 + 8 * i, &q, 8);
+    for (; *p; p++, at += 2) b[at] = (uint8_t)*p;
+    at += 2, p++;
+  }
+  int bad = user_write(self->mm, out, b, need);
+  free(b);
+  if (bad) return NT_FAULT;
+  nt_iosb(iosb, 0, need);
+  return 0;
+}
+
+// a REG_MULTI_SZ's strings, as ASCII one after another (each NUL-terminated): how many
+static uint32_t cng_multi(const char *path, const char *name, char *list, size_t n) {
+  uint16_t w[2048];
+  uint32_t len = nt_reg_read(path, name, w, sizeof w - 2), at = 0, count = 0;
+  if (len > sizeof w - 2) len = sizeof w - 2;
+  for (uint32_t i = 0; i < len / 2 && at + 1 < n; i++) {
+    list[at++] = (char)w[i];
+    if (!w[i]) { if (at == 1 || list[at - 2] == 0) { at--; break; } count++; }
+  }
+  return count;
+}
+
+// BCryptQueryProviderRegistration (op 2: the provider's name at the offset +8 gives, the mode, CRYPT_UM 1 or
+// CRYPT_KM 2, at +0x10, the interface at +0x14), from the registry's Providers key: a packed CRYPT_PROVIDER_REG
+// (no aliases), the mode's CRYPT_IMAGE_REG, one CRYPT_INTERFACE_REG with its functions (as many as 0x180 bytes
+// hold, the first first). All ones for a NULL pointer, as the other answers
+static uint32_t cng_registration(uint64_t in, uint32_t inlen, uint64_t out, uint32_t outlen, uint64_t iosb) {
+  const uint64_t none = ~0ull;
+  char prov[80], path[256], image[64] = "", list[2048];
+  cng_string(in, inlen, nt_u64(in + 8), prov, sizeof prov);
+  uint32_t mode = nt_u32(in + 0x10), iface = nt_u32(in + 0x14), flags = 0;
+  const char *m = mode == 2 ? "KM" : "UM";
+  snprintf(path, sizeof path, "\\REGISTRY\\MACHINE\\SYSTEM\\CurrentControlSet\\Control\\Cryptography\\Providers\\%s\\%s", prov, m);
+  uint16_t w[64] = {0};
+  uint32_t l = nt_reg_read(path, "Image", w, sizeof w - 2);
+  for (uint32_t i = 0; i < l / 2 && w[i] && i + 1 < sizeof image; i++) image[i] = (char)w[i], image[i + 1] = 0;
+  size_t pl = strlen(path);
+  snprintf(path + pl, sizeof path - pl, "\\%08X", iface);
+  uint32_t count = cng_multi(path, "Functions", list, sizeof list);
+  nt_reg_read(path, "Flags", &flags, 4);
+  NT_LOG("  CNG registration of %s (%s, interface %#x): %s, %u functions (%u bytes out)\n", prov, m, iface, image, count, outlen);
+  if (!image[0] || !count) return 0xc0000225u;  // STATUS_NOT_FOUND
+  uint8_t b[0x180] = {0};
+  uint32_t fit = 0, at = 0x58, il = 2 * ((uint32_t)strlen(image) + 1);
+  const char *p = list;
+  for (uint32_t chars = 0; fit < count; fit++) {  // (the pointers at 0x58, then the image's name, the functions)
+    uint32_t c = chars + 2 * ((uint32_t)strlen(p) + 1);
+    if (0x58 + 8 * (fit + 1) + il + c > sizeof b || 0x58 + 8 * (fit + 1) + il + c > outlen) break;
+    chars = c;
+    p += strlen(p) + 1;
+  }
+  if (!fit) return 0xc0000023u;
+#define Q(o, v) do { uint64_t q_ = (v); memcpy(b + (o), &q_, 8); } while (0)
+#define D(o, v) do { uint32_t d_ = (v); memcpy(b + (o), &d_, 4); } while (0)
+  Q(8, none); Q(0x10, mode == 2 ? none : 0x20); Q(0x18, mode == 2 ? 0x20 : none);  // aliases, pUM, pKM
+  D(0x28, 1); Q(0x30, 0x38); Q(0x38, 0x40);  // the image: its name (below), one interface
+  D(0x40, iface); D(0x44, flags); D(0x48, fit); Q(0x50, 0x58);
+  at = 0x58 + 8 * fit;
+  Q(0x20, at);
+  for (const char *c = image; *c; c++, at += 2) b[at] = (uint8_t)*c;
+  at += 2;
+  p = list;
+  for (uint32_t i = 0; i < fit; i++) {
+    Q(0x58 + 8 * i, at);
+    for (; *p; p++, at += 2) b[at] = (uint8_t)*p;
+    p++, at += 2;
+  }
+#undef Q
+#undef D
+  if (user_write(self->mm, out, b, at)) return NT_FAULT;
+  nt_iosb(iosb, 0, at);
+  return 0;
+}
+
+static uint32_t cng_resolve(uint64_t in, uint32_t inlen, uint64_t out, uint32_t outlen, uint64_t iosb) {
+  const uint64_t none = ~0ull;
+  char alg[64] = "";
+  uint32_t op = nt_u32(in + 4);
+  if (op == 2) return cng_registration(in, inlen, out, outlen, iosb);
+  if (op == 0x10202 || op == 0x10302) {
+    // a context's (+0x10; none: the default one) functions for an interface (+0x18), from the registry's
+    // configuration (0x10202, function none: CRYPT_CONTEXT_FUNCTIONS); a function's providers (0x10302, the
+    // function at +0x20: CRYPT_CONTEXT_FUNCTION_PROVIDERS, the one there is)
+    char ctx[32], fn[80], path[256];
+    if (!cng_string(in, inlen, nt_u64(in + 0x10), ctx, sizeof ctx)) strlcpy(ctx, "Default", sizeof ctx);
+    uint32_t iface = (uint32_t)nt_u64(in + 0x18);
+    cng_string(in, inlen, nt_u64(in + 0x20), fn, sizeof fn);
+    NT_LOG("  CNG %s of %s %#x %s (%u bytes out)\n", op == 0x10202 ? "functions" : "providers", ctx, iface, fn, outlen);
+    if (op == 0x10302) {  // (only a function the context configures: its key)
+      uint32_t f;
+      snprintf(path, sizeof path, "\\REGISTRY\\MACHINE\\SYSTEM\\CurrentControlSet\\Control\\Cryptography\\Configuration\\Local\\%s\\%08X\\%s", ctx, iface, fn);
+      if (!nt_reg_read(path, "Flags", &f, 4)) return 0xc0000225u;  // STATUS_NOT_FOUND
+      const char *prov = iface == 0x10001 ? "Microsoft Software Key Storage Provider"
+                         : iface == 0x10002 || iface == 0x10003 ? "Microsoft SSL Protocol Provider"
+                                                                : "Microsoft Primitive Provider";
+      return cng_strings(prov, 1, out, outlen, iosb);
+    }
+    snprintf(path, sizeof path, "\\REGISTRY\\MACHINE\\SYSTEM\\CurrentControlSet\\Control\\Cryptography\\Configuration\\Local\\%s\\%08X", ctx, iface);
+    char list[2048];
+    uint32_t count = cng_multi(path, "Functions", list, sizeof list);
+    if (!count) return 0xc0000225u;  // STATUS_NOT_FOUND
+    return cng_strings(list, count, out, outlen, iosb);
+  }
+  // (a form with a context first, 0x10202 after the 0x1A2B3C4D: the context at +0x10, the rest 8 bytes on)
+  uint32_t k = nt_u32(in + 4) == 0x10202 ? 8 : 0;
+  uint64_t at = nt_u64(in + 0x18 + k);
+  for (size_t i = 0; at != none && i + 1 < sizeof alg && at + 2 * i + 2 <= inlen; i++) {
+    uint16_t c = (uint16_t)nt_u32(in + at + 2 * i);
+    if (!c || c > 0x7e) break;
+    alg[i] = (char)c, alg[i + 1] = 0;
+  }
+  uint32_t iface = (uint32_t)nt_u64(in + 0x10 + k);
+  if (!iface) iface = cng_interface(alg);
+  int named = alg[0] != 0;
+  if (!alg[0] && iface >= 1 && iface <= 7) {  // (no name: the interface's providers, of which there is one: its first)
+    static const char *first[] = {"", "AES", "SHA256", "RSA", "DH", "RSA_SIGN", "RNG", "SP800_108_CTR_HMAC"};
+    strlcpy(alg, first[iface], sizeof alg);
+  }
+  // NCrypt's, as the registry has them: key storage (Microsoft Software Key Storage Provider, in ncryptprov.dll),
+  // Schannel's and its signatures' (the SSL context: Microsoft SSL Protocol Provider, in ncryptsslp.dll), for a
+  // function (none named: the first listed)
+  int ssl = iface == 0x10001 || iface == 0x10002 || iface == 0x10003;
+  if (ssl && !alg[0])
+    strlcpy(alg, iface == 0x10001 ? "KEY_STORAGE" : iface == 0x10002 ? "TLS_AES_256_GCM_SHA384" : "RSAE-PSS/SHA256", sizeof alg);
+  NT_LOG("  CNG resolve %s (interface %#x, %u bytes out)\n", alg, iface, outlen);
+  if (self->nt->debug > 1 || (self->nt->debug && (!named || !alg[0] || !iface)))  // (the request, one not known whole)
+    for (uint32_t i = 0; i + 8 <= inlen && i < 0x100; i += 8) NT_LOG("    in +%#x: %#llx\n", i, (unsigned long long)nt_u64(in + i));
+  if (!alg[0] || !iface) return 0xc0000225u;  // STATUS_NOT_FOUND
+  // (in 0x180 bytes, as bcrypt asks: the strings at 0x80, 0xc0 and 0x100, 31 characters each; NCrypt's, longer
+  // (a cipher suite's name, up to 75; the provider's, 39), at 0x68, 0x100 and 0x150)
+  uint32_t fn = ssl ? 0x68 : 0x80, pv = ssl ? 0x100 : 0xc0, im = ssl ? 0x150 : 0x100;
+  uint8_t b[0x180] = {0};
+#define Q(o, v) do { uint64_t q_ = (v); memcpy(b + (o), &q_, 8); } while (0)
+#define D(o, v) do { uint32_t d_ = (v); memcpy(b + (o), &d_, 4); } while (0)
+  D(0, 1); Q(8, 0x10); Q(0x10, 0x18);  // cProviders, rgpProviders, rgpProviders[0]
+  D(0x18, iface); Q(0x20, fn); Q(0x28, pv); D(0x30, 0); Q(0x38, none); Q(0x40, 0x58); Q(0x48, none);
+  Q(0x58, im); D(0x60, 0);  // the user-mode image: its name, no flags
+#undef Q
+#undef D
+  const char *provider = iface == 0x10001 ? "Microsoft Software Key Storage Provider"
+                         : ssl           ? "Microsoft SSL Protocol Provider"
+                                         : "Microsoft Primitive Provider";
+  const char *image = iface == 0x10001 ? "ncryptprov.dll" : ssl ? "ncryptsslp.dll" : "bcryptprimitives.dll";
+  for (size_t i = 0; alg[i] && fn + 2 * i + 2 < pv; i++) b[fn + 2 * i] = (uint8_t)alg[i];
+  for (size_t i = 0; provider[i]; i++) b[pv + 2 * i] = (uint8_t)provider[i];
+  for (size_t i = 0; image[i]; i++) b[im + 2 * i] = (uint8_t)image[i];
+  if (outlen < sizeof b) return 0xc0000023u;  // STATUS_BUFFER_TOO_SMALL
+  user_write(self->mm, out, b, sizeof b);
+  nt_iosb(iosb, 0, sizeof b);
+  return 0;
+}
+
 static uint32_t status_of(int e) {
   switch (e) {
     case ENOENT: return NT_MISSING;
@@ -390,8 +599,9 @@ static uint32_t create(uint64_t *a, int open_only) {
   int kind = nt_path(oa, rel, sizeof rel, full, sizeof full);
   if (kind < 0) return NT_INVALID;
   if (kind == P_KNOWN) { snprintf(full, sizeof full, NT_SYS "%s", rel); strlcpy(rel, full, sizeof rel); kind = P_FILE; }
-  // the kernel's random numbers (ioctl below), and Plug and Play's device, there with no devices to tell of
-  if (kind == P_DEVICE && (!strcasecmp(full, "\\Device\\KsecDD") ||
+  // the kernel's random numbers (ioctl below; \Device\CNG answers as KsecDD: combase cannot start COM in a
+  // process without it), and Plug and Play's device, there with no devices to tell of
+  if (kind == P_DEVICE && (!strcasecmp(full, "\\Device\\KsecDD") || !strcasecmp(full, "\\Device\\CNG") ||
                            !strcasecmp(full, "\\Device\\DeviceApi\\CMApi"))) {
     uint64_t h = nt_new(NT_FILE, full, -1);
     if (!h) return 0xc000009au;
@@ -410,6 +620,16 @@ static uint32_t create(uint64_t *a, int open_only) {
     nt_iosb(io, 0, 1);
     return 0;
   }
+  // the network store interface, and the device the Winsock name provider looks names up with (nt/net.c)
+  const char *dev = !strcasecmp(full, "\\??\\Nsi") || !strcasecmp(full, "\\Device\\Nsi") || !strcasecmp(full, "\\GLOBAL??\\Nsi") ? "\\Device\\Nsi"
+                  : !strcasecmp(full, "\\??\\DocklessDns") ? "\\Device\\DocklessDns" : NULL;
+  if (dev) {
+    uint64_t h = nt_new(NT_FILE, dev, -1);
+    if (!h) return 0xc000009au;
+    nt_put64(hp, h);
+    nt_iosb(io, 0, 1);
+    return 0;
+  }
   // NUL (\\.\NUL, a name NUL in any directory, \Device\Null): the host's /dev/null
   const char *leaf = strrchr(full, '\\');
   leaf = leaf ? leaf + 1 : full;
@@ -421,6 +641,8 @@ static uint32_t create(uint64_t *a, int open_only) {
     nt_iosb(io, 0, 1);
     return 0;
   }
+  if (kind == P_DEVICE && !strncasecmp(full, "\\Device\\Afd", 11) && (!full[11] || full[11] == '\\'))  // a socket
+    return nt_afd_open(full, hp, io, open_only ? 0 : a[9], open_only ? 0 : (uint32_t)a[10]);
   if (kind != P_FILE) {
     NT_LOG("  open %s: not a C: path\n", full);
     return NT_MISSING;
@@ -502,8 +724,8 @@ static uint32_t rw(nt_handle *o, uint64_t *a, int writing) {
   uint64_t io = a[4], buf = a[5];
   uint32_t len = (uint32_t)a[6];
   uint64_t offp = a[7];
-  // a file's at its position, or the one given; a pipe's or a terminal's as they come
-  int file = o->kind == NT_FILE;
+  // a file's at its position, or the one given; a pipe's, a terminal's or a socket's as they come
+  int file = o->kind == NT_FILE && !nt_afd_is(o);
   // what the handle was opened for: reading (FILE_READ_DATA), writing (FILE_WRITE_DATA), or only appending
   // (FILE_APPEND_DATA: every write at the end); GENERIC_ALL and MAXIMUM_ALLOWED for all of it
   uint32_t acc = o->access, all = 0x10000000u | 0x2000000u;
@@ -605,7 +827,7 @@ static uint32_t rw(nt_handle *o, uint64_t *a, int writing) {
     }
     if (!r) break;
     done += (uint64_t)r;
-    if (!writing && !file) break;  // (a pipe or a terminal: what is there)
+    if (!writing && !file) break;  // (a pipe, a terminal or a socket: what is there)
   }
   if (off >= 0 && file) {
     o->pos = (uint64_t)(off + (int64_t)done);
@@ -1110,7 +1332,9 @@ uint32_t nt_files(const char *name, uint64_t *a) {
     uint64_t base = 0, len = 0;
     int fd = -1;
     snprintf(path, sizeof path, NT_SYS "%s", rel);
-    if (!nt_fs_find(path, sizeof path, &st) && S_ISREG(st.st_mode)) fd = nt_fs_open(path, O_RDONLY, &base, &len);
+    const char *nsp = !strcasecmp(rel, "dockless-nsp.dll") ? nt_nsp_path() : NULL;
+    if (nsp && !stat(nsp, &st) && (fd = open(nsp, O_RDONLY | O_CLOEXEC)) >= 0) len = (uint64_t)st.st_size;  // (the engine's own: nt/net.c)
+    else if (!nt_fs_find(path, sizeof path, &st) && S_ISREG(st.st_mode)) fd = nt_fs_open(path, O_RDONLY, &base, &len);
     // Nano Server keeps kernel32, advapi32 and the like only as reverse forwarders. Its kernel32 has no
     // BaseThreadInitThunk, so the lookup ntdll makes before anything else at process start has to miss,
     // as it does in a Nano container (ntdll then goes on with kernelbase); the imports after it find it.
@@ -1316,7 +1540,14 @@ uint32_t nt_files(const char *name, uint64_t *a) {
       o->watch_event = a[1], o->watch_ctx = a[3], o->watch_iosb = a[4];
       return 0x103;
     }
-    if (!strcmp(name, "NtDeviceIoControlFile") && !strcmp(o->path, "\\Device\\KsecDD")) {
+    if (nt_afd_is(o) && (!strcmp(name, "NtDeviceIoControlFile") || !strcmp(name, "NtFsControlFile"))) {
+      uint32_t st = nt_afd_ioctl(o, a);
+      nt_io_done(o, a, st);
+      return st;
+    }
+    if (!strcmp(name, "NtDeviceIoControlFile") && !strcmp(o->path, "\\Device\\Nsi")) return nt_nsi_ioctl(a);
+    if (!strcmp(name, "NtDeviceIoControlFile") && !strcmp(o->path, "\\Device\\DocklessDns")) return nt_dns_ioctl(a);
+    if (!strcmp(name, "NtDeviceIoControlFile") && (!strcmp(o->path, "\\Device\\KsecDD") || !strcasecmp(o->path, "\\Device\\CNG"))) {
       // (h, event, apc, context, iosb, code, in, in length, out, out length)
       uint32_t code = (uint32_t)a[5], outlen = (uint32_t)a[9];
       if (code == 0x390004 || code == 0x390008) {  // IOCTL_KSEC_RNG, IOCTL_KSEC_RNG_REKEY: random bytes from the host
@@ -1361,6 +1592,16 @@ uint32_t nt_files(const char *name, uint64_t *a) {
         free(buf);
         if (!st) nt_iosb(a[4], 0, len);
         return st;
+      }
+      if (code == 0x390400 && outlen > 8 && a[7] >= 0x30 && nt_u32(a[6]) == 0x1A2B3C4D)  // (its providers)
+        return cng_resolve(a[6], (uint32_t)a[7], a[8], outlen, a[4]);
+      if (code == 0x390400 && outlen == 8) {
+        // bcrypt's first request at its start (a structured one, 0x1A2B3C4D first: CNG's configuration, as it
+        // looks): answered done, with 0, which is what lets bcrypt start. An observed answer, not the protocol
+        uint64_t z = 0;
+        user_write(self->mm, a[8], &z, 8);
+        nt_iosb(a[4], 0, 8);
+        return 0;
       }
       NT_LOG("  %s control code %#x (%u in, %u out) not handled\n", o->path, code, (uint32_t)a[7], outlen);
       if (self->nt->debug > 1)  // (the request, for working out what it asks)
