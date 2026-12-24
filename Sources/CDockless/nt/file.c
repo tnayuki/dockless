@@ -704,6 +704,8 @@ static uint32_t create(uint64_t *a, int open_only) {
   o->base = base;
   o->len = len;
   o->access = access;
+  o->wrote = exists && (flags & O_TRUNC);
+  if (!exists) nt_notify(rel, NT_ACTION_ADDED, dir ? NT_CHANGE_DIR_NAME : NT_CHANGE_FILE_NAME);
   nt_put64(hp, h);
   nt_iosb(io, 0, info);
   NT_LOG("  opened %s as %#llx\n", rel, h);
@@ -840,6 +842,7 @@ static uint32_t rw(nt_handle *o, uint64_t *a, int writing) {
     if (!writing && !file) break;  // (a pipe, a terminal or a socket: what is there)
   }
   if (off >= 0 && file) {
+    if (writing && done) o->wrote = 1;
     o->pos = (uint64_t)(off + (int64_t)done);
     if (!o->base) lseek(o->fd, (off_t)o->pos, SEEK_SET);  // (the descriptor's, for a process given it)
   }
@@ -878,6 +881,7 @@ static uint32_t rw_pages(nt_handle *o, uint64_t *a, int writing) {
     if (r > 0) done += (uint64_t)r;
     if (r < (ssize_t)n) break;
   }
+  if (writing && done) o->wrote = 1;
   o->pos = off + done;
   if (!o->base) lseek(o->fd, (off_t)o->pos, SEEK_SET);
   if (!writing && !done && a[6]) { nt_iosb(a[4], NT_END, 0); return NT_END; }
@@ -1044,7 +1048,10 @@ static uint32_t set_file(nt_handle *o, uint64_t *a) {
       o->pos = nt_u64(buf);
       if (!o->base) lseek(o->fd, (off_t)o->pos, SEEK_SET);
       break;
-    case 19: case 20: if (ftruncate(o->fd, (off_t)nt_u64(buf))) return status_of(errno); break;  // allocation, end of file
+    case 19: case 20:  // allocation, end of file
+      if (ftruncate(o->fd, (off_t)nt_u64(buf))) return status_of(errno);
+      o->wrote = 1;
+      break;
     case 13: case 64:  // FileDispositionInformation(Ex): a mount's place, or a read-only mount's file, not deleted
       o->image = nt_u32(buf) & (cls == 64 ? 1 : 0xff);
       if (o->image && o->kind == NT_FILE && nt_fs_undeletable(o->path)) { o->image = 0; return NT_DENIED; }
@@ -1064,6 +1071,7 @@ static uint32_t set_file(nt_handle *o, uint64_t *a) {
       if (!any || o->kind != NT_FILE) break;
       int e = o->fd >= 0 && !o->base && !o->dir ? (futimens(o->fd, ts) ? -errno : 0) : nt_fs_utimes(o->path, ts);
       if (e) return status_of(-e);
+      nt_notify(o->path, NT_ACTION_MODIFIED, NT_CHANGE_LAST_WRITE);
       break;
     }
     case 23: break;  // FilePipeInformation (SetNamedPipeHandleState): a pipe's read and completion modes, not kept
@@ -1094,12 +1102,17 @@ static uint32_t set_file(nt_handle *o, uint64_t *a) {
       int e = nt_fs_find(rel, sizeof rel, &st);
       if (!e && !(flags & 1)) return NT_COLLISION;
       if (e && e != -ENOENT) return missing(e);
+      int over = !e && strcasecmp(o->path, rel);  // (one there is replaced)
       if (cls == 11 || cls == 72) {  // (a new name for the file, which keeps its own: one there replaced if asked)
         if (!e && (e = nt_fs_remove(rel))) return status_of(-e);
+        if (over) nt_notify(rel, NT_ACTION_REMOVED, NT_CHANGE_FILE_NAME);
         if ((e = nt_fs_link(o->path, rel))) return status_of(-e);
+        nt_notify(rel, NT_ACTION_ADDED, NT_CHANGE_FILE_NAME);
         break;
       }
       if ((e = nt_fs_rename(o->path, rel))) return status_of(-e);
+      if (over) nt_notify(rel, NT_ACTION_REMOVED, NT_CHANGE_FILE_NAME);
+      nt_notify_renamed(o->path, rel, o->dir);
       strlcpy(o->path, rel, sizeof o->path);
       break;
     }
@@ -1321,15 +1334,6 @@ static uint32_t nls_section(uint64_t *a) {
 #undef n
 }
 
-// a directory's pending watch done with st: its IOSB, its event, and a packet to the completion port the
-// directory is tied to (the APC context the watcher gave: its OVERLAPPED)
-static void watch_done(nt_handle *o, uint32_t st) {
-  o->watching = 0;
-  if (o->watch_iosb) nt_iosb(o->watch_iosb, st, 0);
-  if (o->watch_event) nt_event_set(nt_get(o->watch_event), 1);
-  if (o->port && o->watch_ctx) nt_port_post(o->port, o->key, o->watch_ctx, st, 0);
-}
-
 // the drivers NtLoadDriver was asked for (their services' names), said loaded: the host is the kernel
 static char drivers[64][64];
 static uint32_t ndrivers;
@@ -1344,6 +1348,7 @@ static void zero_user(uint64_t at, uint32_t n) {
   user_write(self->mm, at, z, n);
 }
 
+static void wrote(nt_handle *o);
 uint32_t nt_files(const char *name, uint64_t *a) {
   if (!strcmp(name, "NtCreateNamedPipeFile")) return create_pipe(a);
   if (!strcmp(name, "NtCreateFile")) return create(a, 0);
@@ -1533,6 +1538,7 @@ uint32_t nt_files(const char *name, uint64_t *a) {
       done += (uint64_t)r;
     }
     if (!done && want) return NT_END;
+    if (done) dst->wrote = 1;
     nt_iosb(a[3], 0, done);
     if (a[2]) {
       nt_handle *e = nt_get(a[2]);
@@ -1572,24 +1578,13 @@ uint32_t nt_files(const char *name, uint64_t *a) {
     if (!strcmp(name, "NtSetInformationFile")) return set_file(o, a);
     if (!strcmp(name, "NtQueryDirectoryFile")) return query_directory(o, a, 0);
     if (!strcmp(name, "NtQueryDirectoryFileEx")) return query_directory(o, a, 1);
-    if (!strncmp(name, "NtFlushBuffersFile", 18)) { fsync(o->fd); nt_iosb(a[1], 0, 0); return 0; }
+    if (!strncmp(name, "NtFlushBuffersFile", 18)) { fsync(o->fd); wrote(o); nt_iosb(a[1], 0, 0); return 0; }
     if (!strcmp(name, "NtLockFile") || !strcmp(name, "NtUnlockFile")) { nt_iosb(a[4], 0, 0); return 0; }
     if (!strcmp(name, "NtCancelIoFileEx")) {  // (h, the request's IOSB or all, IOSB): a pending request cancelled
       if (nt_op_cancel(o, a[1])) { nt_iosb(a[2], 0, 0); return 0; }
-      if (!o->watching) return 0xc0000225u;
-      watch_done(o, 0xc0000120u);  // STATUS_CANCELLED
-      nt_iosb(a[2], 0, 0);
-      return 0;
+      return 0xc0000225u;
     }
-    // (h, event, APC, APC context, IOSB, buffer, length, filter, subtree[, class]) a directory's changes watched
-    // (IIS's configuration, for one): pending, and no change is reported yet; done when the watch is cancelled or
-    // its handle closed, as the watcher waits for. (One that waits for it synchronously would wait for good)
-    if (!strncmp(name, "NtNotifyChangeDirectoryFile", 27)) {
-      if (!o->dir) return NT_INVALID;
-      o->watching = 1;
-      o->watch_event = a[1], o->watch_ctx = a[3], o->watch_iosb = a[4];
-      return 0x103;
-    }
+    if (!strncmp(name, "NtNotifyChangeDirectoryFile", 27)) return nt_notify_watch(o, a, name[27] == 'E');
     if (nt_afd_is(o) && (!strcmp(name, "NtDeviceIoControlFile") || !strcmp(name, "NtFsControlFile"))) {
       uint32_t st = nt_afd_ioctl(o, a);
       nt_io_done(o, a, st);
@@ -1710,9 +1705,19 @@ uint32_t nt_files(const char *name, uint64_t *a) {
   return NT_UNIMPLEMENTED;
 }
 
-// the handle's end: delete-on-close done here, and its directory watch done (STATUS_NOTIFY_CLEANUP)
+// a file's data written through o, told to its directory's watchers
+static void wrote(nt_handle *o) {
+  if (o->wrote && o->kind == NT_FILE) nt_notify(o->path, NT_ACTION_MODIFIED, NT_CHANGE_SIZE | NT_CHANGE_LAST_WRITE);
+  o->wrote = 0;
+}
+
+// the handle's end: delete-on-close done here, and its directory's watch
 void nt_file_closed(nt_handle *o) {
+  nt_notify_closed(o);
   nt_op_cancel(o, 0);
-  if (o->watching) watch_done(o, 0x10c);
-  if (o->kind == NT_FILE && o->image && *o->path) nt_fs_remove(o->path);
+  if (o->kind == NT_FILE && o->image && *o->path) {
+    if (!nt_fs_remove(o->path)) nt_notify(o->path, NT_ACTION_REMOVED, o->dir ? NT_CHANGE_DIR_NAME : NT_CHANGE_FILE_NAME);
+  } else {
+    wrote(o);
+  }
 }

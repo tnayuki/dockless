@@ -95,8 +95,8 @@ typedef struct {
   uint8_t impersonation, level;  // a token's: an impersonation token, not a primary one, and its SECURITY_IMPERSONATION_LEVEL
   uint32_t token;  // a token's, if lsass made it (token.c), 1 up
   uint32_t notify;  // FileIoCompletionNotificationInformation's modes (1: no packet for what succeeds at once)
-  int watching;  // a directory's change watch pending (NtNotifyChangeDirectoryFile): its event, APC context, IOSB
-  uint64_t watch_event, watch_ctx, watch_iosb;
+  int wrote;  // a file's data was written through it: told to those who watch its directory as it is closed
+  void *watch;  // a directory's changes watched (nt/notify.c)
   nt_thread *thread;  // a thread of this process's handle
   nt_sync *sync;  // an event's, semaphore's, mutant's or timer's
   struct nt_proc *proc;  // a process's
@@ -181,6 +181,7 @@ void nt_cleanup(struct nt_task *nt);
 int nt_fs_find(char *rel, size_t n, struct stat *st);
 int nt_fs_stat(const char *rel, struct stat *st);
 int nt_fs_mkdir(const char *rel);
+int nt_fs_mounted(const char *rel, char *host, size_t n);  // a bind mount's path: its host one; -1 for another
 int nt_fs_open(const char *rel, int flags, uint64_t *base, uint64_t *len);
 int nt_fs_remove(const char *rel);
 int nt_fs_rename(const char *from, const char *to);
@@ -205,6 +206,7 @@ uint64_t nt_data(const uint8_t *f, uint64_t n, uint64_t *size);
 uint64_t nt_nls(const char *path, uint64_t *size);
 int nt_string(uint64_t us, char *out, size_t cap);
 void nt_wide(uint64_t addr, const char *s);
+size_t nt_utf16(const char *s, uint16_t *w, size_t cap);
 void nt_ustr(uint64_t us, uint64_t addr, const char *s);
 uint64_t nt_new(enum nt_kind kind, const char *path, int fd);
 nt_handle *nt_get(uint64_t h);
@@ -291,6 +293,16 @@ void nt_op_done(nt_op *op, uint32_t st, uint64_t info);
 void nt_op_keep(nt_op *op);
 void nt_op_wait_fd(nt_op *op, int fd, void (*ready)(nt_op *op));
 int nt_op_cancel(nt_handle *h, uint64_t iosb);
+// directory change notifications (nt/notify.c): what is watched for (FILE_NOTIFY_CHANGE_*), what is told
+// (FILE_ACTION_*); paths under C:
+enum { NT_CHANGE_FILE_NAME = 1, NT_CHANGE_DIR_NAME = 2, NT_CHANGE_ATTRIBUTES = 4, NT_CHANGE_SIZE = 8, NT_CHANGE_LAST_WRITE = 0x10 };
+enum { NT_ACTION_ADDED = 1, NT_ACTION_REMOVED, NT_ACTION_MODIFIED, NT_ACTION_RENAMED_OLD, NT_ACTION_RENAMED_NEW };
+void nt_notify(const char *rel, uint32_t action, uint32_t filter);
+void nt_notify_renamed(const char *from, const char *to, int dir);
+uint32_t nt_notify_watch(nt_handle *o, uint64_t *a, int ex);
+int nt_notify_pending(const nt_handle *o);
+void nt_notify_retain(nt_handle *o);
+void nt_notify_closed(nt_handle *o);
 // http.sys (nt/http.c)
 uint32_t nt_http_open(const char *full, uint64_t hp, uint64_t io, uint32_t disp, uint64_t ea, uint32_t ealen);
 uint32_t nt_http_ioctl(nt_handle *o, uint64_t *a);

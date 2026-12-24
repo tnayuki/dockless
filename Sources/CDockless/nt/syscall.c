@@ -164,6 +164,8 @@ int nt_handle_copy(const nt_handle *o, nt_handle *copy) {
   copy->fd = fd;
   nt_afd_retain(copy);
   nt_http_retain(copy);
+  nt_notify_retain(copy);
+  copy->wrote = 0;  // (the one it was written through tells it)
   if (copy->thread) copy->thread->refs++;
   if (copy->sync) copy->sync->refs++;
   if (copy->proc) copy->proc->refs++;
@@ -445,7 +447,7 @@ int nt_string(uint64_t us, char *out, size_t cap) {
 }
 
 // UTF-8 to UTF-16 at addr, NUL-terminated: the number of code units, the NUL not counted
-static size_t utf16(const char *s, uint16_t *w, size_t cap) {
+size_t nt_utf16(const char *s, uint16_t *w, size_t cap) {
   size_t n = 0;
   for (const uint8_t *p = (const uint8_t *)s; *p && n + 2 < cap;) {
     uint32_t c = *p++;
@@ -461,13 +463,13 @@ static size_t utf16(const char *s, uint16_t *w, size_t cap) {
 
 void nt_wide(uint64_t addr, const char *s) {
   uint16_t w[2048];
-  size_t n = utf16(s, w, 2048);
+  size_t n = nt_utf16(s, w, 2048);
   user_write(self->mm, addr, w, 2 * n + 2);
 }
 
 void nt_ustr(uint64_t us, uint64_t addr, const char *s) {
   uint16_t w[2048];
-  size_t n = utf16(s, w, 2048);
+  size_t n = nt_utf16(s, w, 2048);
   user_write(self->mm, addr, w, 2 * n + 2);
   nt_put16(us, (uint16_t)(2 * n));
   nt_put16(us + 2, (uint16_t)(2 * n + 2));
@@ -478,7 +480,7 @@ void nt_ustr(uint64_t us, uint64_t addr, const char *s) {
 static uint32_t answer_ustr(uint64_t buf, uint32_t len, uint64_t rl, const char *s) {
   uint16_t *w = malloc(32768 * sizeof *w);  // (a command line's up to 32767 characters)
   if (!w) return NT_NOMEM;
-  size_t n = utf16(s, w, 32767);
+  size_t n = nt_utf16(s, w, 32767);
   uint32_t need = (uint32_t)(16 + 2 * n + 2), st = 0;
   if (rl) nt_put32(rl, need);
   if (len < need) st = NT_INFO_LENGTH;
@@ -794,7 +796,7 @@ static int ready(uint64_t h, int take) {
   if (o->kind == NT_EVENT && o->sync && !o->sync->signaled && nt_afd_event_ready(h, 0)) o->sync->signaled = 1;  // (a WSAEventSelect's)
   if (o->sync) return sync_ready(o->sync, take);
   if (o->proc) return o->proc->done;
-  if (o->watching) return 0;  // (a directory whose changes are watched, FindFirstChangeNotification's: at a change)
+  if (nt_notify_pending(o)) return 0;  // (a directory whose changes are watched, FindFirstChangeNotification's: at a change)
   return 1;  // (the objects not kept here, a semaphore's or a timer's: signalled)
 }
 
@@ -1780,7 +1782,7 @@ static int dispatch(vtask_t *t) {
     if (!o || o->kind != NT_LINK) st = NT_BAD_HANDLE;
     else {
       uint16_t w[512];
-      size_t n = utf16(o->path, w, 512);
+      size_t n = nt_utf16(o->path, w, 512);
       uint16_t cap = 0;
       user_read(t->mm, a[1] + 2, &cap, 2);
       nt_put32(a[2], (uint32_t)(2 * n + 2));
