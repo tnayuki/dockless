@@ -216,7 +216,7 @@ extension API {
             lock.lock()
             c.watching = false
             if containers[c.id] != nil && !Store.exists("\(dir)/containers/\(c.id).json") {  // AutoRemove: its monitor took it
-                containers[c.id] = nil
+                forget(c)
                 rewriteHostsAround(c)
                 event("container", "destroy", id: c.id, attrs: c.attrs)
             }
@@ -279,7 +279,7 @@ extension API {
         }
         lock.lock()
         defer { lock.unlock() }
-        containers[c.id] = nil
+        forget(c)
         unlink("\(dir)/containers/\(c.id).json")
         unlink("\(netDir)/hosts.\(c.short)")
         unlink(c.socket)

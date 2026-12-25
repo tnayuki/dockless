@@ -84,6 +84,7 @@ extension API {
         var hc = c.hostConfig
         hc["DklAnonymousVolumes"] = nil
         hc["DklLinks"] = nil
+        hc[ownerKey] = nil
         let links = linkStrings(c, network: nil)
         hc["Links"] = links.isEmpty ? hc["Links"] ?? NSNull() as Any : links as Any  // (a container of 0.2 kept them as sent)
         let firstNet = c.networks.keys.contains("bridge") ? "bridge" : c.networks.keys.sorted().first ?? ""

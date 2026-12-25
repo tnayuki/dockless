@@ -399,6 +399,11 @@ enum Wire {
         #expect(change("unit-e2", ["Remove": ["e.test"]]).status == 404 && change("unit-e2", ["Allow": ["http://x"]]).status == 400)
         #expect(change("unit-e2", ["Remove": ["d.test:*"]]).status == 200 && rules(i) == "c.test web\n")
         #expect(change("unit-e2", [:]).json["Allow"] as? [String] == ["c.test"])
+        // only asked for: nothing written, however the list is spelled
+        #expect(Wire.call("POST", "/networks/create", ["Name": "unit-e3", "Options": ["dockless.egress.allow": "C.test, *.d.test"]]).status == 201)
+        #expect(change("unit-e3", [:]).json["Allow"] as? [String] == ["c.test", "*.d.test"])
+        #expect((Wire.call("GET", "/networks/unit-e3").json["Options"] as? [String: String])?["dockless.egress.allow"] == "C.test, *.d.test")
+        #expect(Wire.call("DELETE", "/networks/unit-e3").status == 204)
         #expect((Wire.call("GET", "/networks/unit-e2").json["Options"] as? [String: String])?["dockless.egress.allow"] == "c.test")
         // the rules not written: said, and the list as it was
         chmod("\(API.dir)/egress", 0o555)
@@ -420,6 +425,91 @@ enum Wire {
         for n in ["unit-es", "unit-ea", "unit-ei"] { remove(n) }
         #expect(rules(i) == nil)
         for n in ["unit-e1", "unit-e2"] { #expect(Wire.call("DELETE", "/networks/\(n)").status == 204) }
+    }
+
+    // --network container:NAME follows that container, not its name; and containers sharing an address, each
+    // started its own way
+    @Test func sharedNetworks() throws {
+        for (n, list) in [("unit-s1", "a.test"), ("unit-s2", "b.test")] {
+            #expect(Wire.call("POST", "/networks/create", ["Name": n, "Options": ["dockless.egress.allow": list]]).status == 201)
+        }
+        func made(_ name: String, _ mode: String) -> String { create(name, ["Cmd": ["true"], "HostConfig": ["NetworkMode": mode]]) }
+        func rules(_ id: String) -> String? { try? String(contentsOfFile: "\(API.dir)/egress/\(id.prefix(12))", encoding: .utf8) }
+        func reach(_ id: String) throws -> String? {
+            let ip = try #require(API.containers[id]?.ip)
+            return try? String(contentsOfFile: "\(API.netDir)/reach/\(ip)", encoding: .utf8)
+        }
+        let owner = made("unit-so", "unit-s1")
+        let sidecar = made("unit-sc", "container:unit-so")
+        let nested = made("unit-sn", "container:unit-sc")
+        #expect(rules(owner) == "a.test web\n" && rules(sidecar) == rules(owner) && rules(nested) == rules(owner))
+        let shown = Wire.call("GET", "/containers/unit-sc/json").json["HostConfig"] as? [String: Any]
+        #expect(shown?[API.ownerKey] == nil)
+
+        // its networks are the owner's: none of its own; and the endpoints it has stay as the owner joins another
+        for what in ["connect", "disconnect"] { #expect(Wire.call("POST", "/networks/unit-s1/\(what)", ["Container": "unit-sc"]).status == 403) }
+        let endpoint = API.containers[sidecar]?.networks["unit-s1"]?.endpoint
+        #expect(Wire.call("POST", "/networks/unit-s2/connect", ["Container": "unit-so"]).status == 200)
+        #expect(endpoint != nil && API.containers[sidecar]?.networks["unit-s1"]?.endpoint == endpoint && API.containers[sidecar]?.networks["unit-s2"] != nil)
+        #expect(Wire.call("POST", "/networks/unit-s2/disconnect", ["Container": "unit-so"]).status == 200)
+
+        // the owner renamed, and its name another's
+        #expect(Wire.call("POST", "/containers/unit-so/rename?name=unit-so2").status == 204)
+        let other = made("unit-so", "unit-s2")
+        #expect(rules(other) == "b.test web\n" && rules(sidecar) == "a.test web\n")
+        // nor is an owner a client's to name
+        let forged = create("unit-sf", ["Cmd": ["true"], "HostConfig": ["NetworkMode": "unit-s2", API.ownerKey: owner]])
+        #expect(try API.networkOwner(#require(API.containers[forged])).id == forged && rules(forged) == "b.test web\n")
+        remove("unit-sf")
+
+        // on an ordinary network too: a file for the engine that started kept in, whichever of them it is
+        #expect(Wire.call("POST", "/networks/bridge/connect", ["Container": "unit-so2"]).status == 200)
+        #expect(try reach(owner) == nil)
+        for id in [owner, sidecar] {
+            do {
+                API.lock.lock()
+                defer { API.lock.unlock() }
+                let c = try #require(API.containers[id])
+                (c.helped, c.starting) = (true, true)
+                try API.writeReach()
+                #expect(try reach(owner)?.hasPrefix("outside\n") == true && rules(id)?.contains("* *\n") == true)
+                (c.helped, c.starting) = (false, false)
+                try API.writeReach()
+            }
+        }
+
+        // the owner gone: those left go by its last networks, not the ones they were made with
+        #expect(Wire.call("POST", "/networks/unit-s1/disconnect", ["Container": "unit-so2"]).status == 200)
+        #expect(Wire.call("POST", "/networks/bridge/disconnect", ["Container": "unit-so2"]).status == 200)
+        func record(_ id: String) throws -> [String: Any] {
+            try #require(try JSONSerialization.jsonObject(with: Data(contentsOf: URL(fileURLWithPath: "\(API.dir)/containers/\(id).json"))) as? [String: Any])
+        }
+        for id in [sidecar, nested] { #expect(try (record(id)["Networks"] as? [String: Any])?.isEmpty == true) }  // (kept at once)
+        remove("unit-so2")
+        let heir = try API.networkOwner(#require(API.containers[sidecar]))
+        #expect(try rules(sidecar) == nil && reach(sidecar) == "" && API.networkOwner(#require(API.containers[nested])) === heir)
+        #expect(heir.id == min(sidecar, nested))
+        // and one made with those left, by the same; its networks go on as it is removed in turn
+        let late = made("unit-sl", "container:" + (heir.id == sidecar ? "unit-sn" : "unit-sc"))
+        #expect(try API.networkOwner(#require(API.containers[late])) === heir)
+        #expect(Wire.call("POST", "/networks/unit-s2/connect", ["Container": heir.id]).status == 200)
+        remove(heir.name)
+        let two = [late, sidecar, nested].filter { $0 != heir.id }
+        for id in two { #expect(try rules(id) == "b.test web\n" && (record(id)["HostConfig"] as? [String: Any])?[API.ownerKey] as? String == two.min()) }
+
+        // read again by a server: an owner gone meanwhile (AutoRemove) is followed by one of those left
+        do {
+            API.lock.lock()
+            defer { API.lock.unlock() }
+            let second = try #require(two.max().flatMap { API.containers[$0] })
+            second.hostConfig[API.ownerKey] = "gone"
+            second.save()
+            API.loadContainers()
+            #expect(try (record(second.id)["HostConfig"] as? [String: Any])?[API.ownerKey] as? String == second.id)
+        }
+        for id in two { remove(id) }
+        remove("unit-so")
+        for n in ["unit-s1", "unit-s2"] { #expect(Wire.call("DELETE", "/networks/\(n)").status == 204) }
     }
 
     @Test func mountOptions() throws {

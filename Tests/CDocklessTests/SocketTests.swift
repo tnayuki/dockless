@@ -527,6 +527,15 @@ extension Engine {
             for ip in outside { #expect(dest(ip, 443).0 == -101, "\(ip)") }
             usleep(150_000)
             #expect(dest("8.8.8.8", 53, udp: true).0 == -101)
+            // the file only for another engine at this address, started kept in: this one out as before
+            file("reach/10.89.0.5", "outside\n10.89.0.50\n")
+            usleep(150_000)
+            for ip in outside { #expect(dest(ip, 443).0 == 0, "\(ip)") }
+            #expect(dest("10.89.0.7", 80).0 == 0)
+            file("reach/10.89.0.7", "outside\n10.89.0.50\n")
+            #expect(dest("10.89.0.7", 80).0 == 0)
+            unlink(net + "/reach/10.89.0.7")
+            file("reach/10.89.0.5", "outside\n10.89.0.6\n")
             // started kept in, with its file and without
             sys_net_close()
             for ip in outside {

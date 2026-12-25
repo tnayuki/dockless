@@ -47,7 +47,7 @@ extension API {
                 throw APIError(409, "network \(n.name) has no list of allowed hosts: create one with docker network create -o \(Egress.option)=LIST")
             }
             let made = try Egress.change(list, allow: r.json["Allow"] as? [String] ?? [], remove: r.json["Remove"] as? [String] ?? [])
-            if made != list {
+            if made != list, r.json["Allow"] != nil || r.json["Remove"] != nil {  // (a list only asked for: nothing written)
                 n.options[Egress.option] = made
                 do {
                     try saveNetworksOrThrow()
@@ -74,6 +74,9 @@ extension API {
             guard let n = network(ref) else { throw APIError(404, "network \(ref) not found") }
             let b = r.json
             let c = try mustContainer(b["Container"] as? String ?? "")
+            if networkOwner(c) !== c {  // (its networks are that container's)
+                throw APIError(403, "container sharing network namespace with another container or host cannot be connected to any other network")
+            }
             let (networksBefore, configBefore) = (c.networks, c.hostConfig)
             if p[2] == "connect" {
                 if n.name == "none" ? !c.networks.isEmpty : c.networks["none"] != nil { throw APIError(403, noneAlone) }
@@ -106,6 +109,7 @@ extension API {
                 throw error
             }
             c.save()
+            shareNetworks(c)
             writeHosts()
             event("network", p[2], id: n.id, attrs: ["name": n.name, "container": c.id, "type": n.driver])
             conn.respond(200, Data(), type: "text/plain")

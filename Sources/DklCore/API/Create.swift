@@ -56,7 +56,7 @@ extension API {
             guard let id = imageID(image) else { throw APIError(404, "No such image: \(image)") }
             (iid, arch) = (id, Store.arch(ofImage: "\(Store.home)/i/\(id)"))
         }
-        var hc = b.removeValue(forKey: "HostConfig") as? [String: Any] ?? [:]
+        var hc = (b.removeValue(forKey: "HostConfig") as? [String: Any] ?? [:]).filter { !$0.key.hasPrefix("Dkl") }  // (dockless's own are not a client's to give)
         _ = try gpuDirectory(hc)
         _ = try soundRequested(hc)
         if let json = seccompJSON(hc) { _ = try seccompProgram(json, hc) }  // (a profile Docker refuses: refused at the create, as Docker's)
@@ -146,7 +146,9 @@ extension API {
         if mode.hasPrefix("container:") {
             guard let o = container(String(mode.dropFirst(10))) else { throw APIError(404, "No such container: \(mode.dropFirst(10))") }
             c.ip = o.ip
-            c.networks = o.networks.mapValues { _ in Endpoint() }
+            let owner = networkOwner(o)  // (o may share another's itself)
+            c.hostConfig[ownerKey] = owner.id
+            c.networks = owner.networks.mapValues { _ in Endpoint() }
         } else {
             let first = ["default", "host"].contains(mode) ? "bridge" : mode
             let asked = Set(([first] + eps.keys).map { network($0)?.name ?? $0 })  // (by name, id or its beginning)

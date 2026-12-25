@@ -118,8 +118,9 @@ void any_to_loopback(struct sockaddr_storage *ss) {
 // Who may talk to whom. The server writes reach/<address> for a container on no network that leads outside
 // (none, or --internal ones alone): the addresses it shares a network with, a line each. No such file: a
 // container kept from nothing. Both ends' files are asked, so one on another network does not reach in either.
-// 1 other is listed, 0 not (or the file not to be read: refused), -1 no file
-static int reach_listed(uint32_t of, uint32_t other) {
+// "outside" in it: its networks lead there after all, the file for an engine that started kept in (it goes by
+// the list); for any other, as none. 1 other is listed, 0 not (or the file not to be read: refused), -1 no file
+static int reach_listed(uint32_t of, uint32_t other, int kept) {
   char ip[16], p[1200], line[64];
   ipstr(of, ip);
   snprintf(p, sizeof p, "%s/reach/%s", net_dir, ip);
@@ -127,14 +128,18 @@ static int reach_listed(uint32_t of, uint32_t other) {
   if (!f) return errno == ENOENT ? -1 : 0;
   int found = 0;
   ipstr(other, ip);
-  while (!found && fgets(line, sizeof line, f)) { line[strcspn(line, "\n")] = 0; found = !strcmp(line, ip); }
+  while (!found && fgets(line, sizeof line, f)) {
+    line[strcspn(line, "\n")] = 0;
+    if (!strcmp(line, ip)) found = 1;
+    else if (!kept && !strcmp(line, "outside")) found = -1;
+  }
   fclose(f);
   return found;
 }
 static int reach_ok(uint32_t a) {
   if (a == my_ip) return 1;
-  int mine = reach_listed(my_ip, a);
-  return (mine < 0 ? !closed : mine) && reach_listed(a, my_ip) != 0;
+  int mine = reach_listed(my_ip, a, closed);
+  return (mine < 0 ? !closed : mine) && reach_listed(a, my_ip, 0) != 0;
 }
 // whether this container is kept from the outside: started so, or taken off its last network that led there
 // since (its file then there: looked for at each connection, for datagrams, whose every address asks, ten times
@@ -143,10 +148,7 @@ static int kept_in(int fd) {
   if (closed) return 1;
   uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW), at = kept_asked;
   if (at && now - at < 100000000 && !strcmp(sock_proto(fd), "udp")) return kept_was;
-  char ip[16], p[1200];
-  ipstr(my_ip, ip);
-  snprintf(p, sizeof p, "%s/reach/%s", net_dir, ip);
-  int is = !access(p, F_OK) || errno != ENOENT;
+  int is = reach_listed(my_ip, 0, 0) >= 0;
   kept_was = is;
   kept_asked = now;
   return is;

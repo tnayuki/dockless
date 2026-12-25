@@ -314,7 +314,7 @@ extension API {
     static func container(_ ref: String) -> Ctr? {
         // one AutoRemove took while no server watched: its record is gone
         for c in containers.values where !c.removing && !Store.exists("\(dir)/containers/\(c.id).json") {
-            containers[c.id] = nil
+            forget(c)
             rewriteHostsAround(c)
             event("container", "destroy", id: c.id, attrs: c.attrs)
         }
@@ -337,6 +337,9 @@ extension API {
             for m in (try? FileManager.default.contentsOfDirectory(atPath: c.cdir)) ?? [] where m.hasPrefix("exec-") && m.hasSuffix(".meta") {
                 if let e = Exec.load("\(c.cdir)/\(m)") { execs[e.id] = e }  // its execs too, for inspect and pause
             }
+        }
+        for id in Set(containers.values.compactMap { $0.hostConfig[ownerKey] as? String }) {
+            if let o = containers[id] { shareNetworks(o) } else { passNetworkOn(id) }  // (removed while no server ran)
         }
         // AutoRemove exit codes a day old are not waited for any more
         let ex = "\(dir)/exits"
@@ -405,11 +408,29 @@ extension API {
         }
         do { try writeReach() } catch { warn("dockless: \((error as? APIError)?.message ?? "\(error)")") }
     }
-    // lock held: the container whose network c has: its own, or the one --network container:NAME names
-    static func networkOwner(_ c: Ctr) -> Ctr {
-        guard let mode = c.hostConfig["NetworkMode"] as? String, mode.hasPrefix("container:") else { return c }
-        let ref = String(mode.dropFirst(10))
-        return containers[ref] ?? containers.values.first { $0.name == ref || $0.id.hasPrefix(ref) } ?? c
+    // lock held: the container whose network c has: its own, or the one --network container:NAME named at the create
+    // (by its id, kept since then: the name may be another container's by now; its own once it took over)
+    static func networkOwner(_ c: Ctr) -> Ctr { (c.hostConfig[ownerKey] as? String).flatMap { containers[$0] } ?? c }
+    static let ownerKey = "DklNetworkOwner"
+    // lock held: those that share c's network (made with it, or with owner, c in its place) have its networks in
+    // their records too: it may be removed while no server runs
+    static func shareNetworks(_ c: Ctr, of owner: String? = nil) {
+        for s in containers.values where s.hostConfig[ownerKey] as? String == owner ?? c.id {
+            s.hostConfig[ownerKey] = c.id
+            if s !== c { s.networks = Dictionary(uniqueKeysWithValues: c.networks.keys.map { ($0, s.networks[$0] ?? Endpoint()) }) }
+            // (one AutoRemove took meanwhile: its record not made again)
+            if !s.removing, Store.exists("\(dir)/containers/\(s.id).json") { s.save() }
+        }
+    }
+    // lock held: container id gone: one of those that shared its network has it from now on, for them all
+    static func passNetworkOn(_ id: String) {
+        let left = containers.values.filter { $0.id != id && $0.hostConfig[ownerKey] as? String == id }
+        if let heir = left.min(by: { $0.id < $1.id }) { shareNetworks(heir, of: id) }
+    }
+    static func forget(_ c: Ctr) {
+        shareNetworks(c)
+        containers[c.id] = nil
+        passNetworkOn(c.id)
     }
     static func leadsOutside(_ n: Network) -> Bool { publishes(n) && n.options[Egress.option] == nil }
     static func publishes(_ n: Network) -> Bool { !n.internal && n.name != "none" }
@@ -439,7 +460,8 @@ extension API {
         launched(c) ? (c.publishing ? c.ports : []) : portsToPublish(c)
     }
     // lock held: reach/ADDRESS for each container kept in, the addresses of those it shares a network with
-    // (sys/net.c reads it at each connect, so a network connect or disconnect is seen at once)
+    // (sys/net.c reads it at each connect, so a network connect or disconnect is seen at once). Containers sharing an
+    // address share its file, each engine open or closed as it started: "outside" in it, that the networks lead there
     // A file not written or not removed is an error, for a change of networks not to be taken for one applied. Rules not
     // written are taken away: their helper lets nothing through then
     static func writeReach() throws {
@@ -456,12 +478,13 @@ extension API {
         let owners = containers.values.filter { !$0.ip.isEmpty && networkOwner($0) === $0 }
         var files = Set<String>()
         let free = Set(owners.filter { !keptIn($0) }.map { $0.id })
-        for c in owners where !free.contains(c.id) || opened(c) {
+        let openedIPs = Set(containers.values.filter { opened($0) }.map { $0.ip })
+        for c in owners where !free.contains(c.id) || openedIPs.contains(c.ip) {
             let nets = Set(c.networks.keys).subtracting(["none"])
             // (one opened: its engine still goes by the list, which has every container not kept in then)
             let peers = owners.filter { $0 !== c && (!nets.isDisjoint(with: $0.networks.keys) || free.contains(c.id) && free.contains($0.id)) }.map { $0.ip }.sorted()
             files.insert(c.ip)
-            let text = Data(peers.map { $0 + "\n" }.joined().utf8)
+            let text = Data(((free.contains(c.id) ? ["outside"] : []) + peers).map { $0 + "\n" }.joined().utf8)
             if FileManager.default.contents(atPath: "\(d)/\(c.ip)") != text {
                 do { try text.write(to: URL(fileURLWithPath: "\(d)/\(c.ip)"), options: .atomic) } catch { failure = error }
             }

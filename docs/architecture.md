@@ -168,7 +168,8 @@ mounted read-only still accepts connections.
   checks each destination: the Mac, and containers that share no network with it,
   get `ENETUNREACH`. The server lists whom it may reach in `net/api/reach/ADDRESS`,
   and the connecting engine reads the files of both addresses, so a container on
-  another network does not reach in either. The guest cannot change
+  another network does not reach in either. Containers that share an address
+  (`--network container:NAME`) share its file. The guest cannot change
   the profile or the file, as root or with `--privileged`. A guest that took over
   its engine could still reach the Mac's loopback, but not the outside.
   A Unix socket mounted into the container, such as the Docker socket, is a way out.
