@@ -1,6 +1,7 @@
 // inotify on a bind mount: many watches added one by one while the Mac makes files in the directories watched by
-// then ("progress" says how many), so each is to be told, once; then the watches removed and added anew, told of
-// nothing older. Other instances come and go meanwhile
+// then ("progress" says how many), so each is to be told, once; then the watches removed and added anew, right after
+// the Mac's last writes ("removed" asks for them, "written" follows), told of nothing older. Other instances come
+// and go meanwhile
 #include <sys/inotify.h>
 #include <sys/stat.h>
 #include <fcntl.h>
@@ -58,14 +59,24 @@ int main(void) {
   for (int i = 0; i < N; i++) if (inotify_rm_watch(in, wds[i])) return 5;
   close(in);
   in = inotify_init1(IN_NONBLOCK);
+  close(open("/t/removed", O_CREAT | O_WRONLY, 0644));
+  for (int waits = 0; access("/t/written", F_OK) && waits < 100000; waits++) usleep(100);
   for (int i = 0; i < N; i++) {
     const char *p = i == 1 ? "/t/file" : dir(i);
     if ((wds[i] = inotify_add_watch(in, p, IN_CREATE | IN_MODIFY | (i == 0 ? IN_ONESHOT : 0))) < 0) return 6;
     if (i % 2) continue;  // (each other one twice)
     if (inotify_rm_watch(in, wds[i]) || (wds[i] = inotify_add_watch(in, p, IN_CREATE | IN_MODIFY | (i == 0 ? IN_ONESHOT : 0))) < 0) return 7;
   }
-  char buf[4096];
-  while (read(in, buf, sizeof buf) > 0) {}  // (IN_IGNORED of those removed)
+  usleep(200000);  // (an older change's event would have come by then)
+  static char buf[65536] __attribute__((aligned(8)));
+  int older = 0;
+  for (long n; (n = read(in, buf, sizeof buf)) > 0;)  // (IN_IGNORED of those removed, and no other)
+    for (long at = 0; at < n;) {
+      struct inotify_event *e = (struct inotify_event *)(buf + at);
+      at += (long)sizeof *e + e->len;
+      older += e->mask != IN_IGNORED || of(e->wd) >= 0;
+    }
+  printf("older %d\n", older);
   close(open("/t/again", O_CREAT | O_WRONLY, 0644));
   printf("again");
   ok = took("last", 1);

@@ -478,8 +478,10 @@ inodes. Watching an image entry first copies it up.
   deep. The wider stream starts before the old one stops. The old one is heard up to the event id of that moment
   and the wider one after it, so a change is neither lost nor told twice. The old one stops
   two seconds later, once FSEvents has handed over all it has for it. When no wider stream can be started, the
-  one there is stays, and the next watch added tries again. A watch takes only events after the id at the time it was added. That excludes
-  a change made well before, but not one some 10 ms before, whose id FSEvents has yet to give. The engine
+  one there is stays, and the next watch added tries again. A watch takes only events after the id at the time
+  it was added. FSEvents gives a change its id some 10 ms late, so during a watch's first second a file whose
+  ctime is older than the watch is also taken as unchanged (on APFS, whose times are exact). When FSEvents drops
+  events (`MustScanSubDirs`), the reader gets `IN_Q_OVERFLOW`, as from a full queue on Linux. The engine
   looks up each path by its hash and drops what no watch covers, so changes elsewhere under the
   directory cost it little. Watches in a root with APFS names in place work the same way, by their path alone.
 

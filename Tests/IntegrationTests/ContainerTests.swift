@@ -215,8 +215,8 @@ import Testing
         defer { try? FileManager.default.removeItem(at: dir) }
         try Data("a".utf8).write(to: dir.appendingPathComponent("file"))
         let count = 600
-        func place(_ i: Int) -> String { dir.path + (i < count / 3 ? "/x/y/d\(i)" : i < 2 * count / 3 ? "/x/d\(i)" : "/d\(i)") }
-        func add(_ path: String, _ text: String = "x") {  // (in place: createFile's renames a copy in)
+        @Sendable func place(_ i: Int) -> String { dir.path + (i < count / 3 ? "/x/y/d\(i)" : i < 2 * count / 3 ? "/x/d\(i)" : "/d\(i)") }
+        @Sendable func add(_ path: String, _ text: String = "x") {  // (in place: createFile's renames a copy in)
             let h = open(path, O_CREAT | O_WRONLY | O_APPEND, 0o644)
             write(h, text, text.utf8.count)
             close(h)
@@ -243,6 +243,8 @@ import Testing
                 made.n += 1
             }
             add("\(place(0))/done")
+            while access("\(root)/removed", F_OK) != 0, Date() < end { usleep(1000) }
+            for path in ["\(place(0))/done", "\(root)/file", "\(root)/written"] { add(path) }
             while access("\(root)/again", F_OK) != 0, Date() < end { usleep(10_000) }
             for (path, text) in [("\(place(0))/once", "x"), ("\(place(0))/spent", "x"), ("\(root)/file", "x"), ("\(place(count - 1))/last", "")] {
                 usleep(200_000)
@@ -252,7 +254,7 @@ import Testing
         let r = try F.dockless(["/tmp/dockless-tests/manywatch"], options: ["-v", "\(dir.path):/t"], timeout: 50)
         ended.wait()
         #expect(made.n > 50, "\(made.n) made")
-        let want = "told \(made.n) again 0\nagain 0:Conce 0:I 1:M 599:Clast\n"
+        let want = "told \(made.n) again 0\nolder 0\nagain 0:Conce 0:I 1:M 599:Clast\n"
         #expect(r.status == 0 && r.stdout == want, "\(made.n) made: \(r.stdout) \(r.stderr)")
     }
 

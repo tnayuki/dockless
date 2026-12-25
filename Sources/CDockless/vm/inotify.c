@@ -7,6 +7,7 @@
 // the Mac or another process changes: the stream marks this process's own (MarkSelf), heard from the ring.
 // The streams outlive the watches' changes (ino_cover): one a mount, on the directory its watches are all under.
 #include "vm.h"
+#include <sys/mount.h>
 
 static void ino_push(vino_t *v, int wd, uint32_t mask, uint32_t cookie, const char *name);
 static int known_find(vino_t *v, int i, const char *name);
@@ -138,6 +139,9 @@ static void ino_cover(vino_t *v, int i, int key, int isdir) {  // watch i heard 
   strlcpy(dir, v->w[i].path, sizeof dir);
   char *cut = strrchr(dir, '/');
   if (!isdir && cut && cut != dir) *cut = 0;  // a file: its directory
+  struct statfs fs;  // (APFS's times are the Mac's clock's, to the ns; another's may be coarse, or a server's)
+  v->w[i].added = !statfs(v->w[i].path, &fs) && !strcmp(fs.f_fstypename, "apfs") ? clock_gettime_nsec_np(CLOCK_REALTIME) : 0;
+  v->w[i].at = clock_gettime_nsec_np(CLOCK_MONOTONIC);
   v->w[i].since = FSEventsGetCurrentEventId();  // (what a stream there already has yet to tell is not this watch's)
   struct ino_tree *t = v->trees;
   while (t && !(t->key == key && (key != TREE_ELSE || path_in(dir, t->root)))) t = t->next;
@@ -172,6 +176,26 @@ static void ino_uncover(vino_t *v, int i) {
   while (*at != t) at = &(*at)->next;
   *at = t->next;
   free(t);
+}
+// whether a file as it is now last changed before watch i was added: FSEvents gives a change its id some 10 ms late,
+// so one just before the watch can have an id past since. Asked only of a new watch: the clock may be set later
+static int seen_before(const vino_t *v, int i, const struct stat *st) {
+  if (!v->w[i].added || clock_gettime_nsec_np(CLOCK_MONOTONIC) - v->w[i].at > NSEC_PER_SEC) return 0;
+  return (uint64_t)st->st_ctimespec.tv_sec * NSEC_PER_SEC + (uint64_t)st->st_ctimespec.tv_nsec < v->w[i].added;
+}
+// FSEvents dropped events under dir: the names there looked at anew, and the reader told to do the same, as Linux's
+static void tree_missed(vino_t *v, const struct ino_tree *t, const char *path) {
+  char dir[PATH_MAX];
+  size_t l = strlcpy(dir, path, sizeof dir);
+  while (l > 1 && l < sizeof dir && dir[l - 1] == '/') dir[--l] = 0;
+  int any = 0;
+  for (int i = 0; i < v->nw; i++) {
+    if (v->w[i].tree != t || !path_in(v->w[i].path, dir)) continue;
+    any = 1;
+    known_free(v, i);
+    known_scan(v, i);
+  }
+  if (any) ino_push(v, -1, IN_Q_OVERFLOW, 0, NULL);
 }
 // a path's hash, never 0, and its directory's
 static uint32_t path_hash(const char *p, uint32_t *dir) {
@@ -305,6 +329,7 @@ static void ino_callback(ConstFSEventStreamRef ref, void *info, size_t n, void *
   char **ps = paths;
   pthread_mutex_lock(&v->lock);
   for (size_t k = 0; k < n && s->tree; k++) {  // (the tree goes with its last watch)
+    if (flags[k] & kFSEventStreamEventFlagMustScanSubDirs) { tree_missed(v, s->tree, ps[k]); continue; }
     if (ids[k] <= s->from || ids[k] > s->until) continue;  // (another stream's of the tree to tell)
     const char *path = ps[k];
     uint32_t dirh, h = path_hash(path, &dirh);
@@ -319,13 +344,13 @@ static void ino_callback(ConstFSEventStreamRef ref, void *info, size_t n, void *
       if (!looked) { looked = 1; exists = !lstat(path, &st); }
       const char *wp = v->w[i].path;
       size_t l = strlen(wp);
-      uint32_t want = v->w[i].mask, m = 0;
+      uint32_t want = v->w[i].mask, m = 0, skip = exists && seen_before(v, i, &st) ? IN_MODIFY | IN_CLOSE_WRITE | IN_ATTRIB : 0;
       if (!strcmp(path, wp)) {  // the watched path itself
         if ((f & kFSEventStreamEventFlagItemRemoved) && !exists) m |= IN_DELETE_SELF;
         else if (f & kFSEventStreamEventFlagItemRenamed) m |= exists ? 0 : IN_MOVE_SELF;
         else if (!isdir && (f & (kFSEventStreamEventFlagItemModified))) m |= IN_MODIFY | IN_CLOSE_WRITE;
         if (f & (kFSEventStreamEventFlagItemInodeMetaMod | kFSEventStreamEventFlagItemChangeOwner | kFSEventStreamEventFlagItemXattrMod)) m |= IN_ATTRIB;
-        m &= want | IN_DELETE_SELF | IN_MOVE_SELF;
+        m &= (want | IN_DELETE_SELF | IN_MOVE_SELF) & ~skip;
         if (v->w[i].fse) {  // (by its inode too: gone only when deleted, a rename's the path's alone)
           m &= want;
           if (m) ino_push(v, v->w[i].wd, m | isdir, 0, NULL);
@@ -345,6 +370,7 @@ static void ino_callback(ConstFSEventStreamRef ref, void *info, size_t n, void *
       else if (!exists && k >= 0) { first = (f & kFSEventStreamEventFlagItemRemoved) || !(f & kFSEventStreamEventFlagItemRenamed) ? IN_DELETE : IN_MOVED_FROM; known_del(v, i, k); }
       if (exists && !isdir && (f & kFSEventStreamEventFlagItemModified) && !(first & IN_CREATE && st.st_size == 0)) m |= IN_MODIFY | IN_CLOSE_WRITE;
       if (exists && (f & (kFSEventStreamEventFlagItemInodeMetaMod | kFSEventStreamEventFlagItemChangeOwner | kFSEventStreamEventFlagItemXattrMod)) && !first) m |= IN_ATTRIB;
+      m &= ~skip;
       if (first & want) ino_push(v, v->w[i].wd, first | isdir, 0, name);
       for (uint32_t bit = 1; bit < IN_ISDIR; bit <<= 1)
         if (m & v->w[i].mask & bit) ino_push(v, v->w[i].wd, bit | isdir, 0, name);  // (an IN_ONESHOT watch's: until its first)
@@ -372,32 +398,41 @@ static void ino_timer(vino_t *v) {
 
 int64_t ino_init(proc_t *p, int flags) {
   int i, pp[2];
-  for (i = 0; i < MAXINO && vinos[i].used; i++) {}
-  if (i == MAXINO || pipe(pp)) return -24;
+  if (pipe(pp)) return -24;
   fcntl(pp[0], F_SETFL, O_NONBLOCK); fcntl(pp[1], F_SETFL, O_NONBLOCK);
-  vino_t *v = &vinos[i];
   dispatch_once_f(&ino_once, NULL, ino_queue_make);
-  if (!v->made) { pthread_mutex_init(&v->lock, NULL); v->made = 1; }
-  pthread_mutex_lock(&v->lock);
-  memset(v, 0, offsetof(vino_t, lock));
-  pthread_mutex_unlock(&v->lock);
-  v->used = 1; v->rfd = pp[0]; v->wfd = pp[1]; v->fl = flags & 04000; v->next_wd = 1;
-  pthread_mutex_lock(&proc_lock);
-  int g = fd_install(p, pp[0], 0, (flags & 02000000) != 0);
-  if (g >= 0) hrefs[pp[0]] = 1;
-  pthread_mutex_unlock(&proc_lock);
-  if (g < 0) {  // (EMFILE: nothing kept)
-    close(pp[0]); close(pp[1]);
-    v->used = 0;
+  pthread_mutex_lock(&proc_lock);  // (the slot taken and its descriptor there in one hold)
+  for (i = 0; i < MAXINO && vinos[i].used; i++) {}
+  int g = i < MAXINO ? fd_install(p, pp[0], 0, (flags & 02000000) != 0) : -24;
+  if (g >= 0) {
+    vino_t *v = &vinos[i];
+    if (!v->made) { pthread_mutex_init(&v->lock, NULL); v->made = 1; }
+    v->rfd = pp[0]; v->wfd = pp[1]; v->fl = flags & 04000; v->next_wd = 1;  // (the rest as ino_close left it: empty)
+    v->used = 1;
+    hrefs[pp[0]] = 1;
   }
+  pthread_mutex_unlock(&proc_lock);
+  if (g < 0) { close(pp[0]); close(pp[1]); }  // (EMFILE: nothing kept)
   return g;
 }
 
-int64_t ino_add(proc_t *p, int fd, const char *guest, uint32_t mask) {
+// guest fd's instance, held for a call, as ino_read's is: a close by another thread meanwhile leaves it till the
+// call's end (its host fd in *h, for ino_put)
+static vino_t *ino_get(proc_t *p, int fd, int *h) {
   pthread_mutex_lock(&proc_lock);
-  int n = vino_of(fd_host(p, fd));
+  *h = fd_host(p, fd);
+  int n = vino_of(*h);
+  if (n >= 0) href_get(*h);
   pthread_mutex_unlock(&proc_lock);
-  if (n < 0) return -EINVAL;
+  return n >= 0 ? &vinos[n] : NULL;
+}
+static void ino_put(int h) {
+  pthread_mutex_lock(&proc_lock);
+  href_put(h);
+  pthread_mutex_unlock(&proc_lock);
+}
+
+static int64_t ino_watch(vino_t *v, const char *guest, uint32_t mask) {
   char host[4096], real[PATH_MAX], rooted[4096];
   int r;
   if (sys_rooted()) {
@@ -411,7 +446,6 @@ int64_t ino_add(proc_t *p, int fd, const char *guest, uint32_t mask) {
     if ((r = ov_ns_entry(-100, guest, !(mask & IN_DONT_FOLLOW), &ino, &ns)) < 0) return r;
     if (r == 0) {
       if ((mask & IN_ONLYDIR) && !S_ISDIR(ns.st_mode)) return -20;
-      vino_t *v = &vinos[n];
       pthread_mutex_lock(&v->lock);
       ino_take(v);  // (what happened before is the watches' as they were)
       int wd = -1, t = (int)(ino >> 40);
@@ -442,7 +476,6 @@ int64_t ino_add(proc_t *p, int fd, const char *guest, uint32_t mask) {
   if (tm >= 0) {  // a tmpfs or bind mount's: by the host inode, tagged with the mount's ring
     int t = OV_TMP_T + tm;
     uint64_t ino = ((uint64_t)t << 40) | ((uint64_t)st.st_ino & ((1ull << 40) - 1));
-    vino_t *v = &vinos[n];
     pthread_mutex_lock(&v->lock);
     ino_take(v);
     int wd = -1;
@@ -470,7 +503,6 @@ int64_t ino_add(proc_t *p, int fd, const char *guest, uint32_t mask) {
     return wd;
   }
   if (!realpath(host, real)) strlcpy(real, host, sizeof real);  // FSEvents reports resolved paths
-  vino_t *v = &vinos[n];
   pthread_mutex_lock(&v->lock);
   int wd = -1;
   for (int i = 0; i < v->nw; i++) if (!strcmp(v->w[i].path, real)) { wd = v->w[i].wd; v->w[i].mask = (mask & IN_MASK_ADD) ? v->w[i].mask | mask : mask; }
@@ -489,22 +521,32 @@ int64_t ino_add(proc_t *p, int fd, const char *guest, uint32_t mask) {
   return wd;
 }
 
+int64_t ino_add(proc_t *p, int fd, const char *guest, uint32_t mask) {
+  int h;
+  vino_t *v = ino_get(p, fd, &h);
+  if (!v) return -EINVAL;
+  int64_t r = ino_watch(v, guest, mask);
+  ino_put(h);
+  return r;
+}
+
 int64_t ino_rm(proc_t *p, int fd, int wd) {
-  pthread_mutex_lock(&proc_lock);
-  int n = vino_of(fd_host(p, fd));
-  pthread_mutex_unlock(&proc_lock);
-  if (n < 0) return -EINVAL;
-  vino_t *v = &vinos[n];
+  int h;
+  vino_t *v = ino_get(p, fd, &h);
+  if (!v) return -EINVAL;
   pthread_mutex_lock(&v->lock);
   ino_take(v);
   int k;
   for (k = 0; k < v->nw && v->w[k].wd != wd; k++) {}
-  if (k == v->nw) { pthread_mutex_unlock(&v->lock); return -EINVAL; }
-  ino_drop(v, k);
-  ino_push(v, wd, IN_IGNORED, 0, NULL);
-  ino_timer(v);
+  int found = k < v->nw;
+  if (found) {
+    ino_drop(v, k);
+    ino_push(v, wd, IN_IGNORED, 0, NULL);
+    ino_timer(v);
+  }
   pthread_mutex_unlock(&v->lock);
-  return 0;
+  ino_put(h);
+  return found ? 0 : -EINVAL;
 }
 
 // read: records as Linux lays them out ({wd, mask, cookie, len, name padded to 16})

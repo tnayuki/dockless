@@ -302,8 +302,9 @@ typedef struct {
   int nw, ninos;  // watches, and those by inode
   // host paths, resolved; entries seen. Or (ino set) a name store's inode, tagged with its tree (sys/overlay.c),
   // or a tmpfs or bind mount's host inode; a bind mount's (fse) with its path too, for the Mac's own changes.
-  // With a path: the tree whose stream it hears, from the event after since on
-  struct { int wd; uint32_t mask; char path[1024]; char **known; int nknown, capknown; uint64_t ino; int fse; struct ino_tree *tree; uint64_t since; } w[MAXWATCH];
+  // With a path: the tree whose stream it hears, from the event after since on; when it was added, by the clock
+  // files' times are by (0: not to be compared with them) and by one never set
+  struct { int wd; uint32_t mask; char path[1024]; char **known; int nknown, capknown; uint64_t ino; int fse; struct ino_tree *tree; uint64_t since, added, at; } w[MAXWATCH];
   uint32_t ph[MAXWATCH];  // each watch's path hashed (0: none), side by side: an FSEvents path looked up
   struct ino_tree *trees;
   ino_ev_t *head, *tail;
