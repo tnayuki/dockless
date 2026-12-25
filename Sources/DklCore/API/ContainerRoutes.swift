@@ -129,7 +129,7 @@ extension API {
             rewriteHostsAround(c)
             event("container", "rename", id: c.id, attrs: c.attrs)
             conn.respond(204)
-        case ("POST", "update"): conn.json(200, ["Warnings": [String]()])
+        case ("POST", "update"): conn.json(200, ["Warnings": limitWarnings(r.json)])
         case ("GET", "top"):
             lock.lock()
             defer { lock.unlock() }

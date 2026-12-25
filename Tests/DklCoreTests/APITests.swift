@@ -774,6 +774,20 @@ enum Wire {
         #expect(only["VolumeUsage"] != nil && only["ImageUsage"] == nil && only["ContainerUsage"] == nil && only["Images"] == nil)
     }
 
+    // limits the engine does not hold a container to: a warning naming those asked for, at a create and an update
+    @Test func limitsNotEnforcedAreWarnedOf() {
+        defer { remove("unit-limits") }
+        let none: [String: Any] = ["Memory": 0, "MemorySwap": -1, "PidsLimit": -1, "CpusetCpus": "", "NanoCpus": 0]
+        let some: [String: Any] = ["Memory": 536_870_912, "MemorySwap": -1, "NanoCpus": 1_500_000_000, "CpusetCpus": "0-1", "PidsLimit": 100]
+        let said = ["dockless does not enforce resource limits; ignored: --memory, --cpus, --cpuset-cpus, --pids-limit"]
+        for (limits, want) in [(none, []), (some, said)] {
+            let r = Wire.call("POST", "/containers/create?name=unit-limits", ["Image": "unit/base:1", "HostConfig": limits])
+            #expect(r.status == 201 && r.json["Warnings"] as? [String] == want, "\(r.text)")
+            #expect(Wire.call("POST", "/containers/unit-limits/update", limits).json["Warnings"] as? [String] == want)
+            remove("unit-limits")
+        }
+    }
+
     @Test func createMergesTheImageAndChecksTheRequest() {
         #expect(Wire.call("POST", "/containers/create", ["Image": "missing:1"]).status == 404)
         #expect(Wire.call("POST", "/containers/create", [String: Any]()).status == 400)

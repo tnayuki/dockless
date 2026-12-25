@@ -39,6 +39,20 @@ extension API {
         return true
     }
 
+    // Resource limits a create or an update asks for, which the engine holds no container to: said, as Docker
+    // says it of a limit its kernel cannot hold (0 is not given, -1 unlimited)
+    static let limitOptions = [
+        ("Memory", "--memory"), ("MemorySwap", "--memory-swap"), ("MemoryReservation", "--memory-reservation"), ("NanoCpus", "--cpus"), ("CpuQuota", "--cpu-quota"),
+        ("CpuShares", "--cpu-shares"), ("CpusetCpus", "--cpuset-cpus"), ("PidsLimit", "--pids-limit"),
+    ]
+    static func limitWarnings(_ resources: [String: Any]) -> [String] {
+        let asked = limitOptions.filter { key, _ in
+            if let list = resources[key] as? String { return !list.isEmpty }
+            return ((resources[key] as? NSNumber)?.int64Value ?? 0) > 0
+        }
+        return asked.isEmpty ? [] : ["dockless does not enforce resource limits; ignored: \(asked.map(\.1).joined(separator: ", "))"]
+    }
+
     // POST /containers/create: the image's config under the request's, a root cloned for it, an address
     static func create(_ r: Request) throws -> (String, [String]) {
         var b = r.json
@@ -184,6 +198,6 @@ extension API {
         c.save()
         writeHosts([id])
         event("container", "create", id: id, attrs: c.attrs)
-        return (id, [])
+        return (id, limitWarnings(hc))
     }
 }
