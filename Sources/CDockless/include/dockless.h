@@ -14,7 +14,7 @@ typedef struct dkl_options {
   const char *net_dir;             // virtual network state directory (with ip), or NULL
 
   const char *ip;                  // this container's address in 10.89.0.0/16
-  const char *const *publish;      // "GUEST_PORT:HOST_PORT" entries
+  const char *const *publish;      // "GUEST_PORT:HOST_PORT[:any]" entries (any: at every address of the Mac's, not loopback alone)
   int npublish;
   char *const *envp;               // NULL: a minimal container environment
   int uid, gid;                    // the guest's identity; 0 is root (the Mac user)

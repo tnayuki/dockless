@@ -26,16 +26,12 @@ char net_dir[1024] = {0};
 char net_hosts[256] = "hosts";  // the file of net_dir that is the guest's /etc/hosts (--hosts: one per container)
 static uint32_t my_ip;  // host byte order
 uint32_t net_my_ip(void) { return my_ip; }
-static struct { int vport, hport; } pubs[32];
+static struct { int vport, hport, any; } pubs[32];  // (any: listened on at every address of the Mac's, not loopback alone)
 static int npub;
 static int closed;  // --no-outbound: nothing outside, not the Mac either (its Seatbelt profile says the same, sandbox.c)
-static _Atomic uint64_t kept_asked;  // kept_in: when it last looked, and what it found
-static _Atomic int kept_was;
 static int listened;  // this engine has recorded itself for /proc/net/tcp (net_listening)
 
 const char *sys_net_dir(void) { return net_dir; }
-// tests only (dockless_testing.h): no network, as before sys_net_config
-void dkl_test_net_reset(void) { net_dir[0] = 0; strcpy(net_hosts, "hosts"); my_ip = 0; npub = 0; nnl = 0; listened = 0; closed = 0; kept_asked = 0; }
 void sys_net_close(void) { closed = 1; }
 int sys_net_closed(void) { return closed; }
 // a file name, not a path: it stays inside the network directory the sandbox already opens
@@ -45,11 +41,12 @@ int sys_net_hosts(const char *name) {
   return 0;
 }
 
+int sys_net_public(int i) { return i < npub ? pubs[i].any ? pubs[i].hport : 0 : -1; }
 void sys_net_config(const char *dir, const char *ip, char **publish, int n) {
   // the resolved spelling (/tmp is /private/tmp): the sandbox matches that one
   if (!realpath(dir, net_dir)) strlcpy(net_dir, dir, sizeof net_dir);
   struct in_addr a; inet_pton(AF_INET, ip, &a); my_ip = ntohl(a.s_addr);
-  for (int i = 0; i < n && npub < 32; i++) { pubs[npub].vport = atoi(publish[i]); const char *c = strchr(publish[i], ':'); pubs[npub].hport = c ? atoi(c + 1) : pubs[npub].vport; npub++; }
+  for (int i = 0; i < n && npub < 32; i++) { pubs[npub].vport = atoi(publish[i]); const char *c = strchr(publish[i], ':'); pubs[npub].hport = c ? atoi(c + 1) : pubs[npub].vport; pubs[npub].any = c && strstr(c, ":any"); npub++; }
   char p[1100]; snprintf(p, sizeof p, "%s/ports", net_dir); mkdir(p, 0755);
   snprintf(p, sizeof p, "%s/rev", dir); mkdir(p, 0755);
   snprintf(p, sizeof p, "%s/engines", net_dir); mkdir(p, 0755);
@@ -73,11 +70,14 @@ static int reg_read(const char *path, char *buf, size_t n) {
 // Each record names the engine that made it (its pid and when it started, last on its line): one whose engine
 // has ended (killed, never removing its own) is dropped as it is read, not taken for a socket still there
 static uint64_t start_time(pid_t pid);
+// (the reverse one last says whether the socket is a published port's)
 static void reg_put(const char *proto, uint32_t vip, uint32_t baddr, int vport, int hport) {
+  int pub = 0;
+  for (int i = 0; i < npub; i++) pub |= pubs[i].hport == hport && pubs[i].vport == vport && !strcmp(proto, "tcp");
   char ip[16], p[1200], v[96]; ipstr(vip, ip);
   unsigned long long me = start_time(getpid());
   snprintf(p, sizeof p, "%s/ports/%s-%s-%d", net_dir, proto, ip, vport); snprintf(v, sizeof v, "%d %d %llu\n", hport, (int)getpid(), me); reg_write(p, v);
-  snprintf(p, sizeof p, "%s/rev/%s-%d", net_dir, proto, hport); snprintf(v, sizeof v, "%u %d %u %d %llu\n", baddr, vport, vip, (int)getpid(), me); reg_write(p, v);
+  snprintf(p, sizeof p, "%s/rev/%s-%d", net_dir, proto, hport); snprintf(v, sizeof v, "%u %d %u %d %llu %d\n", baddr, vport, vip, (int)getpid(), me, pub); reg_write(p, v);
 }
 // a record's engine (pid, start): ended (0), or there or not known (1)
 static int reg_live(int pid, unsigned long long rec) {
@@ -115,43 +115,106 @@ void any_to_loopback(struct sockaddr_storage *ss) {
     ((struct sockaddr_in6 *)ss)->sin6_addr = in6addr_loopback;
 }
 
-// Who may talk to whom. The server writes reach/<address> for a container on no network that leads outside
-// (none, or --internal ones alone): the addresses it shares a network with, a line each. No such file: a
-// container kept from nothing. Both ends' files are asked, so one on another network does not reach in either.
-// "outside" in it: its networks lead there after all, the file for an engine that started kept in (it goes by
-// the list); for any other, as none. 1 other is listed, 0 not (or the file not to be read: refused), -1 no file
-static int reach_listed(uint32_t of, uint32_t other, int kept) {
-  char ip[16], p[1200], line[64];
+// Who may talk to whom: containers that share a network, as on Docker. The server writes reach/<address> for each:
+// the addresses it shares a network with, a line each, and "outside" when one of its networks leads there. No such
+// file (dockless run --net without a server): kept from nothing, but from a container whose own does not list it.
+// This container's is kept as read, and looked at again (a stat) at each connection, so that a change of networks is
+// seen by the next one; for datagrams, whose every address asks, ten times a second at most.
+static struct { ino_t ino; struct timespec mtime; off_t size; uint64_t at; int there, outside, n; uint32_t *peers; } reach;  // there: 1, 0 not to be read (nobody), -1 none
+static os_unfair_lock reach_lock = OS_UNFAIR_LOCK_INIT;
+// tests only (dockless_testing.h): no network, as before sys_net_config
+void dkl_test_net_reset(void) { net_dir[0] = 0; strcpy(net_hosts, "hosts"); my_ip = 0; npub = 0; nnl = 0; listened = 0; closed = 0; reach.at = 0; reach.ino = 0; }
+static FILE *reach_open(uint32_t of) {
+  char ip[16], p[1200];
   ipstr(of, ip);
   snprintf(p, sizeof p, "%s/reach/%s", net_dir, ip);
-  FILE *f = fopen(p, "r");
-  if (!f) return errno == ENOENT ? -1 : 0;
-  int found = 0;
-  ipstr(other, ip);
-  while (!found && fgets(line, sizeof line, f)) {
-    line[strcspn(line, "\n")] = 0;
-    if (!strcmp(line, ip)) found = 1;
-    else if (!kept && !strcmp(line, "outside")) found = -1;
+  return fopen(p, "r");
+}
+static void reach_look(int fd) {  // (reach_lock held)
+  uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+  if (reach.at && now - reach.at < 100000000 && !strcmp(sock_proto(fd), "udp")) return;
+  char ip[16], p[1200], line[64];
+  struct stat st;
+  ipstr(my_ip, ip);
+  snprintf(p, sizeof p, "%s/reach/%s", net_dir, ip);
+  reach.at = now;
+  if (stat(p, &st)) { reach.there = errno == ENOENT ? -1 : 0; reach.ino = 0; reach.outside = reach.n = 0; return; }
+  if (st.st_ino == reach.ino && st.st_size == reach.size && !memcmp(&st.st_mtimespec, &reach.mtime, sizeof reach.mtime)) return;
+  reach.there = reach.outside = reach.n = 0;
+  reach.ino = 0;
+  FILE *f = reach_open(my_ip);
+  if (!f || fstat(fileno(f), &st)) { if (f) fclose(f); return; }
+  size_t most = (size_t)st.st_size / 8 + 1;  // (an address and its newline: eight characters at least)
+  uint32_t *peers = realloc(reach.peers, most * sizeof *peers);
+  if (peers) {
+    reach.peers = peers;
+    while (fgets(line, sizeof line, f)) {
+      struct in_addr a;
+      line[strcspn(line, "\n")] = 0;
+      if (!strcmp(line, "outside")) reach.outside = 1;
+      else if ((size_t)reach.n < most && inet_pton(AF_INET, line, &a) == 1) peers[reach.n++] = ntohl(a.s_addr);
+    }
+    reach.there = 1;
+    reach.ino = st.st_ino; reach.size = st.st_size; reach.mtime = st.st_mtimespec;
   }
   fclose(f);
-  return found;
 }
-static int reach_ok(uint32_t a) {
+static int reach_ok(int fd, uint32_t a) {
   if (a == my_ip) return 1;
-  int mine = reach_listed(my_ip, a, closed);
-  return (mine < 0 ? !closed : mine) && reach_listed(a, my_ip, 0) != 0;
+  os_unfair_lock_lock(&reach_lock);
+  reach_look(fd);
+  int there = reach.there, listed = 0;
+  for (int i = 0; i < reach.n && !listed; i++) listed = reach.peers[i] == a;
+  os_unfair_lock_unlock(&reach_lock);
+  if (there >= 0) return listed;
+  if (closed) return 0;
+  FILE *f = reach_open(a);  // (none of its own: the other's)
+  if (!f) return errno == ENOENT;
+  char ip[16], line[64];
+  ipstr(my_ip, ip);
+  while (!listed && fgets(line, sizeof line, f)) { line[strcspn(line, "\n")] = 0; listed = !strcmp(line, ip); }
+  fclose(f);
+  return listed;
 }
-// whether this container is kept from the outside: started so, or taken off its last network that led there
-// since (its file then there: looked for at each connection, for datagrams, whose every address asks, ten times
-// a second at most)
+// whether this container is kept from the outside: started so, or taken off its last network that led there since
 static int kept_in(int fd) {
   if (closed) return 1;
-  uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW), at = kept_asked;
-  if (at && now - at < 100000000 && !strcmp(sock_proto(fd), "udp")) return kept_was;
-  int is = reach_listed(my_ip, 0, 0) >= 0;
-  kept_was = is;
-  kept_asked = now;
+  os_unfair_lock_lock(&reach_lock);
+  reach_look(fd);
+  int is = reach.there >= 0 && !reach.outside;
+  os_unfair_lock_unlock(&reach_lock);
   return is;
+}
+// a port of the Mac's that is a container's socket and not a published one: not the Mac's to a container that asks
+// for it there, as on Docker (another container's, on a network of its own, would be reached so)
+static int owns(pid_t pid, int kind, int port) {  // a socket of pid's is there still (records stay as sockets close)
+  int n = proc_pidinfo(pid, PROC_PIDLISTFDS, 0, NULL, 0), found = 0;
+  struct proc_fdinfo *fds = n > 0 ? malloc((size_t)n) : NULL;
+  if (!fds || (n = proc_pidinfo(pid, PROC_PIDLISTFDS, 0, fds, n)) <= 0) { free(fds); return 1; }  // (not known: as recorded)
+  for (int k = 0; k < n / (int)sizeof *fds && !found; k++) {
+    struct socket_fdinfo si;
+    if (fds[k].proc_fdtype != PROX_FDTYPE_SOCKET || proc_pidfdinfo(pid, fds[k].proc_fd, PROC_PIDFDSOCKETINFO, &si, sizeof si) != sizeof si) continue;
+    if (si.psi.soi_kind != kind) continue;
+    if (kind == SOCKINFO_TCP && si.psi.soi_proto.pri_tcp.tcpsi_state != TSI_S_LISTEN) continue;
+    found = ntohs((uint16_t)(kind == SOCKINFO_TCP ? si.psi.soi_proto.pri_tcp.tcpsi_ini : si.psi.soi_proto.pri_in).insi_lport) == port;
+  }
+  free(fds);
+  return found;
+}
+static int hidden_port(int fd, int port) {
+  static _Atomic uint64_t was;  // for datagrams, as reach_look: the last answer (its time in 100 ms, whether hidden, the port)
+  int udp = !strcmp(sock_proto(fd), "udp");
+  uint64_t key = (clock_gettime_nsec_np(CLOCK_UPTIME_RAW) / 100000000 + 1) << 17 | (uint64_t)port, last = was;
+  if (udp && (last & ~(1ull << 16)) == key) return last >> 16 & 1;
+  char p[1200], v[96];
+  unsigned a, ip;
+  int vp, pid, pub = 1;
+  unsigned long long rec;
+  snprintf(p, sizeof p, "%s/rev/%s-%d", net_dir, sock_proto(fd), port);
+  int hidden = !reg_read(p, v, sizeof v) && sscanf(v, "%u %d %u %d %llu %d", &a, &vp, &ip, &pid, &rec, &pub) == 6 && !pub && reg_live(pid, rec) &&
+               owns(pid, udp ? SOCKINFO_IN : SOCKINFO_TCP, port);
+  if (udp) was = key | (uint64_t)hidden << 16;
+  return hidden;
 }
 // where a datagram for nobody goes in a container kept in: the discard port, not the port asked for, which
 // on the Mac's loopback may be a program of the Mac's (its resolver)
@@ -220,9 +283,9 @@ int net_dest(int fd, struct sockaddr_storage *ss) {
     else if (IN6_IS_ADDR_V4MAPPED(&s6->sin6_addr)) { memcpy(&a, &s6->sin6_addr.s6_addr[12], 4); a = ntohl(a); if (a == 0 || (a >> 24) == 127) a = my_ip; }
     else return kept_in(fd) ? -ENETUNREACH_L : 0;
     if (a == EGRESS_NAMESERVER && egress_on()) return outside(fd, ss, a, ntohs(s6->sin6_port));
-    if (a == HOST_GATEWAY) { if (kept_in(fd)) return outside(fd, ss, a, ntohs(s6->sin6_port)); memset(&s6->sin6_addr, 0, 16); s6->sin6_addr.s6_addr[10] = s6->sin6_addr.s6_addr[11] = 0xff; s6->sin6_addr.s6_addr[12] = 127; s6->sin6_addr.s6_addr[15] = 1; return 0; }
+    if (a == HOST_GATEWAY) { int in = kept_in(fd); if ((!in || egress_on()) && hidden_port(fd, ntohs(s6->sin6_port))) return -111; if (in) return outside(fd, ss, a, ntohs(s6->sin6_port)); memset(&s6->sin6_addr, 0, 16); s6->sin6_addr.s6_addr[10] = s6->sin6_addr.s6_addr[11] = 0xff; s6->sin6_addr.s6_addr[12] = 127; s6->sin6_addr.s6_addr[15] = 1; return 0; }
     if (!(a == my_ip || is_vnet(a))) return kept_in(fd) ? outside(fd, ss, a, ntohs(s6->sin6_port)) : 0;
-    if (!reach_ok(a)) return -ENETUNREACH_L;
+    if (!reach_ok(fd, a)) return -ENETUNREACH_L;
     // "::1" or "::": a socket of IPv6 alone listening there first (as Linux has it, one IPv4 cannot
     // reach), on ::1 itself
     if (IN6_IS_ADDR_LOOPBACK(&s6->sin6_addr) || IN6_IS_ADDR_UNSPECIFIED(&s6->sin6_addr)) {
@@ -245,11 +308,11 @@ int net_dest(int fd, struct sockaddr_storage *ss) {
   uint32_t a = ntohl(s->sin_addr.s_addr); int vp = ntohs(s->sin_port);
   uint32_t target;
   if (a == EGRESS_NAMESERVER && egress_on()) return outside(fd, ss, a, vp);
-  if (a == HOST_GATEWAY) { if (kept_in(fd)) return outside(fd, ss, a, vp); s->sin_addr.s_addr = htonl(0x7f000001); return 0; }
+  if (a == HOST_GATEWAY) { int in = kept_in(fd); if ((!in || egress_on()) && hidden_port(fd, vp)) return -111; if (in) return outside(fd, ss, a, vp); s->sin_addr.s_addr = htonl(0x7f000001); return 0; }
   if (a == 0 || (a >> 24) == 127) target = my_ip;
   else if (is_vnet(a)) target = a;
   else return kept_in(fd) ? outside(fd, ss, a, vp) : 0;  // the outside world
-  if (!reach_ok(target)) return -ENETUNREACH_L;
+  if (!reach_ok(fd, target)) return -ENETUNREACH_L;
   int hp = reg_get(sock_proto(fd), target, vp);
   if (hp < 0 && strcmp(sock_proto(fd), "udp")) return -111;
   if (hp < 0) { if (!kept_in(fd)) return 0; hp = NOBODY; }  // as above
@@ -266,6 +329,23 @@ static int asked(int fd) {
   int on = 0;
   socklen_t l = sizeof on;
   return !getsockopt(fd, SOL_SOCKET, SO_USELOOPBACK, &on, &l) && on;
+}
+// the guest's port published at the Mac's port hport on every address, 0 for none
+static int any_port(int hport) {
+  for (int i = 0; i < npub; i++) if (pubs[i].any && pubs[i].hport == hport) return pubs[i].vport;
+  return 0;
+}
+// (not a listener the guest keeps to its own loopback)
+static int everywhere(int fd, int vport, int hport, uint32_t a, int lo6) {
+  int any = 0;
+  for (int i = 0; i < npub && hport; i++) any |= pubs[i].any && pubs[i].hport == hport && pubs[i].vport == vport;
+  return any && !lo6 && (a >> 24) != 127 && !strcmp(sock_proto(fd), "tcp");
+}
+// the Mac's port the guest's is published at, 0 for none: one alone, of several the one on every address first
+static int host_port(int vport) {
+  int hp = 0;
+  for (int i = 0; i < npub && vport; i++) if (pubs[i].vport == vport) { hp = pubs[i].hport; if (pubs[i].any) break; }
+  return hp;
 }
 int64_t net_bind(int fd, struct sockaddr_storage *ss, socklen_t dl) {
   if (!net_dir[0]) {  // a wildcard listener stays on loopback, never on the Mac's interfaces
@@ -295,8 +375,7 @@ int64_t net_bind(int fd, struct sockaddr_storage *ss, socklen_t dl) {
       a = ntohl(a);
       if (!(a == 0 || (a >> 24) == 127 || a == my_ip)) return -99;
     } else if (!(IN6_IS_ADDR_UNSPECIFIED(&s6->sin6_addr) || IN6_IS_ADDR_LOOPBACK(&s6->sin6_addr))) return -99;
-    int vp = ntohs(s6->sin6_port), hp = 0, ss_lo6 = IN6_IS_ADDR_LOOPBACK(&s6->sin6_addr);
-    for (int i = 0; i < npub; i++) if (pubs[i].vport == vp && vp) hp = pubs[i].hport;
+    int vp = ntohs(s6->sin6_port), hp = host_port(vp), ss_lo6 = IN6_IS_ADDR_LOOPBACK(&s6->sin6_addr);
     // IPV6_V6ONLY asked (epmd's, beside an IPv4 socket on the same port): IPv6 alone, as on Linux, so
     // on ::1 itself, in entries of its own (an IPv4 connect reaches the IPv4 socket, an IPv6 one this)
     int v6only = 0;
@@ -319,10 +398,12 @@ int64_t net_bind(int fd, struct sockaddr_storage *ss, socklen_t dl) {
     int off = 0;
     setsockopt(fd, IPPROTO_IPV6, IPV6_V6ONLY, &off, sizeof off);
     memset(&s6->sin6_addr, 0, 16); s6->sin6_addr.s6_addr[10] = s6->sin6_addr.s6_addr[11] = 0xff;
-    s6->sin6_addr.s6_addr[12] = 127; s6->sin6_addr.s6_addr[15] = 1; s6->sin6_port = htons(hp);
+    if (!everywhere(fd, vp, hp, a, ss_lo6)) { s6->sin6_addr.s6_addr[12] = 127; s6->sin6_addr.s6_addr[15] = 1; }
+    s6->sin6_port = htons(hp);
     if (bind(fd, (void *)s6, sizeof *s6) < 0) {
       // the IPv4 socket of the same port holds the published one: this one takes a free port
       if (!(hp && errno == EADDRINUSE)) return R(-1);
+      s6->sin6_addr.s6_addr[12] = 127; s6->sin6_addr.s6_addr[15] = 1;
       s6->sin6_port = 0;
       if (bind(fd, (void *)s6, sizeof *s6) < 0) return R(-1);
     }
@@ -336,11 +417,11 @@ int64_t net_bind(int fd, struct sockaddr_storage *ss, socklen_t dl) {
   struct sockaddr_in *s = (void *)ss;
   uint32_t a = ntohl(s->sin_addr.s_addr); int vp = ntohs(s->sin_port);
   if (!(a == 0 || (a >> 24) == 127 || a == my_ip)) return -99;
-  int hp = 0;
-  for (int i = 0; i < npub; i++) if (pubs[i].vport == vp && vp) hp = pubs[i].hport;
-  s->sin_addr.s_addr = htonl(0x7f000001); s->sin_port = htons(hp);
+  int hp = host_port(vp);
+  s->sin_addr.s_addr = htonl(everywhere(fd, vp, hp, a, 0) ? INADDR_ANY : 0x7f000001); s->sin_port = htons(hp);
   if (bind(fd, (void *)s, dl) < 0) {
     if (!(hp && errno == EADDRINUSE)) return R(-1);  // as above, the other family holds it
+    s->sin_addr.s_addr = htonl(0x7f000001);
     s->sin_port = 0;
     if (bind(fd, (void *)s, dl) < 0) return R(-1);
   }
@@ -406,7 +487,9 @@ static void engine_rows(FILE *f, int v6, pid_t pid, int *sl) {
     else { w[2] = htonl(0xffff); w[3] = in->insi_laddr.ina_46.i46a_addr4.s_addr; }  // bound to a v4-mapped address: kept as IPv4
     // where net_bind placed it (loopback, v4-mapped for v6), the guest's port and address; else (no
     // virtual network, or a wildcard port 0 it leaves as asked) the socket's own
-    int placed = net_dir[0] && (v6 ? w[0] == 0 && w[1] == 0 && w[2] == htonl(0xffff) && w[3] == htonl(0x7f000001) : w[0] == htonl(0x7f000001));
+    // (or on every address, for a port published so)
+    uint32_t at = w[v6 ? 3 : 0];
+    int placed = net_dir[0] && (at == htonl(0x7f000001) || !at) && (!v6 || (w[0] == 0 && w[1] == 0 && w[2] == htonl(0xffff)));
     int was_asked = (si.psi.soi_options & SO_USELOOPBACK) != 0;  // (net_asked)
     if (placed && !reg_rev("tcp", hp, &ra, &vp, NULL)) {
       memset(w, 0, sizeof w);
@@ -478,6 +561,23 @@ void net_view(int fd, struct sockaddr_storage *ss, int local) {
       uint32_t a;
       memcpy(&a, to + (fam == AF_INET6 ? 12 : 0), 4);
       if (fam) set_v4(ss, ntohl(a), aport);
+      return;
+    }
+  }
+  if (local && (ss->ss_family == AF_INET || ss->ss_family == AF_INET6) && !on_loopback(ss) && !strcmp(sock_proto(fd), "tcp")) {  // a port published on every address of the Mac's, or a connection to it: the guest's port
+    int v6 = ss->ss_family == AF_INET6, vport = any_port(ntohs(v6 ? ((struct sockaddr_in6 *)ss)->sin6_port : ((struct sockaddr_in *)ss)->sin_port)), vp;
+    uint32_t a = 1;
+    if (!v6) a = ((struct sockaddr_in *)ss)->sin_addr.s_addr;
+    else if (IN6_IS_ADDR_V4MAPPED(&((struct sockaddr_in6 *)ss)->sin6_addr)) memcpy(&a, ((struct sockaddr_in6 *)ss)->sin6_addr.s6_addr + 12, 4);
+    else if (IN6_IS_ADDR_UNSPECIFIED(&((struct sockaddr_in6 *)ss)->sin6_addr)) a = 0;
+    else vport = 0;
+    if (vport) {
+      // a listener: the address the guest gave; a connection: the container's
+      uint32_t to = 0;
+      if (!reg_rev("tcp", v6 ? ntohs(((struct sockaddr_in6 *)ss)->sin6_port) : ntohs(((struct sockaddr_in *)ss)->sin_port), &to, &vp, NULL)) vport = vp;
+      if (a) to = my_ip;
+      set_v4(ss, to, vport);
+      if (v6 && !to) ((struct sockaddr_in6 *)ss)->sin6_addr = in6addr_any;
       return;
     }
   }

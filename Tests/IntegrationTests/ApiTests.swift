@@ -436,18 +436,68 @@ import Testing
         let refused = command("log", "--refused", "eg-client").stdout
         #expect(refused.contains("refused  1.1.1.1:443") && !refused.contains("connected"))
 
-        // an ordinary network joined while it runs: out freely, to the Mac and to containers of any network; and
+        // an ordinary network joined while it runs: out freely, to the Mac and to that network's containers; and
         // back to its list when it leaves
-        #expect(try Self.call("POST", "/containers/create?name=eg-other", ["Image": "alpine:3.22", "Cmd": ["nc", "-lk", "-p", "8080", "-e", "echo", "hi"]]).status == 201)
+        let open: [String: Any] = ["Image": "alpine:3.22", "Cmd": ["nc", "-lk", "-p", "8080", "-e", "echo", "hi"], "HostConfig": ["NetworkMode": "eg-open"]]
+        #expect(try Self.call("POST", "/containers/create?name=eg-other", open).status == 201)
         #expect(try Self.call("POST", "/containers/eg-other/start").status == 204)
         let other = (try Self.json("GET", "/containers/eg-other/json")["NetworkSettings"] as? [String: Any])?["IPAddress"] as? String ?? ""
         #expect(try sh("nc -z -w 5 \(other) 8080") != 0)
+        // nor by the Mac's port behind it, which the list allows
+        let record = try "\(Self.resolvedHome())/net/api/ports/tcp-\(other)-8080"
+        for _ in 0..<50 where !FileManager.default.fileExists(atPath: record) { usleep(100_000) }
+        let behind = try String(contentsOfFile: record, encoding: .utf8).split(separator: " ")[0]
+        #expect(command("allow", "eg-one", "host.docker.internal:\(behind)").status == 0)
+        #expect(try sh("nc -w 5 host.docker.internal \(behind) | grep hi") != 0)
+        #expect(command("remove", "eg-one", "host.docker.internal:\(behind)").status == 0)
         #expect(try Self.call("POST", "/networks/eg-open/connect", ["Container": "eg-client"]).status == 200)
         #expect(try sh("nc -z -w 5 1.1.1.1 443 && nc -z -w 5 host.docker.internal \(macPort2) && nc -z -w 5 www.example.com 443 && nc -z -w 5 eg-web 8080") == 0)
         #expect(try sh("for i in $(seq 50); do nc -z \(other) 8080 && exit 0; sleep 0.1; done; exit 1") == 0)
         #expect(try Self.call("POST", "/networks/eg-open/disconnect", ["Container": "eg-client"]).status == 200)
         #expect(try sh("nc -z -w 5 1.1.1.1 443 || nc -z -w 5 \(other) 8080") != 0)
         #expect(try sh("nc -z -w 5 host.docker.internal \(macPort)") == 0)
+    }
+
+    // containers on networks of their own do not reach each other, by address or by the Mac's port behind one; a
+    // network shared, from then on, by the next connection. A published port is reached from any
+    @Test func networksApart() throws {
+        let server = try Self.startServer()
+        defer {
+            for n in ["ap-a", "ap-b"] { _ = try? Self.call("DELETE", "/containers/\(n)?force=1") }
+            for n in ["ap-one", "ap-two"] { _ = try? Self.call("DELETE", "/networks/\(n)") }
+            Self.stopServer(server)
+        }
+        try Self.alpine()
+        for n in ["ap-one", "ap-two"] { #expect(try Self.call("POST", "/networks/create", ["Name": n]).status == 201) }
+        let serve = "nc -lk -p 8080 -e echo hidden & nc -lk -p 8081 -e echo published & nc -u -l -p 8082 & wait"
+        let a: [String: Any] = [
+            "Image": "alpine:3.22", "Cmd": ["sh", "-c", serve],
+            "HostConfig": ["NetworkMode": "ap-one", "PortBindings": ["8081/tcp": [["HostIp": "0.0.0.0", "HostPort": ""]]]],
+        ]
+        #expect(try Self.call("POST", "/containers/create?name=ap-a", a).status == 201)
+        #expect(try Self.call("POST", "/containers/create?name=ap-b", ["Image": "alpine:3.22", "Cmd": ["sleep", "1000"], "HostConfig": ["NetworkMode": "ap-two"]]).status == 201)
+        for n in ["ap-a", "ap-b"] { #expect(try Self.call("POST", "/containers/\(n)/start").status == 204) }
+        func sh(_ name: String, _ script: String) throws -> String {
+            let id = try Self.json("POST", "/containers/\(name)/exec", ["Cmd": ["sh", "-c", script], "AttachStdout": true])["Id"] as? String ?? ""
+            return Fixture.words(try Self.hijack("/exec/\(id)/start", ["Detach": false, "Tty": false], stdin: "").map { $0.1 }.joined())
+        }
+        let settings = try #require(try Self.json("GET", "/containers/ap-a/json")["NetworkSettings"] as? [String: Any])
+        let ip = try #require(settings["IPAddress"] as? String)
+        let port = try #require(((settings["Ports"] as? [String: Any])?["8081/tcp"] as? [[String: String]])?.first?["HostPort"])
+        #expect(try sh("ap-a", "for i in $(seq 50); do nc -z 127.0.0.1 8080 && nc -z 127.0.0.1 8081 && break; sleep 0.1; done; nc 127.0.0.1 8080") == "hidden")
+        #expect(((settings["Ports"] as? [String: Any])?["8081/tcp"] as? [[String: String]])?.first?["HostIp"] == "0.0.0.0")
+        let behind = try String(contentsOfFile: "\(Self.resolvedHome())/net/api/ports/tcp-\(ip)-8080", encoding: .utf8).split(separator: " ")[0]
+        #expect(try sh("ap-b", "nc -w 3 \(ip) 8080 || echo no; nc -w 3 host.docker.internal \(behind) || echo no; nc -w 3 host.docker.internal \(port)") == "no no published")
+        #expect(try Self.call("POST", "/networks/ap-one/connect", ["Container": "ap-b"]).status == 200)
+        #expect(try sh("ap-b", "nc -w 3 \(ip) 8080") == "hidden")
+        #expect(try Self.call("POST", "/networks/ap-one/disconnect", ["Container": "ap-b"]).status == 200)
+        #expect(try sh("ap-b", "nc -w 3 \(ip) 8080 || echo no") == "no")
+
+        // published with an address, 0.0.0.0: at the Mac's others too, and the container sees its own port
+        #expect(Fixture.words(Fixture.run("/usr/bin/nc", ["127.0.0.1", port], timeout: 10).stdout) == "published")
+        // (macOS's firewall takes seconds over each connection there on a busy Mac)
+        if let lan = Fixture.lanAddress() { #expect(Fixture.words(Fixture.run("/usr/bin/nc", ["-w", "30", lan, port], timeout: 40).stdout) == "published") }
+        #expect(try sh("ap-a", "netstat -ltn | grep -c '0.0.0.0:8081 \\|:::8081 '") == "1")
     }
 
     // --link on the default bridge: the alias (and the linked container's name) resolves to it from the

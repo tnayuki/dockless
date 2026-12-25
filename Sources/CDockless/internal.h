@@ -379,4 +379,5 @@ int sys_mount_count(void);
 const char *sys_mount_host(int i, int *ro);
 void sys_set_hostname(const char *h);
 void sys_hostname(char *out, size_t n);
+int sys_net_public(int i);  // published port i's, when it is listened on at every address (0: on loopback; -1: no such)
 void sys_net_config(const char *dir, const char *ip, char **publish, int n);

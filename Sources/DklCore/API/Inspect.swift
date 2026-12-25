@@ -6,7 +6,7 @@ extension API {
     static func portsList(_ c: Ctr) -> [[String: Any]] {
         var out: [[String: Any]] = []
         let ports = published(c)
-        for p in ports { out.append(["IP": "0.0.0.0", "PrivatePort": p.guest, "PublicPort": p.host, "Type": p.proto]) }
+        for p in ports { out.append(["IP": p.any ? "0.0.0.0" : "127.0.0.1", "PrivatePort": p.guest, "PublicPort": p.host, "Type": p.proto]) }
         for k in (c.config["ExposedPorts"] as? [String: Any] ?? [:]).keys {
             let pp = k.split(separator: "/")
             if let g = Int(pp.first ?? ""), !ports.contains(where: { $0.guest == g }) { out.append(["PrivatePort": g, "Type": pp.count > 1 ? String(pp[1]) : "tcp"]) }
@@ -72,7 +72,7 @@ extension API {
         var ports: [String: Any] = [:]
         for p in published(c) {
             ports["\(p.guest)/\(p.proto)", default: [[String: String]]()] =
-                ((ports["\(p.guest)/\(p.proto)"] as? [[String: String]]) ?? []) + [["HostIp": "0.0.0.0", "HostPort": "\(p.host)"]]
+                ((ports["\(p.guest)/\(p.proto)"] as? [[String: String]]) ?? []) + [["HostIp": p.any ? "0.0.0.0" : "127.0.0.1", "HostPort": "\(p.host)"]]
         }
         for k in (c.config["ExposedPorts"] as? [String: Any] ?? [:]).keys where ports[k] == nil { ports[k] = NSNull() }
         var state: [String: Any] = [

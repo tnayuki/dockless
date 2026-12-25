@@ -62,7 +62,7 @@ docker run --rm -it -v "$PWD:/app" -w /app alpine:3.22 sh
 docker compose up -d  # in a project with a compose.yaml
 ```
 
-- **Ports** published with `-p 8080:80` are available at `127.0.0.1:8080`.
+- **Ports** published with `-p 8080:80` are available at `127.0.0.1:8080`. Use `-p 0.0.0.0:8080:80` to reach them from other machines.
   Use `host.docker.internal` to reach the Mac from a container.
 - **Arm64 images** run natively. Use `--platform linux/amd64` or
   `--platform linux/386` for [x86 images](docs/x86.md).

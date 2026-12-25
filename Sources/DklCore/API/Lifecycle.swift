@@ -125,8 +125,9 @@ extension API {
         let l = try launch(c)
         c.helped = l.args.prefix { $0 != c.rootfs }.contains("--egress")
         c.publishing = !portsToPublish(c).isEmpty
+        try writeReach()  // (no start without it: an engine that finds no file is kept from nobody)
         c.save()
-        rewriteHostsAround(c)
+        rewriteHostsAround(c, reach: false)  // (written above)
         var spec = MonitorSpec(args: l.args, env: l.env, cwd: l.cwd, log: c.log, state: c.statePath, socket: c.socket)
         spec.rootfs = c.rootfs
         spec.gpuDirectory = l.gpuDirectory

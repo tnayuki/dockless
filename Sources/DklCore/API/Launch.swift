@@ -96,7 +96,7 @@ extension API {
         a += try ulimits(c.hostConfig)  // (its execs' too, as runc gives an exec the container's)
         if keptIn(c) { a.append("--no-outbound") }
         if egress(c) != nil { a += ["--egress", egressFile(c), "--egress-log", Egress.log(c.cdir)] }
-        for p in portsToPublish(c) where p.proto == "tcp" { a += ["-p", "\(p.guest):\(p.host)"] }
+        for p in portsToPublish(c) where p.proto == "tcp" { a += ["-p", "\(p.guest):\(p.host)" + (p.any ? ":any" : "")] }
         for m in try mounts(c) { a += ["-v", m] }
         // HostConfig.Init (--init): the container's first process docker-init (tini), read-only at /sbin/docker-init as
         // Docker puts it there (its execs see it too), the command its child (not an exec's: Docker's runs beside it, as

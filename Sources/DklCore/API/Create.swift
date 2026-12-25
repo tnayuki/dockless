@@ -172,7 +172,7 @@ extension API {
                     repeat { h = try freePort() } while used.contains(h)
                 }
                 used.insert(h)
-                c.ports.append((g, pp.count > 1 ? String(pp[1]) : "tcp", h))
+                c.ports.append((g, pp.count > 1 ? String(pp[1]) : "tcp", h, bnd["HostIp"] as? String == "0.0.0.0"))
             }
         }
         do {

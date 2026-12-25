@@ -379,6 +379,38 @@ extension Engine {
             #expect(rm.load(fromByteOffset: 8, as: UInt32.self) == 12)
         }
 
+        // ports published on every address of the Mac's: listened on there, but by what the guest keeps to its own
+        // loopback; and the guest sees the address it gave
+        @Test func portsPublishedOnEveryAddress() throws {
+            let b = Box()
+            let net = b.base + "/net"
+            mkdir(net, 0o755)
+            let host = (0..<4).map { _ in freePort() }
+            var publish = [strdup("80:\(host[0]):any"), strdup("81:\(host[1]):any"), strdup("82:\(host[2]):any"), strdup("82:\(host[3])")]
+            sys_net_config(net, "10.89.0.5", &publish, 4)
+            defer { dkl_test_net_reset() }
+            for p in publish { free(p) }
+            func address(_ fd: Int32) -> UInt32 {
+                var a = sockaddr_in()
+                var l: socklen_t = 16
+                withUnsafeMutablePointer(to: &a) { $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { _ = getsockname(fd, $0, &l) } }
+                return UInt32(bigEndian: a.sin_addr.s_addr)
+            }
+            let name = b.buf(16)
+            for (ip, guest, real, at) in [("127.0.0.1", 80, 0, 0x7f00_0001), ("10.89.0.5", 81, 1, 0), ("0.0.0.0", 82, 2, 0)] as [(String, UInt16, Int, UInt32)] {
+                let s = socketFd(2, 1)
+                #expect(sys(200, reg(s), b.sin(ip, guest), 16) == 0 && sys(201, reg(s), 4) == 0)
+                #expect(hostPort(s) == host[real] && address(s) == at, "\(ip)")
+                #expect(sys(204, reg(s), addr(name), b.u32(16)) == 0)
+                if ip != "127.0.0.1" {
+                    #expect(port(name) == guest && UInt32(bigEndian: name.load(fromByteOffset: 4, as: UInt32.self)) == (at == 0 && guest == 81 ? 0x0A59_0005 : 0))
+                }
+            }
+            var out = [CChar](repeating: 0, count: 4096)
+            let rows = proc_path("/proc/net/tcp", &out, 1) == 0 ? b.text(str(out)) ?? "" : ""
+            #expect(rows.contains("0500590A:0051") && rows.contains("00000000:0052") && rows.contains("0100007F:0050"), "\(rows)")
+        }
+
         @Test func theVirtualNetworkRegistersAndTranslates() throws {
             let b = Box()
             let net = b.base + "/net"
@@ -527,14 +559,33 @@ extension Engine {
             for ip in outside { #expect(dest(ip, 443).0 == -101, "\(ip)") }
             usleep(150_000)
             #expect(dest("8.8.8.8", 53, udp: true).0 == -101)
-            // the file only for another engine at this address, started kept in: this one out as before
-            file("reach/10.89.0.5", "outside\n10.89.0.50\n")
+            // on a network that leads outside: out, and to those of its networks alone
+            file("reach/10.89.0.5", "outside\n10.89.0.6\n")
             usleep(150_000)
             for ip in outside { #expect(dest(ip, 443).0 == 0, "\(ip)") }
-            #expect(dest("10.89.0.7", 80).0 == 0)
-            file("reach/10.89.0.7", "outside\n10.89.0.50\n")
-            #expect(dest("10.89.0.7", 80).0 == 0)
-            unlink(net + "/reach/10.89.0.7")
+            #expect(dest("10.89.0.6", 80).0 == 0 && dest("10.89.0.7", 80).0 == -101 && dest("::ffff:10.89.0.7", 80).0 == -101)
+            // the Mac's own ports are reached there; a container's that is not published is none of them
+            func record(_ port: UInt16, _ published: Int) { file("rev/tcp-\(port)", "0 80 \(0x0A59_0007) \(getpid()) \(start) \(published)\n") }
+            var info = proc_bsdinfo()
+            #expect(proc_pidinfo(getpid(), PROC_PIDTBSDINFO, 0, &info, Int32(MemoryLayout<proc_bsdinfo>.size)) > 0)
+            let start = info.pbi_start_tvsec * 1_000_000 + info.pbi_start_tvusec
+            let listener = socket(AF_INET, SOCK_STREAM, 0)
+            defer { close(listener) }
+            var me = sockaddr_in(sin_len: 16, sin_family: 2, sin_port: 0, sin_addr: in_addr(s_addr: INADDR_LOOPBACK.bigEndian), sin_zero: (0, 0, 0, 0, 0, 0, 0, 0))
+            var size: socklen_t = 16
+            withUnsafeMutablePointer(to: &me) { p in
+                p.withMemoryRebound(to: sockaddr.self, capacity: 1) { #expect(bind(listener, $0, 16) == 0 && listen(listener, 1) == 0 && getsockname(listener, $0, &size) == 0) }
+            }
+            let hidden = UInt16(bigEndian: me.sin_port)
+            record(hidden, 0)
+            record(6008, 1)
+            record(6010, 0)  // (closed since: the port is the Mac's again)
+            for host in ["10.89.255.254", "::ffff:10.89.255.254"] {
+                #expect(dest(host, hidden).0 == -111 && dest(host, 6008).0 == 0 && dest(host, 6009).0 == 0 && dest(host, 6010).0 == 0, "\(host)")
+            }
+            // changed in place of the file kept, by one of the same length
+            file("reach/10.89.0.5", "outside\n10.89.0.7\n")
+            #expect(dest("10.89.0.6", 80).0 == -101 && dest("10.89.0.7", 80).0 == 0)
             file("reach/10.89.0.5", "outside\n10.89.0.6\n")
             // started kept in, with its file and without
             sys_net_close()

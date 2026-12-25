@@ -312,6 +312,21 @@ enum Fixture {
         return run(binary, ["run"] + options + [root] + argv, timeout: timeout, env: env)
     }
 
+    // an address of the Mac's other than loopback, if it is on a network
+    static func lanAddress() -> String? {
+        var list: UnsafeMutablePointer<ifaddrs>?
+        guard getifaddrs(&list) == 0 else { return nil }
+        defer { freeifaddrs(list) }
+        for i in sequence(first: list, next: { $0?.pointee.ifa_next }) {
+            guard let i, let a = i.pointee.ifa_addr, a.pointee.sa_family == UInt8(AF_INET), i.pointee.ifa_flags & UInt32(IFF_LOOPBACK | IFF_POINTOPOINT) == 0 else { continue }
+            let name = withUnsafeTemporaryAllocation(of: CChar.self, capacity: 64) { b in
+                getnameinfo(a, 16, b.baseAddress, 64, nil, 0, NI_NUMERICHOST) == 0 ? String(cString: b.baseAddress!) : nil
+            }
+            if let name { return name }
+        }
+        return nil
+    }
+
     // dockless run [options] ROOTFS ARGV... on a pseudo-terminal of its own, as a shell in a terminal window
     // is (the session leader, the terminal its controlling one), driven by steps: typing, waiting for
     // output (searched from where the last wait matched), resizing, pausing (a key typed while a shell

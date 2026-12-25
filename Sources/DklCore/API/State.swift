@@ -194,7 +194,10 @@ final class Ctr: @unchecked Sendable {
     let mounts: [ContainerMount]
     var networks: [String: Endpoint] = [:]
     var ip = ""
-    var ports: [(guest: Int, proto: String, host: Int)] = []
+    // (any: asked for with -p 0.0.0.0:..., at every address of the Mac's, so that other machines reach it. One given
+    // without an address stays on loopback, unlike Docker's)
+    typealias Port = (guest: Int, proto: String, host: Int, any: Bool)
+    var ports: [Port] = []
     var publishing = true  // its last start gave its engine its ports to publish
     var helped = false  // its last start gave its engine an egress helper (CDockless/egress.c)
     var removing = false
@@ -267,7 +270,7 @@ final class Ctr: @unchecked Sendable {
         [
             "Id": id, "Name": name, "Created": created, "Image": image, "ImageID": imageID, "Config": config, "HostConfig": hostConfig,
             "Networks": networks.mapValues { ["Aliases": $0.aliases, "EndpointID": $0.endpoint] }, "IP": ip, "NoneKept": true, "Helped": helped, "Publishing": publishing,
-            "Ports": ports.map { ["guest": $0.guest, "proto": $0.proto, "host": $0.host] },
+            "Ports": ports.map { ["guest": $0.guest, "proto": $0.proto, "host": $0.host, "any": $0.any] },
         ]
     }
     // a container by id, id prefix or name, from the store: for a command, with no server
@@ -280,7 +283,12 @@ final class Ctr: @unchecked Sendable {
         guard m.count == 1 else { throw Failure(m.isEmpty ? "No such container: \(r)" : "\(r): more than one container") }
         return m[0]
     }
-    func save() { API.save(record, "\(API.dir)/containers/\(id).json") }
+    func save() {
+        let path = "\(API.dir)/containers/\(id).json"
+        API.save(record, path)
+        // (AutoRemove's monitor takes the container's directory first, its record last: one written after that goes too)
+        if !Store.isDir(cdir) { unlink(path) }
+    }
     static func from(_ r: [String: Any]) -> Ctr? {
         guard let id = r["Id"] as? String, let name = r["Name"] as? String else { return nil }
         let c = Ctr(
@@ -297,7 +305,7 @@ final class Ctr: @unchecked Sendable {
         c.publishing = r["Publishing"] as? Bool ?? true
         c.ports = (r["Ports"] as? [[String: Any]] ?? []).compactMap { p in
             guard let g = p["guest"] as? Int, let h = p["host"] as? Int else { return nil }
-            return (g, p["proto"] as? String ?? "tcp", h)
+            return (g, p["proto"] as? String ?? "tcp", h, p["any"] as? Bool ?? false)
         }
         return c
     }
@@ -365,7 +373,7 @@ extension API {
 
     // lock held: each container's /etc/hosts, from the networks it is on (the default bridge names no
     // one, as Docker's does not)
-    static func writeHosts(_ only: Set<String>? = nil) {
+    static func writeHosts(_ only: Set<String>? = nil, reach: Bool = true) {
         Store.mkdirs(netDir)
         for c in containers.values where only == nil || only!.contains(c.id) {
             var lines = ["127.0.0.1\tlocalhost", "::1\tlocalhost ip6-localhost ip6-loopback"]
@@ -406,7 +414,7 @@ extension API {
             }
             try? (lines.joined(separator: "\n") + "\n").write(toFile: "\(netDir)/hosts.\(c.short)", atomically: true, encoding: .utf8)
         }
-        do { try writeReach() } catch { warn("dockless: \((error as? APIError)?.message ?? "\(error)")") }
+        if reach { do { try writeReach() } catch { warn("dockless: \((error as? APIError)?.message ?? "\(error)")") } }
     }
     // lock held: the container whose network c has: its own, or the one --network container:NAME named at the create
     // (by its id, kept since then: the name may be another container's by now; its own once it took over)
@@ -418,8 +426,7 @@ extension API {
         for s in containers.values where s.hostConfig[ownerKey] as? String == owner ?? c.id {
             s.hostConfig[ownerKey] = c.id
             if s !== c { s.networks = Dictionary(uniqueKeysWithValues: c.networks.keys.map { ($0, s.networks[$0] ?? Endpoint()) }) }
-            // (one AutoRemove took meanwhile: its record not made again)
-            if !s.removing, Store.exists("\(dir)/containers/\(s.id).json") { s.save() }
+            if !s.removing { s.save() }
         }
     }
     // lock held: container id gone: one of those that shared its network has it from now on, for them all
@@ -453,15 +460,15 @@ extension API {
     static func keptIn(_ c: Ctr) -> Bool { !networkOwner(c).networks.keys.contains { network($0).map(leadsOutside) ?? false } }
     // lock held: the ports to publish at a start, none where Docker publishes none; and those published: a running
     // container's are the ones it started with, whatever networks it joined or left since
-    static func portsToPublish(_ c: Ctr) -> [(guest: Int, proto: String, host: Int)] {
+    static func portsToPublish(_ c: Ctr) -> [Ctr.Port] {
         networkOwner(c).networks.keys.contains { network($0).map(publishes) ?? false } ? c.ports : []
     }
-    static func published(_ c: Ctr) -> [(guest: Int, proto: String, host: Int)] {
+    static func published(_ c: Ctr) -> [Ctr.Port] {
         launched(c) ? (c.publishing ? c.ports : []) : portsToPublish(c)
     }
-    // lock held: reach/ADDRESS for each container kept in, the addresses of those it shares a network with
+    // lock held: reach/ADDRESS for each container, the addresses of those it shares a network with
     // (sys/net.c reads it at each connect, so a network connect or disconnect is seen at once). Containers sharing an
-    // address share its file, each engine open or closed as it started: "outside" in it, that the networks lead there
+    // address share its file. "outside" in it: one of its networks leads there
     // A file not written or not removed is an error, for a change of networks not to be taken for one applied. Rules not
     // written are taken away: their helper lets nothing through then
     static func writeReach() throws {
@@ -477,14 +484,12 @@ extension API {
         Store.mkdirs(d)
         let owners = containers.values.filter { !$0.ip.isEmpty && networkOwner($0) === $0 }
         var files = Set<String>()
-        let free = Set(owners.filter { !keptIn($0) }.map { $0.id })
-        let openedIPs = Set(containers.values.filter { opened($0) }.map { $0.ip })
-        for c in owners where !free.contains(c.id) || openedIPs.contains(c.ip) {
-            let nets = Set(c.networks.keys).subtracting(["none"])
-            // (one opened: its engine still goes by the list, which has every container not kept in then)
-            let peers = owners.filter { $0 !== c && (!nets.isDisjoint(with: $0.networks.keys) || free.contains(c.id) && free.contains($0.id)) }.map { $0.ip }.sorted()
+        var members: [String: Set<String>] = [:]  // (none aside: nobody meets there)
+        for c in owners { for n in c.networks.keys where n != "none" { members[n, default: []].insert(c.ip) } }
+        for c in owners {
+            let peers = c.networks.keys.reduce(into: Set<String>()) { $0.formUnion(members[$1] ?? []) }.subtracting([c.ip]).sorted()
             files.insert(c.ip)
-            let text = Data(((free.contains(c.id) ? ["outside"] : []) + peers).map { $0 + "\n" }.joined().utf8)
+            let text = Data(((keptIn(c) ? [] : ["outside"]) + peers).map { $0 + "\n" }.joined().utf8)
             if FileManager.default.contents(atPath: "\(d)/\(c.ip)") != text {
                 do { try text.write(to: URL(fileURLWithPath: "\(d)/\(c.ip)"), options: .atomic) } catch { failure = error }
             }
@@ -509,12 +514,12 @@ extension API {
         if let failure { throw APIError(500, "the containers' network rules cannot be written: \(failure.localizedDescription)") }
     }
     // lock held: the hosts files of c, of whoever shares a network with it and of whoever links to it
-    static func rewriteHostsAround(_ c: Ctr) {
+    static func rewriteHostsAround(_ c: Ctr, reach: Bool = true) {
         let nets = Set(c.networks.keys)
         writeHosts(
             Set(
                 containers.values.filter { o in o.id == c.id || !nets.isDisjoint(with: o.networks.keys) || links(o).contains { $0.id == c.id } }.map { $0.id }
-            ))
+            ), reach: reach)
     }
     // a container's links (--link NAME[:ALIAS]), as create resolved them: the linked container by id, so
     // a rename keeps it; network is the endpoint the link was asked on, nil for HostConfig's; host, one

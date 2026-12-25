@@ -126,7 +126,7 @@ too gives it full access.
 - dockless connects to the host after the program's own connect has succeeded. If the host
   cannot be reached, the program sees a connection reset.
 - A container started with a list can join and leave other networks while it runs, and
-  what it may reach changes at once. On an ordinary network it reaches everything except by UDP, until it is restarted.
+  what it may reach changes at once. On an ordinary network it reaches everything outside except by UDP, until it is restarted.
   A container started without outside access must be stopped first.
 - A container started on an ordinary network and a network with a list has full access and no use for the list.
   If it leaves the ordinary network while it runs, it reaches nothing outside, listed hosts included, until it is restarted.
@@ -232,11 +232,13 @@ epoll, are omitted. Builds print warnings after the affected `RUN` step.
 - macOS allows 128 VMs shared across hypervisor users. In practice, plan for
   about a hundred simultaneous containers at most.
 - Docker networks control which names and aliases appear in each container's
-  `/etc/hosts`. All containers share the `10.89.0.0/16` network and can reach
-  each other by address, except those [without outside access](#containers-without-outside-access) or with
-  [a list of allowed hosts](#allowing-only-some-hosts). The resolver uses the Mac's IPv4 name servers or public
+  `/etc/hosts`, and which containers it reaches. All addresses are in `10.89.0.0/16`. A container
+  on another network gets `ENETUNREACH`, where Docker drops the packets. The resolver uses the Mac's IPv4 name servers or public
   fallbacks. A file bind-mounted on `/etc/resolv.conf` or `/etc/hosts` replaces
-  the generated one, as in Docker. Published ports listen on loopback.
+  the generated one, as in Docker. Published ports listen on
+  loopback, unlike Docker's. `-p 0.0.0.0:8080:80` opens one to other machines (TCP over IPv4; macOS may
+  ask whether to accept incoming connections). Other addresses in `-p`
+  are ignored. `docker ps` and `docker port` show where a port really listens. A container port is published at one host port: of several, only one listens.
 - Stats omit network and block I/O. Events cover only the lifetime of the API server.
   [Image builds](builds.md) require the default `docker` driver.
 

@@ -328,7 +328,7 @@ enum Wire {
         let b = create("unit-k2", ["Cmd": ["true"], "HostConfig": ["NetworkMode": "unit-in"]])
         let open = create("unit-k3", ["Cmd": ["true"], "HostConfig": ["NetworkMode": "unit-out", "PortBindings": ports]])
         let shares = create("unit-k4", ["Cmd": ["true"], "HostConfig": ["NetworkMode": "container:unit-k1"]])
-        #expect(try reach(none) == [] && reach(a) == [ip(b)] && reach(b) == [ip(a)] && reach(open) == nil)
+        #expect(try reach(none) == [] && reach(a) == [ip(b)] && reach(b) == [ip(a)] && reach(open) == ["outside"])
         for id in [none, a, b, shares] { #expect(try args(id).contains("--no-outbound") && !args(id).contains("-p")) }
         #expect(try !args(open).contains("--no-outbound") && args(open).contains("-p"))
 
@@ -337,7 +337,7 @@ enum Wire {
 
         // on a network that leads outside too: out, and still met on the internal one
         #expect(Wire.call("POST", "/networks/unit-out/connect", ["Container": "unit-k2"]).status == 200)
-        #expect(try reach(b) == nil && reach(a) == [ip(b)] && !args(b).contains("--no-outbound"))
+        #expect(try reach(b) == ["outside"] + [ip(a), ip(open)].sorted() && reach(open) == ["outside", ip(b)] && reach(a) == [ip(b)] && !args(b).contains("--no-outbound"))
         #expect(Wire.call("POST", "/networks/unit-out/disconnect", ["Container": "unit-k2"]).status == 200)
         #expect(try reach(b) == [ip(a)] && args(b).contains("--no-outbound"))
         // off its last network: nobody
@@ -462,9 +462,9 @@ enum Wire {
         #expect(try API.networkOwner(#require(API.containers[forged])).id == forged && rules(forged) == "b.test web\n")
         remove("unit-sf")
 
-        // on an ordinary network too: a file for the engine that started kept in, whichever of them it is
+        // on an ordinary network too: the way out for each, by the helper for the one that started with a list
         #expect(Wire.call("POST", "/networks/bridge/connect", ["Container": "unit-so2"]).status == 200)
-        #expect(try reach(owner) == nil)
+        #expect(try reach(owner)?.hasPrefix("outside\n") == true)
         for id in [owner, sidecar] {
             do {
                 API.lock.lock()
@@ -1225,13 +1225,15 @@ enum Wire {
     }
 
     @Test func stateSurvivesARestartedServer() {
-        let id = create("unit-persist", ["Cmd": ["true"], "HostConfig": ["PortBindings": ["9000/tcp": [["HostPort": ""]]]]])
+        let ports = ["9000/tcp": [["HostIp": "0.0.0.0", "HostPort": ""], ["HostIp": "127.0.0.1", "HostPort": "19998"], ["HostPort": ""]]]
+        let id = create("unit-persist", ["Cmd": ["true"], "HostConfig": ["PortBindings": ports]])
         API.lock.lock()
         let c = API.containers[id]!
         API.containers[id] = nil
         API.loadContainers()
         let again = API.containers[id]
         API.lock.unlock()
+        #expect(again?.ports.map { $0.any } == [true, false, false])  // (each its own address)
         #expect(again?.name == "unit-persist" && again?.created == c.created && again?.ports.first?.host == c.ports.first?.host && again?.ip == c.ip)
         #expect(API.linuxSignal("sigterm") == 15 && API.linuxSignal("9") == 9 && API.linuxSignal("WINCH") == 28 && API.linuxSignal("SIGRTMIN+3") == 37)
         #expect(API.linuxSignal("RTMAX-1") == 63 && API.linuxSignal("65") == nil && API.linuxSignal("RTMIN+40") == nil && API.linuxSignal("NOPE") == nil)

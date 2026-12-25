@@ -82,6 +82,12 @@ void enter_sandbox(const char *rootdir, const char *self) {
            vcpu_translate ? "(allow dynamic-code-generation)" : "",
            qself, qself2, qroot, qroot2, qpriv, qnet, sys_net_closed() ? "localhost" : "*", qroot, qroot, qabs, qabs);
   if (pn < 0 || pn >= (int)sizeof prof) sandbox_fail("profile too long");
+  for (int k = 0, port; (port = sys_net_public(k)) >= 0; k++) {  // ports published on every address (-p 0.0.0.0:...)
+    char rule[160];
+    if (!port) continue;
+    snprintf(rule, sizeof rule, "(allow network-bind (local ip \"*:%d\"))(allow network-inbound (local ip \"*:%d\"))", port, port);
+    if (strlcat(prof, rule, sizeof prof) >= sizeof prof) sandbox_fail("profile too long");
+  }
   // the files dockless's own stdin, stdout and stderr were opened on (a shell's redirections, often outside
   // the container): already open, but fstat on them still asks the sandbox
   for (int k = 0; k < sys_mount_count(); k++) {  // bind mounts: their sources

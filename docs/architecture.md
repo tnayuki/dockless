@@ -158,19 +158,23 @@ mounted read-only still accepts connections.
   this profile.
 - The engine allows Unix sockets in the root and bind mounts. A container can
   make outgoing IP connections, including to the Mac at `10.89.255.254`.
-  Inbound connections are limited to loopback. Docker networks separate names,
-  but a container that knows another container's address can still reach it,
-  unless one of the two is kept in.
+  Inbound connections are limited to loopback, except to a port published with
+  `-p 0.0.0.0:...`, for which the profile opens that one port on every address.
+- Containers reach each other only on a network they share, by address too. They
+  connect through the Mac's loopback, and a Seatbelt rule cannot name one address,
+  so the [engine](../Sources/CDockless/sys/net.c) checks each destination and answers
+  `ENETUNREACH` for a container on another network. The server writes the addresses
+  a container may reach to `net/api/reach/ADDRESS`. The engine keeps the list in
+  memory and checks the file for changes at each connection, and at most ten times
+  a second for datagrams. Containers that share an address
+  (`--network container:NAME`) share its file. Through `10.89.255.254`, the engine
+  refuses Mac ports that are another container's unpublished sockets. The guest
+  cannot change the list, as root or with `--privileged`, but a guest that took
+  over its engine could reach every container.
 - A container on `--network none`, or on `--internal` networks alone, is kept in.
-  Its Seatbelt profile allows IP connections to loopback only. Containers reach
-  each other through loopback too, and a Seatbelt rule cannot name one address or
-  tell the Mac's programs apart, so the [engine](../Sources/CDockless/sys/net.c)
-  checks each destination: the Mac, and containers that share no network with it,
-  get `ENETUNREACH`. The server lists whom it may reach in `net/api/reach/ADDRESS`,
-  and the connecting engine reads the files of both addresses, so a container on
-  another network does not reach in either. Containers that share an address
-  (`--network container:NAME`) share its file. The guest cannot change
-  the profile or the file, as root or with `--privileged`. A guest that took over
+  Its Seatbelt profile allows IP connections to loopback only, and the engine
+  answers `ENETUNREACH` for the Mac too. The guest cannot change
+  the profile, as root or with `--privileged`. A guest that took over
   its engine could still reach the Mac's loopback, but not the outside.
   A Unix socket mounted into the container, such as the Docker socket, is a way out.
 - A container whose networks all [list what they allow](usage.md#allowing-only-some-hosts)
