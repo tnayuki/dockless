@@ -86,9 +86,9 @@ uint8_t hkind[HREF_MAX] = {0};  // 0: not looked at, 1: never makes a call wait 
 struct vsfds_entry vsfds[MAXSFD] = {0};
 int vsfd_of(int h) { for (int i = 0; i < MAXSFD; i++) if (vsfds[i].used && vsfds[i].rfd == h) return i; return -1; }
 
-// inotify on FSEvents: a host pipe that holds a byte while events are queued. The stream watches the
+// inotify on FSEvents: a host pipe that holds a byte while events are queued. The streams cover the
 // paths of the instance's watches (FSEvents is recursive; what is not a watched directory's own entry
-// or the watched path itself is dropped) and turns its per-file events into Linux records.
+// or the watched path itself is dropped) and their per-file events are turned into Linux records.
 vino_t vinos[MAXINO] = {0};
 dispatch_queue_t ino_queue = 0;
 int vino_of(int h) { for (int i = 0; i < MAXINO; i++) if (vinos[i].used && vinos[i].rfd == h) return i; return -1; }
@@ -255,18 +255,7 @@ void href_put(int h) {
   pidfd_closed_locked(h);
   mq_closed(h);
   int n = vino_of(h);
-  if (n >= 0) {
-    vino_t *v = &vinos[n];
-    pthread_mutex_lock(&v->lock);
-    if (v->stream) { FSEventStreamStop(v->stream); FSEventStreamInvalidate(v->stream); FSEventStreamRelease(v->stream); v->stream = NULL; }
-    if (v->timer) { dispatch_source_cancel(v->timer); dispatch_release(v->timer); v->timer = NULL; }
-    memset(v->posset, 0, sizeof v->posset);
-    for (ino_ev_t *e = v->head; e;) { ino_ev_t *x = e->next; free(e); e = x; }
-    for (int k = 0; k < v->nw; k++) { ino_unwatch(v, k); known_free(v, k); }
-    v->head = v->tail = NULL; v->queued = 0; v->used = 0; v->nw = 0;
-    close(v->wfd);
-    pthread_mutex_unlock(&v->lock);
-  }
+  if (n >= 0) ino_close(&vinos[n]);
   snd_closed(h); gpu_closed(h);
   int end = vm_pty_take(h);
   sys_close(h);

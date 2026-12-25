@@ -471,6 +471,17 @@ inodes. Watching an image entry first copies it up.
   no opens, reads or closes without a write (a write is `IN_MODIFY` and `IN_CLOSE_WRITE`), gives a rename's
   halves no cookie, and comes about 20 ms late. A change of the Mac's that FSEvents merges with one of the
   container's to the same file is left out with it.
+- **FSEvents' streams.** An inotify instance has one stream for each bind mount it watches, on the directory that
+  all its watches there are under (a watched file's directory). FSEvents is recursive, so a watch added under
+  that directory needs no new stream, and one removed leaves the stream until the mount's last watch goes. A
+  watch elsewhere in the mount widens the stream to the directory both are in, at most as often as the path is
+  deep. The wider stream starts before the old one stops. The old one is heard up to the event id of that moment
+  and the wider one after it, so a change is neither lost nor told twice. The old one stops
+  two seconds later, once FSEvents has handed over all it has for it. When no wider stream can be started, the
+  one there is stays, and the next watch added tries again. A watch takes only events after the id at the time it was added. That excludes
+  a change made well before, but not one some 10 ms before, whose id FSEvents has yet to give. The engine
+  looks up each path by its hash and drops what no watch covers, so changes elsewhere under the
+  directory cost it little. Watches in a root with APFS names in place work the same way, by their path alone.
 
 ### Rules
 

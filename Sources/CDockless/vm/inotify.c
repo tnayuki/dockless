@@ -3,8 +3,9 @@
 // that changes the store writes (sys/overlay.c; a write's and a last close's from vm/syscall.c and href_put).
 // In a tmpfs or bind mount, by the host inode, its events from the mount's ring (sys/tmpfs.c's hostev_event,
 // from vm/syscall.c's calls: opens, reads, writes, closes and every change), a watch counted there so that
-// nothing is written while none is. A bind mount's watch also has its path in the FSEvents stream, for what
+// nothing is written while none is. A bind mount's watch also has its path under an FSEvents stream, for what
 // the Mac or another process changes: the stream marks this process's own (MarkSelf), heard from the ring.
+// The streams outlive the watches' changes (ino_cover): one a mount, on the directory its watches are all under.
 #include "vm.h"
 
 static void ino_push(vino_t *v, int wd, uint32_t mask, uint32_t cookie, const char *name);
@@ -13,7 +14,7 @@ static void known_add(vino_t *v, int i, const char *name);
 static void known_del(vino_t *v, int i, int k);
 static void known_scan(vino_t *v, int i);
 static void ino_callback(ConstFSEventStreamRef ref, void *info, size_t n, void *paths, const FSEventStreamEventFlags flags[], const FSEventStreamEventId ids[]);
-static void ino_restart(vino_t *v);
+static void ino_timer(vino_t *v);
 
 static void ino_push(vino_t *v, int wd, uint32_t mask, uint32_t cookie, const char *name) {  // v->lock held
   ino_ev_t *l = v->tail;
@@ -46,7 +47,7 @@ static void known_add(vino_t *v, int i, const char *name) {
   v->w[i].known[v->w[i].nknown++] = strdup(name);
 }
 static void known_del(vino_t *v, int i, int k) { free(v->w[i].known[k]); v->w[i].known[k] = v->w[i].known[--v->w[i].nknown]; }
-void known_free(vino_t *v, int i) { for (int k = 0; k < v->w[i].nknown; k++) free(v->w[i].known[k]); free(v->w[i].known); v->w[i].known = NULL; v->w[i].nknown = v->w[i].capknown = 0; }
+static void known_free(vino_t *v, int i) { for (int k = 0; k < v->w[i].nknown; k++) free(v->w[i].known[k]); free(v->w[i].known); v->w[i].known = NULL; v->w[i].nknown = v->w[i].capknown = 0; }
 static void known_scan(vino_t *v, int i) {
   DIR *d = opendir(v->w[i].path);
   struct dirent *e;
@@ -54,17 +55,159 @@ static void known_scan(vino_t *v, int i) {
   if (d) closedir(d);
 }
 
-// ---- store watches (v->lock held)
-void ino_unwatch(vino_t *v, int i) {  // (a watch by inode: no longer counted on its tree)
-  if (v->w[i].ino) ov_ev_watch((int)(v->w[i].ino >> 40), -1);
+// ---- FSEvents streams (v->lock held)
+// Watches with a path are heard through a tree: a stream on the directory that all those of one mount (or of the
+// container's root) are under. FSEvents is recursive, so a watch added there needs no new stream, and none is stopped
+// until the tree's last watch goes. One added outside widens the tree to the directory both are in, at most as
+// often as the path is deep: the wider stream is started first, then the event id to change over at is taken, up
+// to which the old stream is heard and past which the new one, so that no change is lost between them or told twice.
+struct ino_stream {
+  struct ino_stream *next;  // the tree's one before
+  vino_t *v;
+  struct ino_tree *tree;    // NULL: heard no more
+  FSEventStreamRef ref;
+  uint64_t from, until;     // the events it is heard for, by id: past from, up to until
+};
+struct ino_tree {
+  struct ino_tree *next;
+  int key, n;               // whose watches (hostev_slot's, or below), and how many
+  char root[1024];
+  int behind;               // no stream on root could be started: tried again with the next watch
+  struct ino_stream *streams;  // the newest, then those being changed over from
+};
+#define TREE_ROOT (-1)  // paths in the container's root
+#define TREE_ELSE (-2)  // others: a tree for each not under one there is
+
+static dispatch_once_t ino_once;
+static void ino_queue_make(void *none) { (void)none; ino_queue = dispatch_queue_create("dockless.inotify", NULL); }
+
+// on ino_queue, where the callbacks run: none is under way, and none comes after
+static void stream_free(void *info) {
+  struct ino_stream *s = info;
+  pthread_mutex_lock(&s->v->lock);
+  if (s->tree) {
+    struct ino_stream **at = &s->tree->streams;
+    while (*at != s) at = &(*at)->next;
+    *at = s->next;
+  }
+  pthread_mutex_unlock(&s->v->lock);
+  FSEventStreamStop(s->ref);
+  FSEventStreamInvalidate(s->ref);
+  FSEventStreamRelease(s->ref);
+  free(s);
 }
-static void ino_forget(vino_t *v, int i) {  // the watch gone, as when its inode is (IN_IGNORED)
-  ino_push(v, v->w[i].wd, IN_IGNORED, 0, NULL);
-  ino_unwatch(v, i);
+static void stream_drain(void *info) {  // not on ino_queue: waits for the callbacks of all that has happened
+  struct ino_stream *s = info;
+  FSEventStreamFlushSync(s->ref);
+  dispatch_async_f(ino_queue, s, stream_free);
+}
+static int path_in(const char *path, const char *dir) {
+  size_t l = strlen(dir);
+  return !strcmp(dir, "/") || (!strncmp(path, dir, l) && (!path[l] || path[l] == '/'));
+}
+static void tree_listen(vino_t *v, struct ino_tree *t) {  // a stream on t's root, in place of what it has
+  struct ino_stream *s = calloc(1, sizeof *s), *old = t->streams;
+  CFStringRef dir = CFStringCreateWithCString(NULL, t->root, kCFStringEncodingUTF8);
+  CFArrayRef dirs = dir ? CFArrayCreate(NULL, (const void **)&dir, 1, &kCFTypeArrayCallBacks) : NULL;
+  FSEventStreamContext ctx = {0, s, NULL, NULL, NULL};
+  if (s && dirs)
+    s->ref = FSEventStreamCreate(NULL, ino_callback, &ctx, dirs, kFSEventStreamEventIdSinceNow, 0.02,
+                                 kFSEventStreamCreateFlagFileEvents | kFSEventStreamCreateFlagNoDefer | kFSEventStreamCreateFlagMarkSelf);
+  if (dirs) CFRelease(dirs);
+  if (dir) CFRelease(dir);
+  t->behind = 1;
+  if (!s || !s->ref) { free(s); return; }  // (what it has, if any, is kept)
+  s->v = v; s->tree = t; s->until = UINT64_MAX;
+  FSEventStreamSetDispatchQueue(s->ref, ino_queue);
+  if (!FSEventStreamStart(s->ref)) {
+    FSEventStreamInvalidate(s->ref);
+    FSEventStreamRelease(s->ref);
+    free(s);
+    return;
+  }
+  if (old) {  // (its last events are some 30 ms on their way)
+    old->until = s->from = FSEventsGetCurrentEventId();
+    dispatch_after_f(dispatch_time(DISPATCH_TIME_NOW, 2 * NSEC_PER_SEC), dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), old, stream_drain);
+  }
+  s->next = old;
+  t->streams = s;
+  t->behind = 0;
+}
+static void ino_cover(vino_t *v, int i, int key, int isdir) {  // watch i heard by its path, from now on
+  char dir[1024];
+  strlcpy(dir, v->w[i].path, sizeof dir);
+  char *cut = strrchr(dir, '/');
+  if (!isdir && cut && cut != dir) *cut = 0;  // a file: its directory
+  v->w[i].since = FSEventsGetCurrentEventId();  // (what a stream there already has yet to tell is not this watch's)
+  struct ino_tree *t = v->trees;
+  while (t && !(t->key == key && (key != TREE_ELSE || path_in(dir, t->root)))) t = t->next;
+  if (!t) {
+    if (!(t = calloc(1, sizeof *t))) return;
+    t->key = key;
+    t->next = v->trees;
+    v->trees = t;
+    strlcpy(t->root, dir, sizeof t->root);
+    t->behind = 1;
+  }
+  if (!path_in(dir, t->root)) {
+    size_t l = 0;  // the directory both are in
+    for (size_t k = 0; dir[k] && dir[k] == t->root[k]; k++) if (dir[k] == '/') l = k;
+    if (path_in(t->root, dir)) l = strlen(dir);
+    t->root[l ? l : 1] = 0;
+    t->behind = 1;
+  }
+  if (t->behind) tree_listen(v, t);
+  t->n++;
+  v->w[i].tree = t;
+}
+static void ino_uncover(vino_t *v, int i) {
+  struct ino_tree *t = v->w[i].tree, **at = &v->trees;
+  v->w[i].tree = NULL;
+  if (!t || --t->n) return;
+  for (struct ino_stream *s = t->streams, *next; s; s = next) {
+    next = s->next;
+    s->tree = NULL;
+    if (s == t->streams) dispatch_async_f(ino_queue, s, stream_free);  // (an older one is to be freed already)
+  }
+  while (*at != t) at = &(*at)->next;
+  *at = t->next;
+  free(t);
+}
+// a path's hash, never 0, and its directory's
+static uint32_t path_hash(const char *p, uint32_t *dir) {
+  uint32_t h = 2166136261u, d = 0;
+  for (; *p; p++) {
+    if (*p == '/') d = h | 1;
+    h = (h ^ (uint8_t)*p) * 16777619u;
+  }
+  if (dir) *dir = d;
+  return h | 1;
+}
+
+// ---- the watches (v->lock held)
+static void ino_drop(vino_t *v, int i) {  // watch i gone: the last in its place
+  if (v->w[i].ino) { ov_ev_watch((int)(v->w[i].ino >> 40), -1); v->ninos--; }
+  ino_uncover(v, i);
   known_free(v, i);
   v->w[i] = v->w[--v->nw];
+  v->ph[i] = v->ph[v->nw];
 }
-static void oneshot_sweep(vino_t *v) {  // (the stream and timer left as they are: rebuilt with the next change)
+void ino_close(vino_t *v) {
+  pthread_mutex_lock(&v->lock);
+  while (v->nw) ino_drop(v, v->nw - 1);
+  ino_timer(v);
+  for (ino_ev_t *e = v->head; e;) { ino_ev_t *x = e->next; free(e); e = x; }
+  v->head = v->tail = NULL; v->queued = 0; v->used = 0;
+  close(v->wfd);
+  pthread_mutex_unlock(&v->lock);
+}
+
+// ---- store watches (v->lock held)
+static void ino_forget(vino_t *v, int i) {  // the watch gone, as when its inode is (IN_IGNORED)
+  ino_push(v, v->w[i].wd, IN_IGNORED, 0, NULL);
+  ino_drop(v, i);
+}
+static void oneshot_sweep(vino_t *v) {  // (the timer left as it is, till the watches next change)
   for (int i = 0; i < v->nw; i++) if (v->w[i].mask == IN_ONESHOT) ino_forget(v, i--);
 }
 // what happened to inode ino itself (no name): to its watch, and to those on the directory it is named in
@@ -156,18 +299,24 @@ void ino_drain(void) {
 }
 
 static void ino_callback(ConstFSEventStreamRef ref, void *info, size_t n, void *paths, const FSEventStreamEventFlags flags[], const FSEventStreamEventId ids[]) {
-  (void)ref; (void)ids;
-  vino_t *v = info;
+  (void)ref;
+  struct ino_stream *s = info;
+  vino_t *v = s->v;
   char **ps = paths;
   pthread_mutex_lock(&v->lock);
-  for (size_t k = 0; k < n; k++) {
+  for (size_t k = 0; k < n && s->tree; k++) {  // (the tree goes with its last watch)
+    if (ids[k] <= s->from || ids[k] > s->until) continue;  // (another stream's of the tree to tell)
     const char *path = ps[k];
+    uint32_t dirh, h = path_hash(path, &dirh);
     FSEventStreamEventFlags f = flags[k];
     uint32_t isdir = (f & kFSEventStreamEventFlagItemIsDir) ? IN_ISDIR : 0;
     struct stat st;
-    int exists = !lstat(path, &st);
+    int looked = 0, exists = 0;
     for (int i = 0; i < v->nw; i++) {
-      if (v->w[i].ino && (!v->w[i].fse || (f & kFSEventStreamEventFlagOwnEvent))) continue;  // (a store's: by its events)
+      if (v->ph[i] != h && v->ph[i] != dirh) continue;
+      if (v->w[i].tree != s->tree || ids[k] <= v->w[i].since) continue;
+      if (v->w[i].fse && (f & kFSEventStreamEventFlagOwnEvent)) continue;  // (told by the mount's ring)
+      if (!looked) { looked = 1; exists = !lstat(path, &st); }
       const char *wp = v->w[i].path;
       size_t l = strlen(wp);
       uint32_t want = v->w[i].mask, m = 0;
@@ -198,50 +347,27 @@ static void ino_callback(ConstFSEventStreamRef ref, void *info, size_t n, void *
       if (exists && (f & (kFSEventStreamEventFlagItemInodeMetaMod | kFSEventStreamEventFlagItemChangeOwner | kFSEventStreamEventFlagItemXattrMod)) && !first) m |= IN_ATTRIB;
       if (first & want) ino_push(v, v->w[i].wd, first | isdir, 0, name);
       for (uint32_t bit = 1; bit < IN_ISDIR; bit <<= 1)
-        if ((m & want & bit)) ino_push(v, v->w[i].wd, bit | isdir, 0, name);
+        if (m & v->w[i].mask & bit) ino_push(v, v->w[i].wd, bit | isdir, 0, name);  // (an IN_ONESHOT watch's: until its first)
     }
   }
   oneshot_sweep(v);
   pthread_mutex_unlock(&v->lock);
 }
 
-// the stream follows the watch list: rebuilt when it changed (v->lock held)
-static void ino_restart(vino_t *v) {
-  if (v->stream) { FSEventStreamStop(v->stream); FSEventStreamInvalidate(v->stream); FSEventStreamRelease(v->stream); v->stream = NULL; }
-  if (!ino_queue) ino_queue = dispatch_queue_create("dockless.inotify", NULL);
-  int stores = 0, paths = 0;
-  for (int i = 0; i < v->nw; i++) { if (v->w[i].ino) stores = 1; if (!v->w[i].ino || v->w[i].fse) paths = 1; }
-  if (stores && !v->timer) {  // (the stores' events read every 20 ms, FSEvents' latency)
+// the stores' and mounts' events read every 20 ms, FSEvents' latency, while a watch is by inode (v->lock held)
+static void ino_timer(vino_t *v) {
+  if (v->ninos && !v->timer) {
     v->timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, ino_queue);
     dispatch_set_context(v->timer, v);
     dispatch_source_set_event_handler_f(v->timer, ino_tick);
     dispatch_source_set_timer(v->timer, dispatch_time(DISPATCH_TIME_NOW, 20 * NSEC_PER_MSEC), 20 * NSEC_PER_MSEC, 5 * NSEC_PER_MSEC);
     dispatch_resume(v->timer);
-  } else if (!stores && v->timer) {
+  } else if (!v->ninos && v->timer) {
     dispatch_source_cancel(v->timer);
     dispatch_release(v->timer);
     v->timer = NULL;
     memset(v->posset, 0, sizeof v->posset);
   }
-  if (!paths) return;
-  CFMutableArrayRef arr = CFArrayCreateMutable(NULL, 0, &kCFTypeArrayCallBacks);
-  for (int i = 0; i < v->nw; i++) {
-    if (v->w[i].ino && !v->w[i].fse) continue;
-    char dir[1024];
-    struct stat st;
-    strlcpy(dir, v->w[i].path, sizeof dir);
-    if (!stat(dir, &st) && !S_ISDIR(st.st_mode)) { char *s0 = strrchr(dir, '/'); if (s0 && s0 != dir) *s0 = 0; }  // a file: its directory
-    CFStringRef cs = CFStringCreateWithCString(NULL, dir, kCFStringEncodingUTF8);
-    CFArrayAppendValue(arr, cs);
-    CFRelease(cs);
-  }
-  FSEventStreamContext ctx = {0, v, NULL, NULL, NULL};
-  v->stream = FSEventStreamCreate(NULL, ino_callback, &ctx, arr, kFSEventStreamEventIdSinceNow, 0.02,
-                                  kFSEventStreamCreateFlagFileEvents | kFSEventStreamCreateFlagNoDefer | kFSEventStreamCreateFlagMarkSelf);
-  CFRelease(arr);
-  if (!v->stream) return;
-  FSEventStreamSetDispatchQueue(v->stream, ino_queue);
-  FSEventStreamStart(v->stream);
 }
 
 int64_t ino_init(proc_t *p, int flags) {
@@ -250,8 +376,11 @@ int64_t ino_init(proc_t *p, int flags) {
   if (i == MAXINO || pipe(pp)) return -24;
   fcntl(pp[0], F_SETFL, O_NONBLOCK); fcntl(pp[1], F_SETFL, O_NONBLOCK);
   vino_t *v = &vinos[i];
-  memset(v, 0, sizeof *v);
-  pthread_mutex_init(&v->lock, NULL);
+  dispatch_once_f(&ino_once, NULL, ino_queue_make);
+  if (!v->made) { pthread_mutex_init(&v->lock, NULL); v->made = 1; }
+  pthread_mutex_lock(&v->lock);
+  memset(v, 0, offsetof(vino_t, lock));
+  pthread_mutex_unlock(&v->lock);
   v->used = 1; v->rfd = pp[0]; v->wfd = pp[1]; v->fl = flags & 04000; v->next_wd = 1;
   pthread_mutex_lock(&proc_lock);
   int g = fd_install(p, pp[0], 0, (flags & 02000000) != 0);
@@ -259,7 +388,6 @@ int64_t ino_init(proc_t *p, int flags) {
   pthread_mutex_unlock(&proc_lock);
   if (g < 0) {  // (EMFILE: nothing kept)
     close(pp[0]); close(pp[1]);
-    pthread_mutex_destroy(&v->lock);
     v->used = 0;
   }
   return g;
@@ -293,10 +421,12 @@ int64_t ino_add(proc_t *p, int fd, const char *guest, uint32_t mask) {
         wd = v->next_wd++;
         memset(&v->w[v->nw], 0, sizeof v->w[v->nw]);
         v->w[v->nw].wd = wd; v->w[v->nw].mask = mask; v->w[v->nw].ino = ino;
+        v->ph[v->nw] = 0;
         v->nw++;
+        v->ninos++;
         ov_ev_watch(t, 1);
         if (t < 64 && !v->posset[t]) { v->pos[t] = ov_ev_head(t); v->posset[t] = 1; }
-        if (!v->timer) ino_restart(v);
+        ino_timer(v);
       }
       pthread_mutex_unlock(&v->lock);
       return wd;
@@ -322,15 +452,19 @@ int64_t ino_add(proc_t *p, int fd, const char *guest, uint32_t mask) {
       wd = v->next_wd++;
       memset(&v->w[v->nw], 0, sizeof v->w[v->nw]);
       v->w[v->nw].wd = wd; v->w[v->nw].mask = mask; v->w[v->nw].ino = ino;
+      v->ph[v->nw] = 0;
       if ((v->w[v->nw].fse = hostev_bind(tm))) {  // (and by its path, for the Mac's changes)
         if (!realpath(host, real)) strlcpy(real, host, sizeof real);
         strlcpy(v->w[v->nw].path, real, sizeof v->w[v->nw].path);
+        v->ph[v->nw] = path_hash(v->w[v->nw].path, NULL);
+        ino_cover(v, v->nw, tm, S_ISDIR(st.st_mode));
         if (S_ISDIR(st.st_mode)) known_scan(v, v->nw);
       }
       v->nw++;
+      v->ninos++;
       ov_ev_watch(t, 1);
       if (!v->posset[t]) { v->pos[t] = ov_ev_head(t); v->posset[t] = 1; }
-      if (!v->timer || hostev_bind(tm)) ino_restart(v);
+      ino_timer(v);
     }
     pthread_mutex_unlock(&v->lock);
     return wd;
@@ -343,11 +477,13 @@ int64_t ino_add(proc_t *p, int fd, const char *guest, uint32_t mask) {
   if (wd < 0) {
     if (v->nw == MAXWATCH) { pthread_mutex_unlock(&v->lock); return -28; }
     wd = v->next_wd++;
+    memset(&v->w[v->nw], 0, sizeof v->w[v->nw]);
     v->w[v->nw].wd = wd; v->w[v->nw].mask = mask; strlcpy(v->w[v->nw].path, real, sizeof v->w[v->nw].path);
-    v->w[v->nw].known = NULL; v->w[v->nw].nknown = v->w[v->nw].capknown = 0;
+    v->ph[v->nw] = path_hash(v->w[v->nw].path, NULL);
+    const char *root = sys_root_path();
+    ino_cover(v, v->nw, root && root[0] && path_in(real, root) ? TREE_ROOT : TREE_ELSE, S_ISDIR(st.st_mode));
     if (S_ISDIR(st.st_mode)) known_scan(v, v->nw);
     v->nw++;
-    ino_restart(v);
   }
   pthread_mutex_unlock(&v->lock);
   return wd;
@@ -364,11 +500,9 @@ int64_t ino_rm(proc_t *p, int fd, int wd) {
   int k;
   for (k = 0; k < v->nw && v->w[k].wd != wd; k++) {}
   if (k == v->nw) { pthread_mutex_unlock(&v->lock); return -EINVAL; }
-  ino_unwatch(v, k);
-  known_free(v, k);
-  v->w[k] = v->w[--v->nw];
+  ino_drop(v, k);
   ino_push(v, wd, IN_IGNORED, 0, NULL);
-  ino_restart(v);
+  ino_timer(v);
   pthread_mutex_unlock(&v->lock);
   return 0;
 }

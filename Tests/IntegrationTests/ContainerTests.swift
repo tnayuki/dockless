@@ -207,6 +207,55 @@ import Testing
         #expect(r.status == 0 && r.stdout == "events C:ready CW:ready C:sock C:mac M:mac CW:mac MF:mac MT:mac2 D:mac2 C:done\n", "\(r.stdout) \(r.stderr)")
     }
 
+    // many watches in a bind mount, the Mac changing what is watched while more are added (Guest/manywatch.c): each
+    // change told, once, and none from before a watch
+    @Test(.timeLimit(.minutes(1))) func bindMountChangedWhileWatchesAreAdded() throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: dir.appendingPathComponent("x/y"), withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        try Data("a".utf8).write(to: dir.appendingPathComponent("file"))
+        let count = 600
+        func place(_ i: Int) -> String { dir.path + (i < count / 3 ? "/x/y/d\(i)" : i < 2 * count / 3 ? "/x/d\(i)" : "/d\(i)") }
+        func add(_ path: String, _ text: String = "x") {  // (in place: createFile's renames a copy in)
+            let h = open(path, O_CREAT | O_WRONLY | O_APPEND, 0o644)
+            write(h, text, text.utf8.count)
+            close(h)
+        }
+        final class Made: @unchecked Sendable { var n = 0 }
+        let made = Made()
+        let ended = DispatchSemaphore(value: 0)
+        let root = dir.path
+        Thread {  // (not GCD's global queue, which the tests' blocked threads can starve: Fixture.run)
+            defer { ended.signal() }
+            let end = Date().addingTimeInterval(40)
+            var last = -1
+            while last < count - 1, Date() < end {  // the directory watched last, as soon as it is
+                var n: Int32 = 0
+                let h = open("\(root)/progress", O_RDONLY)
+                if h < 0 || read(h, &n, 4) != 4 { n = 0 }
+                if h >= 0 { close(h) }
+                if Int(n) - 1 == last || n == 0 {
+                    usleep(100)
+                    continue
+                }
+                last = Int(n) - 1
+                add("\(place(last))/m")
+                made.n += 1
+            }
+            add("\(place(0))/done")
+            while access("\(root)/again", F_OK) != 0, Date() < end { usleep(10_000) }
+            for (path, text) in [("\(place(0))/once", "x"), ("\(place(0))/spent", "x"), ("\(root)/file", "x"), ("\(place(count - 1))/last", "")] {
+                usleep(200_000)
+                add(path, text)
+            }
+        }.start()
+        let r = try F.dockless(["/tmp/dockless-tests/manywatch"], options: ["-v", "\(dir.path):/t"], timeout: 50)
+        ended.wait()
+        #expect(made.n > 50, "\(made.n) made")
+        let want = "told \(made.n) again 0\nagain 0:Conce 0:I 1:M 599:Clast\n"
+        #expect(r.status == 0 && r.stdout == want, "\(made.n) made: \(r.stdout) \(r.stderr)")
+    }
+
     @Test(arguments: ["addrform", "addrform-amd64", "addrform-i386"]) func ipv6AddressForm(_ guest: String) throws {
         let net = "\(F.data)/net-\(guest)-\(UUID().uuidString)"
         try FileManager.default.createDirectory(atPath: net, withIntermediateDirectories: true)

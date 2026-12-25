@@ -299,17 +299,20 @@ typedef struct files { int users, n; int *host; uint8_t *cloexec; int pins; } fi
 typedef struct ino_ev { struct ino_ev *next; int wd; uint32_t mask, cookie; char name[256]; } ino_ev_t;
 typedef struct {
   int used, rfd, wfd, fl, next_wd, dirty;  // fl: the guest's file status flags (O_NONBLOCK, ...); atomic
-  int nw;
+  int nw, ninos;  // watches, and those by inode
   // host paths, resolved; entries seen. Or (ino set) a name store's inode, tagged with its tree (sys/overlay.c),
-  // or a tmpfs or bind mount's host inode; a bind mount's (fse) with its path too, for the Mac's own changes
-  struct { int wd; uint32_t mask; char path[1024]; char **known; int nknown, capknown; uint64_t ino; int fse; } w[MAXWATCH];
+  // or a tmpfs or bind mount's host inode; a bind mount's (fse) with its path too, for the Mac's own changes.
+  // With a path: the tree whose stream it hears, from the event after since on
+  struct { int wd; uint32_t mask; char path[1024]; char **known; int nknown, capknown; uint64_t ino; int fse; struct ino_tree *tree; uint64_t since; } w[MAXWATCH];
+  uint32_t ph[MAXWATCH];  // each watch's path hashed (0: none), side by side: an FSEvents path looked up
+  struct ino_tree *trees;
   ino_ev_t *head, *tail;
   int queued;
-  FSEventStreamRef stream;
   dispatch_source_t timer;  // with store watches: their stores' events read
   uint64_t pos[128];        // (each store's next event to read, a tmpfs mount's from OV_TMP_T; posset: read from)
   uint8_t posset[128];
-  pthread_mutex_t lock;
+  pthread_mutex_t lock;  // made with the slot's first instance and kept, with what follows it: a callback of a closed one may still take it
+  int made;
 } vino_t;
 
 struct proc {
@@ -802,8 +805,7 @@ void mq_closed(int h);        // the last reference to host fd h gone (proc_lock
 int mq_is(int h);
 void ipc_proc_print(FILE *f, int sem);  // /proc/sysvipc's msg (0) and sem (1)
 void shm_proc_print(FILE *f);           // and its shm (vm/shm.c)
-void known_free(vino_t *v, int i);
-void ino_unwatch(vino_t *v, int i);
+void ino_close(vino_t *v);  // the instance's last descriptor closed (proc_lock held)
 int64_t ino_init(proc_t *p, int flags);
 int64_t ino_add(proc_t *p, int fd, const char *guest, uint32_t mask);
 int64_t ino_rm(proc_t *p, int fd, int wd);
