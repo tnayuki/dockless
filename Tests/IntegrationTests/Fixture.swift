@@ -61,7 +61,7 @@ enum Fixture {
                 "filecalls", "synccalls", "proccalls", "memcalls", "sockpath", "pathflags", "fsizelimit", "txtbusy",
                 "newcalls", "tmpcalls", "memseals", "pipehup", "nodecalls", "fdcalls", "teecalls", "smallcalls", "anonsplice", "ptys", "procmem", "chroots", "residency",
                 "procinfo",
-                "ptrace", "ptraceset", "ptracedebug", "waitusage", "procdir", "retarget", "addrform", "egress", "netcount", "cgroups",
+                "ptrace", "ptraceset", "ptracedebug", "waitusage", "procdir", "retarget", "addrform", "egress", "netcount", "cgroups", "rightsclose",
             ] {
                 jobs.append((p, pie, p))
             }

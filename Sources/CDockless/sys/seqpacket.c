@@ -351,7 +351,10 @@ int sp_call(ctx_t *c, int64_t *r) {
       int rd = nr == 63 || nr == 65 || nr == 207 || nr == 286;
       if (rd && nr != 207 && !c->io->size) { *r = 0; return 1; }  // read of nothing takes no message
       struct msghdr m = {.msg_iov = io_vec(c->io), .msg_iovlen = io_count(c->io)};
+      _Alignas(8) char cbuf[1024];
+      if (rd) { m.msg_control = cbuf; m.msg_controllen = sizeof cbuf; }  // (descriptors that come: dropped here, as Darwin would leave them open)
       *r = rd ? sp_recvmsg(h, &m, flags) : sp_sendmsg(h, &m, flags);
+      if (rd && *r >= 0) rights_dropped(h, &m, flags & MSG_PEEK);
       if (*r >= 0 && nr == 207 && x[4] && copy_to_guest(x[5], &(uint32_t){0}, 4)) *r = -14;  // unnamed peer
       return 1;
     }

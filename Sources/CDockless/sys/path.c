@@ -727,14 +727,14 @@ void memfd_sending(int fd, int sent) {
   else if (f && f->flying) { f->flying--; memfd_drop(f); }
   pthread_mutex_unlock(&memfd_lock);
 }
-void memfd_received(int fd, const struct stat *st, int peek) {
+void memfd_received(int fd, const struct stat *st) {
   if (fd < 0 || fd >= 65536) return;
   pthread_mutex_lock(&memfd_lock);
   struct memfd_file *f;
   LIST_FOREACH(f, &memfds[st->st_ino % 1024], link) {
     if (f->dev != st->st_dev || f->ino != st->st_ino) continue;
     memfd_mark(fd, f);
-    if (!peek && f->flying) { f->flying--; memfd_drop(f); }
+    if (f->flying) { f->flying--; memfd_drop(f); }
     break;
   }
   pthread_mutex_unlock(&memfd_lock);

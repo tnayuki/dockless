@@ -1694,6 +1694,35 @@ import Testing
         #expect(r.stdout == "read 1100, eventfd after ok\n")
     }
 
+    // sockets sent with SCM_RIGHTS and closed by the sender before they are received (Node's cluster): none loses what
+    // its peer sent, and each ends as soon as the receiver closes it, or its message goes unread
+    @Test(arguments: [false, true]) func socketsClosedOnTheirWay(translated: Bool) throws {
+        let r = try F.dockless(["/tmp/dockless-tests/rightsclose"], timeout: 60, env: translated ? ["DOCKLESS_TRANSLATE": "1"] : [:])
+        let types = ["tcp", "udp", "unix stream", "unix datagram", "unix seqpacket"]
+        let kept = ["stream", "datagram", "seqpacket", "datagram to a name"].flatMap { over in types.map { "\($0) over \(over): 20 of 20\n" } }.joined()
+        #expect(r.status == 0 && r.stdout == kept + "ended: taken 20, read 20, recv on seqpacket 20, queue closed 20, peeked 20\n", "\(r.stdout) \(r.stderr)")
+    }
+    // the same from one container to another, by a socket in a directory both have
+    @Test func socketsClosedOnTheirWayToAContainer() throws {
+        try F.ready.get()
+        let dir = "/tmp/dockless-rights-\(getpid())"
+        try FileManager.default.createDirectory(atPath: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(atPath: dir) }
+        func run(_ role: String) -> F.Output {
+            F.run(F.binary, ["run", "-v", "\(dir):/mnt", F.root, "/tmp/dockless-tests/rightsclose", role, "/mnt/s"], timeout: 60)
+        }
+        nonisolated(unsafe) var taken: F.Output?
+        let done = DispatchSemaphore(value: 0)
+        Thread.detachNewThread {
+            taken = run("take")
+            done.signal()
+        }
+        let sent = run("send")
+        done.wait()
+        #expect(sent.stdout == "ended 20\n", "\(sent.stderr)")
+        #expect(taken?.stdout == "taken 20\n", "\(taken?.stderr ?? "")")
+    }
+
     // the waits that take a signal mask: it in force while they wait (a pending signal it lets in: EINTR at once,
     // its handler run; one it keeps out: the wait runs out, the handler after), the caller's again after; a
     // thread's blocked signal ends none of its waits. epoll_pwait2's timeout a timespec (Docker's, the same)

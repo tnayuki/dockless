@@ -130,6 +130,23 @@ socket at the same host descriptor. The engine resets the old TCP connection,
 restores socket options and an explicitly bound port, and reinstalls the
 epoll and signal-driven I/O filters.
 
+### Sockets passed between processes
+
+macOS shuts down a TCP, UDP or unix socket that only an undelivered `SCM_RIGHTS` message holds
+whenever some process on the Mac closes a unix socket with descriptors in its queue. A server that
+passes a connection to a worker and closes its own copy would lose the connection.
+The [engine](../Sources/CDockless/sys/inflight.c) therefore keeps a duplicate of each socket a
+message carries. It adds the reading end of a pipe to the message as a receipt, which the receiving
+engine takes off, and closes the duplicates once that end is closed: at the receipt of the message,
+or when the kernel drops it with its queue.
+
+Two cases are left as macOS has them. A socket sent to a Mac program is not held, as the program
+would see the receipt. Neither is a socket sent into its own queue, which would never go. Sockets
+that wait in each other's queues in a longer cycle stay open until the container ends.
+
+A `recvmsg` with `MSG_PEEK` brings no descriptors, because macOS does not give them to a peek. It
+sets `MSG_CTRUNC` instead.
+
 ### Network counters
 
 For [`docker stats`](usage.md#stats), the [engine](../Sources/CDockless/sys/netcount.c)

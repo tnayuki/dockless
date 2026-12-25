@@ -297,30 +297,31 @@ int sockaddr_abs_is(const struct sockaddr_un *u) {
   return dn && !strncmp(u->sun_path, dir, dn) && !strncmp(u->sun_path + dn, "/a.", 3);
 }
 // A received file in the private directory: mark a memfd, return an abstract name's lock file (a.<hash>.lk).
-static int received_file(int h, char *base, size_t bn, int peek) {
+static int received_file(int h, char *base, size_t bn) {
   struct stat st;
   char p[PATH_MAX];
   if (fstat(h, &st)) return 0;
-  if (S_ISFIFO(st.st_mode)) tee_received(h, peek);
+  if (S_ISFIFO(st.st_mode)) tee_received(h);
   if (!S_ISREG(st.st_mode) || fcntl(h, F_GETPATH, p)) return 0;
   const char *priv = sys_private_dir();  // (real already, as F_GETPATH says a path)
   if (!priv) return 0;
   size_t dn = strlen(priv), n = strlen(p);
   if (strncmp(p, priv, dn)) return 0;
-  if (!strncmp(p + dn, "/memfd.", 7)) memfd_received(h, &st, peek);
+  if (!strncmp(p + dn, "/memfd.", 7)) memfd_received(h, &st);
   if (!base || strncmp(p + dn, "/a.", 3) || n < dn + 7 || strcmp(p + n - 3, ".lk") || strchr(p + dn + 1, '/')) return 0;
   strlcpy(base, p + dn + 1, bn);
   return 1;
 }
 
-// SCM_RIGHTS bringing host fds h (n): the lock files' descriptors taken off (what is left, the
+// SCM_RIGHTS bringing host fds h (n): receipts (inflight.c) and the lock files' descriptors taken off (what is left, the
 // guest's, is returned), each kept as its socket's hold here, the socket held here already or not
 // (one whose socket did not come: let go)
-static int sockaddr_abs_received(int *h, int n, int peek) {
+static int sockaddr_abs_received(int *h, int n) {
   char lb[64][128];
   int locks[64], nl = 0, m = 0;
   for (int i = 0; i < n; i++) {
-    if (received_file(h[i], nl < 64 ? lb[nl] : NULL, sizeof lb[0], peek)) locks[nl++] = h[i];
+    if (i && i == n - 1 && inflight_received(h[i])) { close(h[i]); continue; }  // (after what it is for, the last)
+    if (received_file(h[i], nl < 64 ? lb[nl] : NULL, sizeof lb[0])) locks[nl++] = h[i];
     else h[m++] = h[i];
   }
   if (!nl) return m;
@@ -687,16 +688,18 @@ static size_t cmsg_d2l(int fd, struct cmsghdr *h, int *lv, int *ty, uint8_t *out
 }
 
 // descriptors that came with what was read, with nowhere to put them: closed, as Linux drops them, and what
-// this engine noted of them let go (SO_PEERCRED's notes, an eventfd's place)
-static void rights_dropped(int fd, struct msghdr *m, int peek) {
+// this engine noted of them let go (SO_PEERCRED's notes, an eventfd's place). A peek brings none: Darwin leaves
+// zeros where their numbers go.
+void rights_dropped(int fd, struct msghdr *m, int peek) {
   if (!m->msg_controllen) return;
   for (struct cmsghdr *h = CMSG_FIRSTHDR(m); h; h = CMSG_NXTHDR(m, h)) {
     if (h->cmsg_level != SOL_SOCKET || h->cmsg_type != SCM_RIGHTS) continue;
+    m->msg_flags |= MSG_CTRUNC;
+    if (peek) continue;
     int *fds = (int *)CMSG_DATA(h), nf = (int)((h->cmsg_len - CMSG_LEN(0)) / 4);
     if (dkl_rights_hook) dkl_rights_hook(fd, NULL, fds, nf, 0);  // (here now: SO_PEERCRED's notes no longer keep theirs)
-    nf = sockaddr_abs_received(fds, nf, peek);  // (abstract names' lock files: the engine's, let go)
+    nf = sockaddr_abs_received(fds, nf);  // (abstract names' lock files: the engine's, let go)
     for (int k = 0; k < nf; k++) { efd_adopt(fds[k]); sys_close(fds[k]); }
-    m->msg_flags |= MSG_CTRUNC;
   }
 }
 // read, readv and recvfrom on a unix socket: a recvmsg whose descriptors are dropped (Darwin's read would
@@ -820,9 +823,11 @@ static int64_t message(int fd, struct lmsghdr *lm, int flags, int send, guest_io
   } else if (!send) { m.msg_control = cbuf; m.msg_controllen = sizeof cbuf; }  // (none asked for: what comes is dropped here)
   const char *to = send && m.msg_name && ((struct sockaddr *)m.msg_name)->sa_family == AF_UNIX ? sun_host(&ss) : NULL;  // (a datagram's destination)
   if (send && m.msg_controllen) rights_sending(fd, to, &m, 1);
+  int receipt = send && m.msg_controllen ? inflight_sending(fd, &m, sizeof cbuf) : -1;
   int64_t n;
   if (sp_is(fd)) n = send ? sp_sendmsg(fd, &m, msgf_l2d(flags)) : sp_recvmsg(fd, &m, msgf_l2d(flags));  // a message whole (seqpacket.c)
   else n = send ? cork_sendmsg(fd, &m, flags, net_sending(fd, away)) : received(fd, &m, msgf_l2d(flags));
+  inflight_sent(receipt, &m, n >= 0);
   if (!send) net_received(fd, &ss, flags, n);
   if (send && n == -2 && lm->name && ss.ss_family == AF_UNIX && sockaddr_abs_is((struct sockaddr_un *)&ss)) n = -111;  // nothing bound to the name: ECONNREFUSED, as sendto has it
   if (n < 0) {
@@ -843,8 +848,9 @@ static int64_t message(int fd, struct lmsghdr *lm, int flags, int send, guest_io
       for (struct cmsghdr *h = CMSG_FIRSTHDR(&m); h; h = CMSG_NXTHDR(&m, h)) {
         size_t dlen = h->cmsg_len - CMSG_LEN(0);
         int rights = h->cmsg_level == SOL_SOCKET && h->cmsg_type == SCM_RIGHTS;
+        if (rights && (flags & MSG_PEEK)) { m.msg_flags |= MSG_CTRUNC; continue; }  // (zeros, no descriptors: a peek brings none)
         if (rights && dkl_rights_hook) dkl_rights_hook(fd, NULL, (int *)CMSG_DATA(h), (int)(dlen / 4), 0);  // here now, taken or not
-        if (rights) dlen = (size_t)sockaddr_abs_received((int *)CMSG_DATA(h), (int)(dlen / 4), flags & MSG_PEEK) * 4;
+        if (rights) dlen = (size_t)sockaddr_abs_received((int *)CMSG_DATA(h), (int)(dlen / 4)) * 4;
         // Other messages may shrink in conversion (an i386 timestamp, for example).
         if (rights && o + header + dlen > lm->controllen) {
           // (dropped, the guest's buffer too small: received and closed, so an eventfd it was the last fd of is over)

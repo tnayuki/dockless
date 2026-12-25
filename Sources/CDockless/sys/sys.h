@@ -253,7 +253,7 @@ int pipe_cap_set(int fd, uint32_t cap);
 extern void (*dkl_tee_hook)(void);
 void tee_created(int r, int w);
 void tee_sending(int fd, int sent);
-void tee_received(int fd, int peek);
+void tee_received(int fd);
 int tee_resize(int fd, uint32_t cap);
 int64_t tee_reserve(int fd, size_t len, int nonblock);
 int64_t tee_finish(int fd, size_t reserved, char *buf, ssize_t n);
@@ -286,6 +286,10 @@ int64_t sockaddr_abs_bind(int fd, const void *la, socklen_t len, struct sockaddr
 void sockaddr_abs_forget(int fd);
 int sockaddr_abs_send(int *h, int n, int cap);  // SCM_RIGHTS sending host fds h: their abstract names' lock files added
 int sockaddr_abs_is(const struct sockaddr_un *u);
+int inflight_sending(int via, struct msghdr *m, size_t cap);  // the sockets a message carries, held until it is received (inflight.c)
+void inflight_sent(int receipt, struct msghdr *m, int sent);
+int inflight_received(int h);
+void rights_dropped(int fd, struct msghdr *m, int peek);
 void sockaddr_d2l(struct sockaddr_storage *ss, socklen_t dl, void *la, uint32_t *llen);
 int64_t so_opt(int set, int fd, int lv, int o, void *v, uint32_t len, uint32_t *lenp);
 void so_new(int fd, int fam, int type, int proto);
@@ -315,7 +319,7 @@ int node_fd_at(const struct stat *s, const char *path, int fd, struct lstat *l);
 int memfd_mode_sealed(const struct stat *st, mode_t was, mode_t m);
 void tmpfs_grown(int fd);  // a file grown by other than tmpfs_write: its mount counted again
 void memfd_sending(int fd, int sent);
-void memfd_received(int fd, const struct stat *st, int peek);
+void memfd_received(int fd, const struct stat *st);
 void memfd_closing(int fd);
 void memfd_sweep(void);
 const char *sun_host(const struct sockaddr_storage *ss);

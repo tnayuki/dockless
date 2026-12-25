@@ -68,13 +68,13 @@ void tee_sending(int fd, int sent) {
   }
   pthread_mutex_unlock(&tee_lock);
 }
-void tee_received(int fd, int peek) {
+void tee_received(int fd) {
   if ((unsigned)fd >= 65536) return;
   pthread_mutex_lock(&tee_lock);
   int i = nflying ? in_flight(key_of(fd)) : -1;
   if (i >= 0) {
     peers[fd] = -1;
-    if (!peek && !--flying[i].count) flying[i] = flying[--nflying];
+    if (!--flying[i].count) flying[i] = flying[--nflying];
   }
   pthread_mutex_unlock(&tee_lock);
 }
