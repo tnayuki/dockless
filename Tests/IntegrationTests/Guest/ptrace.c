@@ -298,9 +298,9 @@ static void stopped(void) {
 
 // a tracer that is not the parent: it has the end first; one that ends lets go, or kills
 static void others(void) {
-  int p[2], go[2];
+  int p[2], go[2], looked[2];
   char c;
-  if (pipe(p) || pipe(go)) return;
+  if (pipe(p) || pipe(go) || pipe(looked)) return;
   int pid = fork();
   if (!pid) { close(go[1]); _exit(read(go[0], &c, 1) == 0 ? 12 : 1); }
   fflush(stdout);
@@ -309,7 +309,7 @@ static void others(void) {
     close(go[1]);
     long r = pt(SEIZE_, pid, 0, 0);
     if (write(p[1], "a", 1) != 1) _exit(1);
-    msleep(100);
+    if (read(looked[0], &c, 1) != 1) _exit(1);
     int s = 0;
     long w = waitpid(pid, &s, ALL);
     printf("others %s %s %s", er(r), w == pid ? "waits" : er(w), st(s));
@@ -321,6 +321,7 @@ static void others(void) {
   msleep(50);
   int s = 0;
   int early = waitpid(pid, &s, WNOHANG);
+  if (write(looked[1], "a", 1) != 1) return;
   waitpid(by, NULL, 0);
   printf(" early %d then %s\n", early, waits(pid));
   for (int kills = 0; kills < 2; kills++) {
