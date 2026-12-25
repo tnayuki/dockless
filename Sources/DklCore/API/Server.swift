@@ -44,7 +44,7 @@ public enum Serve {
         API.loadNetworks()
         API.loadContainers()
         API.writeHosts()
-        for c in API.containers.values where c.state == "running" || c.state == "restarting" { API.watch(c) }  // their monitors' events, again
+        for c in API.containers.values where c.state == "running" || c.state == "restarting" { API.watch(c) }  // what their monitors tell, again
         API.lock.unlock()
 
         let fd: Int32
@@ -186,7 +186,7 @@ extension API {
             lock.lock()
             defer { lock.unlock() }
             return ok(info())
-        case ("GET", "events", 1): return events(r, conn)
+        case ("GET", "events", 1): return try events(r, conn)
         case ("GET", "system", 2) where p[1] == "df": return ok(diskUsage(r))
         case (_, "containers", _): return try containerRoute(r, conn, p)
         case (_, "exec", _): return try execRoute(r, conn, p)
@@ -198,27 +198,5 @@ extension API {
         case ("GET", "distribution", _): throw APIError(404, "distribution inspection is not supported")
         default: throw APIError(404, "page not found: \(m) \(r.path)")
         }
-    }
-
-    // GET /events: every event from now on (with the filters), until the client goes or `until` passes
-    static func events(_ r: Request, _ conn: Conn) -> Bool {
-        conn.startChunked()
-        lock.lock()
-        subscribers.append(Subscriber(conn, r.filters))
-        lock.unlock()
-        let until = Double(r.q("until") ?? "").map { Date(timeIntervalSince1970: $0) }
-        var b = [UInt8](repeating: 0, count: 256)
-        while true {
-            var p = pollfd(fd: conn.fd, events: Int16(POLLIN), revents: 0)
-            let n = poll(&p, 1, 1000)
-            if let until, Date() >= until { break }
-            if n > 0 && read(conn.fd, &b, b.count) <= 0 { break }  // the client went
-        }
-        lock.lock()
-        subscribers.removeAll { $0.conn === conn }
-        lock.unlock()
-        conn.drain()
-        conn.endChunked()
-        return false
     }
 }

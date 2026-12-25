@@ -18,7 +18,6 @@ enum API {
     nonisolated(unsafe) static var containers: [String: Ctr] = [:]  // by id
     nonisolated(unsafe) static var execs: [String: Exec] = [:]
     nonisolated(unsafe) static var networks: [String: Network] = [:]  // by id
-    nonisolated(unsafe) static var subscribers: [Subscriber] = []
     nonisolated(unsafe) static var clients = 0  // connections open (the server is idle at none)
     nonisolated(unsafe) static var busy = 0  // requests being answered, streams and attaches till they end
     nonisolated(unsafe) static var lastClient = Date()
@@ -75,44 +74,6 @@ enum API {
     }
     static func load(_ path: String) -> [String: Any]? {
         FileManager.default.contents(atPath: path).flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] }
-    }
-}
-
-// ---- events: what `docker events` and compose watch
-final class Subscriber: @unchecked Sendable {
-    let conn: Conn
-    let filters: [String: [String]]
-    init(_ conn: Conn, _ filters: [String: [String]]) {
-        self.conn = conn
-        self.filters = filters
-    }
-}
-extension API {
-    // lock held
-    static func event(_ type: String, _ action: String, id: String, attrs: [String: String]) {
-        let t = Date().timeIntervalSince1970
-        let e: [String: Any] = [
-            "Type": type, "Action": action, "Actor": ["ID": id, "Attributes": attrs], "scope": "local",
-            "time": Int(t), "timeNano": Int64(t * 1e9), "status": action, "id": id, "from": attrs["image"] ?? "",
-        ]
-        subscribers.removeAll { s in
-            if !matches(s.filters, type: type, action: action, id: id, attrs: attrs) { return false }
-            return !s.conn.sendChunkJSON(e)
-        }
-    }
-    static func matches(_ f: [String: [String]], type: String, action: String, id: String, attrs: [String: String]) -> Bool {
-        if let ts = f["type"], !ts.contains(type) { return false }
-        if let es = f["event"], !es.contains(where: { action == $0 || action.hasPrefix($0 + ":") }) { return false }
-        for k in ["container", "network", "volume", "image"] {
-            if let l = f[k], type == k, !l.contains(where: { id.hasPrefix($0) || attrs["name"] == $0 }) { return false }
-        }
-        if let ls = f["label"] {
-            for l in ls {
-                let kv = l.split(separator: "=", maxSplits: 1).map(String.init)
-                if kv.count == 2 ? attrs[kv[0]] != kv[1] : attrs[kv[0]] == nil { return false }
-            }
-        }
-        return true
     }
 }
 
@@ -202,7 +163,7 @@ final class Ctr: @unchecked Sendable {
     var helped = false  // its last start gave its engine an egress helper (CDockless/egress.c)
     var removing = false
     var pendingAttach = 0  // clients attached before the start: its monitor waits for them
-    var watching = false  // the server follows its monitor's events
+    var watching = false  // the server follows what its monitor tells
     var starting = false  // a start request is launching its monitor
     var storeWriters = 0  // docker cp's archives being put into its name store (lock held to change): no ns_gc meanwhile
     var startError: Error?  // the last start's failure, for the requests that waited on it
@@ -285,9 +246,15 @@ final class Ctr: @unchecked Sendable {
     }
     func save() {
         let path = "\(API.dir)/containers/\(id).json"
-        API.save(record, path)
-        // (AutoRemove's monitor takes the container's directory first, its record last: one written after that goes too)
-        if !Store.isDir(cdir) { unlink(path) }
+        guard hostConfig["AutoRemove"] as? Bool == true else { return API.save(record, path) }
+        // its monitor takes the container's directory first, its record last: one written after that goes too, and whoever
+        // takes the first tells of it (all under the log's lock, as the monitor)
+        API.eventLog.append {
+            let first = access(path, F_OK) == 0
+            API.save(record, path)
+            if Store.isDir(cdir) { return nil }
+            return unlink(path) == 0 && first ? API.message("container", "destroy", id: id, attrs: attrs) : nil
+        }
     }
     static func from(_ r: [String: Any]) -> Ctr? {
         guard let id = r["Id"] as? String, let name = r["Name"] as? String else { return nil }
@@ -309,7 +276,12 @@ final class Ctr: @unchecked Sendable {
         }
         return c
     }
-    var attrs: [String: String] {
+    var attrs: [String: String] { Ctr.attrs(labels, name, image) }
+    // from its record alone, for its monitor: a Ctr made of it takes milliseconds in a new process
+    static func attrs(_ r: [String: Any]) -> [String: String] {
+        attrs((r["Config"] as? [String: Any])?["Labels"] as? [String: String] ?? [:], r["Name"] as? String ?? "", r["Image"] as? String ?? "")
+    }
+    private static func attrs(_ labels: [String: String], _ name: String, _ image: String) -> [String: String] {
         var a = labels
         a["name"] = name
         a["image"] = image
@@ -324,7 +296,6 @@ extension API {
         for c in containers.values where !c.removing && !Store.exists("\(dir)/containers/\(c.id).json") {
             forget(c)
             rewriteHostsAround(c)
-            event("container", "destroy", id: c.id, attrs: c.attrs)
         }
         let r = ref.hasPrefix("/") ? String(ref.dropFirst()) : ref
         if let c = containers[r] { return c }

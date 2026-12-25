@@ -1,9 +1,10 @@
 // A container's monitor (`dockless __monitor SPEC`): what keeps a container going without a server. It
 // starts the engine, writes its output to the container's log and its state to a file, applies the
 // restart policy, runs the healthcheck, and on a unix socket of its own takes what the server asks:
-// attach (output out, input in), signals, stop, kill, pause, resize, and a stream of its events. The
-// server reads the files and comes and goes; the monitor stays while the container runs, and ends
-// with it. An exec has a monitor too, for one run.
+// attach (output out, input in), signals, stop, kill, pause, resize, and a stream of what happens. It
+// writes its container's events to Docker's event log (Events.swift). The server reads the files and
+// comes and goes; the monitor stays while the container runs, and ends with it. An exec has a monitor
+// too, for one run.
 import Darwin
 import DocklessKit
 import Foundation
@@ -30,6 +31,8 @@ struct MonitorSpec: Codable {
     var removeOnExit: [String] = []  // AutoRemove: what goes when it has ended
     var unsupported: [String]?  // AutoRemove's too: its record of what it lacked, its image and name (serve --unsupported-log)
     var exec = false
+    var execID = ""
+    var record = ""  // the container's (its events name it by this; an AutoRemove one's goes last)
     var rootfs = ""  // the container's shared memory goes with its root on AutoRemove
     var waitAttach = 0  // clients that attached before the start: the engine waits for them
     var exitFile = ""  // the last exit code, kept where an AutoRemove does not take it
@@ -104,6 +107,22 @@ final class Monitor: @unchecked Sendable {
     func save() {
         if let d = try? JSONEncoder().encode(st) { try? d.write(to: URL(fileURLWithPath: spec.state), options: .atomic) }
     }
+    // The state saved, and with it Docker's event for what it says (none of a container whose record is gone).
+    func save(_ action: String, _ extra: [String: String] = [:]) {
+        API.eventLog.append {
+            save()
+            return event(action, extra)
+        }
+    }
+    // the container as its record has it now (its name may have changed since it started)
+    func event(_ action: String, _ extra: [String: String] = [:]) -> [String: Any]? {
+        guard let r = API.load(spec.record), let id = r["Id"] as? String else { return nil }
+        return API.message("container", action, id: id, attrs: Ctr.attrs(r).merging(extra) { $1 })
+    }
+    // cond held: the end of a run (of an exec: its process's)
+    func saveEnd(_ code: Int32) {
+        if spec.exec { save("exec_die", ["execID": spec.execID, "exitCode": "\(code)"]) } else { save("die", ["exitCode": "\(code)"]) }
+    }
     // cond held
     func tell(_ line: String) { watchers.removeAll { !$0.send(Data((line + "\n").utf8)) } }
 
@@ -158,7 +177,7 @@ final class Monitor: @unchecked Sendable {
                 st.generation += 1
                 st.state = "exited"
                 st.exitCode = 127
-                save()
+                if spec.exec || started { saveEnd(127) } else { save() }  // (a start that failed: no event, as Docker's)
                 tell("die 127")
                 cond.broadcast()
                 cond.unlock()
@@ -195,7 +214,7 @@ final class Monitor: @unchecked Sendable {
                 st.startedAt = Date().timeIntervalSince1970
                 st.exitCode = 0
                 if spec.probe != nil { st.health = MonitorState.Health() }
-                save()
+                if spec.exec { save() } else { save("start") }
                 tell("start")
                 cond.broadcast()
                 if spec.probe != nil { Thread.detachNewThread { self.healthLoop(gen) } }
@@ -222,7 +241,7 @@ final class Monitor: @unchecked Sendable {
                 st.pid = 0
                 st.exitCode = Int(code)
                 st.finishedAt = Date().timeIntervalSince1970
-                save()
+                saveEnd(code)
                 cond.unlock()
                 _ = g.wait(timeout: .now() + 2)
             } else {
@@ -247,7 +266,7 @@ final class Monitor: @unchecked Sendable {
                 st.state = "restarting"
                 st.restartCount += 1
             }
-            save()
+            if spec.exec || !started { save() } else { saveEnd(code) }  // (an exec's end is told already)
             tell("die \(code)")
             // attached clients end with the run (after the state: an exec's client reads its exit code next),
             // once what was sent to them is written: not under the lock (one that does not read holds up
@@ -289,7 +308,12 @@ final class Monitor: @unchecked Sendable {
                 Store.destroyShared(spec.rootfs)
             }
             if let u = spec.unsupported, u.count == 3 { Unsupported.archive(u[0], image: u[1], container: u[2]) }
-            for p in spec.removeOnExit { Store.rmrf(p) }
+            for p in spec.removeOnExit where p != spec.record { Store.rmrf(p) }
+            // (its event told by whoever takes the record: docker rm -f may have)
+            API.eventLog.append {
+                let e = event("destroy")
+                return unlink(spec.record) == 0 ? e : nil
+            }
         }
         // its watchers told all, outside the lock (one that does not read holds up nobody: cut off past 30 s)
         cond.lock()
@@ -697,8 +721,12 @@ final class Monitor: @unchecked Sendable {
                 if h.failingStreak >= p.retries { h.status = "unhealthy" }
             }
             st.health = h
-            save()
-            if h.status != before { tell("health \(h.status)") }
+            if h.status == before {
+                save()
+            } else {
+                save("health_status: \(h.status)")
+                tell("health \(h.status)")
+            }
             cond.broadcast()
             cond.unlock()
         }

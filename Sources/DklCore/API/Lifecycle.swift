@@ -129,6 +129,8 @@ extension API {
         c.save()
         rewriteHostsAround(c, reach: false)  // (written above)
         var spec = MonitorSpec(args: l.args, env: l.env, cwd: l.cwd, log: c.log, state: c.statePath, socket: c.socket)
+        let record = "\(dir)/containers/\(c.id).json"
+        spec.record = record
         spec.rootfs = c.rootfs
         spec.gpuDirectory = l.gpuDirectory
         spec.tty = c.tty
@@ -150,7 +152,7 @@ extension API {
         }
         if c.hostConfig["AutoRemove"] as? Bool == true {
             // (its store first: the record last)
-            spec.removeOnExit = [Store.storeRoot(c.short), c.cdir, "\(dir)/containers/\(c.id).json", "\(netDir)/hosts.\(c.short)", egressFile(c)]
+            spec.removeOnExit = [Store.storeRoot(c.short), c.cdir, record, "\(netDir)/hosts.\(c.short)", egressFile(c)]
             spec.unsupported = [Unsupported.file(c.cdir), c.image, c.name]
         }
         spec.waitAttach = c.pendingAttach
@@ -165,7 +167,6 @@ extension API {
         var changes = StartWatch(c.cdir)
         try monitorLauncher(c.specPath)
         let deadline = Date().addingTimeInterval(l.gpuDirectory == nil ? 15 : 40)
-        let record = "\(dir)/containers/\(c.id).json"
         // (an AutoRemove one may be gone already: its monitor takes its directory, the state with it, before its
         // record, so what was seen is kept, not looked at again)
         while true {
@@ -183,7 +184,6 @@ extension API {
                 lock.wait(until: Date().addingTimeInterval(0.02))
             }
         }
-        event("container", "start", id: c.id, attrs: c.attrs)
         watch(c)
         lock.broadcast()
     }
@@ -191,7 +191,8 @@ extension API {
         guard let s = h["ConsoleSize"] as? [Int], s.count == 2, s[0] > 0, s[1] > 0 else { return nil }
         return (s[0], s[1])
     }
-    // lock held: the server follows a running container's monitor, for Docker's events
+    // lock held: the server follows a running container's monitor, for the requests that wait for what it does
+    // (Docker's events the monitor writes itself: Events.swift)
     static func watch(_ c: Ctr) {
         guard !c.watching, let fd = connect(c.socket) else { return }
         c.watching = true
@@ -201,16 +202,7 @@ extension API {
             while let line = conn.readLine() {
                 let w = line.split(separator: " ").map(String.init)
                 lock.lock()
-                var a = c.attrs
-                switch w.first ?? "" {
-                case "start": event("container", "start", id: c.id, attrs: a)
-                case "die":
-                    a["exitCode"] = w.count > 1 ? w[1] : "0"
-                    c.lastExit = Int(a["exitCode"]!)
-                    event("container", "die", id: c.id, attrs: a)
-                case "health": event("container", "health_status: \(w.count > 1 ? w[1] : "")", id: c.id, attrs: a)
-                default: break
-                }
+                if w.first == "die" { c.lastExit = w.count > 1 ? Int(w[1]) : 0 }
                 lock.broadcast()
                 lock.unlock()
             }
@@ -219,7 +211,6 @@ extension API {
             if containers[c.id] != nil && !Store.exists("\(dir)/containers/\(c.id).json") {  // AutoRemove: its monitor took it
                 forget(c)
                 rewriteHostsAround(c)
-                event("container", "destroy", id: c.id, attrs: c.attrs)
             }
             lock.broadcast()
             lock.unlock()
@@ -281,14 +272,14 @@ extension API {
         lock.lock()
         defer { lock.unlock() }
         forget(c)
-        unlink("\(dir)/containers/\(c.id).json")
+        // (its event told by whoever takes the record: an AutoRemove one's monitor may have)
+        eventLog.append { unlink("\(dir)/containers/\(c.id).json") == 0 ? message("container", "destroy", id: c.id, attrs: c.attrs) : nil }
         unlink("\(netDir)/hosts.\(c.short)")
         unlink(c.socket)
         Unsupported.archive(Unsupported.file(c.cdir), image: c.image, container: c.name)  // (serve --unsupported-log's)
         Store.removeContainer(c.short)
         if volumes { for v in c.hostConfig["DklAnonymousVolumes"] as? [String] ?? [] { removeVolume(v) } }  // named at create
         rewriteHostsAround(c)
-        event("container", "destroy", id: c.id, attrs: c.attrs)
         lock.broadcast()
     }
 }

@@ -197,7 +197,8 @@ volumes or bind mounts. Check a path's Time Machine status with `tmutil isexclud
 The API supports container lifecycle operations, exec, attach, logs, wait, signals,
 pause, [stats](#stats), restart policies, health checks, published ports,
 networks, volumes, `docker cp`, image pulls, tagging and removal, `docker system df`,
-BuildKit sessions and events. An image's size is the bytes of its layers' files, as in
+BuildKit sessions and events. `docker events --since` also tells what happened while the server
+was stopped, from [a log](architecture.md#events) of the last few thousand events. An image's size is the bytes of its layers' files, as in
 Docker's classic image store. Docker's containerd image store also counts the compressed
 layers. `RepoDigests` lists the digest that a pull or push recorded for each name. The [compatibility suite](../BUILDING.md#compatibility-and-benchmarks)
 runs Docker's official tests for [popular images](../scripts/compat.sh), including
@@ -255,8 +256,7 @@ epoll, are omitted. Builds print warnings after the affected `RUN` step.
   (TCP over IPv4; macOS may ask whether to accept incoming connections). Other addresses in `-p` are ignored.
   `docker ps` and `docker port` show where a port really listens. A container port is published at one host
   port: of several, only one listens.
-- Events cover only the lifetime of the API server.
-  [Image builds](builds.md) require the default `docker` driver.
+- [Image builds](builds.md) require the default `docker` driver.
 
 ### File permissions
 

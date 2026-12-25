@@ -305,6 +305,56 @@ import Testing
         #expect(try Self.call("GET", "/containers/web/json").status == 404)
     }
 
+    // what happens while no server runs (launchd's ends when idle) is told by the next one, once
+    @Test func eventsWhileNoServerRan() throws {
+        var server = try Self.startServer()
+        let names = ["ev-again", "ev-auto"]
+        defer {
+            for n in names { _ = try? Self.call("DELETE", "/containers/\(n)?force=1") }
+            Self.stopServer(server)
+        }
+        try Self.alpine()
+        func now() -> String { String(format: "%.6f", Date().timeIntervalSince1970) }
+        let since = now()
+        let again: [String: Any] = [
+            "Image": "alpine:3.22", "Cmd": ["sh", "-c", "sleep 2; exit 4"], "HostConfig": ["RestartPolicy": ["Name": "on-failure", "MaximumRetryCount": 1]],
+            "Healthcheck": ["Test": ["CMD", "true"], "Interval": 500_000_000, "StartInterval": 500_000_000],
+        ]
+        let auto: [String: Any] = ["Image": "alpine:3.22", "Cmd": ["sh", "-c", "sleep 2"], "HostConfig": ["AutoRemove": true]]
+        for (n, body) in zip(names, [again, auto]) {
+            #expect(try Self.call("POST", "/containers/create?name=\(n)", body).status == 201)
+            #expect(try Self.call("POST", "/containers/\(n)/start").status == 204)
+        }
+        Self.stopServer(server)
+        let stopped = now()
+        usleep(7_000_000)  // (two runs of 2 s, health checks in them)
+        let gone = now()
+        server = try Self.startServer()
+        for _ in 0..<100 where try Self.json("GET", "/containers/ev-again/json")["RestartCount"] as? Int != 1 { usleep(100_000) }
+        #expect(try Self.json("POST", "/containers/ev-again/wait")["StatusCode"] as? Int == 4)
+
+        func told(_ since: String, _ until: String) throws -> [(name: String, action: String, code: String?)] {
+            // (its connection held open until the server ends the answer, as a client's is)
+            let fd = try Self.connect()
+            defer { close(fd) }
+            let filters = try #require(#"{"type":["container"],"container":["ev-again","ev-auto"]}"#.addingPercentEncoding(withAllowedCharacters: .alphanumerics))
+            Self.send(fd, "GET /v1.52/events?since=\(since)&until=\(until)&filters=\(filters) HTTP/1.1\r\nHost: d\r\n\r\n", Data())
+            return String(decoding: Self.readAll(fd), as: UTF8.self).split(whereSeparator: \.isNewline).compactMap { line in
+                guard let e = try? JSONSerialization.jsonObject(with: Data(line.utf8)) as? [String: Any], let action = e["Action"] as? String,
+                    let attrs = (e["Actor"] as? [String: Any])?["Attributes"] as? [String: String]
+                else { return nil }
+                return (attrs["name"] ?? "", action, attrs["exitCode"])
+            }
+        }
+        let all = try told(since, now())
+        #expect(all.filter { $0.name == "ev-auto" }.map(\.action) == ["create", "start", "die", "destroy"])
+        #expect(
+            all.filter { $0.name == "ev-again" }.map(\.action)
+                == ["create", "start", "health_status: healthy", "die", "start", "health_status: healthy", "die"])
+        #expect(all.filter { $0.action == "die" }.map { "\($0.name) \($0.code ?? "")" }.sorted() == ["ev-again 4", "ev-again 4", "ev-auto 0"])
+        #expect(try told(stopped, gone).contains { $0.name == "ev-auto" && $0.action == "destroy" })
+    }
+
     // --network none and --internal: the containers of the same internal network are reached, nothing else is
     // (the Mac, one on another network, the outside), whichever end asks
     @Test func networksThatLeadNowhere() throws {

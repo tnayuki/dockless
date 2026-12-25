@@ -30,7 +30,6 @@ extension API {
             let b = r.json
             let detach = b["Detach"] as? Bool ?? false
             if let t = b["Tty"] as? Bool { e.tty = t }
-            let attrs: [String: String]
             do {
                 guard !e.started else { throw APIError(409, "exec \(e.id) has already run") }
                 guard let c = containers[e.ctr] else { throw APIError(409, "container \(e.ctr) is not running") }
@@ -41,6 +40,8 @@ extension API {
                 let args = ["--engine-pid", String(run.pid)] + l.args
                 var spec = MonitorSpec(args: args, env: l.env, cwd: l.cwd, log: "\(c.cdir)/exec-\(e.id).log", state: e.statePath, socket: e.socket)
                 spec.exec = true
+                spec.execID = e.id
+                spec.record = "\(dir)/containers/\(c.id).json"
                 spec.tty = e.tty
                 spec.stdin = e.attachStdin && !detach
                 spec.stdinOnce = true
@@ -50,13 +51,15 @@ extension API {
                 guard let d = try? JSONEncoder().encode(spec), (try? d.write(to: URL(fileURLWithPath: path), options: .atomic)) != nil else {
                     throw APIError(500, "\(path): cannot write")
                 }
-                try monitorLauncher(path)
-                e.started = true
-                e.save("\(c.cdir)/exec-\(e.id).meta")
                 var a = c.attrs
                 a["execID"] = e.id
-                event("container", "exec_start: \(e.cmd.joined(separator: " "))", id: c.id, attrs: a)
-                attrs = a
+                // (launched under the log's lock: its monitor's exec_die comes after this, and one not launched has neither)
+                try eventLog.append {
+                    try monitorLauncher(path)
+                    return message("container", "exec_start: \(e.cmd.joined(separator: " "))", id: c.id, attrs: a)
+                }
+                e.started = true
+                e.save("\(c.cdir)/exec-\(e.id).meta")
             } catch {
                 lock.unlock()
                 throw error
@@ -75,11 +78,6 @@ extension API {
             }
             let end = Date().addingTimeInterval(5)  // its exit code, written as it ended
             while e.exitCode == nil && Date() < end { usleep(10_000) }
-            lock.lock()
-            var a = attrs
-            a["exitCode"] = "\(e.exitCode ?? -1)"
-            event("container", "exec_die", id: e.ctr, attrs: a)
-            lock.unlock()
             shutdown(conn.fd, SHUT_RDWR)
             return false
         default:

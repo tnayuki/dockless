@@ -27,6 +27,7 @@ paths, and macOS caps those at 104 bytes.
 | `layers/<diffID>` | the contents of the files one layer added (the lower layer, below) |
 | `chains/<chainID>` | the table of an image's tree up to one layer (the lower layer, below) |
 | `c/<id>/` | a container's record, logs and state |
+| `api/events/<n>`, `api/events/lock` | [Docker's events](architecture.md#events), a line each: the last two files, up to 1 MiB each |
 | `store.noindex/c/<id>` | a container's root, including one without image layers |
 | `c/<id>/lower` | the path to the image's table, or `chains/empty` for a container without layers |
 | `b/` | builds under way and the build cache |

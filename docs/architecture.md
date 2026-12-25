@@ -20,10 +20,32 @@ use files directly on the Mac and release its memory when it exits.
    On a failed first start, the server removes the container after reading the
    error. After a successful start, the monitor handles automatic removal.
    The server can exit when idle and reconnect to the monitor later.
+   Docker's events go into [a log](#events) that both write.
 3. The engine runs the first process. It also creates processes for
    [`docker exec` and health checks](exec.md). They share the container's
    process IDs, sockets, eventfds and futexes. A client passes the command and
    standard streams over a Unix socket, forwards signals and returns the exit code.
+
+### Events
+
+`docker events` reads [a log on disk](../Sources/DklCore/API/Events.swift), `api/events` in the data
+directory, so that `--since` also tells what happened while no server ran. Whoever does a thing writes its
+event, once: a container's monitor its starts, ends, health and automatic removal, an exec's monitor the
+exec's end, the server everything else. Of two that remove a container at once, `docker rm -f` and an
+automatic removal, the one that took its record tells it.
+
+The server passes on nothing of its own. A `/events` request reads the log from its oldest event
+(from its end without `since` and `until`), then follows it with kqueue, so there is no seam between past
+and live events where one could be lost or told twice. Past events are sorted by `timeNano`, in case the
+Mac's clock was set back.
+
+An event is one line, written with one `write` under a `flock`. The state it tells of is saved under the same
+lock: a client that saw a container running finds its start in the log. A writer that dies leaves at most one
+line cut off, which the next writer ends and readers skip. Nothing is synced, so a Mac that loses power
+can lose its last events. A monitor killed with SIGKILL writes no `die`.
+
+The log is made of numbered files of up to 1 MiB, of which the last two are kept: a few thousand events of the
+usual size. A client that falls so far behind that a file it had not read is gone is disconnected.
 
 ## Running Linux programs
 

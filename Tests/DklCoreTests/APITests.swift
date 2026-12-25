@@ -1226,7 +1226,8 @@ enum Wire {
 
     @Test func events() {
         let until = Int(Date().timeIntervalSince1970) + 2
-        let watcher = Thread.detached { Wire.call("GET", "/events?until=\(until)&filters=\(Wire.q(#"{"type":["network"],"event":["create"]}"#))", stay: true) }
+        let since = Self.now()
+        let watcher = Thread.detached { Wire.call("GET", "/events?since=\(since)&until=\(until)&filters=\(Wire.q(#"{"type":["network"],"event":["create"]}"#))", stay: true) }
         usleep(300_000)
         _ = Wire.call("POST", "/networks/create", ["Name": "unit-ev"])
         _ = Wire.call("DELETE", "/networks/unit-ev")
