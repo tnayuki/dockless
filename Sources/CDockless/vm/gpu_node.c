@@ -91,7 +91,7 @@ static int gpu_tree(const char *g) {
 }
 // A .. leaving the tree goes back through the guest's lookup (e.g. /dev/dri/../null).
 int gpu_clean(const char *guest, char *buf, int follow) {
-  int sound = snd_path(guest, NULL);
+  int sound = snd_path(guest, NULL) || cgroup_path(guest, NULL);  // (trees of the same kind, below)
   if (!sound && strncmp(guest, "/dev/", 5) && strncmp(guest, "/sys/", 5)) return 0;
   int inside = gpu_tree(guest);
   if (!inside && !strstr(guest, "/.") && !strstr(guest, "//")) return 0;
@@ -105,7 +105,7 @@ int gpu_clean(const char *guest, char *buf, int follow) {
     if ((n == 2 && !strncmp(g, "..", 2)) || (n == 1 && *g == '.')) {
       *w = 0;
       char host[4096];
-      int snd = snd_path(buf, host);
+      int snd = snd_path(buf, host) || cgroup_path(buf, host);
       if (snd || (gpu_tree(buf) && gpu_on())) {
         struct stat st;
         if (!snd && snprintf(host, sizeof host, "%s%s", gpu_dir, buf) >= (int)sizeof host) return -36;
@@ -136,7 +136,7 @@ int gpu_clean(const char *guest, char *buf, int follow) {
     *w++ = '/';
   }
   *w = 0;
-  return sound || snd_path(buf, NULL) || inside || (gpu_tree(buf) && gpu_on());
+  return sound || snd_path(buf, NULL) || cgroup_path(buf, NULL) || inside || (gpu_tree(buf) && gpu_on());
 }
 // sys/: the node's tree in place of the image's (out NULL: only whether)
 int gpu_path(const char *g, char *out) {

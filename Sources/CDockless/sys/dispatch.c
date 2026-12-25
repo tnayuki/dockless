@@ -956,6 +956,7 @@ void sys_dispatch(ctx_t *c) {
       proc_statfs(nr == 43 ? p1 : NULL, (int)A0, o);
       r = copy_to_guest(A1, o, sizeof o); break; }
     case 45: if ((r = sys_resolve(c->args->path[0], p1, 1)) == -95) { r = -21; break; }  // (a name store's directory: no host file)
+      { struct stat ts; if (!r && read_only_found(p1) && !fstatat(AT_FDCWD, p1, &ts, NFA) && S_ISREG(ts.st_mode)) { r = -30; break; } }
       if (!r && (int64_t)A1 >= 0) r = fsize_ok(-1, A1);
       if (!r && !(r = R(truncate_nfa(p1, (off_t)A1)))) setid_truncated(p1); break;
     case 46: if ((int64_t)A1 >= 0 && (r = fsize_ok((int)A0, A1))) break;
@@ -977,6 +978,8 @@ void sys_dispatch(ctx_t *c) {
       if (!walked && (r = at_path((int)A0, c->args->path[1], p1, 1))) break;
       int mode = (int)A2;
       if (mode & 1) { struct stat xs; if (fstatat(AT_FDCWD, p1, &xs, NFA) < 0) { r = R(-1); break; } if (!S_ISDIR(xs.st_mode) && !(xs.st_mode & 0111)) { r = -13; break; } }
+      struct stat ws;
+      if ((mode & 2) && read_only_found(p1) && !fstatat(AT_FDCWD, p1, &ws, NFA) && (S_ISREG(ws.st_mode) || S_ISDIR(ws.st_mode))) { r = -30; break; }  // EROFS, before the mode
       r = R(faccessat(AT_FDCWD, p1, mode & ~1, NFA));
       break;
     }

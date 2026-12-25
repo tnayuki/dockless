@@ -16,12 +16,13 @@ uint64_t *chunk_refs = 0;  // backing owners and I/O pins (vm.h)
 static pthread_mutex_t ram_lock = PTHREAD_MUTEX_INITIALIZER;
 static uint64_t ram_end = RAM_SIZE;  // (tests lower it: dkl_test_ram_limit)
 
-uint64_t dkl_test_chunks_in_use(void) {
+uint64_t ram_used(void) {
   pthread_mutex_lock(&ram_lock);
   uint64_t used = ram_next / CH - 1 - nfree;
   pthread_mutex_unlock(&ram_lock);
-  return used;
+  return used * CH;
 }
+uint64_t dkl_test_chunks_in_use(void) { return ram_used() / CH; }
 void dkl_test_ram_limit(uint64_t chunks) {
   pthread_mutex_lock(&ram_lock);
   ram_end = chunks > (RAM_SIZE - ram_next) / CH ? RAM_SIZE : ram_next + chunks * CH;

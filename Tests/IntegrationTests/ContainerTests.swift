@@ -1341,6 +1341,23 @@ import Testing
         #expect(r.status == 0 && r.stdout == Self.procDirectory, "\(r.stdout) \(r.stderr)")
     }
 
+    // /sys/fs/cgroup (Guest/cgroups.c), on each instruction set and in the translator
+    @Test(arguments: ["cgroups", "cgroups-amd64", "cgroups-i386"], [false, true]) func cgroupReadOnly(_ guest: String, translated: Bool) throws {
+        let r = try F.dockless(["/tmp/dockless-tests/\(guest)"], timeout: 60, env: translated ? ["DOCKLESS_TRANSLATE": "1"] : [:])
+        #expect(r.status == 0 && r.stdout == "cgroup ok\n", "\(r.stdout) \(r.stderr)")
+    }
+
+    // a mount of the container's own there is what it sees, and no cgroup mount is listed
+    @Test func cgroupCoveredByAMount() throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: false)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        try Data("own\n".utf8).write(to: dir.appendingPathComponent("mine"))
+        let sh = "cat /sys/fs/cgroup/mine; ls /sys/fs/cgroup; grep -c cgroup2 /proc/mounts; echo new > /sys/fs/cgroup/x && cat /sys/fs/cgroup/x"
+        let r = try F.dockless(["/bin/sh", "-c", sh], options: ["-v", "\(dir.path):/sys/fs/cgroup"])
+        #expect(r.stdout == "own\nmine\n0\nnew\n", "\(r.stderr)")
+    }
+
     // a process's signal goes to another thread when the one told of it blocks it or ends
     @Test(arguments: ["retarget", "retarget-amd64", "retarget-i386"], [false, true]) func processSignalsFindAnotherThread(_ guest: String, translated: Bool) throws {
         let r = try F.dockless(["/tmp/dockless-tests/\(guest)"], timeout: 60, env: translated ? ["DOCKLESS_TRANSLATE": "1"] : [:])

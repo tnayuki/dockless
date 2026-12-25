@@ -96,7 +96,7 @@ You can also [run it manually](docs/usage.md#connecting-clients) with `dockless 
 
 ## Compatibility
 
-dockless lacks full privileged mode, cgroups, iptables and FUSE.
+dockless lacks full privileged mode, resource limits (cgroups), iptables and FUSE.
 `strace` and `gdb` work, though ptrace is not complete.
 See [known limitations](docs/usage.md#known-limitations).
 

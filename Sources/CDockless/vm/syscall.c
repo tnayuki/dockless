@@ -128,8 +128,8 @@ static void proc_fresh_at(int dirfd, const char *name, int follow) {
 // as the path is walked a name at a time in the guest's view from dir (its guest path): ".." and links followed
 // here, the path they lead to in out (absolute) for the open. A mount crossed: into or out of /proc, /sys, /dev
 static int mnt_class(const char *g) {
-  static const char *const m[] = {"/proc", "/sys", "/dev/shm", "/dev/pts", "/dev"};
-  for (int k = 0; k < 5; k++) {
+  static const char *const m[] = {"/proc", "/sys/fs/cgroup", "/sys", "/dev/shm", "/dev/pts", "/dev"};
+  for (int k = 0; k < 6; k++) {
     size_t l = strlen(m[k]);
     if (!strncmp(g, m[k], l) && (!g[l] || g[l] == '/')) return k + 1;
   }
@@ -1870,6 +1870,9 @@ int vm_syscall(vtask_t *t) {
         pthread_mutex_unlock(&proc_lock);
         if (handled) break;
       }
+      goto through;
+    case 71: case 76: case 285:  // sendfile, splice, copy_file_range from one of vm_mem_io's
+      if (vm_mem_source(t, (int)a[nr == 71 ? 1 : 0])) { r = -EINVAL; break; }
       goto through;
     case 209:  // getsockopt(SOL_SOCKET, SO_PEERCRED): the peer's credentials as dockless noted them (vm/peercred.c)
       if (a[1] == 1 && a[2] == 17) {

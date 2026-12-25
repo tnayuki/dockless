@@ -424,7 +424,7 @@ static void listed_read(dirstream_t *ds) {
     if (!listed_add(ds, s, e->d_ino, e->d_type)) break;
   }
   if (ds->proc_root) {  // the files exist before the first lookup generates their contents
-    static const char *names[] = {"cpuinfo", "filesystems", "loadavg", "meminfo", "mounts", "stat", "uptime", "version"};
+    static const char *names[] = {"cgroups", "cpuinfo", "filesystems", "loadavg", "meminfo", "mounts", "stat", "uptime", "version"};
     for (unsigned k = 0; k < sizeof names / sizeof *names; k++) listed_add(ds, names[k], 100 + k, DT_REG);
     listed_add(ds, "sys", 110, DT_DIR);
     listed_add(ds, "net", 111, DT_DIR);

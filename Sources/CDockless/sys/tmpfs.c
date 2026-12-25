@@ -40,6 +40,9 @@ void sys_mounts_print(FILE *f, int info) {
     if (m->limit) fprintf(f, ",size=%lluk", (unsigned long long)((m->limit + 1023) / 1024));
     fputs(info ? "\n" : " 0 0\n", f);
   }
+  // (its number and device after the root's and the 64 possible tmpfs mounts', /proc's device: sys/procfs.c proc_dev)
+  if (cgroup_on()) fputs(info ? "67 1 0:67 / /sys/fs/cgroup ro,nosuid,nodev,noexec,relatime - cgroup2 cgroup rw\n"
+                              : "cgroup /sys/fs/cgroup cgroup2 ro,nosuid,nodev,noexec,relatime 0 0\n", f);
 }
 
 static const struct temporary_mount *lookup(const char *path, int fd) {

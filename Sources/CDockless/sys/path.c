@@ -49,8 +49,8 @@ static int under(const char *path, const char *dir) {
 // the root (-v ~:/home/me with the root under ~) shows the root's files at its place too, and they are the
 // root's unless they were reached through it
 static int root_within(const char *host, int k) { return rootlen && strlen(mnts[k].host) <= rootlen && under(host, root); }
-// a write to a path inside a read-only mount, or in /proc/sys (read-only, as Docker mounts it: its values
-// are dockless's, not settings a write could change). g: the guest path it was reached at, when known (NULL:
+// a write to a path inside a read-only mount, or in /proc/sys or the cgroup filesystem (read-only, as Docker
+// mounts them: their values are dockless's, not settings a write could change). g: the guest path it was reached at, when known (NULL:
 // not), by which a file of the root's is in a mount that holds the root
 int read_only_at(const char *host, const char *g) {
   for (int i = 0; i < nmnt; i++) {
@@ -61,12 +61,9 @@ int read_only_at(const char *host, const char *g) {
     size_t n = strlen(at);
     if (!strncmp(at, g, n) && !g[n + strspn(g + n, "/")]) return 1;  // (as asked for, a directory's trailing slash with it)
   }
-  char sys[300];
-  if (!proc_dir[0]) return 0;
-  snprintf(sys, sizeof sys, "%s-mm", proc_dir);
-  if (under(host, sys)) return 1;
-  snprintf(sys, sizeof sys, "%s/sys", proc_dir);
-  return under(host, sys);
+  size_t pl = strlen(proc_dir);
+  if (!pl || strncmp(host, proc_dir, pl)) return 0;
+  return under(host + pl, "-mm") || under(host + pl, "-cgroup") || under(host + pl, "/sys");
 }
 int read_only(const char *host) { return read_only_at(host, NULL); }
 
@@ -339,6 +336,10 @@ int resolve_at(const char *base_host, const char *guest, char *out, int follow, 
       if (snprintf(cur, sizeof cur, "%s/%s", dir, guest) >= (int)sizeof cur) return -36;
       return resolve_at(root, cur, out, follow, depth + 1);
     }
+    if (under(rel, "-cgroup")) {
+      if (snprintf(cur, sizeof cur, "/sys/fs%s/%s", rel + 7, guest) >= (int)sizeof cur) return -36;
+      return resolve_at(root, cur, out, follow, depth + 1);
+    }
   }
   const char *device = guest[0] == '/' ? NULL : gpu_guest(base_host);
   if (!device && guest[0] != '/') device = snd_guest(base_host);
@@ -359,7 +360,7 @@ int resolve_at(const char *base_host, const char *guest, char *out, int follow, 
   // (as Docker provides them, unless a mount is put on the file itself: then the mount's, as Docker leaves it)
   if (net_dir[0] && !strcmp(guest, "/etc/hosts") && !sys_net_file_mounted(guest)) { snprintf(out, 4096, "%s/%s", net_dir, net_hosts); return 0; }
   if (!strcmp(guest, "/etc/resolv.conf") && !sys_net_file_mounted(guest)) return resolv_path(out);
-  if (snd_path(guest, out)) return 0;
+  if (snd_path(guest, out) || cgroup_path(guest, out)) return 0;
   if (guest[0] == '/' && (!strncmp(guest, "/proc/", 6) || !strcmp(guest, "/proc"))) return resolve_proc(guest, out, follow, depth);
   if (!strncmp(guest, "/sys/devices/system/cpu/", 24)) return sys_cpu_path(guest + 24, out);
   int mm = sys_mm_path(guest, out);
@@ -1321,7 +1322,7 @@ int in_host_mount(const char *path, int fd) {
   return 0;
 }
 int fd_read_only(int fd) {
-  if (!nmnt) return 0;
+  if (!nmnt && !cgroup_made()) return 0;
   char h[4096];
   if (fcntl(fd, F_GETPATH, h) < 0) return 0;
   if (!mount_aliased(h)) return read_only(h);
@@ -1356,6 +1357,7 @@ void host_to_guest(const char *host, char *out, size_t n) {
     snprintf(out, n, "/sys/kernel/mm%s", host + pl + 3);
     return;
   }
+  if (pl && !strncmp(host, proc_dir, pl) && under(host + pl, "-cgroup")) { snprintf(out, n, "/sys/fs%s", host + pl + 7); return; }
   if (pl && !strncmp(host, proc_dir, pl) && (!host[pl] || host[pl] == '/')) { snprintf(out, n, "/proc%s", host + pl); return; }
   int t = sys_ns_on() && ov_ntrees ? ov_tree_of_host(host, NULL) : 0;
   size_t hl = t ? strlen(ov_tree_host(t, NULL)) : rootlen;

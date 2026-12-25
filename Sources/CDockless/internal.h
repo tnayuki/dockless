@@ -169,6 +169,14 @@ int snd_revents(int h);
 int snd_fd_node(int h);
 void snd_closed(int h);
 
+// sys/cgroup.c: the container's cgroup, read-only at /sys/fs/cgroup. Its files whose text is made as they are
+// read (vm/cgroup.c), by their place in cgroup_files; the others hold theirs
+enum cgroup_live { CG_FIXED, CG_PROCS, CG_THREADS, CG_CPU_STAT, CG_MEM_CURRENT, CG_MEM_PEAK, CG_MEM_STAT, CG_PIDS };
+int cgroup_path(const char *guest, char *out);  // its host file (out NULL: only whether the path is the view's)
+int cgroup_on(void);  // 0: a mount of the container's own is there instead
+enum cgroup_live cgroup_live(const char *host);
+void proc_looked(void);  // vm/procfs.c: this lookup's open is to be noted (vm_mem_noted)
+
 // vm/gpu.c: the GPU's render node: its tree in place of the image's (/dev/dri and parts of /sys;
 // out NULL: only whether), the node's host file (opened as the node; stat a character device 226:128)
 int gpu_prepare(const char *dir);

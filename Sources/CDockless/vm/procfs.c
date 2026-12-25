@@ -74,6 +74,7 @@ static int8_t dump_fd_mode[HREF_MAX];  // what the guest opened it for (O_ACCMOD
 static uint64_t dump_fd_start[HREF_MAX];  // and that process's start: one with its pid again later is another
 int proc_dump_fds = 0;  // how many there are (atomic): none, and a write need not look
 static __thread int dump_looked;  // this thread's lookups went through one of tune_names since it was cleared
+void proc_looked(void) { dump_looked = 1; }
 int proc_dump_looked(int clear) { int was = dump_looked; if (clear) dump_looked = 0; return was; }
 // /dev/fd/N of a coredump_filter: its file opened anew for the call (the open of /dev/fd/<that> then a
 // description of its own, not N's), the open noted as one of it; -2 for another fd. proc_lock held.

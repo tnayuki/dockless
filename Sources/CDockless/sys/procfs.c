@@ -16,6 +16,7 @@ static int closing, active;
 void dkl_test_proc_reset(void) {
   closing = 0;
   __atomic_store_n(&proc_len, 0, __ATOMIC_RELEASE);
+  cgroup_reset();
   proc_dir[0] = 0;
 }
 
@@ -32,7 +33,7 @@ static FILE *open_private(const char *path) {
 }
 
 // a directory of generated files and what is below it
-static void remove_tree(const char *dir) {
+void remove_tree(const char *dir) {
   DIR *d = opendir(dir);
   struct dirent *e;
   char p[512];
@@ -58,6 +59,8 @@ void proc_cleanup(void) {
   snprintf(threads, sizeof threads, "%s-mm", proc_dir);
   remove_tree(threads);
   snprintf(threads, sizeof threads, "%s-pts", proc_dir);
+  remove_tree(threads);
+  snprintf(threads, sizeof threads, "%s-cgroup", proc_dir);
   remove_tree(threads);
   remove_tree(proc_dir);
 }
@@ -98,7 +101,7 @@ static int make_proc_dir(void) {
 
 // /proc is a filesystem of its own even when its generated files and the root share a volume.
 // Use the resolved file: following a link out of /proc gives the target's device. /dev/fd/N is
-// the host's spelling of a followed /proc/pid/fd link.
+// the host's spelling of a followed /proc/pid/fd link. 1: /proc's, 2: the cgroup filesystem's (sys/cgroup.c).
 static int in_proc(const char *path, int fd) {
   size_t n = __atomic_load_n(&proc_len, __ATOMIC_ACQUIRE);
   if (!n) return 0;
@@ -110,25 +113,28 @@ static int in_proc(const char *path, int fd) {
   }
   if (strncmp(path, proc_dir, n)) return 0;
   const char *p = path + n;
+  if (!strncmp(p, "-cgroup/cgroup", 14) && (!p[14] || p[14] == '/')) return 2;
   return !*p || (*p == '/' && strncmp(p, "/cpu-", 5)) || !strncmp(p, "-threads/", 9);
 }
 dev_t proc_dev(dev_t dev, const char *path, int fd) {
-  return in_proc(path, fd) ? makedev(0, 66) : dev;  // after the root and the 64 possible tmpfs mounts
+  int in = in_proc(path, fd);
+  return in ? makedev(0, 65 + in) : dev;  // after the root and the 64 possible tmpfs mounts
 }
 
 // statfs's answer for a file of /proc (out: struct statfs's 15 words): systemd, for one, takes a /proc of
-// another type for one not mounted. No blocks and no inodes, as Linux's
+// another type for one not mounted. No blocks and no inodes, as Linux's. A file of the cgroup filesystem's alike
 void proc_statfs(const char *path, int fd, uint64_t *out) {
-  if (!in_proc(path, fd)) return;
+  int in = in_proc(path, fd);
+  if (!in) return;
   memset(out, 0, 15 * sizeof *out);
-  out[0] = 0x9fa0;  // PROC_SUPER_MAGIC
+  out[0] = in == 2 ? 0x63677270 : 0x9fa0;  // CGROUP2_SUPER_MAGIC, PROC_SUPER_MAGIC
   out[1] = out[9] = 4096;
   out[8] = 255;
-  out[10] = 0x102e;  // ST_VALID, and Docker's nosuid, nodev, noexec, relatime
+  out[10] = in == 2 ? 0x102f : 0x102e;  // ST_VALID, and Docker's nosuid, nodev, noexec, relatime (the cgroup's: read-only)
 }
 
 // PID 1 can exit while another thread is still populating the tree.
-static int proc_begin(int populate) {
+int proc_begin(int populate) {
   pthread_mutex_lock(&proc_mu);
   int ready = !closing && make_proc_dir();
   if (ready && populate) active++;
@@ -138,7 +144,7 @@ static int proc_begin(int populate) {
 
 int proc_dir_ready(void) { return proc_begin(0); }
 
-static int proc_end(int result) {
+int proc_end(int result) {
   pthread_mutex_lock(&proc_mu);
   if (!--active && closing) pthread_cond_signal(&idle);
   pthread_mutex_unlock(&proc_mu);
@@ -354,7 +360,9 @@ static int populate_proc(const char *guest, char *out, int follow) {
   } else if (!rest && !strcmp(name, "loadavg")) {
     if (OPEN()) fputs("0.00 0.00 0.00 1/1 1\n", f);
   } else if (!rest && !strcmp(name, "filesystems")) {  // (those a container here has mounted, all without a device)
-    if (OPEN()) fputs("nodev\tsysfs\nnodev\ttmpfs\nnodev\tproc\nnodev\tmqueue\nnodev\tdevpts\nnodev\toverlay\n", f);
+    if (OPEN()) fputs("nodev\tsysfs\nnodev\ttmpfs\nnodev\tproc\nnodev\tcgroup2\nnodev\tmqueue\nnodev\tdevpts\nnodev\toverlay\n", f);
+  } else if (!rest && !strcmp(name, "cgroups")) {  // (hierarchy 0: every controller is cgroup v2's)
+    if (OPEN()) fputs("#subsys_name\thierarchy\tnum_cgroups\tenabled\ncpuset\t0\t1\t1\ncpu\t0\t1\t1\ncpuacct\t0\t1\t1\nmemory\t0\t1\t1\npids\t0\t1\t1\n", f);
   } else if (!rest && !strcmp(name, "version")) {
     if (OPEN()) fputs("Linux version 6.8.0-dockless (dockless) #1 SMP\n", f);
   } else if (rest && (!strcmp(name, "cgroup") || !strcmp(name, "mountinfo") || !strcmp(name, "mounts")) ) {

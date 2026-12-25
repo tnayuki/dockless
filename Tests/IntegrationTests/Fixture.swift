@@ -61,7 +61,7 @@ enum Fixture {
                 "filecalls", "synccalls", "proccalls", "memcalls", "sockpath", "pathflags", "fsizelimit", "txtbusy",
                 "newcalls", "tmpcalls", "memseals", "pipehup", "nodecalls", "fdcalls", "teecalls", "smallcalls", "anonsplice", "ptys", "procmem", "chroots", "residency",
                 "procinfo",
-                "ptrace", "ptraceset", "ptracedebug", "waitusage", "procdir", "retarget", "addrform", "egress", "netcount",
+                "ptrace", "ptraceset", "ptracedebug", "waitusage", "procdir", "retarget", "addrform", "egress", "netcount", "cgroups",
             ] {
                 jobs.append((p, pie, p))
             }
@@ -80,6 +80,7 @@ enum Fixture {
                 x("x86_64-linux-musl", "chroots-amd64", "chroots"), x("x86-linux-musl", "chroots-i386", "chroots"),
                 x("x86_64-linux-musl", "waitusage-amd64", "waitusage"), x("x86-linux-musl", "waitusage-i386", "waitusage"),
                 x("x86_64-linux-musl", "procdir-amd64", "procdir"), x("x86-linux-musl", "procdir-i386", "procdir"),
+                x("x86_64-linux-musl", "cgroups-amd64", "cgroups"), x("x86-linux-musl", "cgroups-i386", "cgroups"),
                 x("x86_64-linux-musl", "retarget-amd64", "retarget"), x("x86-linux-musl", "retarget-i386", "retarget"),
                 x("x86_64-linux-musl", "ptys-amd64", "ptys"), x("x86-linux-musl", "ptys-i386", "ptys"),
                 x("x86_64-linux-musl", "teecalls-amd64", "teecalls"), x("x86-linux-musl", "teecalls-i386", "teecalls"),

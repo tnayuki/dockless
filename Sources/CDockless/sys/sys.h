@@ -142,6 +142,11 @@ void proc_statfs(const char *path, int fd, uint64_t *out);
 void proc_cleanup(void);
 int sys_cpu_path(const char *name, char *out);
 int sys_mm_path(const char *path, char *out);
+int proc_begin(int populate);  // proc_dir there (0: not, or going): with populate, kept until proc_end
+int proc_end(int result);
+void remove_tree(const char *dir);
+void cgroup_reset(void);  // sys/cgroup.c
+int cgroup_made(void);
 int resolv_path(char *out);
 int adopt(const int *h, int n, int *g);
 int host_fd(int fd);

@@ -1,11 +1,13 @@
 // /proc/<pid>/mem and /proc/<pid>/pagemap, as Linux's fs/proc/base.c and task_mmu.c answer them: the opener needs
 // the access to the process ptrace would (vm/processvm.c), and the descriptor stays the address space's it was
 // opened on: once that is gone (an exec, the exit) a read is the end of the file. The host file behind one is
-// empty: it keeps the position, and what is read and written goes to the process's memory.
+// empty: it keeps the position, and what is read and written goes to the process's memory. So are the cgroup's
+// files whose text is made as they are read (vm/cgroup.c): made at a read of the start and kept with the
+// descriptor for the reads after it, as Linux's seq_file does, so that one read in pieces is one text's.
 #include "vm.h"
 
-enum { MEM = 1, PAGEMAP, MAPS };
-static struct memfd_of { uint8_t kind, mode; int pid; uint64_t start, serial; } hmem[HREF_MAX];  // (proc_lock)
+enum { MEM = 1, PAGEMAP, MAPS, CGROUP };
+static struct memfd_of { uint8_t kind, mode; int pid; uint64_t start, serial; enum cgroup_live live; char *text; size_t len; } hmem[HREF_MAX];  // (proc_lock)
 static int nmem;  // how many (atomic): none, and a read or write need not look
 
 int proc_mem_name(const char *name) { return !strcmp(name, "mem") ? MEM : !strcmp(name, "pagemap") ? PAGEMAP : 0; }
@@ -17,7 +19,14 @@ int vm_mem_noted(vtask_t *t, int h, int mode) {
   char path[PATH_MAX], name[16];
   const char *rel;
   int pid, end = 0;
-  if (h < 0 || h >= HREF_MAX || hmem[h].kind || fcntl(h, F_GETPATH, path) < 0 || !(rel = proc_root_rel(path))) return 0;
+  if (h < 0 || h >= HREF_MAX || hmem[h].kind || fcntl(h, F_GETPATH, path) < 0) return 0;
+  enum cgroup_live live = cgroup_live(path);
+  if (live) {
+    hmem[h] = (struct memfd_of){.kind = CGROUP, .mode = O_RDONLY, .live = live};
+    __atomic_add_fetch(&nmem, 1, __ATOMIC_RELAXED);
+    return 0;
+  }
+  if (!(rel = proc_root_rel(path))) return 0;
   if (sscanf(rel, "/%d/%15[a-z]%n", &pid, name, &end) != 2 || rel[end]) return 0;
   int kind = !strcmp(name, "maps") ? MAPS : proc_mem_name(name);
   if (!kind) return 0;
@@ -28,14 +37,33 @@ int vm_mem_noted(vtask_t *t, int h, int mode) {
   if (kind != MAPS && mode >= 0 && __atomic_load_n(&q->pflags.undumpable, __ATOMIC_RELAXED) && t->ids.fs_uid && !dkl_cap(&t->caps, 1) &&
       !(mode == O_RDONLY && dkl_cap(&t->caps, 2)))
     return -EACCES;
-  hmem[h] = (struct memfd_of){(uint8_t)kind, (uint8_t)(mode >= 0 ? mode : fcntl(h, F_GETFL) & O_ACCMODE), may ? pid : 0, may ? q->start_ns : 0, may ? q->mm->serial : 0};
+  hmem[h] = (struct memfd_of){(uint8_t)kind, (uint8_t)(mode >= 0 ? mode : fcntl(h, F_GETFL) & O_ACCMODE), may ? pid : 0, may ? q->start_ns : 0, may ? q->mm->serial : 0, CG_FIXED, NULL, 0};
   if (kind != MAPS) __atomic_add_fetch(&nmem, 1, __ATOMIC_RELAXED);
   return 0;
 }
 void vm_mem_closed(int h) {
   if (!hmem[h].kind) return;
   if (hmem[h].kind != MAPS) __atomic_sub_fetch(&nmem, 1, __ATOMIC_RELAXED);
+  free(hmem[h].text);
+  hmem[h].text = NULL;
   hmem[h].kind = 0;
+}
+int vm_mem_source(vtask_t *t, int fd) {
+  if (!__atomic_load_n(&nmem, __ATOMIC_RELAXED)) return 0;
+  pthread_mutex_lock(&proc_lock);
+  int h = fd_host(t->proc, fd), is = h >= 0 && h < HREF_MAX && hmem[h].kind && hmem[h].kind != MAPS;
+  pthread_mutex_unlock(&proc_lock);
+  return is;
+}
+// h's text for a read at off (proc_lock held)
+static char *text_at(int h, uint64_t off, size_t *len) {
+  struct memfd_of *f = &hmem[h];
+  if (!off || !f->text) {
+    free(f->text);
+    f->text = cgroup_text(f->live, &f->len);
+  }
+  *len = f->len;
+  return f->text;
 }
 
 // Pin the address space named at open, never one installed since by exec.
@@ -101,12 +129,17 @@ int vm_mem_io(vtask_t *t, int nr, const uint64_t *a, int64_t *r) {
   struct memfd_of f = hmem[h];
   of = mem_target(f);
   href_get(h);
-  pthread_mutex_unlock(&proc_lock);
-
   int rd = nr == 63 || nr == 65 || nr == 67 || nr == 69 || nr == 286, vec = nr == 65 || nr == 66 || nr == 69 || nr == 70 || nr == 286 || nr == 287;
   int at = nr == 67 || nr == 68 || nr == 69 || nr == 70 || ((nr == 286 || nr == 287) && (int64_t)a[3] != -1);
   uint64_t one[2] = {a[1], a[2]}, *iov = one, n = vec ? a[2] : 1, moved = 0;
   int64_t e = 0;
+  uint64_t off = at ? a[3] : (uint64_t)lseek(h, 0, SEEK_CUR);
+  size_t len = 0;
+  char *text = f.kind == CGROUP && rd ? text_at(h, off, &len) : NULL;
+  int locked = f.kind == CGROUP;  // (to the end: its text is the descriptor's, and two readers share one position)
+  if (!locked) pthread_mutex_unlock(&proc_lock);
+
+  if (f.kind == CGROUP && rd && !text) e = -ENOMEM;
   if (f.mode == (rd ? O_WRONLY : O_RDONLY)) e = -EBADF;
   else if (!rd && f.kind == PAGEMAP) e = -EINVAL;  // (a file with no write)
   else if (vec && n > 1024) e = -EINVAL;
@@ -114,21 +147,26 @@ int vm_mem_io(vtask_t *t, int nr, const uint64_t *a, int64_t *r) {
     if (!(iov = malloc(n * 16))) e = -ENOMEM;
     else if (user_read(m, a[1], iov, n * 16)) e = -EFAULT;
   }
-  uint64_t off = at ? a[3] : (uint64_t)lseek(h, 0, SEEK_CUR);
   if (!e && (int64_t)off < 0) e = -EINVAL;
-  for (uint64_t k = 0; !e && of && k < n; k++) {
-    uint64_t len = iov[2 * k + 1];
-    if (!len) continue;
-    if (len > 0x7ffff000) len = 0x7ffff000;
-    int64_t got = f.kind == PAGEMAP ? map_read(m, of, off, iov[2 * k], len) : mem_move(m, of, rd, off, iov[2 * k], len);
+  for (uint64_t k = 0; !e && (of || text) && k < n; k++) {
+    uint64_t want = iov[2 * k + 1];
+    if (!want) continue;
+    if (want > 0x7ffff000) want = 0x7ffff000;
+    int64_t got;
+    if (text) {
+      got = off >= len ? 0 : (int64_t)(want < len - off ? want : len - off);
+      if (got && user_write(m, iov[2 * k], text + off, (size_t)got)) got = -EFAULT;
+    } else got = f.kind == PAGEMAP ? map_read(m, of, off, iov[2 * k], want) : mem_move(m, of, rd, off, iov[2 * k], want);
     if (got < 0) { e = got; break; }
     moved += (uint64_t)got; off += (uint64_t)got;
-    if ((uint64_t)got < len) break;
+    if ((uint64_t)got < want) break;
   }
   if (iov != one) free(iov);
   if (moved && !at) lseek(h, (off_t)off, SEEK_SET);
   *r = moved ? (int64_t)moved : e;
   if (of) mm_put(of);
-  pthread_mutex_lock(&proc_lock); href_put(h); pthread_mutex_unlock(&proc_lock);
+  if (!locked) pthread_mutex_lock(&proc_lock);
+  href_put(h);
+  pthread_mutex_unlock(&proc_lock);
   return 1;
 }

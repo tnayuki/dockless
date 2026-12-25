@@ -434,7 +434,7 @@ static int ov_dev(const char *d) {  // the devices the engine gives itself (sys/
 }
 static int ov_special(const char *g) {  // (as sys/path.c's resolve_at sees them)
   return !strcmp(g, "/proc") || !strncmp(g, "/proc/", 6) || (!strncmp(g, "/dev/", 5) && ov_dev(g + 5)) ||
-         !strncmp(g, "/sys/devices/system/cpu/", 24) || sys_mm_path(g, NULL) || snd_path(g, NULL) || gpu_path(g, NULL) ||
+         !strncmp(g, "/sys/devices/system/cpu/", 24) || sys_mm_path(g, NULL) || snd_path(g, NULL) || cgroup_path(g, NULL) || gpu_path(g, NULL) ||
          (((net_dir[0] && !strcmp(g, "/etc/hosts")) || !strcmp(g, "/etc/resolv.conf")) && !sys_net_file_mounted(g));
 }
 // "." components and repeated slashes out (a trailing slash kept: it asks for a directory)
@@ -626,8 +626,8 @@ restart:;
     if (up < 0) return up;
     if (up) { strcpy(path, at); goto restart; }
   }
+  ov_tidy(path);  // (/proc/self/root/dev/null, its link followed, is /dev/null)
   if (ov_special(path)) { strlcpy(o->canon, path, sizeof o->canon); return 1; }
-  ov_tidy(path);
   size_t gl = strlen(path);
   // the common case: a directory on the way that root lacks, every one before it a plain directory of
   // root's, so the rest of the path is the image's: one lookup (a symlink at the end, when followed,

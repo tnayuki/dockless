@@ -238,9 +238,15 @@ epoll, are omitted. Builds print warnings after the affected `RUN` step.
 ## Known limitations
 
 - Use [trusted images](architecture.md#security). The `--privileged` flag grants
-  guest capabilities, but applications still lack Linux namespaces, cgroups,
+  guest capabilities, but applications still lack Linux namespaces, cgroups they can change,
   the `mount` system call, iptables, FUSE, raw sockets and io_uring.
-  Only limited CPU information is available in `/sys`.
+  Only limited CPU information and the container's own cgroup are available in `/sys`.
+- Resource limits are not enforced. `--memory`, `--cpus`, `--cpu-quota`, `--cpuset-cpus` and
+  `--pids-limit` are accepted and `docker inspect` shows them, but a container may use every CPU
+  of the Mac and up to 16 GiB of memory. `/sys/fs/cgroup` tells programs so: its limits read `max`.
+  Runtimes that size themselves by the container's limits use the Mac's CPU count and memory. Give them
+  a size of their own when that is too much, for example `-XX:MaxRAMPercentage` or `-Xmx` for Java, `GOMAXPROCS` for Go,
+  `DOTNET_GCHeapHardLimit` for .NET and `--max-old-space-size` for Node.js.
 - `ptrace` covers what `strace`, LeakSanitizer and `gdb` use: stops, system call
   tracing, events, reading and writing registers and memory, single-step, and
   hardware breakpoints and watchpoints. A watchpoint does not see what a system

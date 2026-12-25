@@ -2192,6 +2192,29 @@ import Testing
         #expect(Self.text(try Self.call("GET", "/containers/tm/logs?stdout=1&stderr=1").body) == "tmpfs 256\ntmpfs 512\n")
     }
 
+    // the cgroup in a container (its root a name store): the limits it was started with are not enforced, so it
+    // is shown none; an exec is in it; --tmpfs /sys/fs/cgroup covers it
+    @Test func cgroupShowsWhatIsEnforced() throws {
+        let server = try Self.startServer()
+        defer {
+            for c in ["cg", "cgt"] { _ = try? Self.call("DELETE", "/containers/\(c)?force=1") }
+            Self.stopServer(server)
+        }
+        try Self.alpine()
+        let bind = "\(Fixture.root)/tmp/dockless-tests/cgroups:/cgroups:ro"
+        let script = "/cgroups; cd /sys/fs/cgroup; cat /proc/self/root/sys/fs/cgroup/memory.max cpu.max pids.max pids.current; ls ../cgroup | wc -l; stat -f -c %t ."
+        let limits: [String: Any] = ["Memory": 268_435_456, "NanoCpus": 1_500_000_000, "PidsLimit": 100, "Binds": [bind]]
+        for (name, host) in [("cg", limits), ("cgt", ["Tmpfs": ["/sys/fs/cgroup": ""]])] {
+            let cmd = name == "cg" ? script : "stat -f -c %T /sys/fs/cgroup; ls /sys/fs/cgroup; grep -c cgroup2 /proc/mounts"
+            #expect(try Self.call("POST", "/containers/create?name=\(name)", ["Image": "alpine:3.22", "Cmd": ["sh", "-c", cmd], "HostConfig": host]).status == 201)
+            #expect(try Self.call("POST", "/containers/\(name)/start").status == 204)
+            _ = try Self.call("POST", "/containers/\(name)/wait")
+        }
+        let log = Self.text(try Self.call("GET", "/containers/cg/logs?stdout=1&stderr=1").body)
+        #expect(log == "cgroup ok\nmax\nmax 100000\nmax\n2\n31\n63677270\n", "\(log)")
+        #expect(Self.text(try Self.call("GET", "/containers/cgt/logs?stdout=1&stderr=1").body) == "tmpfs\n0\n")
+    }
+
     // the calls of Guest/tmpcalls.c, memseals.c, nodecalls.c and fdcalls.c in a container with --tmpfs: its root a name store, their
     // answers those of a plain root (ContainerTests has what they are), i386's too
     @Test func tmpfsAndMemfdCallsInANameStore() throws {

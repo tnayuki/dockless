@@ -64,7 +64,13 @@ usual size. A client that falls so far behind that a file it had not read is gon
   The generated files in `/proc` have their own filesystem device number,
   so a walk of the root with `find / -xdev` skips the changing process tree.
   `statfs` gives `/proc` its Linux type, by which systemd tells that it is mounted.
-  Following a link out of `/proc` gives the target's device number. Faults
+  Following a link out of `/proc` gives the target's device number.
+  `/sys/fs/cgroup` is a [cgroup v2 mount](../Sources/CDockless/sys/cgroup.c), read-only as Docker's is,
+  with one cgroup, the container's. The limits in it are the ones dockless enforces, so far none: every
+  limit reads `max`, whatever `docker run` was given. Its files are made when a program first looks there.
+  The numbers that change ([`memory.current`, `cpu.stat`, `pids.current`](../Sources/CDockless/vm/cgroup.c)
+  and the lists of processes) are worked out when they are read, and nothing counts them in between.
+  CPU time and memory are the engine process's. A mount of the container's own at that path covers the view. Faults
   can reach programs as signals, which matters for JITs and CPU feature probes.
   [Record locks and `flock`](../Sources/CDockless/vm/reclock.c) are the engine's
   own, so a container's processes exclude each other as on Linux, and a host
