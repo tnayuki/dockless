@@ -1290,6 +1290,12 @@ void sys_dispatch(ctx_t *c) {
       }
       else if (at) r = R(preadv(fd, pv, n, (off_t)A3));
       else if (so_unix(fd)) r = c->io->size ? recv_plain(fd, pv, n, 0, NULL, NULL) : 0;
+      else if ((net_kind(fd) & NET_ASK) && c->io->size) {  // (a datagram's source, for docker stats: netcount.c)
+        struct sockaddr_storage from = {0};
+        socklen_t fl = sizeof from;
+        r = recv_plain(fd, pv, n, 0, &from, &fl);
+        net_received(fd, &from, 0, r);
+      }
       else {
         r = tee_read(fd, pv, n, -1);
         if (r == -1000) r = R(readv(fd, pv, n));
@@ -1861,8 +1867,10 @@ void sys_dispatch(ctx_t *c) {
       }
       if (nr == 203 && un && (r = sp_connecting((int)A0, sun))) break;
       int abstract = ln > 2 && *(const uint16_t *)la == 1 && !la[2];  // an abstract name (socket.c)
+      int own = nr == 203 ? net_count_connecting((int)A0, &asked_to, &ss) : 0;
       if (nr == 200 && abstract) r = sockaddr_abs_bind((int)A0, la, ln, &ss, dl);
       else r = R(nr == 200 ? bind((int)A0, (void *)&ss, dl) : connect((int)A0, (void *)&ss, dl));
+      if (nr == 203) net_count_connected((int)A0, own, &ss, r);
       if (nr == 203 && abstract && r == -2) r = -111;  // nothing bound to the name: Linux's ECONNREFUSED, not its file's ENOENT
       if (nr == 200 && !r && un) sp_bound((int)A0, sun);
       if (nr == 200 && !r && un && sys_ns_on() && ov_ns_sock_bound()) {}  // (named in the name store, the binder's)
@@ -1877,6 +1885,7 @@ void sys_dispatch(ctx_t *c) {
       r = R(accept((int)A0, (void *)&ss, &dl));
       if (r >= 0 && sp_is((int)A0)) { int e = sp_new((int)r); if (e) { close((int)r); r = e; break; } }  // a SEQPACKET listener's connection is one too
       if (r >= 0) so_accepted((int)A0, (int)r);  // (what it is, as its listener)
+      if (r >= 0) net_count_accepted((int)r, &ss);
       // (no virtual network: the listener's wildcard mark is not the connection's, whose address is the one connected to)
       if (r >= 0 && !net_dir[0] && (ss.ss_family == AF_INET || ss.ss_family == AF_INET6)) net_asked((int)r, 0);
       if (r >= 0) {
@@ -1895,18 +1904,20 @@ void sys_dispatch(ctx_t *c) {
       int fo; if ((r = fastopen(c, (int)A0, (int)A3, A4, A5, &fo))) break;
       uint64_t to = fo ? 0 : A4;  // (connected now: sent without the address)
       if (to && tcp_unconnected((int)A0, -107) == -32) to = 0;  // (TCP's sendmsg never looks at an address)
-      struct sockaddr_storage ss; socklen_t dl = 0; if (to) { if ((r = guest_sockaddr_in(to, (socklen_t)A5, &ss, &dl))) break; any_to_loopback(&ss); int e = net_dest((int)A0, &ss); if (e) { r = e == -ENETUNREACH_L ? e : A2; break; } }
+      int away = -1;
+      struct sockaddr_storage ss; socklen_t dl = 0; if (to) { if ((r = guest_sockaddr_in(to, (socklen_t)A5, &ss, &dl))) break; any_to_loopback(&ss); away = net_away(&ss); int port = inet_port(&ss), e = net_dest((int)A0, &ss); if (e) { r = e == -ENETUNREACH_L ? e : A2; break; } if (!away) away = net_answering(port, &ss); }
       if (to) {
         if (ss.ss_family == AF_INET6 && so_addrform((int)A0)) { r = -97; break; }
         so_mapped((int)A0, &ss, &dl);
       }
       struct msghdr mh = {.msg_name = to ? (void *)&ss : NULL, .msg_namelen = to ? dl : 0, .msg_iov = io_vec(c->io), .msg_iovlen = io_count(c->io)};
-      r = tcp_unconnected((int)A0, cork_sendmsg((int)A0, &mh, (int)A3));
+      r = tcp_unconnected((int)A0, cork_sendmsg((int)A0, &mh, (int)A3, net_sending((int)A0, away)));
       if (r == -2 && to && ss.ss_family == AF_UNIX && sockaddr_abs_is((struct sockaddr_un *)&ss)) r = -111;  // an abstract name nothing has: ECONNREFUSED
       break; }
     case 207: { if (A3 & 0x2000) { r = -11; break; }  // MSG_ERRQUEUE: nothing is ever queued there (no IP_RECVERR's errors, no SO_ZEROCOPY's completions)
       struct sockaddr_storage ss = {0}; socklen_t dl = sizeof ss;
-      r = recv_plain((int)A0, io_vec(c->io), io_count(c->io), msgf_l2d((int)A3), A4 ? &ss : NULL, &dl);
+      r = recv_plain((int)A0, io_vec(c->io), io_count(c->io), msgf_l2d((int)A3), A4 || (net_kind((int)A0) & NET_ASK) ? &ss : NULL, &dl);
+      net_received((int)A0, &ss, (int)A3, r);
       if (r >= 0 && A4) {
         uint32_t len = c->args->namelen;
         net_from((int)A0, &ss, &dl);
@@ -2070,6 +2081,7 @@ void sys_dispatch(ctx_t *c) {
   }
   if (r > 0 && (nr == 63 || nr == 65 || nr == 76 || nr == 286 ||
                 (nr == 75 && (sys_fd_getfl((int)A0) & O_ACCMODE) == O_RDONLY))) epoll_pipe_read((int)A0, (size_t)r);
+  if (r > 0 && net_counts) net_count_call(nr, x, r);
   // what changed a file's contents: a non-root guest's write takes its set-ID bits away (identity.c)
   if (r > 0 ? nr == 64 || nr == 66 || nr == 68 || nr == 70 || nr == 287 || nr == 71 || nr == 76 || nr == 285 : r == 0 && (nr == 46 || nr == 47))
     setid_written((int)(nr == 76 || nr == 285 ? A2 : A0));

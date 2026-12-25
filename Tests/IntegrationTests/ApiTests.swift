@@ -376,6 +376,67 @@ import Testing
         #expect(try !reaches("out-web", "10.89.255.254", macPort))
     }
 
+    // docker stats' network and disk numbers: a published port's and another container's traffic at both ends, a
+    // container's own loopback not; from 0 again after a restart
+    @Test func statsCountTrafficAndDisk() throws {
+        let server = try Self.startServer()
+        defer {
+            for n in ["count-web", "count-client"] { _ = try? Self.call("DELETE", "/containers/\(n)?force=1") }
+            Self.stopServer(server)
+        }
+        try Self.alpine()
+        let size = 3_000_000
+        let serve = "dd if=/dev/zero of=/big bs=1000 count=\(size / 1000) conv=fsync; while :; do nc -l -p 8080 < /big; done"
+        let web: [String: Any] = ["Image": "alpine:3.22", "Cmd": ["sh", "-c", serve], "HostConfig": ["PortBindings": ["8080/tcp": [["HostPort": ""]]]]]
+        #expect(try Self.call("POST", "/containers/create?name=count-web", web).status == 201)
+        #expect(try Self.call("POST", "/containers/create?name=count-client", ["Image": "alpine:3.22", "Cmd": ["sleep", "1000"]]).status == 201)
+        for n in ["count-web", "count-client"] { #expect(try Self.call("POST", "/containers/\(n)/start").status == 204) }
+        func sh(_ name: String, _ script: String) throws -> String {
+            let id = try Self.json("POST", "/containers/\(name)/exec", ["Cmd": ["sh", "-c", script], "AttachStdout": true])["Id"] as? String ?? ""
+            return Fixture.words(try Self.hijack("/exec/\(id)/start", ["Detach": false, "Tty": false], stdin: "").map { $0.1 }.joined())
+        }
+        struct Numbers { var rx = 0, rxPackets = 0, tx = 0, txPackets = 0, read = 0, written = 0 }
+        func numbers(_ name: String) throws -> Numbers {
+            let s = try Self.json("GET", "/containers/\(name)/stats?stream=false&one-shot=true")
+            let e = (s["networks"] as? [String: Any])?["eth0"] as? [String: Any] ?? [:]
+            let io = (s["blkio_stats"] as? [String: Any])?["io_service_bytes_recursive"] as? [[String: Any]] ?? []
+            func op(_ name: String) -> Int { io.first { $0["op"] as? String == name }?["value"] as? Int ?? -1 }
+            return Numbers(
+                rx: e["rx_bytes"] as? Int ?? -1, rxPackets: e["rx_packets"] as? Int ?? -1, tx: e["tx_bytes"] as? Int ?? -1, txPackets: e["tx_packets"] as? Int ?? -1,
+                read: op("read"), written: op("write"))
+        }
+        let ip = try #require(((try Self.json("GET", "/containers/count-web/json")["NetworkSettings"]) as? [String: Any])?["IPAddress"] as? String)
+        func fetch(_ host: String, _ port: String) -> String {  // (once the server listens)
+            "for i in $(seq 100); do n=$(nc \(host) \(port) </dev/null | wc -c); [ $n -gt 0 ] && break; sleep 0.1; done; echo $n"
+        }
+        #expect(try sh("count-client", fetch(ip, "8080")) == "\(size)")
+        var w = try numbers("count-web")
+        let c = try numbers("count-client")
+        #expect(c.rx == size && c.tx == 0 && c.rxPackets >= size / 65536 && c.txPackets == 0, "\(c)")
+        #expect(w.tx == size && w.rx == 0 && w.txPackets >= size / 65536 && w.written >= size && w.read >= 0, "\(w)")
+        // its own loopback: nothing; a published port's client: counted
+        #expect(try sh("count-web", fetch("127.0.0.1", "8080")) == "\(size)")
+        #expect(try numbers("count-web").tx == size)
+        let ports = ((try Self.json("GET", "/containers/count-web/json")["NetworkSettings"] as? [String: Any])?["Ports"] as? [String: Any])?["8080/tcp"] as? [[String: String]]
+        let published = try #require(ports?.first?["HostPort"])
+        let got = Fixture.run("/bin/sh", ["-c", fetch("127.0.0.1", published)], timeout: 30)
+        #expect(Fixture.words(got.stdout) == "\(size)")
+        w = try numbers("count-web")
+        #expect(w.tx == 2 * size && w.rx == 0, "\(w)")
+        // a datagram and its answer
+        let before = try (numbers("count-web"), numbers("count-client"))
+        let echo = try Self.json("POST", "/containers/count-web/exec", ["Cmd": ["nc", "-lu", "-p", "5353", "-e", "head", "-c", "3"]])["Id"] as? String ?? ""
+        #expect(try Self.call("POST", "/exec/\(echo)/start", ["Detach": true]).status == 200)
+        #expect(try sh("count-client", "sleep 1; echo hi | nc -u -w 1 \(ip) 5353") == "hi")
+        let after = try (numbers("count-web"), numbers("count-client"))
+        for (b, a) in [(before.0, after.0), (before.1, after.1)] { #expect(a.tx - b.tx == 3 && a.rx - b.rx == 3, "\(b) \(a)") }
+        #expect(try Self.call("POST", "/containers/count-client/restart?t=0").status == 204)
+        let again = try numbers("count-client")
+        #expect(again.rx == 0 && again.rxPackets == 0, "\(again)")
+        #expect(try Self.call("POST", "/containers/count-client/stop?t=0").status == 204)
+        #expect(try numbers("count-client").read == -1)  // (not running: no numbers)
+    }
+
     // a network with -o dockless.egress.allow: what it lists is reached, nothing else outside, its containers and
     // published ports as on any; another such network joined while it runs adds its list at once
     @Test func networkWithAListOfWhatItAllows() throws {

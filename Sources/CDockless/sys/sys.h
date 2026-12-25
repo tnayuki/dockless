@@ -331,7 +331,27 @@ int nl_index(int fd);
 void nl_request(int i, guest_io_t *io);
 int64_t do_msg(int fd, struct lmsghdr *lm, int flags, int send);
 void cork_closed(int fd);
-int64_t cork_sendmsg(int fd, struct msghdr *m, int lflags);  // sendmsg with Linux's MSG_MORE
+// docker stats' network numbers (netcount.c): what an fd is to them, looked at without a lock
+#define NET_FDS (1 << 20)
+enum { NET_ETH0 = 1, NET_ASK = 2, NET_DGRAM = 4, NET_INET = 8, NET_OWN = 16 };  // its peer over eth0, or the container itself; a datagram one with none: each address asked
+extern struct net_slot *net_counts;
+extern uint8_t net_kinds[NET_FDS];
+static inline int net_kind(int fd) { return net_counts && (unsigned)fd < NET_FDS ? net_kinds[fd] : 0; }
+void net_count_new(int fd, int fam, int type, int proto);
+void net_count_closed(int fd);
+void net_count_copy(int from, int to);
+void net_count_passed(int fd);
+int net_count_connecting(int fd, const struct sockaddr_storage *asked, const struct sockaddr_storage *to);
+void net_count_connected(int fd, int own, const struct sockaddr_storage *to, int64_t r);
+void net_count_accepted(int fd, const struct sockaddr_storage *peer);
+int net_away(const struct sockaddr_storage *ss);
+int inet_port(const struct sockaddr_storage *ss);
+int net_answering(int asked, const struct sockaddr_storage *to);
+int net_sending(int fd, int away);
+void net_sent(int fd, int64_t r);
+void net_received(int fd, const struct sockaddr_storage *from, int lflags, int64_t r);
+void net_count_call(int nr, const uint64_t *x, int64_t r);
+int64_t cork_sendmsg(int fd, struct msghdr *m, int lflags, int counted);  // sendmsg with Linux's MSG_MORE; net_sending's answer
 // AF_UNIX SOCK_SEQPACKET on stream sockets (seqpacket.c)
 extern int sp_count;
 int sp_new(int h);

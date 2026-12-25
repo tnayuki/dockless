@@ -195,7 +195,7 @@ volumes or bind mounts. Check a path's Time Machine status with `tmutil isexclud
 ### Docker API
 
 The API supports container lifecycle operations, exec, attach, logs, wait, signals,
-pause, CPU and memory stats, restart policies, health checks, published ports,
+pause, [stats](#stats), restart policies, health checks, published ports,
 networks, volumes, `docker cp`, image pulls, tagging and removal, `docker system df`,
 BuildKit sessions and events. An image's size is the bytes of its layers' files, as in
 Docker's classic image store. Docker's containerd image store also counts the compressed
@@ -203,6 +203,21 @@ layers. `RepoDigests` lists the digest that a pull or push recorded for each nam
 runs Docker's official tests for [popular images](../scripts/compat.sh), including
 PostgreSQL, MySQL, Redis, Node.js and Python. It skips the registry push and pull
 test because that test runs Docker itself inside a privileged container.
+
+### Stats
+
+`docker stats` shows the numbers of the container's engine process, which runs its execs too.
+They start at 0 again when the container restarts, as in Docker.
+
+- Block I/O is what macOS read from and wrote to the disk for the container. Data already in the
+  Mac's file cache costs no read, and a write counts when it goes to the disk.
+- Network I/O is what TCP, UDP and ICMP sockets sent and received over `eth0`: to and from other containers,
+  the Mac, the outside, and clients of published ports. Traffic over the container's own loopback or to its
+  own address does not count, nor do Unix sockets.
+- Network bytes are payload, without headers. A datagram is one packet, and a TCP call one packet for each
+  64 KiB begun, because macOS does not say how it cut the stream.
+- When containers share a network (`--network container:NAME`), each shows its own traffic, not the sum.
+  A connection between the two over their shared loopback counts at the accepting end.
 
 ## Checking a result
 
@@ -235,11 +250,12 @@ epoll, are omitted. Builds print warnings after the affected `RUN` step.
   `/etc/hosts`, and which containers it reaches. All addresses are in `10.89.0.0/16`. A container
   on another network gets `ENETUNREACH`, where Docker drops the packets. The resolver uses the Mac's IPv4 name servers or public
   fallbacks. A file bind-mounted on `/etc/resolv.conf` or `/etc/hosts` replaces
-  the generated one, as in Docker. Published ports listen on
-  loopback, unlike Docker's. `-p 0.0.0.0:8080:80` opens one to other machines (TCP over IPv4; macOS may
-  ask whether to accept incoming connections). Other addresses in `-p`
-  are ignored. `docker ps` and `docker port` show where a port really listens. A container port is published at one host port: of several, only one listens.
-- Stats omit network and block I/O. Events cover only the lifetime of the API server.
+  the generated one, as in Docker.
+- Published ports listen on loopback, unlike Docker's. `-p 0.0.0.0:8080:80` opens one to other machines
+  (TCP over IPv4; macOS may ask whether to accept incoming connections). Other addresses in `-p` are ignored.
+  `docker ps` and `docker port` show where a port really listens. A container port is published at one host
+  port: of several, only one listens.
+- Events cover only the lifetime of the API server.
   [Image builds](builds.md) require the default `docker` driver.
 
 ### File permissions

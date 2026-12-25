@@ -61,7 +61,7 @@ enum Fixture {
                 "filecalls", "synccalls", "proccalls", "memcalls", "sockpath", "pathflags", "fsizelimit", "txtbusy",
                 "newcalls", "tmpcalls", "memseals", "pipehup", "nodecalls", "fdcalls", "teecalls", "smallcalls", "anonsplice", "ptys", "procmem", "chroots", "residency",
                 "procinfo",
-                "ptrace", "ptraceset", "ptracedebug", "waitusage", "procdir", "retarget", "addrform", "egress",
+                "ptrace", "ptraceset", "ptracedebug", "waitusage", "procdir", "retarget", "addrform", "egress", "netcount",
             ] {
                 jobs.append((p, pie, p))
             }
@@ -133,9 +133,9 @@ enum Fixture {
         }
     }()
 
-    // a TCP listener of the Mac's own, on loopback: its descriptor and port
-    static func listener() -> (Int32, Int) {
-        let s = socket(AF_INET, SOCK_STREAM, 0)
+    // a TCP listener of the Mac's own, on loopback (or a UDP socket): its descriptor and port
+    static func listener(_ type: Int32 = SOCK_STREAM) -> (Int32, Int) {
+        let s = socket(AF_INET, type, 0)
         var at = sockaddr_in()
         at.sin_len = 16
         at.sin_family = sa_family_t(AF_INET)
@@ -147,8 +147,29 @@ enum Fixture {
                 _ = getsockname(s, $0, &len)
             }
         }
-        listen(s, 16)
+        if type == SOCK_STREAM { listen(s, 16) }
         return (s, Int(UInt16(bigEndian: at.sin_port)))
+    }
+
+    // a server of the Mac's own that reads each connection to its end, then answers how much and as much again
+    static func echoServer() -> (Int32, Int) {
+        let (fd, port) = listener()
+        Thread.detachNewThread {
+            while case let c = accept(fd, nil, nil), c >= 0 {
+                var buf = [UInt8](repeating: 120, count: 65536)
+                var total = 0
+                while case let n = read(c, &buf, buf.count), n > 0 { total += n }
+                var count = UInt32(total)
+                _ = write(c, &count, 4)
+                while total > 0 {
+                    let n = write(c, buf, min(total, buf.count))
+                    if n <= 0 { break }
+                    total -= n
+                }
+                close(c)
+            }
+        }
+        return (fd, port)
     }
 
     // zig, from PATH (or Homebrew's place, for a PATH without it)

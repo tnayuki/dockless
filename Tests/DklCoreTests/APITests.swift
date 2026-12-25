@@ -993,6 +993,22 @@ enum Wire {
         #expect((cpu?["total_usage"] as? Int ?? 0) > 0 && (cpu?["total_usage"] as? Int ?? 0) >= (pre?["total_usage"] as? Int ?? 0))
         #expect(((s["memory_stats"] as? [String: Any])?["usage"] as? Int ?? 0) > 0 && ((s["cpu_stats"] as? [String: Any])?["system_cpu_usage"] as? Int ?? 0) > 0)
         #expect(Wire.call("GET", "/containers/unit-sig/stats?stream=false&one-shot=true").json["preread"] as? String == "0001-01-01T00:00:00Z")
+        // its engine's counters (sys/netcount.c's slots of 128 bytes) added up, and its disk I/O
+        var slots = [UInt64](repeating: 0, count: 512)
+        for (slot, base) in [(0, UInt64(1)), (31, 1000)] { for k in 0..<4 { slots[slot * 16 + k] = base * UInt64(k + 1) } }
+        API.lock.lock()
+        let counts = API.container("unit-sig").map(API.netCounts) ?? ""
+        let engine = API.container("unit-sig")?.pid ?? 0
+        API.lock.unlock()
+        slots[4] = UInt64(engine)
+        #expect(API.traffic("\(rootfs)/none", engine) == API.Traffic())
+        #expect(FileManager.default.createFile(atPath: counts, contents: slots.withUnsafeBytes { Data($0) }))
+        let n = Wire.call("GET", "/containers/unit-sig/stats?stream=false&one-shot=true").json
+        let eth0 = (n["networks"] as? [String: Any])?["eth0"] as? [String: Any]
+        #expect(["rx_bytes", "tx_bytes", "rx_packets", "tx_packets"].map { eth0?[$0] as? Int } == [1001, 2002, 3003, 4004])
+        #expect(API.traffic(counts, engine + 1) == API.Traffic())  // (the last engine's, the next one just starting)
+        let io = (n["blkio_stats"] as? [String: Any])?["io_service_bytes_recursive"] as? [[String: Any]]
+        #expect(io?.map { $0["op"] as? String } == ["read", "write"] && io?.allSatisfy { ($0["value"] as? Int ?? -1) >= 0 } == true)
         let streamed = Thread.detached { Wire.call("GET", "/containers/unit-sig/stats", stay: true) }
         usleep(1_500_000)
         #expect(Wire.call("POST", "/containers/unit-sig/kill").status == 204)  // the stream ends with the container

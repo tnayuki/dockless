@@ -102,6 +102,22 @@ socket at the same host descriptor. The engine resets the old TCP connection,
 restores socket options and an explicitly bound port, and reinstalls the
 epoll and signal-driven I/O filters.
 
+### Network counters
+
+For [`docker stats`](usage.md#stats), the [engine](../Sources/CDockless/sys/netcount.c)
+counts what the container's sockets send and receive over `eth0` in `net-counts`, a page in the
+container's directory that both sides open: the engine maps it, and the server reads it.
+An engine makes the file anew as it starts and puts its pid in it, so the server does not take
+an ended engine's numbers for the next one's.
+
+A send or receive looks its descriptor up in a table of bytes, then makes two relaxed atomic
+additions in the slot of the CPU it runs on, so it takes no lock and makes no system call.
+The byte is set when the socket connects or is accepted, because on the Mac every container
+is on 127.0.0.1 and a peer's address does not say whose it is. Connections of the container
+with itself are noted by their port before they connect, and the accepting side looks for the note.
+The socket carries the answer in an option (`SO_DEBUG`) when `SCM_RIGHTS` takes it elsewhere.
+Only a datagram socket without a peer has the address of each datagram checked.
+
 ## Files and images
 
 The [image store](storage.md) reads each layer's tar stream on pull. It stores file

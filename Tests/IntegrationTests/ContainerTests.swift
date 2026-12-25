@@ -744,24 +744,8 @@ import Testing
         try? FileManager.default.removeItem(atPath: net)
         try FileManager.default.createDirectory(atPath: net, withIntermediateDirectories: true)
         try "127.0.0.1 localhost\n".write(toFile: "\(net)/hosts", atomically: true, encoding: .utf8)
-        let (fd, port) = F.listener()
+        let (fd, port) = F.echoServer()
         defer { close(fd) }
-        let server = Thread {
-            while case let c = accept(fd, nil, nil), c >= 0 {
-                var buf = [UInt8](repeating: 120, count: 65536)
-                var total = 0
-                while case let n = read(c, &buf, buf.count), n > 0 { total += n }
-                var count = UInt32(total)
-                _ = write(c, &count, 4)
-                while total > 0 {
-                    let n = write(c, buf, min(total, buf.count))
-                    if n <= 0 { break }
-                    total -= n
-                }
-                close(c)
-            }
-        }
-        server.start()
         let dir = "\(F.data)/egress-rules"
         try FileManager.default.createDirectory(atPath: dir, withIntermediateDirectories: true)
         let rules = "\(dir)/\(getpid())"
@@ -786,6 +770,45 @@ import Testing
         }
         #expect(!left)
         #expect(try F.dockless(["/bin/true"], options: options + ["--egress", rules]).status != 0)  // (not without --no-outbound)
+    }
+
+    // --net-counts: what goes over eth0 by every call that can send or receive, and what does not (Guest/netcount.c)
+    @Test func trafficCounted() throws {
+        let net = "\(F.data)/net-counted"
+        try? FileManager.default.removeItem(atPath: net)
+        try FileManager.default.createDirectory(atPath: net, withIntermediateDirectories: true)
+        try "127.0.0.1 localhost\n".write(toFile: "\(net)/hosts", atomically: true, encoding: .utf8)
+        let (tcp, tcpPort) = F.echoServer()
+        let (udp, udpPort) = F.listener(SOCK_DGRAM)
+        defer {
+            close(tcp)
+            close(udp)
+        }
+        Thread.detachNewThread {
+            var buf = [UInt8](repeating: 0, count: 65536)
+            var from = sockaddr_storage()
+            withUnsafeMutablePointer(to: &from) {
+                $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                    var l = socklen_t(128)
+                    while case let n = recvfrom(udp, &buf, buf.count, 0, $0, &l), n >= 0 {
+                        sendto(udp, buf, n, 0, $0, l)
+                        l = 128
+                    }
+                }
+            }
+        }
+        let counts = "\(net)/counts"
+        let options = ["--net", net, "--ip", "10.89.0.2", "--net-counts", counts]
+        for _ in 0..<2 {  // (a new engine counts from 0)
+            let r = try F.dockless(["/tmp/dockless-tests/netcount", "\(tcpPort)", "\(udpPort)"], options: options, timeout: 60)
+            #expect(r.status == 0, "\(r.stdout) \(r.stderr)")
+            let d = try Data(contentsOf: URL(fileURLWithPath: counts))
+            #expect(d.count == 4096)
+            let sums = d.withUnsafeBytes { b in
+                [0, 2, 1, 3].map { k in stride(from: 8 * k, to: b.count, by: 128).reduce(UInt64(0)) { $0 + b.loadUnaligned(fromByteOffset: $1, as: UInt64.self) } }
+            }
+            #expect(sums.map(String.init).joined(separator: " ") == F.words(r.stdout))
+        }
     }
 
     // Erlang's epmd on the virtual network: an IPv4 socket on 0.0.0.0 and an IPv6 one (IPV6_V6ONLY) on ::

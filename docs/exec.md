@@ -189,7 +189,7 @@ failed (-1).
   The output reader thread stops 2 seconds after the process exits.
 - **Implemented** `pause` need only stop the container's engine. The healthcheck process runs
   inside it too.
-- **Implemented** Stats use only the engine's pid, which includes execs.
+- **Implemented** Stats use only the engine's pid and its [network counters](architecture.md#network-counters), which include execs.
 
 ## DocklessKit
 

@@ -130,6 +130,7 @@ int rlim_option(const char *spec);  // vm/limits.c: --ulimit NAME=SOFT:HARD (-1 
 
 // sys/unsupported.c: what the container asked for that dockless lacks, recorded (--unsupported FILE)
 enum { U_SYSCALL, U_IOCTL, U_FCNTL, U_PRCTL, U_SOCKOPT, U_MMAP_SHARED, U_AMD64_SYSCALL, U_SOCKOPT_KEPT, U_I386_SYSCALL, U_KINDS };
+int net_count_open(const char *path);  // --net-counts: docker stats' network numbers (sys/netcount.c), before the sandbox
 int unsupported_open(const char *path);  // before the sandbox (DOCKLESS_UNIMPL=1: the lines on stderr too)
 void unsupported_note(int kind, int64_t a, int64_t b);  // a: the number asked (b: a socket option's name)
 void vm_task_comm(char *out, size_t n);  // vm/task.c: the calling task's process's name ("?" outside one)

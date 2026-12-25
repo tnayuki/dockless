@@ -75,6 +75,7 @@ void so_forget(int fd) {
   pthread_mutex_lock(&sox_mu);
   if (fd >= 0 && fd < nsox && sox[fd]) { free(sox[fd]); sox[fd] = NULL; }
   pthread_mutex_unlock(&sox_mu);
+  net_count_closed(fd);
 }
 // a new socket: what it is, as Linux names it (and nothing kept of one the number was before)
 void so_new(int fd, int fam, int type, int proto) {
@@ -85,6 +86,7 @@ void so_new(int fd, int fam, int type, int proto) {
   struct sox *s = sx(fd, 1);
   if (s) { s->fam = (int16_t)fam; s->type = (int16_t)type; s->proto = (int16_t)proto; }
   pthread_mutex_unlock(&sox_mu);
+  net_count_new(fd, fam, type, proto);
   // TCP's keepalive probes: Linux's 9 (Darwin's 8; the idle time and interval are the same)
   if ((fam == 2 || fam == 10) && type == 1) { int n = 9; setsockopt(fd, IPPROTO_TCP, TCP_KEEPCNT, &n, sizeof n); }
 }
@@ -126,6 +128,7 @@ void so_copy(int from, int to) {
   if (to >= 0 && to < nsox && sox[to]) { free(sox[to]); sox[to] = NULL; }
   if (a) { struct sox *b = sx(to, 1); a = sx(from, 0); if (b && a) *b = *a; }
   pthread_mutex_unlock(&sox_mu);
+  net_count_copy(from, to);
 }
 
 // what the socket is: Linux's family, type and protocol; 'T' TCP, 'U' UDP, 'u' unix, 'n' netlink, 'o' other
@@ -164,6 +167,7 @@ void so_note(int fd) {
   struct sk k;
   if (sk_of(fd, &k)) return;
   so_new(fd, k.fam, k.type, k.proto);
+  net_count_passed(fd);
 }
 // whether fd is a unix socket this engine made, accepted or was sent
 int so_unix(int fd) {
@@ -702,6 +706,7 @@ int so_disconnect4(int fd) {
   s = sx(fd, 0);
   if (s) s->mapped = s->listening = 0;
   pthread_mutex_unlock(&sox_mu);
+  net_count_new(fd, 2, type == SOCK_STREAM ? 1 : 2, 0);
   net_asked(fd, 0);
   if (local.sin_port) {
     struct sockaddr_storage ss = {0};

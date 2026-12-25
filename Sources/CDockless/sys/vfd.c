@@ -697,6 +697,7 @@ static int vf_call(ctx_t *c, uint8_t mask) {
       }
       if (!x[2]) in->pos = pos;
       else if (copy_to_guest(x[2], &pos, 8)) { r = -14; break; }
+      if (total) net_count_call(71, x, total);
       r = total ? total : err ? -lerr(err) : 0; break;
     }
     default: return 1;

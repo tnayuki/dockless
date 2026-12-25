@@ -1,6 +1,8 @@
 // GET /containers/{id}/stats: what a container uses, as Docker's cgroup numbers would say it. Every
-// process of a container is a thread of its engine, so the engine's own CPU time and memory (its
-// footprint, guest memory included) are the container's, its execs' and health checks' included.
+// process of a container is a thread of its engine, so the engine's own CPU time, disk I/O and memory
+// (its footprint, guest memory included) are the container's, its execs' and health checks' included. Its
+// sockets' traffic the engine counts itself (CDockless/sys/netcount.c). A restart is a new engine, and
+// every number starts at 0 again, as with Docker's new cgroup and network namespace.
 import Darwin
 import Foundation
 
@@ -9,9 +11,31 @@ extension API {
         var cpu: UInt64 = 0, user: UInt64 = 0, system: UInt64 = 0  // ns
         var memory: UInt64 = 0
         var threads = 0
+        var read: UInt64 = 0, written: UInt64 = 0  // the disk's bytes
+    }
+    struct Traffic: Equatable { var rxBytes: UInt64 = 0, rxPackets: UInt64 = 0, txBytes: UInt64 = 0, txPackets: UInt64 = 0 }
+
+    static func netCounts(_ c: Ctr) -> String { "\(c.cdir)/net-counts" }
+    // the counters of the engine pid added up: slots of 128 bytes, each the bytes received and sent, then the
+    // packets, the first then the engine's pid (another's: the last engine's file, this one just starting). Read,
+    // not mapped: a new engine replaces the file
+    static func traffic(_ path: String, _ pid: pid_t) -> Traffic {
+        var t = Traffic()
+        guard let d = FileManager.default.contents(atPath: path) else { return t }
+        d.withUnsafeBytes { b in
+            guard b.count >= 128, b.loadUnaligned(fromByteOffset: 32, as: UInt64.self) == UInt64(pid) else { return }
+            for at in stride(from: 0, to: b.count - b.count % 128, by: 128) {
+                func n(_ k: Int) -> UInt64 { b.loadUnaligned(fromByteOffset: at + 8 * k, as: UInt64.self) }
+                t.rxBytes &+= n(0)
+                t.txBytes &+= n(1)
+                t.rxPackets &+= n(2)
+                t.txPackets &+= n(3)
+            }
+        }
+        return t
     }
 
-    // a process's CPU time (ns) and footprint
+    // a process's CPU time (ns), footprint and disk I/O
     static func usage(_ pid: pid_t) -> Usage? {
         var ri = rusage_info_v4()
         let r = withUnsafeMutablePointer(to: &ri) { p in
@@ -26,6 +50,8 @@ extension API {
         u.system = ns(ri.ri_system_time)
         u.cpu = u.user + u.system
         u.memory = ri.ri_phys_footprint
+        u.read = ri.ri_diskio_bytesread
+        u.written = ri.ri_diskio_byteswritten
         var ti = proc_taskinfo()
         if proc_pidinfo(pid, PROC_PIDTASKINFO, 0, &ti, Int32(MemoryLayout<proc_taskinfo>.size)) == Int32(MemoryLayout<proc_taskinfo>.size) { u.threads = Int(ti.pti_threadnum) }
         return u
@@ -62,6 +88,14 @@ extension API {
             u.system += x.system
             u.memory += x.memory
             u.threads += x.threads
+            u.read += x.read
+            u.written += x.written
+        }
+        let net = ps.first.map { traffic(netCounts(c), $0) } ?? Traffic()
+        var disk = stat()
+        stat(c.cdir, &disk)
+        func blkio(_ op: String, _ n: UInt64) -> [String: Any] {  // (the Mac disk's numbers, as Linux splits them)
+            ["major": Int(disk.st_dev >> 24) & 0xff, "minor": Int(disk.st_dev & 0xffffff), "op": op, "value": n]
         }
         var ncpu = 1
         var l = MemoryLayout<Int>.size
@@ -77,8 +111,13 @@ extension API {
             ],
             "memory_stats": ["usage": u.memory, "limit": mem, "stats": [String: Any]()],
             "pids_stats": ["current": u.threads],
-            "networks": ["eth0": ["rx_bytes": 0, "rx_packets": 0, "rx_errors": 0, "rx_dropped": 0, "tx_bytes": 0, "tx_packets": 0, "tx_errors": 0, "tx_dropped": 0]],
-            "blkio_stats": ["io_service_bytes_recursive": [Any]()],
+            "networks": [
+                "eth0": [
+                    "rx_bytes": net.rxBytes, "rx_packets": net.rxPackets, "rx_errors": 0, "rx_dropped": 0,
+                    "tx_bytes": net.txBytes, "tx_packets": net.txPackets, "tx_errors": 0, "tx_dropped": 0,
+                ]
+            ],
+            "blkio_stats": ["io_service_bytes_recursive": ps.isEmpty ? [] : [blkio("read", u.read), blkio("write", u.written)]],
         ]
     }
 

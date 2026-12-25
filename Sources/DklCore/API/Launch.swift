@@ -93,6 +93,7 @@ extension API {
             "--net", netDir, "--ip", c.ip, "--hosts", "hosts.\(c.short)", "--hostname", c.config["Hostname"] as? String ?? c.short,
         ]
         a += ["--unsupported", Unsupported.file(c.cdir)]  // what it lacks, the container's and its execs' together
+        a += ["--net-counts", netCounts(c)]
         a += try ulimits(c.hostConfig)  // (its execs' too, as runc gives an exec the container's)
         if keptIn(c) { a.append("--no-outbound") }
         if egress(c) != nil { a += ["--egress", egressFile(c), "--egress-log", Egress.log(c.cdir)] }

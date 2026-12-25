@@ -40,6 +40,7 @@ __attribute__((visibility("default"))) int dkl_exec(const dkl_options *o, const 
 // root only dockless changes; --hosts names the file of DIR that is /etc/hosts (DIR/hosts otherwise);
 // --no-outbound keeps the container from everything but the containers DIR/reach/IP lists;
 // --egress FILE lists what outside it may still reach (HOST PORT a line, egress.c), outside what the engine can write;
+// --net-counts FILE (made anew): what the container's sockets send and receive over eth0, for docker stats (sys/netcount.c);
 // --hostname is the name uname gives (the Mac's otherwise); --control-fd: an inherited fd a server writes
 // Linux signal numbers to, a line each, for the container's first process (with --exec, the exec's).
 // --accept-execs: the engine makes docker exec's processes (vm/exec.c); --exec: PATH run in ROOT's engine instead, as its client (client.c).

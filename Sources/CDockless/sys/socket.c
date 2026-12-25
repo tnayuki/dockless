@@ -512,7 +512,7 @@ int dkl_test_msgf_d2l(int d) { return msgf_d2l(d); }  // tests only (dockless_te
 // MSG_MORE (0x8000), which the Mac lacks. A UDP socket's data is held here and goes out as one datagram with
 // the next send without it, to the first one's destination (Linux's corked datagram). A TCP socket's is held
 // back by TCP_NOPUSH until such a send. Kept by host fd and inode: a number reused is another socket's
-static struct cork { int fd, nopush; ino_t ino; size_t n; uint8_t *buf; struct sockaddr_storage to; socklen_t tl; } corks[64];
+static struct cork { int fd, nopush, counted; ino_t ino; size_t n; uint8_t *buf; struct sockaddr_storage to; socklen_t tl; } corks[64];
 static int ncork;
 static os_unfair_lock cork_lock = OS_UNFAIR_LOCK_INIT;
 
@@ -541,7 +541,12 @@ void cork_closed(int fd) {
   os_unfair_lock_unlock(&cork_lock);
 }
 
-int64_t cork_sendmsg(int fd, struct msghdr *m, int lflags) {
+static int64_t send_now(int fd, struct msghdr *m, int lflags, int counted) {
+  int64_t r = R(sendmsg(fd, m, msgf_l2d(lflags)));
+  if (counted) net_sent(fd, r);  // (docker stats': what was held back with it too)
+  return r;
+}
+int64_t cork_sendmsg(int fd, struct msghdr *m, int lflags, int counted) {
   // Darwin refuses even the current peer as an explicit destination on a
   // connected UDP socket. Compare the translated address before omitting it.
   if (m->msg_name && m->msg_namelen >= sizeof(struct sockaddr_in6) && so_addrform(fd) == SOCK_DGRAM) {
@@ -554,7 +559,7 @@ int64_t cork_sendmsg(int fd, struct msghdr *m, int lflags) {
     }
   }
   int more = (lflags & 0x8000) != 0;
-  if (!more && !__atomic_load_n(&ncork, __ATOMIC_RELAXED)) return R(sendmsg(fd, m, msgf_l2d(lflags)));
+  if (!more && !__atomic_load_n(&ncork, __ATOMIC_RELAXED)) return send_now(fd, m, lflags, counted);
   struct stat st;
   int type = 0;
   socklen_t tl = sizeof type;
@@ -562,7 +567,7 @@ int64_t cork_sendmsg(int fd, struct msghdr *m, int lflags) {
   socklen_t ml = sizeof me;
   if (fstat(fd, &st) || !S_ISSOCK(st.st_mode) || getsockopt(fd, SOL_SOCKET, SO_TYPE, &type, &tl) || getsockname(fd, (void *)&me, &ml) ||
       (me.ss_family != AF_INET && me.ss_family != AF_INET6) || (type != SOCK_STREAM && type != SOCK_DGRAM))
-    return R(sendmsg(fd, m, msgf_l2d(lflags)));
+    return send_now(fd, m, lflags, counted);
   size_t total = 0;
   for (int k = 0; k < (int)m->msg_iovlen; k++) total += m->msg_iov[k].iov_len;
   os_unfair_lock_lock(&cork_lock);
@@ -572,9 +577,10 @@ int64_t cork_sendmsg(int fd, struct msghdr *m, int lflags) {
     if (k && k->nopush != on) { setsockopt(fd, IPPROTO_TCP, TCP_NOPUSH, &on, sizeof on); k->nopush = on; }
     if (k && !more) cork_drop(k);
     os_unfair_lock_unlock(&cork_lock);
-    return R(sendmsg(fd, m, msgf_l2d(lflags)));
+    return send_now(fd, m, lflags, counted);
   }
   if (more && k) {
+    if (!k->n) k->counted = counted;
     if (!k->n && !m->msg_name) {  // the datagram's first part: somewhere to go, a destination or a connected peer (EDESTADDRREQ)
       struct sockaddr_storage peer;
       socklen_t pl = sizeof peer;
@@ -589,7 +595,7 @@ int64_t cork_sendmsg(int fd, struct msghdr *m, int lflags) {
     os_unfair_lock_unlock(&cork_lock);
     return (int64_t)total;
   }
-  if (!k) { os_unfair_lock_unlock(&cork_lock); return R(sendmsg(fd, m, msgf_l2d(lflags))); }
+  if (!k) { os_unfair_lock_unlock(&cork_lock); return send_now(fd, m, lflags, counted); }
   // the held data first, then this send's, one datagram
   struct iovec iov[1025];
   int n = 0;
@@ -599,7 +605,7 @@ int64_t cork_sendmsg(int fd, struct msghdr *m, int lflags) {
   h.msg_iov = iov;
   h.msg_iovlen = n;
   if (k->tl) { h.msg_name = &k->to; h.msg_namelen = k->tl; }
-  int64_t r = R(sendmsg(fd, &h, msgf_l2d(lflags)));
+  int64_t r = send_now(fd, &h, lflags, k->n ? k->counted : counted);
   cork_drop(k);
   os_unfair_lock_unlock(&cork_lock);
   return r < 0 ? r : (int64_t)total;
@@ -758,7 +764,7 @@ static int64_t message(int fd, struct lmsghdr *lm, int flags, int send, guest_io
   struct msghdr m = {.msg_iov = io_vec(io), .msg_iovlen = io_count(io)};
   struct sockaddr_storage ss = {0}; socklen_t dl = 0;
   _Alignas(8) char cbuf[1024] = {0};
-  int nli = nnl ? nl_index(fd) : -1;
+  int nli = nnl ? nl_index(fd) : -1, away = -1;
   if (nli >= 0 && send) { nl_request(nli, io); return io->size; }
   if (nli >= 0) {
     int64_t n = R(recvmsg(fd, &m, msgf_l2d(flags)));
@@ -771,12 +777,14 @@ static int64_t message(int fd, struct lmsghdr *lm, int flags, int send, guest_io
     if (e) return e;
     if (ss.ss_family == AF_INET6 && so_addrform(fd)) return -97;
     any_to_loopback(&ss);
-    int unreached = net_dest(fd, &ss);
+    away = net_away(&ss);
+    int port = inet_port(&ss), unreached = net_dest(fd, &ss);
     if (unreached) return unreached == -ENETUNREACH_L ? unreached : io->size;
+    if (!away) away = net_answering(port, &ss);
     so_mapped(fd, &ss, &dl);
     m.msg_name = &ss; m.msg_namelen = dl;
   }
-  if (!send && lm->name) { m.msg_name = &ss; m.msg_namelen = sizeof ss; }
+  if (!send && (lm->name || (net_kind(fd) & NET_ASK))) { m.msg_name = &ss; m.msg_namelen = sizeof ss; }
   if (send && lm->control && lm->controllen) {  // translate SCM_RIGHTS
     if (lm->controllen > INT32_MAX || lm->control + lm->controllen < lm->control) return -105;
     size_t o = 0;
@@ -814,7 +822,8 @@ static int64_t message(int fd, struct lmsghdr *lm, int flags, int send, guest_io
   if (send && m.msg_controllen) rights_sending(fd, to, &m, 1);
   int64_t n;
   if (sp_is(fd)) n = send ? sp_sendmsg(fd, &m, msgf_l2d(flags)) : sp_recvmsg(fd, &m, msgf_l2d(flags));  // a message whole (seqpacket.c)
-  else n = send ? cork_sendmsg(fd, &m, flags) : received(fd, &m, msgf_l2d(flags));
+  else n = send ? cork_sendmsg(fd, &m, flags, net_sending(fd, away)) : received(fd, &m, msgf_l2d(flags));
+  if (!send) net_received(fd, &ss, flags, n);
   if (send && n == -2 && lm->name && ss.ss_family == AF_UNIX && sockaddr_abs_is((struct sockaddr_un *)&ss)) n = -111;  // nothing bound to the name: ECONNREFUSED, as sendto has it
   if (n < 0) {
     if (send && m.msg_controllen) rights_sending(fd, to, &m, -1);
