@@ -2277,6 +2277,35 @@ import Testing
         #expect(server.terminationStatus == 0)
     }
 
+    // engines started at once on one root, each making the same mount places (a directory's, a file's): one makes
+    // them, the others take them as made; a file where a directory is needed refused still
+    @Test func mountPlacesMadeAtOnce() throws {
+        try F.ready.get()
+        let root = F.root
+        let dir = "\(F.data)/places-\(UUID().uuidString)"
+        try FileManager.default.createDirectory(atPath: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(atPath: dir) }
+        try "shared\n".write(toFile: "\(dir)/f", atomically: true, encoding: .utf8)
+        let top = "places-\(getpid())"
+        defer { try? FileManager.default.removeItem(atPath: "\(root)/\(top)") }
+        for round in 0..<10 {
+            let at = "/\(top)/\(round)"
+            let engines = try (0..<6).map { _ in
+                let p = Process()
+                p.executableURL = URL(fileURLWithPath: F.binary)
+                p.arguments = ["run", "-v", "\(dir):\(at)/a/d", "-v", "\(dir)/f:\(at)/b/f", root, "/usr/bin/cmp", "\(at)/a/d/f", "\(at)/b/f"]
+                try p.run()
+                return p
+            }
+            for p in engines {
+                p.waitUntilExit()
+                #expect(p.terminationStatus == 0, "round \(round)")
+            }
+        }
+        let r = try F.dockless(["/bin/true"], options: ["-v", "\(dir):/\(top)/0/b/f"])
+        #expect(r.status != 0 && r.stderr.contains("/\(top)/0/b/f is not a directory in the image"), "\(r.stderr)")
+    }
+
     // /proc/self/fd/N opened, as Linux opens it: a file anew (its own offset), a memfd too, a directory anew
     // (its own place), a pipe's end the same pipe, a socket ENXIO. (A removed file: the descriptor duplicated
     // still, its offset shared, where Linux reads it anew: the Mac opens no unlinked file but by root.)

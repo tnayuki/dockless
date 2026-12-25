@@ -25,17 +25,17 @@ static int make_place(const char *base, const char *rel, int dir, int ro, const 
     const char *shown = at + bl;
     int want_dir = nextc || dir;
     struct stat ms;
-    if (!lstat(at, &ms)) {
-      if (S_ISLNK(ms.st_mode)) { fprintf(stderr, "dockless: -v %s: %s is a link in %s\n", spec, shown, in); return -1; }
-      if (want_dir && !S_ISDIR(ms.st_mode)) { fprintf(stderr, "dockless: -v %s: %s is not a directory in %s\n", spec, shown, in); return -1; }
-      if (!want_dir && S_ISDIR(ms.st_mode)) { fprintf(stderr, "dockless: -v %s: %s is a directory in %s\n", spec, shown, in); return -1; }
-      continue;
+    if (lstat(at, &ms)) {
+      if (errno != ENOENT) { fprintf(stderr, "dockless: -v %s: %s: %s\n", spec, shown, strerror(errno)); return -1; }
+      if (ro) { fprintf(stderr, "dockless: -v %s: %s is not there in %s, which is read-only\n", spec, shown, in); return -1; }
+      int fd = want_dir ? mkdir(at, 0755) : open(at, O_CREAT | O_EXCL | O_WRONLY | O_NOFOLLOW | O_CLOEXEC, 0644);
+      if (fd >= 0) { if (!want_dir) close(fd); continue; }
+      // (made meanwhile, by another engine starting on the same root: taken if it fits, as one there before)
+      if (errno != EEXIST || lstat(at, &ms)) { fprintf(stderr, "dockless: -v %s: cannot make %s in %s: %s\n", spec, shown, in, strerror(errno)); return -1; }
     }
-    if (errno != ENOENT) { fprintf(stderr, "dockless: -v %s: %s: %s\n", spec, shown, strerror(errno)); return -1; }
-    if (ro) { fprintf(stderr, "dockless: -v %s: %s is not there in %s, which is read-only\n", spec, shown, in); return -1; }
-    int fd = want_dir ? mkdir(at, 0755) : open(at, O_CREAT | O_EXCL | O_WRONLY | O_NOFOLLOW | O_CLOEXEC, 0644);
-    if (fd < 0) { fprintf(stderr, "dockless: -v %s: cannot make %s in %s: %s\n", spec, shown, in, strerror(errno)); return -1; }
-    if (!want_dir) close(fd);
+    if (S_ISLNK(ms.st_mode)) { fprintf(stderr, "dockless: -v %s: %s is a link in %s\n", spec, shown, in); return -1; }
+    if (want_dir && !S_ISDIR(ms.st_mode)) { fprintf(stderr, "dockless: -v %s: %s is not a directory in %s\n", spec, shown, in); return -1; }
+    if (!want_dir && S_ISDIR(ms.st_mode)) { fprintf(stderr, "dockless: -v %s: %s is a directory in %s\n", spec, shown, in); return -1; }
   }
   return 0;
 }
