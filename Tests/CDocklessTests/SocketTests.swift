@@ -599,6 +599,32 @@ extension Engine {
             #expect(dest("127.0.0.1", 53, udp: true) == (0, "127.0.0.1", 9))
             #expect(dest("::1", 53, udp: true) == (0, "::1", 9))
             #expect(dest("10.89.0.6", 53, udp: true) == (0, "127.0.0.1", 9))
+            // a datagram from a socket never bound is answered where it came from; a program of the Mac's is not reached
+            for (family, ip) in [(2, "127.0.0.1"), (2, "10.89.0.5"), (10, "::1")] as [(UInt64, String)] {
+                let (server, client) = (socketFd(family, 2), socketFd(family, 2))
+                var wait = timeval(tv_sec: 5, tv_usec: 0)
+                for fd in [server, client] { setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &wait, 16) }
+                func at(_ port: UInt16) -> UInt64 { family == 2 ? b.sin(ip, port) : b.sin6(ip, port) }
+                let (size, got, from) = (family == 2 ? 16 : 28, b.buf(8), b.buf(28)) as (UInt64, UnsafeMutableRawPointer, UnsafeMutableRawPointer)
+                #expect(sys(200, reg(server), at(5353), size) == 0)
+                // (no room for one: waited for all the same, and peeked at)
+                #expect(sys(207, reg(server), addr(got), 0, 0x42, addr(from), b.u32(28)) == -11)
+                #expect(sys(206, reg(client), b.c("ask"), 3, 0, at(5353), size) == 3)
+                #expect(sys(207, reg(server), addr(got), 0, 0x2, addr(from), b.u32(28)) == 0)
+                // (MSG_TRUNC: how long it is)
+                #expect(sys(207, reg(server), addr(got), 0, 0x22, 0, 0) == 3 && sys(207, reg(server), addr(got), 1, 0x22, 0, 0) == 3)
+                #expect(sys(207, reg(server), addr(got), 8, 0, addr(from), b.u32(28)) == 3)
+                #expect(sys(206, reg(server), b.c("told"), 4, 0, addr(from), size) == 4)
+                #expect(sys(207, reg(client), addr(got), 8, 0, 0, 0) == 4, "\(ip)")
+                for fd in [server, client] { sys_close(fd) }
+            }
+            let mine = socket(AF_INET, SOCK_DGRAM, 0)
+            defer { close(mine) }
+            withUnsafeMutablePointer(to: &me) { p in
+                p.pointee.sin_port = 0
+                p.withMemoryRebound(to: sockaddr.self, capacity: 1) { #expect(bind(mine, $0, 16) == 0) }
+            }
+            #expect(dest("127.0.0.1", hostPort(mine), udp: true) == (0, "127.0.0.1", 9))
             unlink(net + "/reach/10.89.0.5")
             #expect(dest("10.89.0.6", 80).0 == -101)
             // and as a program sees it, connecting and sending

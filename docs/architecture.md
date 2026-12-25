@@ -173,7 +173,8 @@ mounted read-only still accepts connections.
   over its engine could reach every container.
 - A container on `--network none`, or on `--internal` networks alone, is kept in.
   Its Seatbelt profile allows IP connections to loopback only, and the engine
-  answers `ENETUNREACH` for the Mac too. The guest cannot change
+  answers `ENETUNREACH` for the Mac too. A datagram to loopback goes only to a port
+  that the network's records and the port's owner show to be a container's. The guest cannot change
   the profile, as root or with `--privileged`. A guest that took over
   its engine could still reach the Mac's loopback, but not the outside.
   A Unix socket mounted into the container, such as the Docker socket, is a way out.

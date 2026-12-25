@@ -321,7 +321,7 @@ import Testing
         let (mac, macPort) = Fixture.listener()
         defer { close(mac) }
 
-        let serve = "while :; do nc -lk -p 8080 -e echo hello; done"
+        let serve = "while :; do nc -lu -p 5353 -e head -c 3; done & while :; do nc -lk -p 8080 -e echo hello; done"
         for (name, net, cmd) in [("in-web", "inside", serve), ("out-web", "outside", serve), ("in-client", "inside", "sleep 1000"), ("alone", "none", serve)] {
             #expect(
                 try Self.call("POST", "/containers/create?name=\(name)", ["Image": "alpine:3.22", "Cmd": ["sh", "-c", cmd], "HostConfig": ["NetworkMode": net]]).status == 201)
@@ -354,6 +354,21 @@ import Testing
         }
         #expect(try !reaches("alone", try ip("in-web"), 8080))
         #expect(try !reaches("out-web", try ip("in-web"), 8080))
+        // datagrams are answered, to a program that bound no port: its own, another container's, and one's that is on a
+        // network leading outside too
+        func answered(_ name: String, _ host: String) throws -> Bool {
+            for _ in 0..<10 {
+                let ask: [String: Any] = ["Cmd": ["sh", "-c", "echo hi | nc -u -w 1 \(host) 5353"], "AttachStdout": true]
+                let id = try Self.json("POST", "/containers/\(name)/exec", ask)["Id"] as? String ?? ""
+                if try Self.hijack("/exec/\(id)/start", ["Detach": false, "Tty": false], stdin: "").map({ $0.1 }).joined() == "hi\n" { return true }
+            }
+            return false
+        }
+        #expect(try answered("alone", "127.0.0.1"))
+        #expect(try answered("in-client", try ip("in-web")))
+        #expect(try Self.call("POST", "/networks/inside/connect", ["Container": "out-web"]).status == 200)
+        #expect(try answered("out-web", try ip("in-web")))
+        #expect(try Self.call("POST", "/networks/inside/disconnect", ["Container": "out-web"]).status == 200)
         // a network that leads outside, for one started without: refused while it runs
         #expect(try Self.call("POST", "/networks/outside/connect", ["Container": "in-client"]).status == 409)
         // and one taken off its own: kept in at once

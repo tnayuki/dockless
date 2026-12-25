@@ -695,10 +695,35 @@ static void rights_dropped(int fd, struct msghdr *m, int peek) {
 }
 // read, readv and recvfrom on a unix socket: a recvmsg whose descriptors are dropped (Darwin's read would
 // drop them too, but past what this engine keeps of them)
+// recvmsg. With no room at all Darwin's answers 0 at once, where Linux's waits for a datagram (busybox's nc -lu peeks
+// so for who is there): one byte of room, given back. Nor does it know MSG_TRUNC asked for, a datagram's whole length:
+// waited for and measured first
+static int64_t received(int fd, struct msghdr *m, int dflags) {
+  size_t room = 0;
+  for (int i = 0; i < (int)m->msg_iovlen && !room; i++) room = m->msg_iov[i].iov_len;
+  int type = 0, whole = 0, asked = dflags & MSG_TRUNC;
+  socklen_t l = sizeof type;
+  if ((room && !asked) || getsockopt(fd, SOL_SOCKET, SO_TYPE, &type, &l) || type != SOCK_DGRAM) return R(recvmsg(fd, m, dflags));
+  dflags &= ~MSG_TRUNC;
+  char c;
+  if (asked) {
+    if (recv(fd, &c, 1, dflags | MSG_PEEK) < 0) return R(-1);
+    l = sizeof whole;
+    getsockopt(fd, SOL_SOCKET, SO_NREAD, &whole, &l);
+  }
+  struct iovec *v = m->msg_iov, one = {&c, 1};
+  int n = (int)m->msg_iovlen;
+  if (!room) { m->msg_iov = &one; m->msg_iovlen = 1; }
+  int64_t r = R(recvmsg(fd, m, dflags));
+  m->msg_iov = v; m->msg_iovlen = n;
+  if (r < 0) return r;
+  if (!room && r) { m->msg_flags |= MSG_TRUNC; r = 0; }
+  return asked && whole > r ? whole : r;
+}
 int64_t recv_plain(int fd, struct iovec *v, int n, int dflags, struct sockaddr_storage *ss, socklen_t *sl) {
   char cbuf[1024];
   struct msghdr m = {.msg_name = ss, .msg_namelen = ss ? *sl : 0, .msg_iov = v, .msg_iovlen = n, .msg_control = cbuf, .msg_controllen = sizeof cbuf};
-  int64_t r = R(recvmsg(fd, &m, dflags));
+  int64_t r = received(fd, &m, dflags);
   if (r < 0) return r;
   rights_dropped(fd, &m, dflags & MSG_PEEK);
   if (ss) *sl = m.msg_namelen;
@@ -789,14 +814,14 @@ static int64_t message(int fd, struct lmsghdr *lm, int flags, int send, guest_io
   if (send && m.msg_controllen) rights_sending(fd, to, &m, 1);
   int64_t n;
   if (sp_is(fd)) n = send ? sp_sendmsg(fd, &m, msgf_l2d(flags)) : sp_recvmsg(fd, &m, msgf_l2d(flags));  // a message whole (seqpacket.c)
-  else n = send ? cork_sendmsg(fd, &m, flags) : R(recvmsg(fd, &m, msgf_l2d(flags)));
+  else n = send ? cork_sendmsg(fd, &m, flags) : received(fd, &m, msgf_l2d(flags));
   if (send && n == -2 && lm->name && ss.ss_family == AF_UNIX && sockaddr_abs_is((struct sockaddr_un *)&ss)) n = -111;  // nothing bound to the name: ECONNREFUSED, as sendto has it
   if (n < 0) {
     if (send && m.msg_controllen) rights_sending(fd, to, &m, -1);
     return n;
   }
   if (!send) {
-    if (lm->name) net_from(fd, &ss);
+    if (lm->name) net_from(fd, &ss, &m.msg_namelen);
     if (lm->name) so_addr4(fd, &ss, &m.msg_namelen);
     if (lm->name && sockaddr_unnamed(&ss, m.msg_namelen)) lm->namelen = 0;
     else if (lm->name && guest_sockaddr_out(lm->name, &lm->namelen, &ss, m.msg_namelen, 0)) {

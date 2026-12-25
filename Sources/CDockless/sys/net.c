@@ -70,14 +70,20 @@ static int reg_read(const char *path, char *buf, size_t n) {
 // Each record names the engine that made it (its pid and when it started, last on its line): one whose engine
 // has ended (killed, never removing its own) is dropped as it is read, not taken for a socket still there
 static uint64_t start_time(pid_t pid);
-// (the reverse one last says whether the socket is a published port's)
-static void reg_put(const char *proto, uint32_t vip, uint32_t baddr, int vport, int hport) {
+static _Atomic uint64_t noted[1024];  // the UDP ports this engine has a reverse record of, a bit each
+static void note(int port, int is) { if (is) noted[port >> 6] |= 1ull << (port & 63); else noted[port >> 6] &= ~(1ull << (port & 63)); }
+// (last, whether the socket is a published port's)
+static void rev_put(const char *proto, uint32_t vip, uint32_t baddr, int vport, int hport) {
   int pub = 0;
   for (int i = 0; i < npub; i++) pub |= pubs[i].hport == hport && pubs[i].vport == vport && !strcmp(proto, "tcp");
+  char p[1200], v[96];
+  snprintf(p, sizeof p, "%s/rev/%s-%d", net_dir, proto, hport); snprintf(v, sizeof v, "%u %d %u %d %llu %d\n", baddr, vport, vip, (int)getpid(), (unsigned long long)start_time(getpid()), pub); reg_write(p, v);
+  if (!strcmp(proto, "udp")) note(hport, 1);
+}
+static void reg_put(const char *proto, uint32_t vip, uint32_t baddr, int vport, int hport) {
   char ip[16], p[1200], v[96]; ipstr(vip, ip);
-  unsigned long long me = start_time(getpid());
-  snprintf(p, sizeof p, "%s/ports/%s-%s-%d", net_dir, proto, ip, vport); snprintf(v, sizeof v, "%d %d %llu\n", hport, (int)getpid(), me); reg_write(p, v);
-  snprintf(p, sizeof p, "%s/rev/%s-%d", net_dir, proto, hport); snprintf(v, sizeof v, "%u %d %u %d %llu %d\n", baddr, vport, vip, (int)getpid(), me, pub); reg_write(p, v);
+  snprintf(p, sizeof p, "%s/ports/%s-%s-%d", net_dir, proto, ip, vport); snprintf(v, sizeof v, "%d %d %llu\n", hport, (int)getpid(), (unsigned long long)start_time(getpid())); reg_write(p, v);
+  rev_put(proto, vip, baddr, vport, hport);
 }
 // a record's engine (pid, start): ended (0), or there or not known (1)
 static int reg_live(int pid, unsigned long long rec) {
@@ -123,7 +129,7 @@ void any_to_loopback(struct sockaddr_storage *ss) {
 static struct { ino_t ino; struct timespec mtime; off_t size; uint64_t at; int there, outside, n; uint32_t *peers; } reach;  // there: 1, 0 not to be read (nobody), -1 none
 static os_unfair_lock reach_lock = OS_UNFAIR_LOCK_INIT;
 // tests only (dockless_testing.h): no network, as before sys_net_config
-void dkl_test_net_reset(void) { net_dir[0] = 0; strcpy(net_hosts, "hosts"); my_ip = 0; npub = 0; nnl = 0; listened = 0; closed = 0; reach.at = 0; reach.ino = 0; }
+void dkl_test_net_reset(void) { net_dir[0] = 0; strcpy(net_hosts, "hosts"); my_ip = 0; npub = 0; nnl = 0; listened = 0; closed = 0; reach.at = 0; reach.ino = 0; memset((void *)noted, 0, sizeof noted); }
 static FILE *reach_open(uint32_t of) {
   char ip[16], p[1200];
   ipstr(of, ip);
@@ -185,8 +191,6 @@ static int kept_in(int fd) {
   os_unfair_lock_unlock(&reach_lock);
   return is;
 }
-// a port of the Mac's that is a container's socket and not a published one: not the Mac's to a container that asks
-// for it there, as on Docker (another container's, on a network of its own, would be reached so)
 static int owns(pid_t pid, int kind, int port) {  // a socket of pid's is there still (records stay as sockets close)
   int n = proc_pidinfo(pid, PROC_PIDLISTFDS, 0, NULL, 0), found = 0;
   struct proc_fdinfo *fds = n > 0 ? malloc((size_t)n) : NULL;
@@ -201,20 +205,56 @@ static int owns(pid_t pid, int kind, int port) {  // a socket of pid's is there 
   free(fds);
   return found;
 }
-static int hidden_port(int fd, int port) {
-  static _Atomic uint64_t was;  // for datagrams, as reach_look: the last answer (its time in 100 ms, whether hidden, the port)
-  int udp = !strcmp(sock_proto(fd), "udp");
-  uint64_t key = (clock_gettime_nsec_np(CLOCK_UPTIME_RAW) / 100000000 + 1) << 17 | (uint64_t)port, last = was;
-  if (udp && (last & ~(1ull << 16)) == key) return last >> 16 & 1;
+// the container whose socket the Mac's port is, by its record; 0, none's. For datagrams the last one found is
+// kept, as reach_look's: when (in 100 ms), the port, the address's low half, whether published
+static uint32_t whose(int fd, const char *proto, int port, int *pub) {
+  static _Atomic uint64_t was;
+  int udp = !strcmp(proto, "udp");
+  uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW) / 100000000 + 1, last = was;
+  if (udp && last >> 33 == (now & 0x7fffffff) && (last >> 17 & 0xffff) == (uint64_t)port) { *pub = last & 1; return (my_ip & 0xffff0000) | (uint32_t)(last >> 1 & 0xffff); }
   char p[1200], v[96];
   unsigned a, ip;
-  int vp, pid, pub = 1;
+  int vp, pid;
   unsigned long long rec;
-  snprintf(p, sizeof p, "%s/rev/%s-%d", net_dir, sock_proto(fd), port);
-  int hidden = !reg_read(p, v, sizeof v) && sscanf(v, "%u %d %u %d %llu %d", &a, &vp, &ip, &pid, &rec, &pub) == 6 && !pub && reg_live(pid, rec) &&
-               owns(pid, udp ? SOCKINFO_IN : SOCKINFO_TCP, port);
-  if (udp) was = key | (uint64_t)hidden << 16;
-  return hidden;
+  snprintf(p, sizeof p, "%s/rev/%s-%d", net_dir, proto, port);
+  if (reg_read(p, v, sizeof v) || sscanf(v, "%u %d %u %d %llu %d", &a, &vp, &ip, &pid, &rec, pub) != 6 || !reg_live(pid, rec)) return 0;
+  if (!owns(pid, strncmp(proto, "udp", 3) ? SOCKINFO_TCP : SOCKINFO_IN, port)) return 0;
+  if (udp) was = (now & 0x7fffffff) << 33 | (uint64_t)port << 17 | (uint64_t)(ip & 0xffff) << 1 | (uint64_t)*pub;
+  return ip;
+}
+// a port of the Mac's that is a container's socket and not a published one: not the Mac's to a container that asks
+// for it there, as on Docker (another container's, on a network of its own, would be reached so)
+static int hidden_port(int fd, int port) {
+  int pub = 1;
+  return whose(fd, sock_proto(fd), port, &pub) && !pub;
+}
+// a datagram's sender is seen by its real port on loopback (net_from), and answered there: whether that is a
+// container's this one may reach, not a program of the Mac's (a container kept in asks)
+static int answers(int fd, int port, int lo6) {
+  int pub;
+  uint32_t of = whose(fd, "udp", port, &pub);
+  if (!of && lo6) of = whose(fd, "udp6", port, &pub);
+  return of && reach_ok(fd, of);
+}
+// a UDP socket about to send to a container: recorded, for one kept in to answer it (answers). Not to itself, unless
+// this one is kept in
+static void sender(int fd, uint32_t to) {
+  if (strcmp(sock_proto(fd), "udp") || (to == my_ip && !kept_in(fd))) return;
+  struct sockaddr_storage me;
+  for (int again = 0; again < 2; again++) {
+    socklen_t l = sizeof me;
+    if (getsockname(fd, (void *)&me, &l)) return;
+    int v6 = me.ss_family == AF_INET6, port = ntohs(v6 ? ((struct sockaddr_in6 *)&me)->sin6_port : ((struct sockaddr_in *)&me)->sin_port);
+    if (port) {
+      if (!(noted[port >> 6] >> (port & 63) & 1)) rev_put("udp", my_ip, to == my_ip ? 0x7f000001 : my_ip, port, port);
+      return;
+    }
+    struct sockaddr_in m4 = {.sin_len = sizeof m4, .sin_family = AF_INET};
+    struct sockaddr_in6 m6 = {.sin6_len = sizeof m6, .sin6_family = AF_INET6};
+    if (bind(fd, v6 ? (void *)&m6 : (void *)&m4, v6 ? sizeof m6 : sizeof m4)) return;
+    socklen_t l2 = sizeof me;  // (a port noted once may have been another engine's since)
+    if (!getsockname(fd, (void *)&me, &l2)) note(ntohs(v6 ? ((struct sockaddr_in6 *)&me)->sin6_port : ((struct sockaddr_in *)&me)->sin_port), 0);
+  }
 }
 // where a datagram for nobody goes in a container kept in: the discard port, not the port asked for, which
 // on the Mac's loopback may be a program of the Mac's (its resolver)
@@ -268,8 +308,18 @@ static void set_v4(struct sockaddr_storage *ss, uint32_t a, int port) {  // (v4-
   memcpy(s6->sin6_addr.s6_addr + 12, &n, 4);
   s6->sin6_port = htons(port);
 }
-// where a datagram came from: the helper's name server by the address the guest sent to
-void net_from(int fd, struct sockaddr_storage *ss) {
+// where a datagram came from: the helper's name server by the address the guest sent to; to an IPv6 socket, an IPv4
+// address as a mapped one (Darwin gives it bare to a socket bound to one, as net_bind binds those of "::")
+void net_from(int fd, struct sockaddr_storage *ss, socklen_t *len) {
+  struct sockaddr_storage me;
+  socklen_t l = sizeof me;
+  if (ss->ss_family == AF_INET && *len >= sizeof(struct sockaddr_in) && !getsockname(fd, (void *)&me, &l) && me.ss_family == AF_INET6) {
+    struct sockaddr_in s = *(struct sockaddr_in *)ss;
+    memset(ss, 0, sizeof *ss);
+    ss->ss_len = sizeof(struct sockaddr_in6); ss->ss_family = AF_INET6;
+    set_v4(ss, ntohl(s.sin_addr.s_addr), ntohs(s.sin_port));
+    *len = sizeof(struct sockaddr_in6);
+  }
   if (egress_on() && on_loopback(ss) == egress_dns_port() && !strcmp(sock_proto(fd), "udp")) set_v4(ss, EGRESS_NAMESERVER, 53);
 }
 
@@ -286,6 +336,7 @@ int net_dest(int fd, struct sockaddr_storage *ss) {
     if (a == HOST_GATEWAY) { int in = kept_in(fd); if ((!in || egress_on()) && hidden_port(fd, ntohs(s6->sin6_port))) return -111; if (in) return outside(fd, ss, a, ntohs(s6->sin6_port)); memset(&s6->sin6_addr, 0, 16); s6->sin6_addr.s6_addr[10] = s6->sin6_addr.s6_addr[11] = 0xff; s6->sin6_addr.s6_addr[12] = 127; s6->sin6_addr.s6_addr[15] = 1; return 0; }
     if (!(a == my_ip || is_vnet(a))) return kept_in(fd) ? outside(fd, ss, a, ntohs(s6->sin6_port)) : 0;
     if (!reach_ok(fd, a)) return -ENETUNREACH_L;
+    sender(fd, a);
     // "::1" or "::": a socket of IPv6 alone listening there first (as Linux has it, one IPv4 cannot
     // reach), on ::1 itself
     if (IN6_IS_ADDR_LOOPBACK(&s6->sin6_addr) || IN6_IS_ADDR_UNSPECIFIED(&s6->sin6_addr)) {
@@ -296,7 +347,7 @@ int net_dest(int fd, struct sockaddr_storage *ss) {
     if (hp < 0 && strcmp(sock_proto(fd), "udp")) return -111;
     if (hp < 0) {  // a UDP connect sends nothing (musl probes families this way)
       if (!kept_in(fd)) return 0;
-      hp = NOBODY;
+      hp = a == my_ip && answers(fd, ntohs(s6->sin6_port), IN6_IS_ADDR_LOOPBACK(&s6->sin6_addr)) ? ntohs(s6->sin6_port) : NOBODY;
       if (IN6_IS_ADDR_LOOPBACK(&s6->sin6_addr)) { s6->sin6_port = htons(hp); return 0; }
     }
     memset(&s6->sin6_addr, 0, 16); s6->sin6_addr.s6_addr[10] = s6->sin6_addr.s6_addr[11] = 0xff;
@@ -313,9 +364,10 @@ int net_dest(int fd, struct sockaddr_storage *ss) {
   else if (is_vnet(a)) target = a;
   else return kept_in(fd) ? outside(fd, ss, a, vp) : 0;  // the outside world
   if (!reach_ok(fd, target)) return -ENETUNREACH_L;
+  sender(fd, target);
   int hp = reg_get(sock_proto(fd), target, vp);
   if (hp < 0 && strcmp(sock_proto(fd), "udp")) return -111;
-  if (hp < 0) { if (!kept_in(fd)) return 0; hp = NOBODY; }  // as above
+  if (hp < 0) { if (!kept_in(fd)) return 0; hp = target == my_ip && answers(fd, vp, 0) ? vp : NOBODY; }  // as above
   s->sin_addr.s_addr = htonl(0x7f000001); s->sin_port = htons(hp);
   return 0;
 }
@@ -364,8 +416,13 @@ int64_t net_bind(int fd, struct sockaddr_storage *ss, socklen_t dl) {
   // port 0 on the wildcard is a client's socket (musl binds one before each DNS query): it must be
   // able to reach the outside, so it stays as asked; the sandbox keeps anything but loopback from
   // connecting in
-  if (ss->ss_family == AF_INET && !((struct sockaddr_in *)ss)->sin_port && !((struct sockaddr_in *)ss)->sin_addr.s_addr) return R(bind(fd, (void *)ss, dl));
-  if (ss->ss_family == AF_INET6 && !((struct sockaddr_in6 *)ss)->sin6_port && IN6_IS_ADDR_UNSPECIFIED(&((struct sockaddr_in6 *)ss)->sin6_addr)) return R(bind(fd, (void *)ss, dl));
+  if ((ss->ss_family == AF_INET && !((struct sockaddr_in *)ss)->sin_port && !((struct sockaddr_in *)ss)->sin_addr.s_addr) ||
+      (ss->ss_family == AF_INET6 && !((struct sockaddr_in6 *)ss)->sin6_port && IN6_IS_ADDR_UNSPECIFIED(&((struct sockaddr_in6 *)ss)->sin6_addr))) {
+    if (bind(fd, (void *)ss, dl)) return R(-1);
+    socklen_t l = sizeof *ss;
+    if (!strcmp(sock_proto(fd), "udp") && !getsockname(fd, (void *)ss, &l)) note(ntohs(ss->ss_family == AF_INET ? ((struct sockaddr_in *)ss)->sin_port : ((struct sockaddr_in6 *)ss)->sin6_port), 0);
+    return 0;
+  }
   if (ss->ss_family == AF_INET6) {  // "::" or "::1": listen on v4-mapped loopback so IPv4 peers reach it too
     struct sockaddr_in6 *s6 = (void *)ss;
     uint32_t a = 0;

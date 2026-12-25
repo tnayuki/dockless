@@ -129,7 +129,7 @@ int net_dest(int fd, struct sockaddr_storage *ss);
 int64_t net_bind(int fd, struct sockaddr_storage *ss, socklen_t dl);
 void any_to_loopback(struct sockaddr_storage *ss);
 void net_view(int fd, struct sockaddr_storage *ss, int local);
-void net_from(int fd, struct sockaddr_storage *ss);
+void net_from(int fd, struct sockaddr_storage *ss, socklen_t *len);
 void net_listening(int fd);
 void net_asked(int fd, int on);
 void net_connected(int fd, const struct sockaddr_storage *asked_to, const struct sockaddr_storage *to);
