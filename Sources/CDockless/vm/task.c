@@ -728,10 +728,10 @@ int dkl_winx64_main(int argc, char **argv) {
   for (int i = 0; i < 3; i++) t->nt->std_fd[i] = i;
   t->nt->debug = getenv("DOCKLESS_WINDOWS_DEBUG") ? atoi(getenv("DOCKLESS_WINDOWS_DEBUG")) : 0;
   if (nt_load(t, argc - 1, argv + 1, &r)) {
-    nt_exec_start(t->nt);
     nt_watch_start();
     nt_control_start();
     if (!getenv("DOCKLESS_WINDOWS_SERVICES") || strcmp(getenv("DOCKLESS_WINDOWS_SERVICES"), "0")) nt_start_services();
+    nt_exec_start(t->nt);  // (after them: an exec waits for the services as the first program does)
     vcpu_take(t, &r);
     task_run(t);
     vcpu_give(t);

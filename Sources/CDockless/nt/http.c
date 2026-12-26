@@ -659,7 +659,7 @@ static http_tls *tls_of(uint64_t id) {
 static void tls_start(void) {
   if (tls_running) return;
   tls_running = 1;
-  if (!nt_tls_path() || nt_start_own("dockless-tls.exe")) {
+  if (!nt_tls_path() || nt_start_own("dockless-tls.exe", NULL, NULL)) {
     tls_running = 0;
     fprintf(stderr, "dockless: https is not served: %s\n", nt_tls_path() ? "the TLS program did not start" : "dockless-tls-x86_64.exe is not there (make windows)");
   }

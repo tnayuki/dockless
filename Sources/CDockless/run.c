@@ -11,6 +11,7 @@
 const char *nt_nsp_path(void);
 const char *nt_icmp_path(void);
 const char *nt_tls_path(void);
+const char *nt_logon_path(void);
 
 static void crash(int sig, siginfo_t *si, void *uc);
 static int mkdirs(const char *path);
@@ -240,7 +241,7 @@ int dkl_win_enter(const char *rootbuf, const char *self, int argc, char **argv) 
   net_datagrams_kept = 1;
   vm_exec_listen();
   for (int k = 0; k + 1 < argc && !strncmp(argv[k], "--", 2); k += 2) if (!strcmp(argv[k], "--hives")) sandbox_read(argv[k + 1]);
-  const char *beside[] = {nt_nsp_path(), nt_icmp_path(), nt_tls_path()};
+  const char *beside[] = {nt_nsp_path(), nt_icmp_path(), nt_tls_path(), nt_logon_path()};
   for (size_t k = 0; k < sizeof beside / sizeof *beside; k++) if (beside[k]) sandbox_read(beside[k]);
   if (!sys_net_closed()) sandbox_resolver();
   enter_sandbox(rootbuf, self);
@@ -364,6 +365,7 @@ int dkl_main(int argc, char **argv) {
       return dkl_winx64_main(n, w);
     }
     if (!strcmp(a, "--ids")) { sys_set_ids(ids = v); i += 2; continue; }
+    if (!strcmp(a, "--user")) { ids = v; i += 2; continue; }  // a Windows container's exec's, by its name (nt/exec.c)
     if (!strcmp(a, "--caps")) { sys_set_caps(strtoull(v, NULL, 16)); i += 2; continue; }  // the bounding set, in hex
     if (!strcmp(a, "--groups")) { sys_set_groups(groups = v); i += 2; continue; }  // the supplementary ones, "g1,g2,..."
     if (!strcmp(a, "--accept-execs")) { dkl_accept_execs = 1; i++; continue; }  // docker exec's processes made in this engine (vm/exec.c)

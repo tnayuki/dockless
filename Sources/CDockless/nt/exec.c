@@ -3,7 +3,8 @@
 // listens on (vm/exec.c: its path, its protocol), and its client (`dockless run --exec ROOT ARGV`) is the same:
 // it hands the engine its stdin, stdout and stderr with the command, its environment and its working directory
 // (a C: path, '=' before it). The process is the container's like the rest: C:, the host name, the registry and
-// the token the first process's (ContainerUser, or the image's user), the kernel's objects the others'. Its
+// the token the first process's (or --user's, which its client sends where a Linux exec's
+// ids are), the kernel's objects the others'. Its
 // environment is a logon's with the request's set over it, as the first process's is. The engine tells the
 // client its process id, then its exit code (its low byte, as a wait status's: the client's exit code); a
 // signal the client is sent ends the process, as a terminal's Ctrl-C ends a console program with no handler.
@@ -21,12 +22,16 @@ static char **arguments(const struct exec_request *req, uint64_t pid, int *n) {
   int argc = 0, envc = 0;
   while (req->argv[argc]) argc++;
   while (req->envp && req->envp[envc]) envc++;
-  char **a = calloc((size_t)(2 * envc + argc + 5), sizeof *a), num[32];
+  char **a = calloc((size_t)(2 * envc + argc + 7), sizeof *a), num[32];
   if (!a) return NULL;
   int k = 0;
   if (req->cwd[0] == '=' && req->cwd[1]) {
     a[k++] = strdup("--cwd");
     a[k++] = strdup(req->cwd + 1);
+  }
+  if (*req->ids && !strchr(req->ids, ':')) {  // (as given: a Linux exec's, "0:0:...", without --user)
+    a[k++] = strdup("--user");
+    a[k++] = strdup(req->ids);
   }
   snprintf(num, sizeof num, "%#llx", (unsigned long long)pid);
   a[k++] = strdup("--pid");

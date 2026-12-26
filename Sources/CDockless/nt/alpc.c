@@ -339,6 +339,9 @@ static uint32_t connect_port(int ex, uint64_t *a) {
     server = NULL;
     for (alpc_port *p = ports; p; p = p->next)
       if (!strcasecmp(p->name, name) && !p->closed) { server = p; break; }
+    // (lsass's, any: whoami asks of its session at LSARPC_ENDPOINT, GetUserName at lsasspirpc. By a program of the
+    // container's once its user has a session there, looked for again after the wait)
+    if (server && server->pid == nt_lsass_pid && nt_token_session()) continue;
     int early = server && waits && !strcasecmp(name + 13, "epmapper") && server->running < 2;
     if ((server && !early) || self->dead || !waits || !nt_system_starting()) break;
     nt_nap(100);

@@ -57,8 +57,8 @@ gpu:
 	@scripts/build-gpu.sh bin
 
 # the Windows containers' (docs/windows.md) guest programs, built with zig (with no C runtime) into bin/ beside
-# bin/dockless, which finds them there: the Winsock name provider, the ICMP functions, and
-# http.sys's TLS program
+# bin/dockless, which finds them there: the Winsock name provider, the ICMP functions,
+# http.sys's TLS program and the container user's logon
 .PHONY: windows
 windows: dockless
 	@inc="$$(zig env | sed -n 's/.*\.lib_dir = "\(.*\)".*/\1/p')/libc/include/any-windows-any"; \
@@ -76,6 +76,11 @@ windows: dockless
 	  -isystem "$$inc" -Wl,--entry,start windows/guest/tls.c -lkernel32 -lsecur32 -lcrypt32 \
 	  -o bin/dockless-tls-x86_64.exe
 	@echo "bin/dockless-tls-x86_64.exe"
+	@inc="$$(zig env | sed -n 's/.*\.lib_dir = "\(.*\)".*/\1/p')/libc/include/any-windows-any"; \
+	zig cc -target x86_64-windows-gnu -O2 -fno-sanitize=undefined -fno-stack-protector -fno-builtin -nostdlib \
+	  -isystem "$$inc" -Wl,--entry,start windows/guest/logon.c -lkernel32 \
+	  -o bin/dockless-logon-x86_64.exe
+	@echo "bin/dockless-logon-x86_64.exe"
 
 # dockless on Linux programs; needs zig, and network access once for an Alpine rootfs (in .test-data)
 .PHONY: integration

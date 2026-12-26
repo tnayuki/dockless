@@ -207,8 +207,12 @@ static int find_at(const char *rel, struct ovr *o, char *canon, size_t cn, int l
   return 0;
 }
 
-// the engine's own program (nt/http.c's), in System32 as far as it is asked for by its name: its host path
-static const char *own(const char *rel) { return strcasecmp(rel, "Windows/System32/dockless-tls.exe") ? NULL : nt_tls_path(); }
+// the engine's own programs (nt/http.c's, nt/token.c's), in System32 as far as each is asked for by its name: its
+// host path
+static const char *own(const char *rel) {
+  if (!strcasecmp(rel, "Windows/System32/dockless-tls.exe")) return nt_tls_path();
+  return strcasecmp(rel, "Windows/System32/dockless-logon.exe") ? NULL : nt_logon_path();
+}
 
 // an entry itself, a link not followed: as nt_fs_find, a link's st with st_flags whether it is a directory's
 // (NT_LINK_DIR) and st_gen its reparse tag

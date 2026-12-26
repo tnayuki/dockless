@@ -56,8 +56,8 @@ extension API {
         try WindowsImage.createContainer(image, record: record, id: c.short)
     }
 
-    // the engine's arguments for c's process: `--lower CHAIN --accept-execs --windows C_DIR --cwd DIR PROGRAM ARGS`;
-    // an exec's, its client's: `--workdir DIR --env-as-given --exec C_DIR ARGV` (the container's environment with the
+    // the engine's arguments for c's process: `--lower CHAIN --accept-execs --windows C_DIR --cwd DIR [--user NAME] PROGRAM ARGS`;
+    // an exec's, its client's: `--workdir DIR --env-as-given [--user NAME] --exec C_DIR ARGV` (the container's environment with the
     // exec's over it, as Docker gives an exec; Windows' own, a logon's, under them both, in the engine)
     static func windowsLaunch(_ c: Ctr, exec e: Exec?) throws -> Launch {
         var l = Launch()
@@ -71,9 +71,8 @@ extension API {
             l.env.append(kv)
         }
         if !has("COMPUTERNAME") { l.env.append("COMPUTERNAME=\(hostname.uppercased())") }
-        if let user = (c.config["User"] as? String).flatMap({ $0.isEmpty ? nil : $0 }), !has("USERNAME") {
-            l.env += ["USERNAME=\(user)", "USERPROFILE=C:\\Users\\\(user)"]
-        }
+        // its user's name, the engine's to look up (nt/load.c); without one, ContainerAdministrator
+        let user = (e?.user ?? c.config["User"] as? String).flatMap { $0.isEmpty ? nil : ["--user", $0] } ?? []
         let argv = (c.config["Entrypoint"] as? [String] ?? []) + (c.config["Cmd"] as? [String] ?? [])
         guard let first = argv.first else { throw APIError(400, "no command specified") }
         let wd = (c.config["WorkingDir"] as? String).flatMap { $0.isEmpty ? nil : $0 } ?? "C:\\"
@@ -83,7 +82,7 @@ extension API {
                 throw APIError(409, "Container \(c.id) was started by an older dockless, which does not run execs in its container: restart it to exec in it")
             }
             let dir = e.workdir.flatMap { $0.isEmpty ? nil : $0 } ?? wd
-            l.args = (e.tty ? ["-t"] : []) + ["--workdir", dir, "--env-as-given", "--exec", c.rootfs] + e.cmd
+            l.args = (e.tty ? ["-t"] : []) + ["--workdir", dir, "--env-as-given"] + user + ["--exec", c.rootfs] + e.cmd
             return l
         }
         guard let lower = c.lower else { throw APIError(500, "Windows container \(c.id) has no image chain") }
@@ -95,7 +94,7 @@ extension API {
         l.args += ["--net", netDir, "--ip", c.ip, "--hosts", "hosts.\(c.short)"]
         if keptIn(c) { l.args.append("--no-outbound") }
         l.args += portsToPublish(c).filter { $0.proto == "tcp" }.flatMap { ["-p", "\($0.guest):\($0.host)" + ($0.any ? ":any" : "")] }
-        l.args += ["--windows", c.rootfs, "--cwd", wd, "--hostname", hostname]
+        l.args += ["--windows", c.rootfs, "--cwd", wd, "--hostname", hostname] + user
         l.args += hives + [first] + argv.dropFirst()
         return l
     }

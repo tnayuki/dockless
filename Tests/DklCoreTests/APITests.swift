@@ -353,6 +353,17 @@ enum Wire {
             #expect(options.contains("--no-outbound") == (id == none) && options.contains("-p") == (id == open))
             #expect(options.contains("--net") && options.contains(c.ip) && options.contains("hosts.\(c.short)"))
         }
+        // its user, by name, for the engine to look up: none given, none passed (ContainerAdministrator); an exec's -u over it
+        let c = try #require(API.containers[none])
+        func user(_ body: [String: Any]?) throws -> String? {
+            let a = try API.windowsLaunch(c, exec: body.map { Exec(id: "", ctr: c.id, body: $0) }).args
+            return a.firstIndex(of: "--user").map { a[$0 + 1] }
+        }
+        #expect(try user(nil) == nil && user(["Cmd": ["cmd"]]) == nil && user(["Cmd": ["cmd"], "User": "ContainerUser"]) == "ContainerUser")
+        c.config["User"] = "ContainerUser"
+        #expect(try user(nil) == "ContainerUser" && user(["Cmd": ["cmd"]]) == "ContainerUser")
+        #expect(try user(["Cmd": ["cmd"], "User": "ContainerAdministrator"]) == "ContainerAdministrator")
+        c.config["User"] = ""
         #expect(Wire.call("POST", "/networks/create", ["Name": "unit-wl", "Options": ["dockless.egress.allow": "a.test"]]).status == 201)
         #expect(Wire.call("POST", "/networks/unit-wl/connect", ["Container": "unit-k3"]).status == 400)
         #expect(throws: APIError.self) { try API.windowsNetworks(["bridge", "unit-wl"]) }
