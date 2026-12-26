@@ -72,9 +72,11 @@ uint64_t nt_system_time(void);
 
 // NtQueryObject (h, class, buffer, length, *length): a handle's basic information (0) and its type's (2, its name
 // after OBJECT_TYPE_INFORMATION's 0x68 bytes), for those that check what a handle they were given is
-// whether a security descriptor's DACL allows only the SERVICE group (S-1-5-6), as CheckTokenMembership's does
-// when it is asked about it
-static int only_service_sid(uint64_t sd) {
+// whether a security descriptor's DACL allows only the group of a SID, as CheckTokenMembership's does when it is
+// asked about it
+static const uint8_t service_group[12] = {1, 1, 0, 0, 0, 0, 0, 5, 6, 0, 0, 0};  // S-1-5-6
+static const uint8_t administrators[16] = {1, 2, 0, 0, 0, 0, 0, 5, 32, 0, 0, 0, 0x20, 2, 0, 0};
+static int only_sid(uint64_t sd, const uint8_t *sid, size_t len) {
   uint8_t h[20];
   if (!sd || user_read(self->mm, sd, h, sizeof h)) return 0;
   uint16_t control;
@@ -90,10 +92,9 @@ static int only_service_sid(uint64_t sd) {
   uint64_t at = dacl + 8;
   int allows = 0;
   for (uint16_t i = 0; i < count && i < 16; i++) {
-    uint8_t ace[20];
-    if (user_read(self->mm, at, ace, sizeof ace)) return 0;
-    static const uint8_t service[12] = {1, 1, 0, 0, 0, 0, 0, 5, 6, 0, 0, 0};
-    if (ace[0] == 0) { if (memcmp(ace + 8, service, 12)) return 0; allows++; }
+    uint8_t ace[8 + 16];
+    if (user_read(self->mm, at, ace, 8 + len)) return 0;
+    if (ace[0] == 0) { if (memcmp(ace + 8, sid, len)) return 0; allows++; }
     at += (uint16_t)(ace[2] | ace[3] << 8);
   }
   return allows > 0;
@@ -2150,7 +2151,10 @@ static int dispatch(vtask_t *t) {
     for (int i = 0; i < 4; i++) if (want & (0x80000000u >> i)) granted |= map[i];
     if (want & 0x02000000) granted = (granted & ~0x02000000u) | map[3] | 0x1fffff;  // MAXIMUM_ALLOWED: all of it (without a mapping, every standard and specific right)
     uint32_t denied = 0;
-    if (only_service_sid(x[0])) {  // (CheckTokenMembership's SERVICE check: the SCM's on its callers)
+    nt_handle *of = nt_get(x[1]);
+    if (only_sid(x[0], administrators, sizeof administrators) && !nt_token_is_admin(of && of->kind == NT_TOKEN ? of : NULL))
+      denied = 0xc0000022u, granted = 0;
+    if (only_sid(x[0], service_group, sizeof service_group)) {  // (CheckTokenMembership's SERVICE check: the SCM's on its callers)
       nt_handle *tk = nt_get(x[1]);
       uint64_t whose = tk && tk->kind == NT_TOKEN ? tk->key : 0;
       nt_proc *pr = whose ? nt_proc_of(whose) : NULL;

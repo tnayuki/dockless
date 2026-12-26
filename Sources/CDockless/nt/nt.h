@@ -105,6 +105,7 @@ typedef struct nt_handle {
   uint64_t key;
   uint8_t hflags;  // ObjectHandleFlagInformation's: 1 inherit, 2 protected from close; 4 a WSAEventSelect's event
   uint8_t impersonation, level;  // a token's: an impersonation token, not a primary one, and its SECURITY_IMPERSONATION_LEVEL
+  uint8_t copied;  // a token's: a duplicate, not the process's own
   uint32_t token;  // a token's, if lsass made it (token.c), 1 up
   uint32_t notify;  // FileIoCompletionNotificationInformation's modes (1: no packet for what succeeds at once)
   uint32_t mode;  // as opened (FILE_MODE_INFORMATION's): 0x30 synchronous, its requests done before they return
@@ -139,7 +140,9 @@ typedef struct nt_proc {
 struct nt_task {
   int root, debug, status_fd;
   int service;  // started by the SCM (a service's process): its token in the SERVICE group
-  int system;  // its token LocalSystem's (the services' processes), not ContainerUser's
+  int system;  // its token LocalSystem's (the services' processes), not a container user's
+  int admin;  // its token ContainerAdministrator's, not ContainerUser's (--user)
+  uint64_t held, enabled;  // the privileges in its token (a bit each, 1 << its number), and those enabled
   int child;  // a process another made (its C: descriptor and the registry are the first one's)
   int std_fd[3];  // the host descriptors its standard handles start as (each its handle's, -1 once that is closed)
   uint64_t std_h[3];  // those handles: the maker's, inherited (0: not, the lowest free ones)
@@ -195,6 +198,11 @@ static inline void nt_iosb(uint64_t a, uint32_t status, uint64_t n) {
   if (a) { nt_put64(a, status); nt_put64(a + 8, n); }
 }
 int nt_load(vtask_t *t, int argc, char **argv, regs_t *r);
+#define NT_ADMIN_SID "S-1-5-93-2-1"  // ContainerAdministrator's, and ContainerUser's
+#define NT_USER_SID "S-1-5-93-2-2"
+void nt_token_user(struct nt_task *nt, int admin);  // the container user its token is (nt/token.c)
+int nt_token_is_admin(const nt_handle *h);
+int nt_token_session(void);
 int nt_syscall(vtask_t *t);
 // a fault of the process's code (SIGSEGV, SIGBUS, SIGILL from the run loop) raised in it as an exception, as
 // the kernel raises one: 0 when it is, so the thread runs on; -1 when it cannot be
@@ -371,7 +379,10 @@ void nt_http_closed(nt_handle *o);
 uint32_t nt_tls_open(uint64_t hp, uint64_t io);  // the TLS program's device (nt/http.c), and what it asks there
 uint32_t nt_tls_ioctl(uint64_t *a);
 const char *nt_tls_path(void);  // the program (make windows), NULL if it is not there
-int nt_start_own(const char *name);  // a program of System32 (or the engine's own) started as LocalSystem (nt_lock held)
+const char *nt_logon_path(void);  // the program that logs a container's user on (nt/token.c), the same
+// a program of System32 (or the engine's own) started as LocalSystem (nt_lock held), with an argument or NULL, its
+// process id to *id if not NULL
+int nt_start_own(const char *name, const char *arg, uint64_t *id);
 // its certificate bindings (nt/httpcfg.c)
 typedef struct { uint8_t hash[64]; uint32_t hash_len, flags; uint16_t store[128]; } nt_ssl_bind;
 uint32_t nt_http_config(uint32_t code, uint64_t in, uint32_t inlen, uint64_t out, uint32_t outlen, uint64_t *info);

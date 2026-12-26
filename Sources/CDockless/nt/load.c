@@ -297,7 +297,7 @@ static char *default_env[] = {
   "PATH=C:\\Windows\\system32;C:\\Windows;C:\\Windows\\System32\\Wbem;C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\",
   "SystemDrive=C:", "SystemRoot=C:\\Windows", "windir=C:\\Windows", "ComSpec=C:\\Windows\\system32\\cmd.exe",
   "PATHEXT=.COM;.EXE;.BAT;.CMD", "ProgramFiles=C:\\Program Files", "ProgramData=C:\\ProgramData",
-  "TEMP=C:\\Windows\\TEMP", "TMP=C:\\Windows\\TEMP", "USERNAME=ContainerUser", "USERPROFILE=C:\\Users\\ContainerUser",
+  "TEMP=C:\\Windows\\TEMP", "TMP=C:\\Windows\\TEMP",
   "COMPUTERNAME=dockless", NULL};
 
 // ---- a container's first process's environment, as Windows makes a user's (CreateEnvironmentBlock): the
@@ -355,16 +355,15 @@ static void env_value(const char *name, uint32_t type, const uint8_t *data, uint
     env_put("Path", both);
   } else env_put(name, v);
 }
-static char **system_env(void) {
+static char **system_env(const char *user) {
   for (char **d = default_env; *d; d++) {  // (what a system without those keys still has)
     char n[64];
     size_t k = strcspn(*d, "=");
     snprintf(n, sizeof n, "%.*s", (int)k, *d);
     env_put(!strcasecmp(n, "PATH") ? "Path" : n, *d + k + 1);
   }
-  static const char *const profile[] = {"ALLUSERSPROFILE=C:\\ProgramData", "APPDATA=C:\\Users\\ContainerUser\\AppData\\Roaming",
-                                        "LOCALAPPDATA=C:\\Users\\ContainerUser\\AppData\\Local", "PUBLIC=C:\\Users\\Public",
-                                        "USERDOMAIN=User Manager", "HOMEDRIVE=C:", "HOMEPATH=\\Users\\ContainerUser",
+  static const char *const profile[] = {"ALLUSERSPROFILE=C:\\ProgramData", "PUBLIC=C:\\Users\\Public",
+                                        "USERDOMAIN=User Manager", "HOMEDRIVE=C:",
                                         "CommonProgramFiles=C:\\Program Files\\Common Files", "ProgramW6432=C:\\Program Files",
                                         "ProgramFiles(x86)=C:\\Program Files (x86)", NULL};
   for (const char *const *d = profile; *d; d++) {
@@ -373,8 +372,15 @@ static char **system_env(void) {
     snprintf(n, sizeof n, "%.*s", (int)k, *d);
     env_put(n, *d + k + 1);
   }
+  static const char *const home[][2] = {{"USERPROFILE", "C:\\Users\\%s"}, {"HOMEPATH", "\\Users\\%s"},
+                                        {"APPDATA", "C:\\Users\\%s\\AppData\\Roaming"}, {"LOCALAPPDATA", "C:\\Users\\%s\\AppData\\Local"}};
+  for (size_t i = 0; i < sizeof home / sizeof *home; i++) {
+    char v[256];
+    snprintf(v, sizeof v, home[i][1], user);
+    env_put(home[i][0], v);
+  }
   nt_reg_values("\\REGISTRY\\MACHINE\\SYSTEM\\CurrentControlSet\\Control\\Session Manager\\Environment", env_value, NULL);
-  env_put("USERNAME", "ContainerUser");  // (the system's says SYSTEM: the user's own name, as a logon gives it)
+  env_put("USERNAME", user);  // (the system's says SYSTEM: the user's own name, as a logon gives it)
   if (*self->nt->hostname) {
     char up[64];
     size_t i = 0;
@@ -382,7 +388,7 @@ static char **system_env(void) {
     up[i] = 0;
     env_put("COMPUTERNAME", up);
   }
-  nt_reg_values("\\REGISTRY\\USER\\S-1-5-93-2-2\\Environment", env_value, (void *)1);
+  nt_reg_values(self->nt->admin ? "\\REGISTRY\\USER\\" NT_ADMIN_SID "\\Environment" : "\\REGISTRY\\USER\\" NT_USER_SID "\\Environment", env_value, (void *)1);
   return envs;
 }
 
@@ -419,7 +425,19 @@ static int program(const char *name, const char *cwd, char **env, char *out, siz
   return -1;
 }
 
-// [--cmdline LINE] [--cwd DIR] [--env NAME=VALUE]... [--setenv NAME=VALUE]... [--hostname NAME] [--hives DIR]... [--pid N]
+// the container user --user names (USER, or DOMAIN\USER, in any case), its name to out: ContainerAdministrator when
+// it names none, as for an image without a USER. One the image made itself has its name and profile, and
+// ContainerUser's token (the image's accounts are not logged on to)
+static void container_user(const char *given, char *out, size_t n) {
+  const char *s = given ? strrchr(given, '\\') : NULL, *name = s ? s + 1 : given;
+  static const char *const known[] = {"ContainerAdministrator", "ContainerUser"};
+  if (!name || !*name) name = known[0];
+  for (int i = 0; i < 2; i++) if (!strcasecmp(name, known[i])) name = known[i];
+  strlcpy(out, name, n);
+  nt_token_user(self->nt, name == known[0]);
+}
+
+// [--cmdline LINE] [--cwd DIR] [--env NAME=VALUE]... [--setenv NAME=VALUE]... [--hostname NAME] [--user NAME] [--hives DIR]... [--pid N]
 // [--status-fd FD] PROGRAM [ARGS...]: the program as a C: path (C:\Windows\System32\cmd.exe), its arguments (quoted into its
 // command line), or the command line itself, its directory, its environment (--env: the whole of it, as a
 // process another made is given its maker's; --setenv: over the system's defaults, a container's); a process
@@ -430,7 +448,7 @@ int nt_load(vtask_t *t, int argc, char **argv, regs_t *start) {
   dkl_mm = t->mm;
   nt->pid = 0x1000;
   nt->status_fd = -1;
-  const char *cmdline = NULL, *cwd = "C:\\";
+  const char *cmdline = NULL, *as = NULL, *cwd = "C:\\";
   char **env = NULL;
   static char *given[1024], *over[1024];
   int nenv = 0, nover = 0;
@@ -441,6 +459,7 @@ int nt_load(vtask_t *t, int argc, char **argv, regs_t *start) {
     else if (!strcmp(argv[0], "--setenv") && nover < 1023) over[nover++] = argv[1];
     else if (!strcmp(argv[0], "--pid")) nt->pid = strtoull(argv[1], NULL, 0);
     else if (!strcmp(argv[0], "--hostname")) strlcpy(nt->hostname, argv[1], sizeof nt->hostname);
+    else if (!strcmp(argv[0], "--user")) as = argv[1];
     else if (!strcmp(argv[0], "--hives") && nt->ndeltas < 16) strlcpy(nt->deltas[nt->ndeltas++], argv[1], sizeof nt->deltas[0]);
     else if (!strcmp(argv[0], "--status-fd")) nt->status_fd = atoi(argv[1]);
     else break;
@@ -449,7 +468,9 @@ int nt_load(vtask_t *t, int argc, char **argv, regs_t *start) {
   }
   if (argc < 1) { fprintf(stderr, "dockless: no Windows program given\n"); return 0; }
   if (!env) {  // the first process: the system's and the user's environment, the container's over it
-    env = system_env();
+    char user[64];
+    container_user(as, user, sizeof user);
+    env = system_env(user);
     for (int i = 0; i < nover; i++) {
       char n[256];
       size_t k = strcspn(over[i], "=");

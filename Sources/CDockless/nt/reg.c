@@ -468,7 +468,8 @@ static void deltas(void) {
   static const struct { const char *file, *key; } map[] = {
     {"Software_Delta", "\\REGISTRY\\MACHINE\\SOFTWARE"}, {"System_Delta", "\\REGISTRY\\MACHINE\\SYSTEM"},
     {"Sam_Delta", "\\REGISTRY\\MACHINE\\SAM"}, {"Security_Delta", "\\REGISTRY\\MACHINE\\SECURITY"},
-    {"DefaultUser_Delta", "\\REGISTRY\\USER\\S-1-5-93-2-2"}, {"Default_Delta", "\\REGISTRY\\USER\\.DEFAULT"}};
+    {"DefaultUser_Delta", "\\REGISTRY\\USER\\" NT_USER_SID},
+    {"DefaultUser_Delta", "\\REGISTRY\\USER\\" NT_ADMIN_SID}, {"Default_Delta", "\\REGISTRY\\USER\\.DEFAULT"}};
   for (int l = 0; l < self->nt->ndeltas; l++) {
     for (unsigned i = 0; i < sizeof map / sizeof *map; i++) {
       char f[1200];
@@ -767,7 +768,7 @@ static int subkey_name(regkey_t *k, uint32_t index, char *out, size_t n) {
     if (walk_subkeys(k->hive, k->nk, find_fn, &f)) { nk_name(k->hive, f.found, out, n); return 1; }
     seen = (uint32_t)f.index;
   } else if (!strcasecmp(k->path, "\\REGISTRY\\MACHINE") || !strcasecmp(k->path, "\\REGISTRY\\USER")) {
-    static const char *mach[] = {"SOFTWARE", "SYSTEM", "SECURITY", "SAM"}, *user[] = {".DEFAULT", "S-1-5-93-2-2"};
+    const char *mach[] = {"SOFTWARE", "SYSTEM", "SECURITY", "SAM"}, *user[] = {".DEFAULT", self->nt->admin ? NT_ADMIN_SID : NT_USER_SID};
     int m = !strcasecmp(k->path, "\\REGISTRY\\MACHINE");
     const char **l = m ? mach : user;
     uint32_t nl = m ? 4 : 2;

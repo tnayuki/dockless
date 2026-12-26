@@ -309,6 +309,8 @@ static void inherit_handles(struct nt_task *cn, const nt_inherit *inherit) {
   }
 }
 
+static int as_system;  // the next process nt_spawn makes is LocalSystem's (nt_start_own), whoever makes it
+
 // a process loaded on a host thread of its own (proc_main), from nt_load's arguments (argv, taken), its C:, host
 // name, registry deltas and token as nt's (its maker's; an exec's, the container's first process's): it, with a
 // reference for the caller, once it is loaded; NULL (*err) if it could not be. fds: its standard descriptors
@@ -326,7 +328,11 @@ nt_proc *nt_spawn(struct nt_task *nt, char **argv, int n, const int fds[3], cons
   strlcpy(cn->hostname, nt->hostname, sizeof cn->hostname);
   memcpy(cn->deltas, nt->deltas, sizeof cn->deltas);
   cn->ndeltas = nt->ndeltas;
-  cn->system = nt->system;
+  cn->system = nt->system || as_system;
+  as_system = 0;
+  cn->admin = nt->admin;
+  cn->held = nt->held;
+  cn->enabled = nt->enabled;
   cn->affinity = nt->affinity;
   cn->dll_dir = dll_dir;
   cn->service = strcasestr(nt->image, "\\services.exe") != NULL;
@@ -363,9 +369,9 @@ int nt_scm_running;  // services.exe was started (its "started" event is then it
 uint64_t nt_scm_started;  // (nt_now_ms) when
 uint64_t nt_lsass_pid;    // lsass.exe's process id
 
-// one of the system's processes (lsass.exe, services.exe) or the engine's own (http.sys's TLS program), beside the
+// one of the system's processes (lsass.exe, services.exe) or the engine's own (http.sys's TLS program, a user's logon), beside the
 // container's first: 0, or -1 when it did not start, as when the image has no such file (nanoserver's own set)
-int nt_start_own(const char *name) {
+int nt_start_own(const char *name, const char *arg, uint64_t *id) {
   char rel[300];
   struct stat st;
   snprintf(rel, sizeof rel, "Windows/System32/%s", name);
@@ -382,14 +388,15 @@ int nt_start_own(const char *name) {
   char exe[256];
   snprintf(exe, sizeof exe, "C:\\Windows\\system32\\%s", name);
   argv[n++] = dupstr(exe);
+  if (arg) argv[n++] = dupstr(arg);
+  if (id) *id = pid;
   int null = open("/dev/null", O_RDWR | O_CLOEXEC), fds[3] = {null, 2, 2};
   uint32_t err = 0;
   if (!strcasecmp(name, "lsass.exe"))  // (its process id, which wininit writes before lsass reads it)
     nt_lsass_pid = pid, nt_reg_set_dword("\\REGISTRY\\MACHINE\\System\\ControlSet001\\Control\\Lsa", "LsaPid", (uint32_t)pid);
-  int was = self->nt->system;
-  self->nt->system = 1;  // (LocalSystem's, which it gives the processes it starts)
+  as_system = 1;
   nt_proc *pr = nt_spawn(self->nt, argv, n, fds, NULL, 0, pid, NULL, &err);
-  self->nt->system = was;
+  as_system = 0;
   if (pr) nt_proc_put(pr);
   if (pr && !strcasecmp(name, "services.exe")) nt_scm_running = 1, nt_scm_started = nt_now_ms();
   close(null);
@@ -405,7 +412,7 @@ void nt_start_services(void) {
   char list[512];
   strlcpy(list, what && strchr(what, '.') ? what : "lsass.exe,services.exe", sizeof list);
   nt_lock();
-  for (char *save = NULL, *name = strtok_r(list, ",", &save); name; name = strtok_r(NULL, ",", &save)) nt_start_own(name);
+  for (char *save = NULL, *name = strtok_r(list, ",", &save); name; name = strtok_r(NULL, ",", &save)) nt_start_own(name, NULL, NULL);
   nt_unlock();
 }
 

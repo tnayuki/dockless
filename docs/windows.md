@@ -29,6 +29,8 @@ With the Docker CLI connected to dockless:
   `hostname`, `ipconfig`): `/c` commands, pipes between programs, redirection, files on C:,
   child processes, exit codes. `-i` gives the container's stdin (`cmd.exe` with no arguments reads
   commands from it).
+- `--user` and the image's `USER`: `ContainerAdministrator`, what a container runs as without either (servercore),
+  and `ContainerUser` (nanoserver's own). `docker exec -u` too.
 - `-e`, `-w`, `--hostname` (the computer name the registry reports), `-d`, `docker logs`,
   `docker wait`, `docker stop`, `docker rm`, `--rm`. Signals (`docker stop`'s, `docker kill -s`'s and
   those `docker run` passes on) reach the program as console control events: SIGINT is Ctrl-C,
@@ -116,8 +118,8 @@ code, translated by FEXCore. A `syscall` leaves the translated code for the engi
 it (`nt/syscall.c`): memory and sections (images mapped from their PE, `nt/memory.c`,
 `nt/file.c`), files on C: (`nt/fs.c`) and named pipes, http.sys (`nt/http.c`), the registry (`nt/reg.c`), threads, events,
 completion ports and the other waitable objects (`nt/thread.c`, `nt/syscall.c`), event tracing
-(`nt/etw.c`) and notification states (`nt/wnf.c`), sockets (`nt/afd.c`), the network store and name lookups (`nt/net.c`), the token (ContainerUser,
-`nt/token.c`), and csrss's shared section and API port (`nt/csr.c`). A fault of the translated
+(`nt/etw.c`) and notification states (`nt/wnf.c`), sockets (`nt/afd.c`), the network store and name lookups (`nt/net.c`), the token (`nt/token.c`,
+below), and csrss's shared section and API port (`nt/csr.c`). A fault of the translated
 code (an access violation, an illegal instruction, a breakpoint) is raised in the process as the kernel raises
 it: the faulting CONTEXT and its EXCEPTION_RECORD on the thread's stack, the thread resumed in
 ntdll's `KiUserExceptionDispatcher`, so structured exception handling (and .NET's null
@@ -391,8 +393,7 @@ lsass opens the image's SAM and SECURITY hives, logs the services' accounts on (
 a token keeps the user and groups lsass gives it, with the service SIDs the SCM looks for in the
 process it would start a service in) and answers the LSA's RPC. The SCM reads the services from the
 registry and starts the automatic ones in order, each svchost group a process with its token; the
-SCM's own checks (a caller in the SERVICE group: the SCM's children are; `NtAccessCheck` and
-`NtAccessCheckByType` otherwise grant what is asked) pass as they would. Drivers are said loaded
+SCM's own checks (a caller in the SERVICE group: the SCM's children are) pass as they would. Drivers are said loaded
 (`NtLoadDriver`; the Mac is the kernel) and listed in `\Driver` and `\FileSystem`, where the SCM
 looks for a driver's object after it loads one (missing, the driver's service counts as failed, and so
 do those that depend on it: nsi, the Container Execution Agent, IIS's). A service that fails to start is
@@ -437,8 +438,30 @@ read name by name, servercore's took seconds at every container's start. A chang
 `Windows/System32/config/DocklessChanges.journal` on C: and replayed by every process, so it is
 seen by the processes after it and lasts as long as the container; volatile keys are not written
 there. The environment is built as a logon builds it, from `Session Manager\Environment` and the
-user's `Environment` (`HKU\S-1-5-93-2-2`, ContainerUser's, from the image's default user's hive),
-with the container's `-e` over it.
+user's `Environment` (`HKU\S-1-5-93-2-1`, ContainerAdministrator's, or `-2-2`, ContainerUser's, both from the
+image's default user's hive), with the container's `-e` over it.
+
+A Windows container has two users of its own, and the first process's token (`nt/token.c`) is that of the one
+`--user` names (`USER` or `DOMAIN\USER`, in any case), else the image's `USER`, else ContainerAdministrator.
+ContainerAdministrator (S-1-5-93-2-1) is in the Administrators group, elevated, at high integrity, with an
+administrator's privileges; ContainerUser (S-1-5-93-2-2) is a standard user at medium integrity. A process keeps
+which of its privileges are enabled (`NtAdjustPrivilegesToken`) and gives them to those it starts; an adjusted
+copy of its token is answered but not kept. The profile (`USERPROFILE`, `APPDATA`, `TEMP`) is the user's, which
+the image has. A token opened from another process, or of a client a service impersonates, is that process's.
+Files are not kept from ContainerUser: `NtAccessCheck` tells the two apart where it is asked whether a token is in
+the Administrators group (`CheckTokenMembership`), and otherwise grants what is asked. Another name, an account
+the image made, gets its own name and profile path with ContainerUser's token, as its password is not known.
+The privileges are those the image's lsass gives each as it logs it on.
+
+The user has a logon session in lsass, as on Windows, where the Container Execution Agent logs it on. Here a program
+of dockless's own does, as LocalSystem: `dockless-logon-x86_64.exe` (`windows/guest/logon.c`, built by `make windows`
+beside `bin/dockless`; `C:\Windows\System32\dockless-logon.exe` there, by its name only) has lsass log on the virtual
+account `User Manager\ContainerAdministrator` (a service's logon) or `ContainerUser` (an interactive one, the only kind
+it has the right to). It runs when a program of the user's first connects to lsass, which waits for it (about a
+second, once in a container), so a program that asks lsass nothing starts no later. The session's id is that of the
+token lsass asks the engine for (`NtCreateTokenEx`), and the container's tokens name it from then on: `GetUserName`
+and `whoami` give the user's name.
+Before that, and without lsass or the program, they name the system's session, whose user is SYSTEM.
 
 Each NT thread is an engine thread (a task with a FEXCore thread of its own on the process's address
 space), as the arm64 engine makes them. One lock is held through every system call, so the NT state
@@ -516,7 +539,7 @@ which MoveFile answers by copying), and a mount's place is not deleted.
 `docker exec` is a process the container's engine makes (`nt/exec.c`), as a Linux container's (`vm/exec.c`):
 the engine, started with `--accept-execs`, listens on the same socket, and the client (`dockless run --exec`)
 is the same. The process is made as NtCreateUserProcess makes one, from the first process's C:, host name,
-registry deltas and token, with the client's stdin, stdout and stderr, the container's environment with the
+registry deltas and token (`-u`'s user's instead, if given), with the client's stdin, stdout and stderr, the container's environment with the
 exec's over it (Windows' own under both, as for the first), and its working directory (`-w`, else the
 container's). The client exits with its exit code's low byte (127 for a program not found); a signal it is
 sent ends the process. An exec ends with the container.
