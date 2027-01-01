@@ -9,6 +9,12 @@ portable or intended for other programs. The structs in `Sources/CDockless/sys/s
 `index.c` and the `CREATE TABLE` statements in `store.c` define the exact layouts. A format
 change updates its version and this page in the same commit.
 
+Image references use a SHA-256 filename over the normalized registry, repository and
+tag or digest, separated by NUL bytes. A legacy filename with underscores is used
+only when its stored reference matches the requested name. A legacy record containing
+only a config ID cannot prove which repository owned it. Its image is still available
+by ID and can be tagged again.
+
 ## The home directory
 
 `~/.dockless`, or `$DOCKLESS_HOME`. The path is kept short because a container's unix sockets become host
@@ -153,13 +159,20 @@ name is gone or another's; any other is `EPERM`, as Docker's device cgroup answe
 (`EPERM`). `name_to_handle_at` gives a file's inode number as its handle. `open_by_handle_at` opens none:
 `EPERM` without `CAP_DAC_READ_SEARCH`, as in Docker's default container, and `ENOSYS` with it.
 
-`O_TMPFILE` works in a tmpfs mount; elsewhere it is `EOPNOTSUPP`, as on a Linux file system without it.
-The file is made in dockless's private directory, as a memfd's is, so the directory stays empty and the
-file goes with its last reference; its bytes count against the mount's size. `linkat` from its descriptor
-(`/proc/self/fd/N` followed, or `AT_EMPTY_PATH`) renames the host file to its name in the mount, so its
-descriptors and mappings stay on it. A name in another mount is `EXDEV`. A mount whose host directory is on
-another Mac volume than the private directory has no `O_TMPFILE` (`EOPNOTSUPP`): the file could not be renamed
-to it. One opened `O_EXCL` never takes a name (`ENOENT`).
+`O_TMPFILE` creates an unnamed file on a tmpfs mount. Its bytes count against the
+mount's size, and the last reference releases the file. An open with `O_EXCL` prevents
+the file from ever taking a name (`ENOENT`). Otherwise `linkat` can give it a name
+through `/proc/self/fd/N` with `AT_SYMLINK_FOLLOW` or through the descriptor with
+`AT_EMPTY_PATH`. Open descriptors and mappings continue to refer to the same file.
+A destination on another mount returns `EXDEV`.
+
+The engine prepares unnamed files and copies of image files in a private directory on
+the destination volume so that it can publish them with an atomic rename. When the Mac's
+temporary directory is on another volume, the engine creates a private directory outside
+the guest tree before sandboxing. The sandbox grants access to that directory alone
+for staging. The engine removes it on normal exit. A crash or forced termination
+can leave a `.dockless-stage.*` directory behind. If no such directory is available,
+`O_TMPFILE` on that volume returns `EOPNOTSUPP`.
 
 `setxattr`, `lsetxattr`, `fsetxattr`, `removexattr`, `lremovexattr` and `fremovexattr` change them in the
 store, with Linux's checks in Linux's order (`fs/xattr.c`, `security/commoncap.c`):

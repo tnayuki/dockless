@@ -228,7 +228,9 @@ public enum Store {
         var loopback: Bool { Ref.isLoopback(registry.hasPrefix("[") ? String(registry.prefix { $0 != "]" }.dropFirst()) : String(registry.split(separator: ":").first ?? "")) }
         static func isLoopback(_ host: String) -> Bool { host == "localhost" || host == "127.0.0.1" || host == "::1" || host == "[::1]" }
         var base: String { "https://\(registry)" }
-        // a file name for the reference
+        // The old filename collapses repository separators, tag separators and
+        // underscores. Keep reading named legacy files only for the exact ref.
+        var storageKey: String { "ref-" + Store.sha256(Data((registry + "\0" + repo + "\0" + tag).utf8)) }
         var key: String { String("\(registry)/\(repo):\(tag)".map { $0 == "/" || $0 == ":" || $0 == "@" ? "_" : $0 }) }
     }
 
@@ -240,7 +242,14 @@ public enum Store {
     // (arm64) when the reference has one. A line "digest amd64 sha256:..." gives the manifest (or index)
     // the pull or push of that platform's image named, for its RepoDigests (as containerd's image
     // record's target); the reference by that digest names the image too.
-    static func refPath(_ ref: String) -> String { "\(home)/refs/\(Ref(ref).key)" }
+    static func refPath(_ ref: String) -> String {
+        let want = Ref(ref)
+        let path = "\(home)/refs/\(want.storageKey)"
+        if exists(path) { return path }
+        let legacy = "\(home)/refs/\(want.key)"
+        if let name = refName(legacy), Ref(name).storageKey == want.storageKey { return legacy }
+        return path
+    }
     static func refID(_ path: String) -> String {
         String(((try? String(contentsOfFile: path, encoding: .utf8)) ?? "").split(separator: "\n").first ?? "").trimmingCharacters(in: .whitespaces)
     }
@@ -298,7 +307,7 @@ public enum Store {
 
     // an image's directory, by reference or by id (a prefix of at least 6 hex digits naming one)
     static func imageDir(_ ref: String) -> String? {
-        var id = refID("\(home)/refs/\(Ref(ref).key)")
+        var id = refID(refPath(ref))
         // a reference by digest: the default among every platform it names, its own file's and those recorded
         if ref.contains("@"), let def = Registry.preferredImage(namedImages(ref).images) { id = def }
         if !isID(id) {
@@ -480,7 +489,7 @@ public enum Store {
         defer { if fd >= 0 { close(fd) } }
         return try body()
     }
-    static func pin(_ op: String, _ chains: [String], layers: [String] = []) {
+    static func pin(_ op: String, _ chains: [String], layers: [String] = [], cacheKeys: [String] = []) {
         mkdirs("\(home)/pins")
         let path = "\(home)/pins/\(getpid())-\(op)"
         if !exists(path) { FileManager.default.createFile(atPath: path, contents: nil) }
@@ -488,17 +497,21 @@ public enum Store {
         defer { try? h.close() }
         _ = try? h.seekToEnd()
         let text =
-            chains.map { "chains/\(($0 as NSString).lastPathComponent)\n" }.joined() + layers.map { "layers/\($0.hasPrefix("sha256:") ? String($0.dropFirst(7)) : $0)\n" }.joined()
+            chains.map { "chains/\(($0 as NSString).lastPathComponent)\n" }.joined()
+            + layers.map { "layers/\($0.hasPrefix("sha256:") ? String($0.dropFirst(7)) : $0)\n" }.joined()
+            + cacheKeys.map { "lcache/\($0)\n" }.joined()
         try? h.write(contentsOf: Data(text.utf8))
     }
     static func unpin(_ op: String) { unlink("\(home)/pins/\(getpid())-\(op)") }
     // the layers (diff hex) the operations under way hold
-    static func pinnedLayers() -> Set<String> {
+    static func pinnedLayers() -> Set<String> { pinnedIDs("layers/") }
+    static func pinnedCacheKeys() -> Set<String> { pinnedIDs("lcache/") }
+    private static func pinnedIDs(_ prefix: String) -> Set<String> {
         var out = Set<String>()
         for f in (try? FileManager.default.contentsOfDirectory(atPath: "\(home)/pins")) ?? [] {
             guard let pid = pid_t(f.prefix { $0 != "-" }), kill(pid, 0) == 0 || errno != ESRCH else { continue }
-            for l in ((try? String(contentsOfFile: "\(home)/pins/\(f)", encoding: .utf8)) ?? "").split(separator: "\n") where l.hasPrefix("layers/") {
-                out.insert(String(l.dropFirst(7)))
+            for l in ((try? String(contentsOfFile: "\(home)/pins/\(f)", encoding: .utf8)) ?? "").split(separator: "\n") where l.hasPrefix(prefix) {
+                out.insert(String(l.dropFirst(prefix.count)))
             }
         }
         return out
@@ -508,7 +521,7 @@ public enum Store {
     // still keep theirs, not lost to a sweep that removing another image began: they go when the same
     // image is pulled again (its chains and layers' data written again in place).
     static func sweepLayers() { withLayersLock(exclusive: true) { sweepLayersLocked() } }
-    private static func sweepLayersLocked() {
+    static func sweepLayersLocked() {
         var chains = Set<String>()
         var layerIDs = Set<String>()
         for f in (try? FileManager.default.contentsOfDirectory(atPath: "\(home)/pins")) ?? [] {  // under way
@@ -541,7 +554,9 @@ public enum Store {
             let l = ((try? String(contentsOfFile: "\(home)/b/lcache/\(k)", encoding: .utf8)) ?? "").split(separator: "\n").map(String.init)
             guard let top = l.first else { continue }
             chains.insert(top)
-            for d in l.dropFirst() { layerIDs.insert(String(d.dropFirst(7))) }
+            let diffs = l.dropFirst().filter(validDigest)
+            for d in diffs { layerIDs.insert(String(d.dropFirst(7))) }
+            for c in chainIDs(Array(diffs)) { chains.insert(String(c.dropFirst(7))) }
         }
         for (sub, keep) in [("chains", chains), ("layers", layerIDs), ("tar-metadata", layerIDs)] {
             for f in (try? FileManager.default.contentsOfDirectory(atPath: "\(home)/\(sub)")) ?? [] where isID(f) && !keep.contains(f) {
@@ -629,23 +644,50 @@ public enum Store {
         }
     }
 
-    // docker builder prune: every build's cache (its chains, and the image times kept with them) goes,
-    // then the chains and layers nothing else reads (0.1's snapshots too, b/cache)
+    // A snapshot's lookup key and its metadata. Called under locks/lcache.
+    static func removeBuildSnapshot(_ key: String) -> Bool {
+        guard isID(key), unlink(Build.Builder.cachePath(key)) == 0 else { return false }
+        unlink(Build.Builder.cacheStepsPath(key))
+        unlink(Build.Builder.cacheUsagePath(key))
+        rmrf(Build.Builder.createdDir(key))
+        return true
+    }
+
+    // Obsolete snapshots and image timestamps without a snapshot lookup key.
+    static func removeLegacyBuildCache(keeping active: Set<String>) -> [String] {
+        var gone: [String] = []
+        let fm = FileManager.default
+        for key in (try? fm.contentsOfDirectory(atPath: home + "/b/cache")) ?? [] where isID(key) && !active.contains(key) {
+            let path = "\(home)/b/cache/\(key)"
+            rmrf(path)
+            if !linkExists(path) { gone.append(key) }
+        }
+        for key in (try? fm.contentsOfDirectory(atPath: home + "/b/created")) ?? [] where isID(key) && !active.contains(key) {
+            if !exists(Build.Builder.cachePath(key)) { rmrf(Build.Builder.createdDir(key)) }
+        }
+        return gone
+    }
+
+    // docker builder prune: remove non-active cache lookup keys, then sweep
+    // the chains and layers no image, container, build or other key still reads.
     static func pruneBuildCache() -> [String: Any] {
         func kb(_ paths: [String]) -> Int {
             let ex = paths.filter(exists)
             guard !ex.isEmpty else { return 0 }
             return lines("/usr/bin/du", ["-sk"] + ex).lines.reduce(0) { $0 + (Int($1.split(separator: "\t").first ?? "") ?? 0) }
         }
-        var gone: [String] = []
-        for sub in ["cache", "lcache"] {
-            gone += ((try? FileManager.default.contentsOfDirectory(atPath: "\(home)/b/\(sub)")) ?? []).filter(isID)
+        return withLock("lcache") {
+            withLayersLock(exclusive: true) {
+                let paths = ["b/cache", "b/lcache", "b/created", "chains", "layers", "tar-metadata"].map { "\(home)/\($0)" }
+                let before = kb(paths)
+                let active = pinnedCacheKeys()
+                var gone = ((try? FileManager.default.contentsOfDirectory(atPath: home + "/b/lcache")) ?? []).filter { !active.contains($0) && removeBuildSnapshot($0) }
+                gone += removeLegacyBuildCache(keeping: active)
+                sweepLayersLocked()
+                let after = kb(paths)
+                return ["CachesDeleted": Array(Set(gone)).sorted(), "SpaceReclaimed": max(0, before - after) * 1024]
+            }
         }
-        let before = kb(["\(home)/b/cache", "\(home)/b/lcache", "\(home)/b/created", "\(home)/chains", "\(home)/layers"])
-        for sub in ["cache", "lcache", "created"] { rmrf("\(home)/b/\(sub)") }
-        sweepLayers()
-        let after = kb(["\(home)/chains", "\(home)/layers"])
-        return ["CachesDeleted": Array(Set(gone)).sorted(), "SpaceReclaimed": max(0, before - after) * 1024]
     }
 
     // ---- containers

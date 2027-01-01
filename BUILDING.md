@@ -15,14 +15,28 @@ make release                  # bin/dockless, optimized: what to run containers 
 make BUILD_CONFIGURATION=release
 ```
 
-`bin/dockless` is signed ad hoc with `signing/dockless.entitlements`, which grants the hypervisor; nothing
-else can create VMs. Warnings fail the build (`WARNINGS_AS_ERRORS=false` to see them only); SwiftPM
+`bin/dockless` is signed ad hoc with `signing/dockless.entitlements`, which grants the hypervisor entitlement
+to the main executable. Warnings fail the build (`WARNINGS_AS_ERRORS=false` to see them only); SwiftPM
 builds [FEXCore](#fex) from source and fetches SwiftNIO, NIO HTTP/2 and SwiftProtobuf. Generated Swift bindings are checked in.
 
 `make test-buildkit` signs the server and runs dockless's integration tests for the built-in
 builder. The tests use pinned Docker clients and a temporary dockless socket.
 The first run needs network access for the clients, Alpine, Dockerfile frontend
 and Syft scanner.
+
+`make test-buildx` exercises the embedded `docker` and `remote` drivers with an isolated Docker configuration
+and a separate store in `.test-data/buildx-home`. It serves Git and registry fixtures
+on loopback and checks authenticated pulls, upload redirects, source policies,
+custom syntax, image loads, history, cache filters and linked Bake targets.
+The first run needs the clients, Dockerfile frontend and BusyBox image. The test
+suite includes real Buildx Rego policies for source metadata and HTTP/HTTPS proxy access.
+
+## Testing the Buildx container driver
+
+`make test-buildkit-native` runs the Buildx suite and exercises the
+[container driver](docs/buildkit-native.md) with the stock BuildKit image.
+It needs Zig for static Linux test binaries and Docker Hub access for images
+that are missing from the test store. The daemon runs in the regular engine.
 
 ## docker-init
 

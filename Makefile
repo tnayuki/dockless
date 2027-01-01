@@ -65,6 +65,16 @@ integration: dockless init
 test-buildkit: dockless
 	@DOCKLESS="$(CURDIR)/bin/dockless" $(SWIFT) test $(SWIFT_CONFIGURATION) --filter 'ApiTests.(buildKit|buildsKeepLinuxNames|layerlessContainer|volumesKeepLinuxNames)'
 
+.PHONY: test-buildkit-native
+test-buildkit-native: dockless init
+	@/bin/sh scripts/fetch-docker-tools.sh
+	@python3 scripts/test-buildx.py --native-worker
+
+.PHONY: test-buildx
+test-buildx: dockless
+	@/bin/sh scripts/fetch-docker-tools.sh
+	@python3 scripts/test-buildx.py
+
 .PHONY: verify
 verify: all test integration
 

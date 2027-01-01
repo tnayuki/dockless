@@ -85,6 +85,8 @@ typedef struct vma {
   uint64_t filesz;  // bytes of file behind start; the rest reads as zero
   int special;      // VMA_*: a page the engine fills, not memory the program asked for
   int locked;       // mlock's, mlockall's (VM_LOCKED): only counted (VmLck, RLIMIT_MEMLOCK), nothing here is swapped out
+  struct mount_entry *shared_mount;  // the mount through which this shared mapping was made
+  int noexec;       // files mapped through MS_NOEXEC cannot gain execute permission later
   int nowrite;      // a shared mapping of a file not open for writing (Linux's VM_MAYWRITE unset): mprotect's PROT_WRITE EACCES
   int wipe;         // MADV_WIPEONFORK's (VM_WIPEONFORK): a fork's child gets it zero-filled, its grandchildren too
   struct sobj *obj; // MAP_SHARED file or SysV segment: its pages are the object's, shared by every mapping
@@ -147,6 +149,7 @@ struct mm {
   size_t ntables, cap_tables;
   uint64_t table_next;   // next free 4 KB in the last table chunk (0: none)
   int users;
+  struct exec_file { int fd; unsigned refs; } *execfile;  // a memfd executable retained for /proc/<pid>/exe
   int tlb_dirty;         // changes by a non-task thread or an exiting task: the next to go in flushes
   int lock_future;       // mlockall's MCL_FUTURE: its new areas locked (none after a fork or an exec)
   int lock_onfault;      // MCL_ONFAULT with MCL_FUTURE: charge them but let the program fault them in
@@ -210,11 +213,26 @@ struct pt {
   uint32_t dbg_seen;
   int hits, over, in_place, rf;
 };
+struct guest_namespace;
+// Shared by every task cloned with CLONE_FS, even across process groups. Real tasks own one
+// reference each; the process's embedded state is only used before the first task starts.
+struct guest_fs {
+  char cwd[4096], gcwd[4096], root[4096];
+  mode_t mask;
+  unsigned users;
+  char hroot[4096];
+  uint64_t rename_serial;
+};
+struct guest_nsset { struct guest_namespace *mnt, *uts, *ipc, *pid_children; };
 typedef struct vtask {
   int tid;
   unsigned mport;      // its host thread's Mach port, once it runs: its CPU time (vm/cputime.c)
   uint64_t guest_sent;  // pid 1's threads': as its process's guest_sent, for what is pending on the thread
   proc_t *proc;
+  struct guest_nsset namespaces;
+  struct guest_fs *private_fs;
+  struct session_ring *session_ring;
+  struct guest_namespace *ns_lookup;
   mm_t *mm;
   vcpu_t vcpu;
   fex_thread *fex;
@@ -321,12 +339,15 @@ typedef struct {
 
 struct proc {
   int pid, pgid, sid;
+  struct guest_namespace *pidns;
   proc_t *parent;
   mm_t *mm;
   files_t *files;
-  char cwd[4096];       // host path
-  char gcwd[4096];      // guest path (the place: a directory mounted twice has one host path)
-  char root[4096];      // its root (chroot): a guest path, canonical; empty the container's own
+  union {
+    struct guest_fs fs;
+    struct { char cwd[4096], gcwd[4096], root[4096]; mode_t mask; unsigned fs_users; };
+  };
+  uint64_t cg_id, cg_namespace;  // cgroup membership and namespace (proc_lock)
   int zombie, reaped;
   int execed;           // exec has run in it (setpgid on it from its parent: EACCES)
   uint64_t cpu[4];      // CPU time (ns): user and system of its ended threads; of its children waited for, theirs and their children's
@@ -364,6 +385,14 @@ struct proc {
   uint64_t leader_blocked;
   uint64_t rlim[16][2];  // its resource limits (soft, hard; ~0 unlimited), kept across exec, a fork's its parent's (vm/limits.c; proc_lock)
 };
+static inline struct guest_fs *task_fs(vtask_t *t) { return t->private_fs ? t->private_fs : &t->proc->fs; }
+struct guest_fs *guest_fs_copy(const struct guest_fs *from);
+static inline struct guest_fs *guest_fs_get(struct guest_fs *fs) { if (fs) fs->users++; return fs; }
+static inline void guest_fs_put(struct guest_fs *fs) { if (fs && !--fs->users) free(fs); }
+static inline void task_fs_drop(vtask_t *t) {
+  guest_fs_put(t->private_fs);
+  t->private_fs = NULL;
+}
 #define STOPSIGS (SIGBIT(19) | SIGBIT(20) | SIGBIT(21) | SIGBIT(22))  // SIGSTOP, SIGTSTP, SIGTTIN, SIGTTOU
 #define MAXPROC 4096
 #define FD_MAX 1048576  // guest fd numbers, as Linux's default nr_open
@@ -671,6 +700,7 @@ int64_t do_aio(vtask_t *t, int nr, const uint64_t *a);
 void aio_mm_gone(mm_t *m);
 // pidfds (vm/pidfd.c; proc_lock held for the _locked ones and pidfd_of, pidfd_fl)
 int64_t do_pidfd_open(vtask_t *t, int pid, unsigned flags);
+int64_t do_pidfd_getfd(vtask_t *t, int fd, int targetfd, unsigned flags);
 int64_t pidfd_info(vtask_t *t, int fd, unsigned size, uint64_t addr);
 uint64_t x86_oflags(uint64_t f);  // an x86 program's open flags as arm64's (vm/x86.c)
 // process_vm_readv (write 0), process_vm_writev (vm/processvm.c)
@@ -724,8 +754,19 @@ int proc_mem_name(const char *name);
 int vm_mem_noted(vtask_t *t, int h, int mode);
 void vm_mem_closed(int h);
 int vm_mem_io(vtask_t *t, int nr, const uint64_t *a, int64_t *r);
+int vm_cgroup_fd(vtask_t *t, int fd);
 int vm_mem_source(vtask_t *t, int fd);  // fd is one: its host file is empty, so no call moves bytes from that
-char *cgroup_text(enum cgroup_live file, size_t *len);  // vm/cgroup.c: malloced, NULL without memory (proc_lock held)
+char *cgroup_text(enum cgroup_live file, uint64_t id, size_t *len);  // vm/cgroup.c, proc_lock held
+int cgroup_file_id(int fd, const char *path, uint64_t *id);
+int cgroup_write(vtask_t *t, enum cgroup_live file, uint64_t id, char *text, size_t len);
+int cgroup_fork_locked(proc_t *p);
+void cgroup_proc_print_locked(FILE *f, proc_t *p);
+int cg_namespace_copy_locked(proc_t *from, proc_t *to, uint64_t flags);
+int cg_namespace_unshare_locked(vtask_t *t);
+uint64_t cg_namespace_id(proc_t *p);
+int cg_namespace_set_locked(vtask_t *t, uint64_t id);
+int cg_namespace_get_locked(uint64_t id);
+void cg_namespace_put_locked(uint64_t id);
 // vm/cpu_quota.c: a guest thread goes in by OPEN, waits at SHUT, and wakes the governor at QUIET (or in spite of SHUT)
 enum { GATE_OPEN, GATE_SHUT, GATE_QUIET };
 extern int cpu_gate_state, cpu_gate_vcpus;
@@ -826,7 +867,7 @@ int64_t ino_init(proc_t *p, int flags);
 int64_t ino_add(proc_t *p, int fd, const char *guest, uint32_t mask);
 int64_t ino_rm(proc_t *p, int fd, int wd);
 int64_t ino_read(vtask_t *t, int n, uint64_t buf, uint64_t size);
-vtask_t *task_new(proc_t *p, mm_t *m, regs_t *start);
+vtask_t *task_new(proc_t *p, mm_t *m, regs_t *start, struct guest_fs *fs);
 int task_start(vtask_t *t);
 void proc_exit_locked(proc_t *p, int status);
 int64_t do_clone(vtask_t *t, uint64_t flags, uint64_t newsp, uint64_t ptid, uint64_t tls, uint64_t ctid);
@@ -873,6 +914,44 @@ void *i386_buffer(uint64_t va, size_t n);
 int64_t x86_post(int post, vtask_t *task, const uint64_t *orig, int64_t r);
 int vm_proc(const char *guest, char *out, int follow, const char *dir);
 int vm_ns_ioctl(mm_t *m, int h, uint32_t req, uint64_t arg, int64_t *res, int *is_fd);
+int guest_clone_flags(vtask_t *t, uint64_t flags);
+int guest_namespaces_prepare_locked(vtask_t *t, uint64_t flags, struct guest_nsset *out);
+void guest_namespaces_drop_locked(struct guest_nsset *set);
+int guest_namespace_file_locked(const char *dir, vtask_t *t, proc_t *p, const char *kind, uint32_t type, char *file, ino_t *ino, int hold, int for_children);
+void guest_ns_lookup_done_locked(vtask_t *t);
+void guest_ns_fd_open_locked(int h);
+void guest_ns_fd_close_locked(int h);
+void guest_cgroup_namespace_gone_locked(uint64_t id);
+uint64_t guest_pid_namespace(const proc_t *p);
+int guest_pid_local_locked(const proc_t *viewer, int global);
+int guest_pid_global_locked(const proc_t *viewer, int local);
+int guest_pid_local(const proc_t *viewer, int global);
+int guest_pid_local_current(int global);
+int guest_pid_global(const proc_t *viewer, int local);
+int guest_pid_visible(const proc_t *viewer, const proc_t *target);
+int guest_pid_is_init(const proc_t *p);
+int guest_pid_assign_locked(proc_t *p, const struct guest_nsset *set, int tid, int new_process);
+void guest_pid_proc_drop_locked(proc_t *p);
+void guest_pid_cancel_locked(proc_t *p, int tid);
+int guest_pid_init_ready_locked(proc_t *p);
+proc_t *guest_pid_reaper_locked(proc_t *p);
+void guest_pid_exit_locked(proc_t *p);
+int guest_pid_at_path_locked(const char *path, int local);
+int guest_pid_at_path(const char *path, int local);
+uint64_t guest_pid_view_at_path(const char *path);
+int guest_pid_view_local_locked(uint64_t view, int global);
+int guest_pid_view_global_locked(uint64_t view, int local);
+int guest_pid_view_visible_locked(uint64_t view, const proc_t *target);
+void guest_pid_sweep_locked(void);
+int guest_pid_sweep_needed(void);
+void session_inherit_locked(vtask_t *t, vtask_t *parent);
+void session_leave_locked(vtask_t *t);
+int64_t do_keyctl(vtask_t *t, const uint64_t *a);
+int64_t do_unshare(vtask_t *t, uint64_t flags);
+int64_t do_setns(vtask_t *t, int fd, uint64_t type);
+int64_t do_set_uts(vtask_t *t, uint64_t address, uint64_t len, int domain);
+void ipc_namespace_drop_locked(uint64_t id);
+void shm_namespace_drop_locked(uint64_t id);
 int vm_adopt(const int *h, int n, int *g);
 int vm_fd(int g);
 // a thread's state, as /proc/<pid>/status and capget show it and the priority calls answer it (vm/procfs.c)

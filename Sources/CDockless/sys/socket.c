@@ -306,7 +306,12 @@ static int received_file(int h, char *base, size_t bn) {
   const char *priv = sys_private_dir();  // (real already, as F_GETPATH says a path)
   if (!priv) return 0;
   size_t dn = strlen(priv), n = strlen(p);
-  if (strncmp(p, priv, dn)) return 0;
+  if (strncmp(p, priv, dn) || p[dn] != '/') {
+    const char *stage = sys_stage_for(st.st_dev);
+    if (stage && !strncmp(p, stage, strlen(stage)) && !strncmp(p + strlen(stage), "/memfd.", 7))
+      memfd_received(h, &st);
+    return 0;
+  }
   if (!strncmp(p + dn, "/memfd.", 7)) memfd_received(h, &st);
   if (!base || strncmp(p + dn, "/a.", 3) || n < dn + 7 || strcmp(p + n - 3, ".lk") || strchr(p + dn + 1, '/')) return 0;
   strlcpy(base, p + dn + 1, bn);
@@ -319,10 +324,18 @@ static int received_file(int h, char *base, size_t bn) {
 static int sockaddr_abs_received(int *h, int n) {
   char lb[64][128];
   int locks[64], nl = 0, m = 0;
+  // Process the receipt before compacting the rights array: its mount references are indexed by the
+  // original descriptor order, including any abstract-socket lock descriptors.
+  int receipt = inflight_received(h, n);
+  if (receipt) close(h[--n]);
   for (int i = 0; i < n; i++) {
-    if (i && i == n - 1 && inflight_received(h[i])) { close(h[i]); continue; }  // (after what it is for, the last)
     if (received_file(h[i], nl < 64 ? lb[nl] : NULL, sizeof lb[0])) locks[nl++] = h[i];
     else h[m++] = h[i];
+  }
+  if (receipt < 0) {
+    for (int k = 0; k < m; k++) { efd_adopt(h[k]); sys_close(h[k]); }
+    for (int k = 0; k < nl; k++) close(locks[k]);
+    return -1;
   }
   if (!nl) return m;
   pthread_once(&abs_once, abs_atexit_set);
@@ -394,7 +407,7 @@ static socklen_t abs_name(const char *path, uint8_t *la) {
 }
 
 
-int64_t sockaddr_l2d(const void *la, socklen_t len, struct sockaddr_storage *ss, socklen_t *dl) {
+static int64_t sockaddr_l2d_mode(const void *la, socklen_t len, struct sockaddr_storage *ss, socklen_t *dl, int binding) {
   // the address copied once, zeros after it: a path is the bytes len gives, ended there as Linux ends it
   // (not read on as a string past them), and another thread changing it meanwhile changes nothing here
   _Alignas(8) uint8_t own[sizeof(struct sockaddr_storage) + 1] = {0};
@@ -413,9 +426,11 @@ int64_t sockaddr_l2d(const void *la, socklen_t len, struct sockaddr_storage *ss,
     const char *p = (const char *)la + 2;
     if (p[0]) {
       char rp[4096];
-      if (sys_rooted()) {  // (a chrooted process's: in the container's tree)
+      if (sys_rooted() || gm_active()) {
         int e = sys_chroot_path(-100, p, 0, 0, rp);
         if (e) return e;
+        if (binding && (gm_flags(rp) & GM_RDONLY)) return -30;
+        if ((e = gm_path(rp, rp, 0))) return e;
         p = rp;
       }
       int e = sys_ns_on() ? ov_ns_sock(p, host) : 1;  // (a name store's: its socket's host object)
@@ -443,6 +458,12 @@ int64_t sockaddr_l2d(const void *la, socklen_t len, struct sockaddr_storage *ss,
   }
   *dl = len;
   return 0;
+}
+int64_t sockaddr_l2d(const void *la, socklen_t len, struct sockaddr_storage *ss, socklen_t *dl) {
+  return sockaddr_l2d_mode(la, len, ss, dl, 0);
+}
+int64_t sockaddr_bind_l2d(const void *la, socklen_t len, struct sockaddr_storage *ss, socklen_t *dl) {
+  return sockaddr_l2d_mode(la, len, ss, dl, 1);
 }
 void sockaddr_d2l(struct sockaddr_storage *ss, socklen_t dl, void *la, uint32_t *llen) {
   if (!la || !llen) return;
@@ -823,7 +844,11 @@ static int64_t message(int fd, struct lmsghdr *lm, int flags, int send, guest_io
   } else if (!send) { m.msg_control = cbuf; m.msg_controllen = sizeof cbuf; }  // (none asked for: what comes is dropped here)
   const char *to = send && m.msg_name && ((struct sockaddr *)m.msg_name)->sa_family == AF_UNIX ? sun_host(&ss) : NULL;  // (a datagram's destination)
   if (send && m.msg_controllen) rights_sending(fd, to, &m, 1);
-  int receipt = send && m.msg_controllen ? inflight_sending(fd, &m, sizeof cbuf) : -1;
+  int receipt = -1;
+  if (send && m.msg_controllen) {
+    int e = inflight_sending(fd, &m, sizeof cbuf, &receipt);
+    if (e) { rights_sending(fd, to, &m, -1); return e; }
+  }
   int64_t n;
   if (sp_is(fd)) n = send ? sp_sendmsg(fd, &m, msgf_l2d(flags)) : sp_recvmsg(fd, &m, msgf_l2d(flags));  // a message whole (seqpacket.c)
   else n = send ? cork_sendmsg(fd, &m, flags, net_sending(fd, away)) : received(fd, &m, msgf_l2d(flags));
@@ -844,15 +869,20 @@ static int64_t message(int fd, struct lmsghdr *lm, int flags, int send, guest_io
     }
     if (lm->control) {
       size_t o = 0;
+      int native_truncated = m.msg_flags & MSG_CTRUNC;
       _Alignas(8) uint8_t out[2048] = {0};  // room for Linux's larger headers and TCP_INQ
       for (struct cmsghdr *h = CMSG_FIRSTHDR(&m); h; h = CMSG_NXTHDR(&m, h)) {
         size_t dlen = h->cmsg_len - CMSG_LEN(0);
         int rights = h->cmsg_level == SOL_SOCKET && h->cmsg_type == SCM_RIGHTS;
         if (rights && (flags & MSG_PEEK)) { m.msg_flags |= MSG_CTRUNC; continue; }  // (zeros, no descriptors: a peek brings none)
         if (rights && dkl_rights_hook) dkl_rights_hook(fd, NULL, (int *)CMSG_DATA(h), (int)(dlen / 4), 0);  // here now, taken or not
-        if (rights) dlen = (size_t)sockaddr_abs_received((int *)CMSG_DATA(h), (int)(dlen / 4)) * 4;
+        if (rights) {
+          int nf = sockaddr_abs_received((int *)CMSG_DATA(h), (int)(dlen / 4));
+          if (nf < 0) { m.msg_flags |= MSG_CTRUNC; continue; }
+          dlen = (size_t)nf * 4;
+        }
         // Other messages may shrink in conversion (an i386 timestamp, for example).
-        if (rights && o + header + dlen > lm->controllen) {
+        if (rights && (native_truncated || o + header + dlen > lm->controllen)) {
           // (dropped, the guest's buffer too small: received and closed, so an eventfd it was the last fd of is over)
           for (size_t k = 0; k < dlen / 4; k++) { efd_adopt(((int *)CMSG_DATA(h))[k]); sys_close(((int *)CMSG_DATA(h))[k]); }
           m.msg_flags |= MSG_CTRUNC;

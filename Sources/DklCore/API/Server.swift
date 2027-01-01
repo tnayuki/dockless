@@ -15,6 +15,7 @@ public enum Serve {
     // staged directory gone
     public static func main(_ argv: [String]) throws -> Int32 {
         var sock = "\(Store.home)/docker.sock"
+        var buildKitSock: String?
         var idle: Double?
         var launchd = false
         var it = argv.makeIterator()
@@ -23,6 +24,9 @@ public enum Serve {
             case "--socket", "-H":
                 guard let v = it.next() else { throw Failure("\(a) needs a path") }
                 sock = v.hasPrefix("unix://") ? String(v.dropFirst(7)) : v
+            case "--buildkit-socket":
+                guard let v = it.next(), !v.isEmpty else { throw Failure("--buildkit-socket needs a path") }
+                buildKitSock = v.hasPrefix("unix://") ? String(v.dropFirst(7)) : v
             case "--idle":
                 guard let v = it.next(), let n = Double(v), n > 0 else { throw Failure("--idle needs a number of seconds") }
                 idle = n
@@ -34,6 +38,8 @@ public enum Serve {
             default: throw Failure("serve: unknown option \(a)")
             }
         }
+        guard !launchd || buildKitSock == nil else { throw Failure("--buildkit-socket requires a foreground server") }
+        guard buildKitSock != sock else { throw Failure("Docker and BuildKit sockets must have different paths") }
         signal(SIGPIPE, SIG_IGN)
         Store.mkdirs(API.dir)
         // one server per store, whatever its socket: the state is its alone
@@ -47,6 +53,8 @@ public enum Serve {
         for c in API.containers.values where c.state == "running" || c.state == "restarting" { API.watch(c) }  // what their monitors tell, again
         API.lock.unlock()
 
+        let buildKit = try buildKitSock.map { try BuildKitSocket($0) }
+        defer { buildKit?.removeSocket() }
         let fd: Int32
         if launchd {
             var fds = UnsafeMutablePointer<Int32>(bitPattern: 1)!  // (set by the call)
@@ -59,6 +67,8 @@ public enum Serve {
             fd = try listen(sock)
             warn("dockless serve: listening on \(sock)\n  export DOCKER_HOST=unix://\(sock)")
         }
+        defer { close(fd) }
+        if let buildKit { warn("dockless serve: BuildKit listening on unix://\(buildKit.path)") }
         let program = launchd ? programStamp() : nil
         if idle != nil || program != nil {
             Thread.detachNewThread { [idle] in
@@ -69,27 +79,58 @@ public enum Serve {
                     API.lock.lock()
                     let quiet = idle.map { API.clients == 0 && Date().timeIntervalSince(API.lastClient) >= $0 } ?? false
                     if replaced && API.busy == 0 { warn("dockless serve: \(Run.selfPath) is a new program; ending for launchd to start it") }
-                    if quiet || (replaced && API.busy == 0) { exit(0) }  // launchd starts the next one on the next connection (held: no request begins meanwhile)
+                    if quiet || (replaced && API.busy == 0) {
+                        buildKit?.removeSocket()
+                        exit(0)  // launchd starts the next one on the next connection (held: no request begins meanwhile)
+                    }
                     API.lock.unlock()
                 }
             }
         }
+        // The Docker connection begins with HTTP/1.1. The dedicated BuildKit
+        // connection begins with the HTTP/2 prior-knowledge preface.
+        var listeners = [pollfd(fd: fd, events: Int16(POLLIN), revents: 0)]
+        if let buildKit { listeners.append(pollfd(fd: buildKit.fd, events: Int16(POLLIN), revents: 0)) }
         while true {
-            let c = accept(fd, nil, nil)
-            if c < 0 {
-                if errno == EINTR { continue }
-                throw Failure("accept: \(String(cString: strerror(errno)))")
+            let ready: [pollfd]
+            if buildKit != nil {
+                let count = nfds_t(listeners.count)
+                let result = poll(&listeners, count, -1)
+                if result < 0 && errno == EINTR { continue }
+                guard result > 0 else { throw Failure("poll: \(String(cString: strerror(errno)))") }
+                ready = listeners.filter { $0.revents & Int16(POLLIN) != 0 }
+                guard !ready.isEmpty else { throw Failure("dockless serve: listener poll failed") }
+            } else {
+                ready = listeners
             }
-            let conn = Conn(c)
-            API.lock.lock()
-            API.clients += 1
-            API.lock.unlock()
-            Thread.detachNewThread {
-                API.serveConnection(conn)
+            for listener in ready {
+                let remote = listener.fd != fd
+                let c = accept(listener.fd, nil, nil)
+                if c < 0 {
+                    if errno == EINTR { continue }
+                    throw Failure("accept: \(String(cString: strerror(errno)))")
+                }
+                if remote && !BuildRPC.authorizeRemote(c) {
+                    close(c)
+                    continue
+                }
+                let conn = remote ? nil : Conn(c)
                 API.lock.lock()
-                API.clients -= 1
-                API.lastClient = Date()
+                API.clients += 1
                 API.lock.unlock()
+                Thread.detachNewThread {
+                    defer {
+                        API.lock.lock()
+                        API.clients -= 1
+                        API.lastClient = Date()
+                        API.lock.unlock()
+                    }
+                    if let conn {
+                        API.serveConnection(conn)
+                    } else {
+                        BuildRPC.serveRemote(c)
+                    }
+                }
             }
         }
     }

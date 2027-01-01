@@ -1681,6 +1681,25 @@ import Testing
         }
     }
 
+    @Test func buildKitMergedPlatformOutputs() throws {
+        let server = try Self.startServer()
+        defer { Self.stopServer(server) }
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let recipe = "FROM scratch\nARG TARGETARCH\nCOPY $TARGETARCH /bin/$TARGETARCH"
+        let platforms = ["--platform", "linux/arm64,linux/amd64", "-o"]
+        let files = ["arm64": "arm64", "amd64": "amd64"]
+        try Self.build("", recipe, options: platforms + ["type=local,platform-split=false,dest=\(root.path)/local"], files: files)
+        try Self.build("", recipe, options: platforms + ["type=tar,platform-split=false,dest=\(root.path)/out.tar"], files: files)
+        try Fixture.check(Fixture.run("/usr/bin/tar", ["-xf", root.path + "/out.tar", "-C", root.path]), "extracting merged tar")
+        for dir in [root, root.appendingPathComponent("local")] {
+            for arch in files.keys {
+                #expect(try Data(contentsOf: dir.appendingPathComponent("bin/\(arch)")) == Data(arch.utf8))
+            }
+        }
+    }
+
     @Test func buildKitSBOM() throws {
         let server = try Self.startServer()
         defer { Self.stopServer(server) }
@@ -1700,6 +1719,37 @@ import Testing
             return
         }
         Issue.record("Missing SPDX statement")
+    }
+
+    @Test func buildKitSBOMInputs() throws {
+        let server = try Self.startServer()
+        defer { Self.stopServer(server) }
+        try Self.alpine()
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let recipe = """
+            FROM alpine:3.22 AS build
+            ARG BUILDKIT_SBOM_SCAN_STAGE=true
+            RUN echo built >/proof
+            FROM scratch
+            ARG BUILDKIT_SBOM_SCAN_CONTEXT=true
+            COPY --from=build /proof /proof
+            """
+        try Self.build("", recipe, options: ["--no-cache", "--sbom=true", "--provenance=false", "-o", "type=oci,tar=false,dest=\(root.path)"])
+        let folder = root.appendingPathComponent("blobs/sha256")
+        var names = Set<String>()
+        for file in try FileManager.default.contentsOfDirectory(at: folder, includingPropertiesForKeys: nil) {
+            let data = try Data(contentsOf: file, options: .mappedIfSafe)
+            guard data.first == 123, let doc = try JSONSerialization.jsonObject(with: data) as? [String: Any],
+                doc["predicateType"] as? String == "https://spdx.dev/Document"
+            else { continue }
+            let spdx = try #require(doc["predicate"] as? [String: Any])
+            let name = try #require(spdx["name"] as? String)
+            #expect(names.insert(name).inserted)
+            let packages = try #require(spdx["packages"] as? [[String: Any]])
+            #expect(packages.contains { $0["name"] as? String == "busybox" } == (name == "sbom-build"))
+        }
+        #expect(names == ["sbom", "sbom-context", "sbom-build"])
     }
 
     @Test func buildKitDockerArchive() throws {
@@ -2014,7 +2064,23 @@ import Testing
         #expect(layout["imageLayoutVersion"] as? String == "1.0.0")
         let index = try json(root.appendingPathComponent("index.json"))
         let manifests = try #require(index["manifests"] as? [JSON])
-        let manifest = try json(blob(#require(manifests.first)))
+        // The layout points to the exported root. With provenance, that is an
+        // image index containing both the platform and its attestation.
+        try #require(manifests.count == 1)
+        let descriptor = try #require(manifests.first)
+        let document = try json(blob(descriptor))
+        let manifest: JSON
+        if descriptor["mediaType"] as? String == "application/vnd.oci.image.index.v1+json" {
+            let entries = try #require(document["manifests"] as? [JSON])
+            let arm = try #require(entries.first { ($0["platform"] as? JSON)?["architecture"] as? String == "arm64" })
+            let target = try #require(arm["digest"] as? String)
+            let attestation = try #require(entries.first { ($0["annotations"] as? JSON)?["vnd.docker.reference.digest"] as? String == target })
+            _ = try json(blob(attestation))
+            manifest = try json(blob(arm))
+        } else {
+            #expect(descriptor["mediaType"] as? String == "application/vnd.oci.image.manifest.v1+json")
+            manifest = document
+        }
         let cfg = try json(blob(#require(manifest["config"] as? JSON)))
         let layers = try #require(manifest["layers"] as? [JSON])
         try #require(layers.count == 2)

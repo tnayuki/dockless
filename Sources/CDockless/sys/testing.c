@@ -19,6 +19,7 @@ void dkl_test_reset(const char *r, const char *private_dir) {
   dkl_test_net_reset();
   memset(&ids_global, 0, sizeof ids_global);
   memset(sys_caps(), 0, sizeof *sys_caps());
+  cgroup_set_writable(0);
   sys_perm_changed();  // (a new root: what perm.c remembers of another's paths goes)
   dkl_ids_cur = NULL;
   __atomic_store_n(&ids_pflags()->undumpable, 0, __ATOMIC_RELAXED);  // (a test before changed its ids: dumpable again)

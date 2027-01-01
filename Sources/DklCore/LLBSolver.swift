@@ -24,7 +24,7 @@ extension Build.Builder {
         beginSolve()
         defer { endSolve() }
         var refs: [String: Int] = [:]
-        var cacheDigests: [String: String] = [:]
+        var cacheDigests = graph.rewritten
         for vertex in graph.vertices {
             let done = graph.names[vertex.digest].flatMap { progress?($0) } ?? (vertex.kind == 2 ? progress?("RUN") : nil)
             var cached = false
@@ -65,15 +65,26 @@ extension Build.Builder {
                     let id = Store.sha256(image.config)
                     st = try fromStage(id, arch: Store.arch(ofImage: Store.home + "/i/" + id), snapshot: true)
                 } else if source.hasPrefix("docker-image://") {
+                    var mode = ""
                     for attr in payload.all(2) {
                         let pair = try LLBMessage(attr)
                         let key = try pair.text(1)
-                        guard ["image.resolvemode", "image.recordtype"].contains(key) else { throw Failure("LLB: unsupported image attribute \(key)") }
+                        if key == "image.resolvemode" { mode = try pair.text(2) }
+                        guard ["image.resolvemode", "image.recordtype", "image.checksum"].contains(key) else { throw Failure("LLB: unsupported image attribute \(key)") }
                     }
                     let image = String(source.dropFirst("docker-image://".count))
                     guard !image.isEmpty else { throw Failure("LLB: missing image reference") }
-                    let checked = checkedImages[vertex.digest]
-                    st = try fromStage(checked ?? image, arch: arch, snapshot: checked != nil)
+                    if let checksum = try Bk_SourceOp(serializedBytes: op.one(3)).attrs["image.checksum"],
+                        !Store.validDigest(checksum) || Store.Ref(image).tag != checksum
+                    {
+                        throw Failure("LLB: unpinned policy image checksum")
+                    }
+                    if mode.isEmpty && checkedImages[vertex.digest] == nil {
+                        st = try fromStage(image, arch: arch)
+                    } else {
+                        let dir = try sources.imageDirectory(image, arch: arch, mode: mode, session: buildSession, checked: checkedImages[vertex.digest])
+                        st = try fromStage((dir as NSString).lastPathComponent, arch: arch, snapshot: true)
+                    }
                 } else if source.hasPrefix("http://") || source.hasPrefix("https://") {
                     var attrs: [String: String] = [:]
                     for entry in payload.all(2) {
@@ -116,6 +127,21 @@ extension Build.Builder {
                         root = try sourceRoot(payload)
                     } else {
                         throw Failure("LLB: missing source provider")
+                    }
+                    // The frontend needs the real client session to read local
+                    // inputs. Keep its transient ID out of downstream cache
+                    // keys. The selected files and their content are keyed below.
+                    if source.hasPrefix("local://") {
+                        let stable = try payload.replacing(2) { bytes in
+                            let entry = try LLBMessage(bytes)
+                            switch try entry.text(1) {
+                            case "local.session": return entry.replacing(2) { _ in Data("dockless".utf8) }
+                            case "local.unique": return nil
+                            default: return bytes
+                            }
+                        }
+                        let normalized = op.replacing(3) { _ in stable }
+                        cacheDigests[vertex.digest] = "sha256:" + Store.sha256(normalized)
                     }
                     var ignore: [Pattern] = []
                     var follow: [String]?
@@ -202,10 +228,17 @@ extension Build.Builder {
                 }
                 if let normalized { cacheDigests[vertex.digest] = "sha256:" + Store.sha256(normalized) }
                 st.key = cacheDigests[vertex.digest] ?? vertex.digest
+                // A policy session may change per build. Re-run each proxied exec,
+                // with separate keys for its results and downstream operations.
+                if vertex.kind == 2 && proxyNetwork && payload.int(3) != 2 {
+                    Self.keyNext(&st.key, "llb-proxy-v1|" + pin)
+                    cacheDigests[vertex.digest] = "sha256:" + st.key
+                }
                 Self.keyNext(&st.key, "llb-v4|\(arch)|" + (try contentKeys(vertex.kind == 2 ? nil : payload, inputs)).joined(separator: "|"))
                 try Self.resetRoot(&st)
-                let skip = noCache || graph.uncached.contains(vertex.digest)
-                if try skip || !(Self.cacheHit(&st) || externalCache?.restore(&st) == true) {
+                let skip = noCache || graph.uncached.contains(vertex.digest) || (vertex.kind == 2 && proxyNetwork && payload.int(3) != 2)
+                let detail = graph.names[vertex.digest] ?? (vertex.kind == 2 ? "RUN" : "File operation")
+                if try skip || !(Self.cacheHit(&st, detail: detail) || externalCache?.restore(&st) == true) {
                     if vertex.kind == 2 {
                         let meta = try payload.message(1)
                         try meta.check([1, 2, 3, 4, 5, 6, 9], [11])
@@ -242,7 +275,7 @@ extension Build.Builder {
                     } else {
                         try applyFiles(payload.all(2), inputs: inputs, to: st)
                     }
-                    try Self.cacheStore(&st)
+                    try Self.cacheStore(&st, detail: detail)
                 } else {
                     cached = true
                 }
@@ -262,7 +295,13 @@ extension Build.Builder {
         let inline = try externalCache?.inlineCache(for: result.diffs, arch: result.arch)
         let config = try resultConfig?(result, inline) ?? Self.config(result, created: Self.created(result, noCache: noCache), inlineCache: inline)
         if let hold = holdResult {
-            Store.withLayersLock(exclusive: false) { Store.pin(hold, result.chain.map { [$0] } ?? [], layers: result.diffs) }
+            Store.withLayersLock(exclusive: false) {
+                if retainScanVertices {
+                    Store.pin(hold, Array(Set(stages.compactMap(\.chain))), layers: Array(Set(stages.flatMap(\.diffs))))
+                } else {
+                    Store.pin(hold, result.chain.map { [$0] } ?? [], layers: result.diffs)
+                }
+            }
             held = Build.Held(config: config, chain: result.chain, steps: result.steps)
             return (result.arch, Store.sha256(config))
         }

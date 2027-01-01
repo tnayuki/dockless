@@ -193,7 +193,10 @@ extension Engine {
             #expect(file("smaps")?.contains("Rss:") == true)
             #expect(file("cgroup") == "0::/\n")
             #expect(file("mountinfo")?.contains("overlay") == true)
-            #expect(file("mounts") == "overlay / overlay rw 0 0\ncgroup /sys/fs/cgroup cgroup2 ro,nosuid,nodev,noexec,relatime 0 0\n")
+            let mounts =
+                "overlay / overlay rw 0 0\nproc /proc proc rw,nosuid,nodev,noexec,relatime 0 0\n"
+                + "cgroup /sys/fs/cgroup cgroup2 ro,nosuid,nodev,noexec,relatime 0 0\n"
+            #expect(file("mounts") == mounts)
             #expect(file("oom_score_adj") == "0\n")
             // coredump_filter: Linux's default; a write is taken as Linux takes one (kstrtouint, base 0)
             #expect(file("coredump_filter") == "00000033\n")

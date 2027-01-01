@@ -193,6 +193,36 @@ extension Engine {
             #expect(other.call(129, reg(-1), 0) == 0)
         }
 
+        @Test func pidfdSharesAnOpenDescription() throws {
+            let b = Box()
+            b.file("/data", "abc")
+            let caller = GuestProcess(b, pid: 7100)
+            let target = GuestProcess(b, pid: 7101, parent: caller.p, forkedFrom: 7100)
+            let targetfd = target.call(56, atFdcwd, target.string("/data"), 0)
+            try #require(targetfd >= 0)
+            let pidfd = caller.call(434, 7101, 0)
+            try #require(pidfd >= 0)
+            #expect(caller.call(438, UInt64(pidfd), UInt64(targetfd), 1) == -22)
+            #expect(caller.call(438, UInt64(pidfd), 10000, 0) == -9)
+            let copy = caller.call(438, UInt64(pidfd), UInt64(targetfd), 0)
+            try #require(copy >= 0)
+            #expect(caller.call(25, UInt64(copy), 1) == 1)  // F_GETFD, FD_CLOEXEC
+            let a = caller.alloc(1)
+            let b2 = target.alloc(1)
+            #expect(caller.call(63, UInt64(copy), a, 1) == 1)
+            #expect(caller.read(a, 1) == "a")
+            #expect(target.call(63, UInt64(targetfd), b2, 1) == 1)
+            #expect(target.read(b2, 1) == "b")
+            #expect(caller.call(438, UInt64(copy), UInt64(targetfd), 0) == -9)
+            #expect(target.call(57, UInt64(targetfd)) == 0)
+            #expect(caller.call(63, UInt64(copy), a, 1) == 1)
+            #expect(caller.read(a, 1) == "c")
+            #expect(caller.call(146, 1000) == 0)
+            #expect(caller.call(438, UInt64(pidfd), UInt64(targetfd), 0) == -1)  // access check precedes fd lookup
+            dkl_test_proc_state(target.p, 1, 0)
+            #expect(caller.call(438, UInt64(pidfd), UInt64(targetfd), 0) == -3)
+        }
+
         @Test func processIdentity() {
             let b = Box()
             let parent = GuestProcess(b, pid: 7100)

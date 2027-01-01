@@ -1,23 +1,19 @@
-// The container's cgroup, a cgroup v2 filesystem mounted read-only at /sys/fs/cgroup as Docker mounts it: what
-// runtimes read to size heaps and thread pools. The engine is the container, so there is one cgroup, its
-// namespace's root ("0::/" in /proc/<pid>/cgroup), which no process leaves.
-//
-// The monitor can change the memory limit and CPU quota while a process has their files open.
-// The files are made once, when a program first looks, in <proc_dir>-cgroup (/sys/fs). Those of numbers that
-// change are left empty: vm/cgroup.c makes their text as they are read.
+// Backing directories for the container's cgroup2 hierarchy. Default guests have the original read-only
+// resource view; explicitly privileged containers can create groups and delegate the pids controller.
+// Control files with live engine state are empty on the host. Their reads and writes go through vm/cgroup.c.
 #include "sys.h"
 
 #define FS "/sys/fs"
 #define DIR_NAME "/cgroup"
 static const struct { const char *name, *text; enum cgroup_live live; } files[] = {
-  {"cgroup.controllers", "cpuset cpu memory pids\n", CG_FIXED},
-  {"cgroup.events", "populated 1\nfrozen 0\n", CG_FIXED},
+  {"cgroup.controllers", "cpuset cpu memory pids\n", CG_CONTROLLERS},
+  {"cgroup.events", "populated 1\nfrozen 0\n", CG_EVENTS},
   {"cgroup.freeze", "0\n", CG_FIXED},
-  {"cgroup.max.depth", "max\n", CG_FIXED},
-  {"cgroup.max.descendants", "max\n", CG_FIXED},
+  {"cgroup.max.depth", "max\n", CG_MAX_DEPTH},
+  {"cgroup.max.descendants", "max\n", CG_MAX_DESC},
   {"cgroup.procs", "", CG_PROCS},
-  {"cgroup.stat", "nr_descendants 0\nnr_dying_descendants 0\n", CG_FIXED},
-  {"cgroup.subtree_control", "\n", CG_FIXED},
+  {"cgroup.stat", "nr_descendants 0\nnr_dying_descendants 0\n", CG_STAT},
+  {"cgroup.subtree_control", "\n", CG_SUBTREE},
   {"cgroup.threads", "", CG_THREADS},
   {"cgroup.type", "domain\n", CG_FIXED},
   {"cpu.max", "", CG_CPU_MAX},
@@ -39,11 +35,30 @@ static const struct { const char *name, *text; enum cgroup_live live; } files[] 
   {"memory.swap.current", "0\n", CG_FIXED},  // (the Mac's swap is its own: the container has none, as /proc/meminfo says)
   {"memory.swap.max", "max\n", CG_FIXED},
   {"pids.current", "", CG_PIDS},
-  {"pids.events", "max 0\n", CG_FIXED},
-  {"pids.max", "max\n", CG_FIXED},
+  {"pids.events", "max 0\n", CG_PIDS_EVENTS},
+  {"pids.max", "max\n", CG_PIDS_MAX},
 };
 static pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
-static int made;
+static int made, writable;
+
+void cgroup_set_writable(int enabled) { writable = enabled; }
+int cgroup_writable(void) { return writable; }
+int cgroup_can_write(void) { return writable && ids_cap(21); }
+
+const char *cgroup_host_rel(const char *host) {
+  size_t n = strlen(proc_dir);
+  const char *suffix = "-cgroup/cgroup";
+  size_t z = strlen(suffix);
+  if (!n || strncmp(host, proc_dir, n) || strncmp(host + n, suffix, z)) return NULL;
+  const char *p = host + n + z;
+  return !*p ? "/" : *p == '/' ? p : NULL;
+}
+
+static int can_write_file(enum cgroup_live live, int root) {
+  return live == CG_PROCS || live == CG_THREADS || live == CG_SUBTREE || live == CG_MAX_DEPTH || live == CG_MAX_DESC ||
+         (!root && (live == CG_PIDS_MAX || live == CG_KILL));
+}
+
 
 void cgroup_reset(void) { __atomic_store_n(&made, 0, __ATOMIC_RELEASE); }
 int cgroup_made(void) { return __atomic_load_n(&made, __ATOMIC_ACQUIRE); }
@@ -60,12 +75,15 @@ int cgroup_on(void) {
   return 1;
 }
 
-static int write_file(const char *path, const char *text) {
-  int fd = open(path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0444);
+static int write_file(const char *path, const char *text, int mode) {
+  int fd = open(path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, mode);
   if (fd < 0) return 0;
   size_t n = strlen(text);
-  int ok = write(fd, text, n) == (ssize_t)n;
-  return !close(fd) && ok;
+  ssize_t wrote = write(fd, text, n);
+  int e = wrote < 0 ? errno : wrote == (ssize_t)n ? 0 : EIO;
+  if (close(fd) && !e) e = errno;
+  if (e) { unlink(path); errno = e; }
+  return !e;
 }
 static int fill_tree(const char *top) {
   char dir[300], path[400], cpus[32];
@@ -78,7 +96,8 @@ static int fill_tree(const char *top) {
   if (n > 1) snprintf(cpus, sizeof cpus, "0-%d\n", n - 1); else strlcpy(cpus, "0\n", sizeof cpus);
   for (size_t k = 0; k < sizeof files / sizeof *files; k++) {
     snprintf(path, sizeof path, "%s/%s", dir, files[k].name);
-    if (!write_file(path, files[k].text ? files[k].text : cpus)) return 0;
+    int mode = writable && can_write_file(files[k].live, 1) ? 0644 : 0444;
+    if (!write_file(path, files[k].text ? files[k].text : cpus, mode)) return 0;
   }
   return 1;
 }
@@ -99,6 +118,12 @@ static int ready(void) {
   return proc_end(ok);
 }
 
+int cgroup_backing_path(const char *rel, char *out) {
+  if (!ready()) return -5;
+  int n = snprintf(out, 4096, "%s-cgroup/cgroup%s", proc_dir, !strcmp(rel, "/") ? "" : rel);
+  return n >= 4096 ? -36 : 0;
+}
+
 // /sys/fs itself, and /sys/fs/cgroup and what is below it (the rest of /sys/fs is the image's)
 int cgroup_path(const char *g, char *out) {
   if (strncmp(g, FS, sizeof FS - 1)) return 0;
@@ -113,9 +138,82 @@ int cgroup_path(const char *g, char *out) {
 }
 
 enum cgroup_live cgroup_live(const char *host) {
-  size_t n = strlen(proc_dir);
-  static const char in[] = "-cgroup" DIR_NAME "/";
-  if (!cgroup_made() || strncmp(host, proc_dir, n) || strncmp(host + n, in, sizeof in - 1)) return CG_FIXED;
-  for (size_t k = 0; k < sizeof files / sizeof *files; k++) if (!strcmp(host + n + sizeof in - 1, files[k].name)) return files[k].live;
+  const char *rel = cgroup_host_rel(host);
+  if (!cgroup_made() || !rel) return CG_FIXED;
+  const char *name = strrchr(rel, '/') + 1;
+  if (!strcmp(name, "cgroup.kill")) return CG_KILL;
+  for (size_t k = 0; k < sizeof files / sizeof *files; k++) if (!strcmp(name, files[k].name)) return files[k].live;
   return CG_FIXED;
+}
+
+int cgroup_control_writable(const char *host) {
+  const char *rel = cgroup_host_rel(host);
+  if (!rel || !cgroup_can_write()) return 0;
+  struct stat st;
+  if (lstat(host, &st)) return 0;
+  return S_ISDIR(st.st_mode) || (S_ISREG(st.st_mode) && can_write_file(cgroup_live(host), strrchr(rel, '/') == rel));
+}
+
+// A control file is never created or truncated by open. Every successful write is handled as a kernel operation
+// once the guest fd has been installed. The host fd only keeps position.
+int cgroup_control_open(const char *host, int flags) {
+  if (!cgroup_can_write()) return -30;
+  struct stat st;
+  if (lstat(host, &st)) return -sys_lerr(errno == ENOENT && (flags & 0100) ? EPERM : errno);
+  if ((flags & 0300) == 0300) return -EEXIST;
+  if (S_ISDIR(st.st_mode)) return -EISDIR;
+  if (flags & 040000) return -ENOTDIR;
+  if (!cgroup_control_writable(host)) return -EACCES;
+  int fd = open(host, (oflags_l2d(flags) & ~(O_CREAT | O_EXCL | O_TRUNC | O_NOFOLLOW)) | O_NOFOLLOW_ANY);
+  if (fd < 0) return -sys_lerr(errno);
+  proc_looked();
+  return fd;
+}
+
+int cgroup_pids_files(const char *host, int enable) {
+  char path[PATH_MAX];
+  const char *names[] = {"pids.max", "pids.events", "pids.current"};
+  for (int k = 0; k < 3; k++) {
+    if (snprintf(path, sizeof path, "%s/%s", host, names[k]) >= (int)sizeof path) return -36;
+    if (enable) {
+      if (!write_file(path, "", k ? 0444 : 0644)) {
+        int e = errno;
+        while (k--) { snprintf(path, sizeof path, "%s/%s", host, names[k]); unlink(path); }
+        return -sys_lerr(e);
+      }
+    } else if (unlink(path) && errno != ENOENT) return -sys_lerr(errno);
+  }
+  return 0;
+}
+
+int cgroup_dir_create(const char *host, int pids) {
+  if (mkdir(host, 0755)) return -sys_lerr(errno);
+  int e = -EIO;
+  char path[PATH_MAX];
+  for (size_t k = 0; k < sizeof files / sizeof *files; k++) {
+    // Children expose controllers that the engine can actually enforce. Root retains the original stats.
+    if (strncmp(files[k].name, "cgroup.", 7)) continue;
+    if (snprintf(path, sizeof path, "%s/%s", host, files[k].name) >= (int)sizeof path) { e = -36; goto fail; }
+    if (!write_file(path, files[k].text ? files[k].text : "", can_write_file(files[k].live, 0) ? 0644 : 0444)) { e = -sys_lerr(errno); goto fail; }
+  }
+  if (snprintf(path, sizeof path, "%s/cgroup.kill", host) >= (int)sizeof path) { e = -36; goto fail; }
+  if (!write_file(path, "", 0200)) { e = -sys_lerr(errno); goto fail; }
+  if (pids && (e = cgroup_pids_files(host, 1))) goto fail;
+  return 0;
+fail:
+  remove_tree(host);
+  return e;
+}
+
+int cgroup_dir_remove(const char *host) {
+  // The vm has checked membership and descendants, and serializes changes. Never recurse here.
+  for (size_t k = 0; k < sizeof files / sizeof *files; k++) {
+    char path[PATH_MAX];
+    if (snprintf(path, sizeof path, "%s/%s", host, files[k].name) >= (int)sizeof path) return -36;
+    if (unlink(path) && errno != ENOENT) return -sys_lerr(errno);
+  }
+  char kill[PATH_MAX];
+  if (snprintf(kill, sizeof kill, "%s/cgroup.kill", host) >= (int)sizeof kill) return -36;
+  if (unlink(kill) && errno != ENOENT) return -sys_lerr(errno);
+  return rmdir(host) ? -sys_lerr(errno) : 0;
 }

@@ -6,6 +6,8 @@
 #include <poll.h>
 #include <stdio.h>
 #include <sys/epoll.h>
+#include <sys/ioctl.h>
+#include <sys/stat.h>
 #include <sys/socket.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -129,8 +131,51 @@ static int both_directions(void) {
   return 0;
 }
 
+// A named FIFO also has a read edge while its writer is still open. In particular,
+// the reader must not lose the event just because the writer has not closed yet.
+static int named_fifo(void) {
+  const char *path = "/tmp/dockless-epoll-fifo";
+  if (unlink(path)) CHECK(errno == ENOENT);
+  CHECK(!mkfifo(path, 0600));
+  int rd = open(path, O_RDONLY | O_NONBLOCK), wr = open(path, O_WRONLY | O_NONBLOCK);
+  int ep = epoll_create1(0), count;
+  CHECK(rd >= 0 && wr >= 0 && ep >= 0);
+  CHECK(!watch(ep, EPOLL_CTL_ADD, rd, EPOLLIN | EPOLLET));
+  CHECK(write(wr, "ab", 2) == 2);
+  struct epoll_event e;
+  CHECK(epoll_wait(ep, &e, 1, 200) == 1 && e.events == EPOLLIN && e.data.fd == rd);
+  CHECK(!ioctl(rd, FIONREAD, &count) && count == 2);
+  char b[2];
+  CHECK(read(rd, b, 1) == 1 && b[0] == 'a');
+  CHECK(!epoll_wait(ep, &e, 1, 0));
+  CHECK(write(wr, "c", 1) == 1);
+  CHECK(epoll_wait(ep, &e, 1, 200) == 1 && e.events == EPOLLIN);
+  CHECK(read(rd, b, 2) == 2 && b[0] == 'b' && b[1] == 'c');
+  // Closing one writer while another is still open does not hang up the FIFO.
+  int other = open(path, O_WRONLY | O_NONBLOCK);
+  CHECK(other >= 0 && !close(wr) && !epoll_wait(ep, &e, 1, 0));
+  CHECK(read(rd, b, 1) == -1 && errno == EAGAIN);
+  CHECK(!close(other));
+  CHECK(epoll_wait(ep, &e, 1, 200) == 1 && e.events == EPOLLHUP && e.data.fd == rd);
+  CHECK(read(rd, b, 1) == 0 && !epoll_wait(ep, &e, 1, 0));
+  // Level-triggered hangup remains readable on subsequent waits; oneshot is rearmed by MOD.
+  CHECK(!watch(ep, EPOLL_CTL_MOD, rd, EPOLLIN));
+  CHECK(epoll_wait(ep, &e, 1, 0) == 1 && e.events == EPOLLHUP);
+  CHECK(epoll_wait(ep, &e, 1, 0) == 1 && e.events == EPOLLHUP);
+  CHECK(!watch(ep, EPOLL_CTL_MOD, rd, EPOLLIN | EPOLLONESHOT));
+  CHECK(epoll_wait(ep, &e, 1, 0) == 1 && e.events == EPOLLHUP && !epoll_wait(ep, &e, 1, 0));
+  CHECK(!watch(ep, EPOLL_CTL_MOD, rd, EPOLLIN | EPOLLET));
+  wr = open(path, O_WRONLY | O_NONBLOCK);
+  CHECK(wr >= 0 && !epoll_wait(ep, &e, 1, 0));
+  CHECK(write(wr, "d", 1) == 1 && epoll_wait(ep, &e, 1, 200) == 1 && e.events == EPOLLIN);
+  CHECK(read(rd, b, 1) == 1 && b[0] == 'd');
+  close(ep); close(wr); close(rd);
+  CHECK(!unlink(path));
+  return 0;
+}
+
 int main(void) {
-  CHECK(!exercise(0) && !exercise(1) && !rearm() && !both_directions());
+  CHECK(!named_fifo() && !exercise(0) && !exercise(1) && !rearm() && !both_directions());
   puts("pipe edges and exclusive wakeups ok");
   return 0;
 }

@@ -211,6 +211,7 @@ extension API {
             conn.endChunked()
             return true
         }
+        if m == "POST" && p.count == 2 && p[1] == "load" { return ImageLoad.serve(r, conn) }
         if m == "POST" && p.count == 2 && p[1] == "prune" {
             conn.json(200, ["ImagesDeleted": [Any](), "SpaceReclaimed": 0])
             return true

@@ -421,7 +421,8 @@ static void listed_read(dirstream_t *ds) {
     const char *s = e->d_name;
     if (ds->pts && s[0] != '.') continue;
     if (ds->proc_root && s[0] != '.' && (s[0] < '0' || s[0] > '9')) continue;
-    if (!listed_add(ds, s, e->d_ino, e->d_type)) break;
+    uint64_t ino = ds->proc_root && (!strcmp(s, ".") || !strcmp(s, "..")) ? 1 : proc_ino(ds->dev, e->d_ino);
+    if (!listed_add(ds, s, ino, e->d_type)) break;
   }
   if (ds->proc_root) {  // the files exist before the first lookup generates their contents
     static const char *names[] = {"cgroups", "cpuinfo", "filesystems", "loadavg", "meminfo", "mounts", "stat", "uptime", "version"};
@@ -486,7 +487,8 @@ static dirstream_t *dir_take(int fd, int open, int64_t *err) {
     char at[PATH_MAX];
     size_t l = strlen(proc_dir);
     if (l && fcntl(fd, F_GETPATH, at) >= 0 && !strncmp(at, proc_dir, l)) {
-      ds->proc_root = !at[l];
+      const char *relative = at + l;
+      ds->proc_root = !*relative || (!strncmp(relative, "/.pidns-", 8) && !strchr(relative + 8, '/'));
       ds->pts = !strcmp(at + l, "-pts");
       if (ds->proc_root || ds->pts || at[l] == '/') listed_read(ds);
     }
@@ -729,7 +731,7 @@ int64_t sys_close(int fd) {
     if (ni >= 0) { close(nls[ni].peer); nls[ni].fd = nls[ni].peer = -1; while (nnl && nls[nnl - 1].fd < 0) nnl--; }
     pthread_mutex_unlock(&nl_lock);
   }
-  int64_t r = R(close(fd));
+  int64_t r = R(epoll_host_close(fd));
   efd_after_close(ei);
   gpu_after_close();
   return r;

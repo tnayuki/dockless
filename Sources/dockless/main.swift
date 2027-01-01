@@ -15,8 +15,8 @@ func usage(_ code: Int32) -> Int32 {
 
           dockless service install          dockless serve, started by launchd when a client connects to
                                        ~/.dockless/docker.sock, ended when idle (uninstall, status)
-          dockless serve [--socket PATH] [--idle SECONDS]
-                                       the server in the foreground
+          dockless serve [--socket PATH] [--idle SECONDS] [--buildkit-socket PATH]
+                                       the server in the foreground (optionally with direct BuildKit gRPC)
           dockless run [-t] [options] ROOTFS_DIR PATH [ARGS...]
                                        the engine, on a root directory (what each container runs)
           dockless egress COMMAND      what a network's containers may reach outside, and what they asked for

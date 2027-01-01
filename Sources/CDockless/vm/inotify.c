@@ -435,8 +435,9 @@ static void ino_put(int h) {
 static int64_t ino_watch(vino_t *v, const char *guest, uint32_t mask) {
   char host[4096], real[PATH_MAX], rooted[4096];
   int r;
-  if (sys_rooted()) {
-    if ((r = sys_chroot_path(-100, guest, !(mask & IN_DONT_FOLLOW), 0, rooted))) return r;
+  if (sys_rooted() || gm_active()) {
+    if ((r = sys_chroot_path(-100, guest, !(mask & IN_DONT_FOLLOW), 0, rooted)) ||
+        (r = gm_path(rooted, rooted, 0))) return r;
     guest = rooted;
   }
   if (sys_ns_on()) {  // in a name store: by its inode (one of the image's copied up)

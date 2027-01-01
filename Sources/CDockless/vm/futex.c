@@ -212,6 +212,7 @@ typedef struct piw {
   int got, heir;           // GOT_HEIR: the futex of heir, its owner gone, is this waiter's to take (pi_inherit)
   pthread_cond_t cond;
   struct piw *next;
+  uint64_t pidns;         // ownership word TIDs are relative to the waiting task's PID namespace
 } piw_t;
 static pthread_mutex_t pi_lock = PTHREAD_MUTEX_INITIALIZER;
 static piw_t *pi_head;
@@ -228,11 +229,11 @@ static void pi_owner_set(fkey_t key, int owner) {
   for (piw_t *w = pi_head; w; w = w->next) if (pi_waiting(w) && pi_on(w, key.space, key.addr)) w->owner = owner;
 }
 // the owner waits for a PI futex whose owner waits ... for one tid owns: a deadlock (EDEADLK)
-static int pi_deadlock(int owner, int tid) {
+static int pi_deadlock(int owner, int tid, uint64_t ns) {
   for (int k = 0; owner && k < 4096; k++) {
     if (owner == tid) return 1;
     piw_t *w = pi_head;
-    while (w && !(w->tid == owner && pi_waiting(w) && !w->got)) w = w->next;
+    while (w && !(w->pidns == ns && w->tid == owner && pi_waiting(w) && !w->got)) w = w->next;
     if (!w) return 0;
     owner = w->owner;
   }
@@ -249,16 +250,17 @@ static int pi_queued(fkey_t key) {
 }
 // a dead owner's futex to the first waiter (none yet made its heir), as Linux's exit_pi_state_list hands
 // the rt_mutex on (pi_lock held)
-static void pi_bequeath(fkey_t key, int owner) {
-  for (piw_t *w = pi_head; w; w = w->next) if (pi_waiting(w) && pi_on(w, key.space, key.addr) && w->got == GOT_HEIR) return;
+static void pi_bequeath(fkey_t key, int owner, uint64_t ns) {
+  for (piw_t *w = pi_head; w; w = w->next) if (w->pidns == ns && pi_waiting(w) && pi_on(w, key.space, key.addr) && w->got == GOT_HEIR) return;
   for (piw_t *w = pi_head; w; w = w->next)
-    if (pi_waiting(w) && pi_on(w, key.space, key.addr) && w->owner == owner) { w->got = GOT_HEIR; w->heir = owner; pthread_cond_signal(&w->cond); return; }
+    if (w->pidns == ns && pi_waiting(w) && pi_on(w, key.space, key.addr) && w->owner == owner) { w->got = GOT_HEIR; w->heir = owner; pthread_cond_signal(&w->cond); return; }
 }
 // the task with this tid lives and has not let its PI futexes go (futex_exit): Linux's owner lookup
 static int pi_owner_live(int tid) {
   int live = 0;
   pthread_mutex_lock(&proc_lock);
-  for (int i = 0; i < MAXPROC && !live; i++)
+  if (self) tid = guest_pid_global_locked(self->proc, tid);
+  for (int i = 0; i < MAXPROC && tid && !live; i++)
     for (vtask_t *u = procs[i] ? procs[i]->tasks : NULL; u && !live; u = u->next) live = u->tid == tid && !__atomic_load_n(&u->pi_gone, __ATOMIC_ACQUIRE);
   pthread_mutex_unlock(&proc_lock);
   return live;
@@ -309,7 +311,7 @@ static void pi_inherit(mm_t *m, uint64_t va, int shared, piw_t *w) {
 }
 // the owner of a futex no waiter was queued on was found gone after w queued: ESRCH for w and for those
 // queued behind it on that owner, while the word still names it (an owner's death since hands it on)
-static void pi_orphaned(mm_t *m, uint64_t va, int shared, int owner) {
+static void pi_orphaned(mm_t *m, uint64_t va, int shared, int owner, uint64_t ns) {
   fkey_t key;
   uint32_t *word;
   pthread_mutex_lock(&m->lock);
@@ -317,7 +319,7 @@ static void pi_orphaned(mm_t *m, uint64_t va, int shared, int owner) {
   pthread_mutex_lock(&pi_lock);
   if (!err && (__atomic_load_n(word, __ATOMIC_SEQ_CST) & F_TID) == (uint32_t)owner)
     for (piw_t *w = pi_head; w; w = w->next)
-      if (pi_waiting(w) && !w->got && pi_on(w, key.space, key.addr) && w->owner == owner) { w->got = -ESRCH; pthread_cond_signal(&w->cond); }
+      if (w->pidns == ns && pi_waiting(w) && !w->got && pi_on(w, key.space, key.addr) && w->owner == owner) { w->got = -ESRCH; pthread_cond_signal(&w->cond); }
   pthread_mutex_unlock(&pi_lock);
   pthread_mutex_unlock(&m->lock);
 }
@@ -338,7 +340,8 @@ static int pi_wait(piw_t *w, const struct timespec *dl, mm_t *m, uint64_t va2, i
 // LOCK_PI, LOCK_PI2 and TRYLOCK_PI (try): the futex taken (0), or waited for until its owner hands it on
 static int64_t futex_lock_pi(vtask_t *t, uint64_t va, const int64_t *ts, int abs_rt, int shared, int try) {
   mm_t *m = t->mm;
-  uint32_t tid = (uint32_t)t->tid;
+  uint32_t tid = (uint32_t)guest_pid_local_locked(t->proc, t->tid);
+  uint64_t ns = guest_pid_namespace(t->proc);
   struct timespec dl;
   if (ts) deadline(ts, abs_rt, &dl);
   for (;;) {
@@ -351,10 +354,11 @@ static int64_t futex_lock_pi(vtask_t *t, uint64_t va, const int64_t *ts, int abs
     piw_t *first = pi_first(key, NULL);  // waiters queued, or a gone owner's heir not yet in: queue behind them
     uint32_t v = __atomic_load_n(word, __ATOMIC_SEQ_CST), owner = v & F_TID;
     int64_t r = 1;  // 1: wait, 2: the word changed under it, again
-    if (owner == tid) r = -L_EDEADLK;
+    if (first && first->pidns != ns) r = -ESRCH;
+    else if (owner == tid) r = -L_EDEADLK;
     else if (!owner && !first) r = __atomic_compare_exchange_n(word, &v, (v & F_DIED) | tid, 0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST) ? 0 : 2;
     else if (try) r = first || !owner ? -L_EAGAIN : 3;  // 3: its owner looked up first
-    else if (pi_deadlock(owner ? (int)owner : first->owner, (int)tid)) r = -L_EDEADLK;
+    else if (pi_deadlock(owner ? (int)owner : first->owner, (int)tid, ns)) r = -L_EDEADLK;
     else if (!(v & F_WAITERS) && !__atomic_compare_exchange_n(word, &v, v | F_WAITERS, 0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST)) r = 2;
     if (r != 1) {
       pthread_mutex_unlock(&pi_lock);
@@ -372,12 +376,12 @@ static int64_t futex_lock_pi(vtask_t *t, uint64_t va, const int64_t *ts, int abs
       }
       return r;
     }
-    piw_t w = {key.space, key.addr, 0, 0, PI_LOCK, (int)tid, owner ? (int)owner : first->owner, 0, 0, PTHREAD_COND_INITIALIZER, NULL};
+    piw_t w = {key.space, key.addr, 0, 0, PI_LOCK, (int)tid, owner ? (int)owner : first->owner, 0, 0, PTHREAD_COND_INITIALIZER, NULL, ns};
     pi_add(&w);
     sobj_get(key.obj);
     pthread_mutex_unlock(&pi_lock);
     pthread_mutex_unlock(&m->lock);
-    if (!first && !pi_owner_live((int)owner)) pi_orphaned(m, va, shared, (int)owner);
+    if (!first && !pi_owner_live((int)owner)) pi_orphaned(m, va, shared, (int)owner, ns);
     park_keep(self);
     pthread_mutex_lock(&pi_lock);
     r = pi_wait(&w, ts ? &dl : NULL, m, va, shared);
@@ -393,6 +397,8 @@ static int64_t futex_lock_pi(vtask_t *t, uint64_t va, const int64_t *ts, int abs
 // UNLOCK_PI: to the first waiter, the word its tid with FUTEX_WAITERS (Linux's wake_futex_pi); none, 0
 static int64_t futex_unlock_pi(vtask_t *t, uint64_t va, int shared) {
   mm_t *m = t->mm;
+  uint32_t tid = (uint32_t)guest_pid_local_locked(t->proc, t->tid);
+  uint64_t ns = guest_pid_namespace(t->proc);
   fkey_t key;
   uint32_t *word;
   pthread_mutex_lock(&m->lock);
@@ -401,8 +407,9 @@ static int64_t futex_unlock_pi(vtask_t *t, uint64_t va, int shared) {
   pthread_mutex_lock(&pi_lock);
   uint32_t v = __atomic_load_n(word, __ATOMIC_SEQ_CST);
   for (;;) {
-    if ((v & F_TID) != (uint32_t)t->tid) { r = -EPERM; break; }
+    if ((v & F_TID) != tid) { r = -EPERM; break; }
     piw_t *w = pi_first(key, NULL);
+    if (w && w->pidns != ns) { r = -ESRCH; break; }
     if (w && w->got) w = NULL;  // (an heir: its owner was another, gone)
     if (!__atomic_compare_exchange_n(word, &v, w ? F_WAITERS | (uint32_t)w->tid : 0, 0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST)) continue;
     if (w) { w->got = GOT_LOCK; pi_owner_set(key, w->tid); pthread_cond_signal(&w->cond); }
@@ -432,7 +439,7 @@ static int64_t futex_wait_requeue_pi(vtask_t *t, uint64_t va, uint32_t val, cons
     pthread_mutex_unlock(&m->lock);
     return -L_EAGAIN;
   }
-  piw_t w = {key.space, key.addr, key2.space, key2.addr, PI_COND, t->tid, 0, 0, 0, PTHREAD_COND_INITIALIZER, NULL};
+  piw_t w = {key.space, key.addr, key2.space, key2.addr, PI_COND, guest_pid_local_locked(t->proc, t->tid), 0, 0, 0, PTHREAD_COND_INITIALIZER, NULL, guest_pid_namespace(t->proc)};
   pi_add(&w);
   sobj_get(key.obj);
   sobj_get(key2.obj);
@@ -457,6 +464,7 @@ static int64_t futex_wait_requeue_pi(vtask_t *t, uint64_t va, uint32_t val, cons
 static int64_t futex_cmp_requeue_pi(vtask_t *t, uint64_t va, int nwake, int nmove, uint64_t va2, uint32_t val, int shared) {
   if (nwake != 1 || nmove < 0) return -EINVAL;
   mm_t *m = t->mm;
+  uint64_t ns = guest_pid_namespace(t->proc);
   fkey_t key, key2;
   uint32_t *word, *word2;
   pthread_mutex_lock(&m->lock);
@@ -470,11 +478,12 @@ static int64_t futex_cmp_requeue_pi(vtask_t *t, uint64_t va, int nwake, int nmov
   int n = 0;
   for (piw_t *w = pi_head; !r && w; w = w->next) {
     if (w->state != PI_COND || w->got || !pi_on(w, key.space, key.addr)) continue;
-    if (w->space2 != key2.space || w->addr2 != key2.addr) r = -EINVAL;  // waiting to be moved elsewhere
+    if (w->pidns != ns || w->space2 != key2.space || w->addr2 != key2.addr) r = -EINVAL;  // waiting to be moved elsewhere
     if (!top) top = w;
     n++;
   }
   int check = 0;
+  if (!r && top && pi_first(key2, NULL) && pi_first(key2, NULL)->pidns != ns) r = -ESRCH;
   if (!r && top) {
     piw_t *first = pi_first(key2, NULL);
     uint32_t v = __atomic_load_n(word2, __ATOMIC_SEQ_CST);
@@ -506,7 +515,7 @@ static int64_t futex_cmp_requeue_pi(vtask_t *t, uint64_t va, int nwake, int nmov
   pthread_mutex_unlock(&m->lock);
   // moved to a futex whose owner is gone: it goes to the first of them as if the owner had died now (Linux
   // would fail the requeue with ESRCH; the waiters are moved already here)
-  if (check && !pi_owner_live(check)) { pthread_mutex_lock(&pi_lock); pi_bequeath(key2, check); pthread_mutex_unlock(&pi_lock); }
+  if (check && !pi_owner_live(check)) { pthread_mutex_lock(&pi_lock); pi_bequeath(key2, check, ns); pthread_mutex_unlock(&pi_lock); }
   return r;
 }
 
@@ -514,13 +523,14 @@ static int64_t futex_cmp_requeue_pi(vtask_t *t, uint64_t va, int nwake, int nmov
 // (Linux's exit_robust_list and handle_futex_death); a PI futex's waiters then get it (futex_exit)
 static void robust_death(vtask_t *t, uint64_t va, int pi, int pending) {
   mm_t *m = t->mm;
+  uint32_t local_tid = (uint32_t)guest_pid_local_locked(t->proc, t->tid);
   fkey_t key;
   uint32_t *word;
   pthread_mutex_lock(&m->lock);
   if (key_locked(m, va, 1, &key, &word, 1)) { pthread_mutex_unlock(&m->lock); return; }
   uint32_t v = __atomic_load_n(word, __ATOMIC_SEQ_CST);
   int wake = pending && !pi && !v;  // (a lock half taken: a waiter may have to look again)
-  while (!wake && (v & F_TID) == (uint32_t)t->tid)
+  while (!wake && (v & F_TID) == local_tid)
     if (__atomic_compare_exchange_n(word, &v, (v & F_WAITERS) | F_DIED, 0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST)) { wake = !pi && (v & F_WAITERS); break; }
   pthread_mutex_unlock(&m->lock);
   if (wake) { futex_wake(m, va, 1, 1, ~0u); futex_wake(m, va, 1, 0, ~0u); }  // (a robust futex's sharing not known)
@@ -557,8 +567,10 @@ void futex_exit(vtask_t *t) {
   t->robust = 0;
   pthread_mutex_lock(&pi_lock);
   __atomic_store_n(&t->pi_gone, 1, __ATOMIC_RELEASE);
+  int local_tid = guest_pid_local_locked(t->proc, t->tid);
+  uint64_t ns = guest_pid_namespace(t->proc);
   for (piw_t *w = pi_head; w; w = w->next)
-    if (pi_waiting(w) && !w->got && w->owner == t->tid) pi_bequeath((fkey_t){w->space, w->addr, NULL}, t->tid);
+    if (w->pidns == ns && pi_waiting(w) && !w->got && w->owner == local_tid) pi_bequeath((fkey_t){w->space, w->addr, NULL}, local_tid, ns);
   pthread_mutex_unlock(&pi_lock);
 }
 int64_t robust_set(vtask_t *t, uint64_t head, uint64_t len) {

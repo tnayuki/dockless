@@ -9,6 +9,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/mman.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
 #include <sys/wait.h>
@@ -47,7 +48,44 @@ static void exe(const char *what, int dirfd, const char *path, int flags) {
   waitpid(p, 0, 0);
 }
 
-int main(void) {
+// A sealed memfd executable may be entered via procfs or execveat (both use an open writable
+// descriptor). It is still the current executable after close-on-exec removes that descriptor.
+static int memfd_child(void) {
+  int fd = open("/proc/self/exe", O_RDONLY);
+  char magic[4];
+  int seals = fcntl(fd, F_GET_SEALS);
+  return fd < 0 || read(fd, magic, 4) != 4 || memcmp(magic, "\177ELF", 4) ||
+    seals != (F_SEAL_SEAL | F_SEAL_SHRINK | F_SEAL_GROW | F_SEAL_WRITE);
+}
+static int memfd_run(void) {
+  int src = open("/proc/self/exe", O_RDONLY), m = memfd_create("sealed-exec", MFD_CLOEXEC | MFD_ALLOW_SEALING);
+  if (src < 0 || m < 0) return 1;
+  char buf[8192];
+  ssize_t n;
+  while ((n = read(src, buf, sizeof buf)) > 0) if (write(m, buf, n) != n) return 2;
+  close(src);
+  if (n < 0 || fcntl(m, F_ADD_SEALS, F_SEAL_SEAL | F_SEAL_SHRINK | F_SEAL_GROW | F_SEAL_WRITE)) return 3;
+  char path[64];
+  snprintf(path, sizeof path, "/proc/self/fd/%d", m);
+  for (int byfd = 0; byfd < 2; byfd++) {
+    pid_t p = fork();
+    if (!p) {
+      char *argv[] = {"sealed-exec", "memfd-child", 0}, *envp[] = {0};
+      if (byfd) syscall(SYS_execveat, m, "", argv, envp, AT_EMPTY_PATH);
+      else execve(path, argv, envp);
+      _exit(99);
+    }
+    int status;
+    if (p < 0 || waitpid(p, &status, 0) != p || status != 0) return 4 + byfd;
+  }
+  close(m);
+  return 0;
+}
+
+int main(int argc, char **argv0) {
+  if (argc > 1 && !strcmp(argv0[1], "memfd-child")) return memfd_child();
+  int failure = memfd_run();
+  if (failure) { fprintf(stderr, "sealed exec failed at %d\n", failure); return 1; }
   child("nofollow", AT_FDCWD, "/bin/sh", AT_SYMLINK_NOFOLLOW);
   child("follow", AT_FDCWD, "/bin/sh", 0);
   int fd = open("/bin/busybox", O_RDONLY | O_CLOEXEC);

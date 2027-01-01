@@ -18,6 +18,7 @@ struct vfile {
   struct vfile *lnext, *lprev;  // the open ones, for vfd_renamed (vf_lock)
   int slot;                     // its place in vft
   uint64_t ino;                 // a name store's entry opened (a directory of its own, a link): its inode there, the file itself
+  char *fifo_pin;               // private hardlink pinning an O_PATH FIFO without opening it for reading or writing
   struct ov_dent *list;
   int nlist;
 };
@@ -44,6 +45,7 @@ int vfd_canon(int h, char *out) {
 
 static int vf_upfd(struct vfile *v);
 static void vf_put(struct vfile *v);
+static void vf_free(struct vfile *v);
 // (a name store's) the store's inode of the directory v has open: the one it was opened as, or its copy
 // there, looked for at its path while it has one and kept once found (a rename moves the copy, a removal
 // leaves it without a name: the same inode still); 0 none
@@ -64,7 +66,17 @@ static uint64_t vf_dir_ino(struct vfile *v) {
 // opened (sys/dispatch.c), so neither is a file put there meanwhile
 int vfd_entry(int h, struct ovr *o) {
   struct vfile *v = vf_get(h);
-  if (!v || v->dir || !v->e) return 0;
+  if (!v || v->dir) return 0;
+  if (v->fifo_pin) {
+    vf_canon(v, o->canon);
+    o->cl = strlen(o->canon);
+    o->where = 1; o->e = NULL;
+    if (ov_ns_getattr(v->ino, &o->ust)) return -2;
+    strlcpy(o->host, v->fifo_pin, sizeof o->host);
+    o->held = 4;  // pinned FIFO, without an active input or output endpoint
+    return 2;
+  }
+  if (!v->e) return 0;
   int gone = vf_canon(v, o->canon);  // (gone: replaced or removed, at no path now)
   o->cl = strlen(o->canon);
   int u = vf_upfd(v);
@@ -89,8 +101,23 @@ int vfd_open(const struct ovr *o, int lflags) {
   else v->lflags |= 0400000;
   v->cloexec = (lflags & 02000000) != 0; v->host = -1; v->lockfd = -1; v->upfd = -1; v->seen = ov_gen();
   v->ino = o->where == 1 && sys_ns_on() ? (uint64_t)o->ust.st_ino : 0;
+  if (v->ino && S_ISFIFO(o->ust.st_mode) && (lflags & 010000000)) {
+    // Darwin cannot open just the vnode of a FIFO. Retain the real inode by a hardlink
+    // in the store's private data directory (garbage-collected after a dead engine).
+    char from[1200], pin[1200];
+    nstore *store = ns_tree(ov_ns(), v->ino);
+    uint64_t id;
+    int r = o->held == 4 ? (strlcpy(from, o->host, sizeof from) >= sizeof from ? -36 : 0)
+                         : ov_ns_host(o->canon, o->cl, from, NULL, NULL);
+    if (!r) r = ns_data_new(store, &id, pin, sizeof pin);
+    if (!r && link(from, pin)) r = -lerr(errno);
+    if (r) { free(v); return r; }
+    v->fifo_pin = strdup(pin);
+    if (!v->fifo_pin) { unlink(pin); free(v); return -12; }
+  }
   pthread_mutex_init(&v->mu, NULL);
   v->canon = strdup(o->canon);
+  if (!v->canon) { vf_free(v); return -12; }
   os_unfair_lock_lock(&vf_lock);
   int i = -1;
   for (int k = 0; k < MAXVFD; k++) { int j = (vf_next + k) % MAXVFD; if (!vft[j]) { i = j; break; } }
@@ -99,13 +126,14 @@ int vfd_open(const struct ovr *o, int lflags) {
     v->lnext = vf_live; if (vf_live) vf_live->lprev = v; vf_live = v;
   }
   os_unfair_lock_unlock(&vf_lock);
-  if (i < 0) { free(v->canon); free(v); return -23; }  // ENFILE
+  if (i < 0) { vf_free(v); return -23; }  // ENFILE
   return VFD_BASE + i;
 }
 static void vf_free(struct vfile *v) {
   if (v->host >= 0) close(v->host);
   if (v->lockfd >= 0) close(v->lockfd);
   if (v->upfd >= 0) close(v->upfd);
+  if (v->fifo_pin) { unlink(v->fifo_pin); free(v->fifo_pin); }
   pthread_mutex_destroy(&v->mu);
   free(v->list); free(v->canon); free(v);
 }
@@ -174,14 +202,14 @@ void vfd_renamed(const char *from, const char *to, int swap, int replaced) {
 // the fd's references: vm/'s tables hold one (through sys_close), its mappings their own
 int sys_fd_dup(int h) {
   struct vfile *v = vf_get(h);
-  if (!v) { int d = dup(h); if (d >= 0) memfd_copy(h, d); return d; }
+  if (!v) { int d = dup(h); if (d >= 0) { memfd_copy(h, d); sys_fd_place_copy(d, h); } return d; }
   __atomic_add_fetch(&v->refs, 1, __ATOMIC_ACQ_REL);
   return h;
 }
 static void vf_put(struct vfile *v) {
   if (__atomic_sub_fetch(&v->refs, 1, __ATOMIC_ACQ_REL)) return;
   os_unfair_lock_lock(&vf_lock);
-  if (vft[v->slot] == v) vft[v->slot] = NULL;
+  if (vft[v->slot] == v) { sys_fd_place_clear(v->slot + VFD_BASE); vft[v->slot] = NULL; }
   if (v->lprev) v->lprev->lnext = v->lnext; else vf_live = v->lnext;
   if (v->lnext) v->lnext->lprev = v->lprev;
   os_unfair_lock_unlock(&vf_lock);
@@ -189,9 +217,10 @@ static void vf_put(struct vfile *v) {
 }
 int sys_fd_close(int h) {
   struct vfile *v = vf_get(h);
-  if (!v) { memfd_closing(h); sys_fd_place_clear(h); so_forget(h); return close(h); }
+  if (!v) { memfd_closing(h); sys_fd_place_clear(h); so_forget(h); return epoll_host_close(h); }
   if (__atomic_sub_fetch(&v->refs, 1, __ATOMIC_ACQ_REL) == 0) {
     os_unfair_lock_lock(&vf_lock);
+    sys_fd_place_clear(h);
     vft[h - VFD_BASE] = NULL;
     if (v->lprev) v->lprev->lnext = v->lnext; else vf_live = v->lnext;
     if (v->lnext) v->lnext->lprev = v->lprev;
@@ -205,7 +234,7 @@ int vfd_close(int h) { return vf_get(h) ? sys_fd_close(h) : -1; }
 // overlay reads that from then on through every open (looked for when root changed since last time)
 static int vf_upfd(struct vfile *v) {
   int fd = __atomic_load_n(&v->upfd, __ATOMIC_ACQUIRE);
-  if (fd >= 0 || v->dir) return fd;
+  if (fd >= 0 || v->dir || v->fifo_pin) return fd;
   uint32_t g = ov_gen();
   if (__atomic_load_n(&v->seen, __ATOMIC_ACQUIRE) == g) return -1;
   __atomic_store_n(&v->seen, g, __ATOMIC_RELEASE);
@@ -282,6 +311,7 @@ int sys_fd_path(int h, char *out) {
 void vfd_lstat(int h, struct lstat *l) {
   struct vfile *v = vf_get(h);
   struct stat st;
+  if (v->fifo_pin && !ov_ns_getattr(v->ino, &st)) { ov_ns_lstat(&st, l); return; }
   int u = vf_upfd(v);
   char vc[4096];
   int gone = vf_canon(v, vc);
@@ -475,10 +505,11 @@ static int64_t vf_getdents(struct vfile *v, char *buf, size_t n, size_t room) {
 }
 
 // statx's record from a stat as Linux gives it
-int statx_lstat(uint64_t addr, const struct lstat *l) {
+int statx_lstat(uint64_t addr, const struct lstat *l, unsigned mount_id) {
   _Alignas(8) uint8_t o[256];
   memset(o, 0, 256);
-  *(uint32_t *)(o + 0) = 0x7ff; *(uint32_t *)(o + 4) = 4096;
+  *(uint32_t *)(o + 0) = 0x17ff; *(uint32_t *)(o + 4) = 4096;  // STATX_BASIC_STATS | STATX_MNT_ID
+  *(uint64_t *)(o + 144) = mount_id;
   *(uint32_t *)(o + 16) = l->nlink; *(uint32_t *)(o + 20) = l->uid; *(uint32_t *)(o + 24) = l->gid;
   *(uint16_t *)(o + 28) = (uint16_t)l->mode;
   *(uint64_t *)(o + 32) = l->ino; *(uint64_t *)(o + 40) = (uint64_t)l->size; *(uint64_t *)(o + 48) = (uint64_t)l->blocks;
@@ -587,8 +618,8 @@ static int vf_call(ctx_t *c, uint8_t mask) {
       r = copy_to_guest(nr == 80 ? x[1] : x[2], &l, sizeof l);
       break;
     }
-    case 264: { struct lstat l; vfd_lstat((int)x[0], &l); r = handle_out(x[2], x[3], (x[4] & 1) != 0, &l, -1); break; }
-    case 291: { struct lstat l; vfd_lstat((int)x[0], &l); r = statx_lstat(x[4], &l); break; }
+    case 264: { struct lstat l; vfd_lstat((int)x[0], &l); r = handle_out(x[2], x[3], (x[4] & 1) != 0, &l, sys_mount_id(NULL, (int)x[0])); break; }
+    case 291: { struct lstat l; vfd_lstat((int)x[0], &l); r = statx_lstat(x[4], &l, sys_mount_id(NULL, (int)x[0])); break; }
     case 21: if (!v) return 1; r = -22; break;  // epoll_ctl: epfd is not an epoll instance
     case 22: case 441: r = -22; break;  // epoll waits: same
     case 47: r = -9; break;  // fallocate: not open for writing
@@ -777,8 +808,24 @@ int sys_exec_open(const char *guest, int *fd, uint32_t *mode, uint32_t *uid, uin
   else if (sys_ov_on() && o.host[0]) { strlcpy(host, o.host, sizeof host); strlcpy(place, o.canon, sizeof place); }  // (in a mount, walked already)
   else if ((r = sys_resolve(guest, host, follow))) return r;
   if (!place[0] && !sys_ov_on() && sys_mount_aliased(host) && !sys_resolved_place(host, place, sizeof place)) place[0] = 0;
-  // (stat'ed first: a FIFO or a device is refused without being opened; O_NONBLOCK for one put there since)
+  // Following a procfs magic link names the actual open file. Darwin's /dev/fd
+  // entry has the mode of the descriptor, which can lack the executable bits of its file.
   struct stat st;
+  if (follow && !strncmp(host, "/dev/fd/", 8) && host[8] && strspn(host + 8, "0123456789") == strlen(host + 8)) {
+    int source = atoi(host + 8);
+    if (gm_fd(source, 0) & GM_NOEXEC) return -13;
+    if (fstat(source, &st)) return -2;
+    uint32_t m = guest_mode(&st, NULL, source);
+    if (!S_ISREG(st.st_mode) || (need_x && !(m & 0111))) return -13;
+    int h = fcntl(source, F_DUPFD_CLOEXEC, 0);
+    if (h < 0) return -lerr(errno);
+    memfd_copy(source, h);
+    sys_fd_place_copy(h, source);
+    guest_owner(&st, NULL, source, uid, gid);
+    *fd = h; *mode = m;
+    return 0;
+  }
+  // (stat'ed first: a FIFO or a device is refused without being opened; O_NONBLOCK for one put there since)
   if (fstatat(AT_FDCWD, host, &st, AT_SYMLINK_NOFOLLOW_ANY)) return -2;
   if (!follow && S_ISLNK(st.st_mode)) return -40;
   if (!S_ISREG(st.st_mode) || (need_x && !(st.st_mode & 0111))) return -13;
@@ -841,7 +888,9 @@ int sys_same_file(int h, const char *guest) {
 int sys_exec_open_fd(int h, int *fd, uint32_t *mode, uint32_t *uid, uint32_t *gid) {
   int fl = sys_fd_getfl(h);
   if (fl < 0) return -9;
-  if ((fl & O_ACCMODE) != O_RDONLY) return -26;  // ETXTBSY: a file open for writing is not run
+  int seals = memfd_seals(h);
+  int sealed = seals >= 0 && (seals & (MS_WRITE | MS_SHRINK | MS_GROW)) == (MS_WRITE | MS_SHRINK | MS_GROW);
+  if ((fl & O_ACCMODE) != O_RDONLY && !sealed) return -26;  // a sealed memfd cannot be written through this descriptor
   if (vfd_is(h)) {  // the image's file
     struct lstat l;
     vfd_lstat(h, &l);

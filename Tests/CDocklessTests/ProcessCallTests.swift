@@ -368,8 +368,11 @@ extension Engine {
             #expect(file("/proc/version")?.hasPrefix("Linux version 6.8.0-dockless") == true)
             #expect(file("/proc/self/cgroup") == "0::/\n")
             #expect(file("/proc/self/mountinfo")?.contains("overlay") == true)
-            #expect(file("/proc/self/mounts") == "overlay / overlay rw 0 0\ncgroup /sys/fs/cgroup cgroup2 ro,nosuid,nodev,noexec,relatime 0 0\n")
-            #expect(file("/proc/mounts") == "overlay / overlay rw 0 0\ncgroup /sys/fs/cgroup cgroup2 ro,nosuid,nodev,noexec,relatime 0 0\n")
+            let mounts =
+                "overlay / overlay rw 0 0\nproc /proc proc rw,nosuid,nodev,noexec,relatime 0 0\n"
+                + "cgroup /sys/fs/cgroup cgroup2 ro,nosuid,nodev,noexec,relatime 0 0\n"
+            #expect(file("/proc/self/mounts") == mounts)
+            #expect(file("/proc/mounts") == mounts)
             #expect(file("/proc/sys/kernel/hostname") == "h1\n")
             #expect(file("/proc/sys/kernel/ostype") == "Linux\n")
             #expect(file("/proc/sys/kernel/osrelease") == "6.8.0-dockless\n")
@@ -390,8 +393,8 @@ extension Engine {
             #expect(dir("/proc/sys/") == ["fs", "kernel", "net", "vm"])
             #expect(
                 dir("/proc/sys/kernel") == [
-                    "core_pattern", "domainname", "hostname", "msgmax", "msgmnb", "msgmni", "osrelease", "ostype", "pid_max", "random", "sem", "shmall", "shmmax", "shmmni",
-                    "tainted", "threads-max", "version",
+                    "cap_last_cap", "core_pattern", "domainname", "hostname", "msgmax", "msgmnb", "msgmni", "osrelease", "ostype", "pid_max", "random", "sem", "shmall",
+                    "shmmax", "shmmni", "tainted", "threads-max", "version",
                 ])
             #expect(dir("/proc/sys/kernel/random") == ["entropy_avail", "poolsize"])
             #expect(dir("/proc/sys/net") == ["core"])

@@ -6,6 +6,9 @@ the Linux programs' system calls, so there is no Linux kernel to lean on. [How i
 
 ## Rules of the repository
 
+- Always implement missing functionality directly in the dockless engine. Never use an additional VM
+  to implement a feature, including a Linux VM, a helper VM or a VM fallback. Keep the existing
+  execution model for guest programs.
 - Code comments, docs and commit messages are in English.
 - `make check` (swift-format lint, line length) passes before a push; the release CI stops on it.
 - Warnings fail the build.

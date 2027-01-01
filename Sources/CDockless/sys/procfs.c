@@ -3,12 +3,14 @@
 #include "../egress.h"
 #include "sys.h"
 
-static FILE *open_private(const char *path);
+static FILE *open_private(char *tmp);
 
 // The files programs commonly read, written fresh on each lookup into a per-process directory.
 char dkl_exe_guest[4096] = {0};  // the guest path being run, for /proc/self/exe
 char proc_dir[256] = {0};
 static size_t proc_len;
+static dev_t proc_root_dev;
+static ino_t proc_root_ino;
 static pthread_mutex_t proc_mu = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t idle = PTHREAD_COND_INITIALIZER;
 static int closing, active;
@@ -26,20 +28,29 @@ static time_t boot_time(void) {
   clock_gettime(CLOCK_MONOTONIC, &ts);  // the clock /proc/uptime and a process's start are measured by
   return time(NULL) - ts.tv_sec;
 }
-static FILE *open_private(const char *path) {
-  unlink(path);
-  int fd = open(path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0600);
-  return fd < 0 ? NULL : fdopen(fd, "w");
+// Readers open the returned path after the generator releases its locks. Publish a complete
+// snapshot atomically so concurrent readers never see a missing or partially written /proc/stat.
+static FILE *open_private(char *tmp) {
+  snprintf(tmp, 320, "%s-snapshot-XXXXXX", proc_dir);
+  int fd = mkstemp(tmp);
+  if (fd < 0) return NULL;
+  FILE *f = fdopen(fd, "w");
+  if (!f) { close(fd); unlink(tmp); }
+  return f;
+}
+static int publish(FILE *f, char *tmp, const char *path) {
+  if (fclose(f) || rename(tmp, path)) { unlink(tmp); return -2; }
+  return 0;
 }
 
 // a directory of generated files and what is below it
 void remove_tree(const char *dir) {
   DIR *d = opendir(dir);
   struct dirent *e;
-  char p[512];
+  char p[PATH_MAX];
   while (d && (e = readdir(d))) {
     if (!strcmp(e->d_name, ".") || !strcmp(e->d_name, "..")) continue;
-    snprintf(p, sizeof p, "%s/%s", dir, e->d_name);
+    if (snprintf(p, sizeof p, "%s/%s", dir, e->d_name) >= (int)sizeof p) continue;
     if (e->d_type == DT_DIR) remove_tree(p); else unlink(p);
   }
   if (d) closedir(d);
@@ -94,6 +105,10 @@ static int make_proc_dir(void) {
   char tmpl[256];
   if (snprintf(tmpl, sizeof tmpl, "%s/proc-%d-XXXXXX", base, getpid()) >= (int)sizeof tmpl) return 0;
   if (!mkdtemp(tmpl)) { DBG("proc dir %s: %s\n", tmpl, strerror(errno)); return 0; }
+  struct stat st;
+  if (stat(tmpl, &st)) { rmdir(tmpl); return 0; }
+  proc_root_dev = st.st_dev;
+  proc_root_ino = st.st_ino;
   size_t len = strlcpy(proc_dir, tmpl, sizeof proc_dir);
   __atomic_store_n(&proc_len, len, __ATOMIC_RELEASE);
   return 1;
@@ -114,11 +129,49 @@ static int in_proc(const char *path, int fd) {
   if (strncmp(path, proc_dir, n)) return 0;
   const char *p = path + n;
   if (!strncmp(p, "-cgroup/cgroup", 14) && (!p[14] || p[14] == '/')) return 2;
+  if (!strncmp(p, "-threads/ns-", 12) && !strchr(p + 12, '/')) return 3;
   return !*p || (*p == '/' && strncmp(p, "/cpu-", 5)) || !strncmp(p, "-threads/", 9);
+}
+// Linux reserves inode 1 for the root of procfs. Use its backing identity so fstat,
+// statx, directory entries and links that resolve to the root agree.
+uint64_t proc_ino(dev_t dev, ino_t ino) {
+  if (!__atomic_load_n(&proc_len, __ATOMIC_ACQUIRE)) return ino;
+  if (dev == proc_root_dev && ino == proc_root_ino) return 1;
+  uint64_t ns = gm_proc_view ? gm_proc_view : pid_namespace();
+  if (ns) {
+    char path[512]; struct stat st;
+    snprintf(path, sizeof path, "%s/.pidns-%llu", proc_dir, (unsigned long long)ns);
+    if (!stat(path, &st) && dev == st.st_dev && ino == st.st_ino) return 1;
+  }
+  return ino;
 }
 dev_t proc_dev(dev_t dev, const char *path, int fd) {
   int in = in_proc(path, fd);
   return in ? makedev(0, 65 + in) : dev;  // after the root and the 64 possible tmpfs mounts
+}
+
+// Static bind and volume mounts have their own stable IDs, separate from the
+// root's, the temporary filesystems' and the guest-created mount IDs.
+unsigned sys_mount_id_guest(const char *guest) {
+  int t = sys_guest_mount(guest, NULL);
+  return t < 0 ? 1 : (unsigned)t + 0x40000000u;
+}
+unsigned sys_mount_id(const char *host, int fd) {
+  if (host && !strncmp(host, "/dev/fd/", 8) && host[8] && strspn(host + 8, "0123456789") == strlen(host + 8)) {
+    fd = atoi(host + 8); host = NULL;
+  }
+  if (!host) {
+    unsigned id = gm_fd(fd, 1);
+    if (id) return id;
+  }
+  int in = in_proc(host, fd);
+  if (in) return (unsigned)(65 + in);
+  int tmp = tmpfs_index(host, fd);
+  if (tmp >= 0) return (unsigned)(tmp + 2);
+  char guest[4096];
+  if (host) sys_host_to_guest(host, guest, sizeof guest);
+  else if (sys_fd_guest(fd, guest, sizeof guest)) return 1;
+  return guest[0] == '/' ? sys_mount_id_guest(guest) : 1;
 }
 
 // statfs's answer for a file of /proc (out: struct statfs's 15 words): systemd, for one, takes a /proc of
@@ -127,10 +180,10 @@ void proc_statfs(const char *path, int fd, uint64_t *out) {
   int in = in_proc(path, fd);
   if (!in) return;
   memset(out, 0, 15 * sizeof *out);
-  out[0] = in == 2 ? 0x63677270 : 0x9fa0;  // CGROUP2_SUPER_MAGIC, PROC_SUPER_MAGIC
+  out[0] = in == 3 ? 0x6e736673 : in == 2 ? 0x63677270 : 0x9fa0;  // CGROUP2_SUPER_MAGIC, PROC_SUPER_MAGIC
   out[1] = out[9] = 4096;
   out[8] = 255;
-  out[10] = in == 2 ? 0x102f : 0x102e;  // ST_VALID, and Docker's nosuid, nodev, noexec, relatime (the cgroup's: read-only)
+  out[10] = in == 2 && !cgroup_writable() ? 0x102f : 0x102e;  // ST_VALID, and Docker's nosuid, nodev, noexec, relatime (the cgroup's: read-only)
 }
 
 // PID 1 can exit while another thread is still populating the tree.
@@ -176,11 +229,11 @@ int sys_cpu_path(const char *name, char *out) {
   if (!proc_begin(1)) return -2;
   snprintf(out, 4096, "%s/cpu-%s", proc_dir, name);
   int n = 1; size_t l = sizeof n; sysctlbyname("hw.ncpu", &n, &l, NULL, 0);
-  FILE *f = open_private(out);
+  char tmp[320];
+  FILE *f = open_private(tmp);
   if (!f) return proc_end(-2);
   if (n > 1) fprintf(f, "0-%d\n", n - 1); else fputs("0\n", f);
-  fclose(f);
-  return proc_end(0);
+  return proc_end(publish(f, tmp, out));
 }
 
 // /etc/resolv.conf: the Mac's IPv4 name servers (a link-local IPv6 one cannot be reached from here),
@@ -239,10 +292,13 @@ static void put_file(const char *path, const char *text) {
 // /proc/sys as Linux lays it out: directories, and the files in them brought up to date on each lookup
 static const char *sys_dirs[] = {"sys", "sys/fs", "sys/fs/inotify", "sys/fs/mqueue", "sys/kernel", "sys/kernel/random", "sys/net", "sys/net/core", "sys/vm", NULL};
 static int sys_tree(const char *name, char *out) {
-  char p[512], hn[256];
+  char p[512], hn[256], dn[256];
+  uint64_t ns = uts_namespace();
   for (int k = 0; sys_dirs[k]; k++) { snprintf(p, sizeof p, "%s/%s", proc_dir, sys_dirs[k]); mkdir(p, 0700); }
   sys_hostname(hn, sizeof hn);
   strlcat(hn, "\n", sizeof hn);
+  sys_domainname(dn, sizeof dn);
+  strlcat(dn, "\n", sizeof dn);
   uint64_t mem = 0;
   size_t ml = sizeof mem;
   sysctlbyname("hw.memsize", &mem, &ml, NULL, 0);
@@ -255,14 +311,19 @@ static int sys_tree(const char *name, char *out) {
                             {"sys/fs/protected_hardlinks", "1\n"}, {"sys/fs/protected_symlinks", "1\n"}, {"sys/fs/protected_fifos", "1\n"}, {"sys/fs/protected_regular", "2\n"},
                             {"sys/fs/inotify/max_queued_events", "16384\n"}, {"sys/fs/inotify/max_user_instances", "128\n"}, {"sys/fs/inotify/max_user_watches", "8192\n"},
                             {"sys/kernel/tainted", "0\n"}, {"sys/kernel/shmmni", "4096\n"}, {"sys/kernel/shmmax", "8589934592\n"}, {"sys/kernel/shmall", "8589934592\n"}, {"sys/fs/mqueue/msg_default", "10\n"}, {"sys/fs/mqueue/msg_max", "10\n"},
-                            {"sys/fs/mqueue/msgsize_default", "8192\n"}, {"sys/fs/mqueue/msgsize_max", "8192\n"}, {"sys/fs/mqueue/queues_max", "256\n"}, {"sys/kernel/hostname", hn}, {"sys/kernel/ostype", "Linux\n"}, {"sys/kernel/osrelease", DKL_RELEASE "\n"},
+                            {"sys/fs/mqueue/msgsize_default", "8192\n"}, {"sys/fs/mqueue/msgsize_max", "8192\n"}, {"sys/fs/mqueue/queues_max", "256\n"}, {"sys/kernel/cap_last_cap", "40\n"}, {"sys/kernel/hostname", hn}, {"sys/kernel/ostype", "Linux\n"}, {"sys/kernel/osrelease", DKL_RELEASE "\n"},
                             {"sys/kernel/version", DKL_VERSION "\n"}, {"sys/kernel/pid_max", "4194304\n"},
-                            {"sys/kernel/core_pattern", "core\n"}, {"sys/kernel/random/entropy_avail", "256\n"}, {"sys/kernel/random/poolsize", "256\n"}, {"sys/kernel/domainname", "(none)\n"},
+                            {"sys/kernel/core_pattern", "core\n"}, {"sys/kernel/random/entropy_avail", "256\n"}, {"sys/kernel/random/poolsize", "256\n"}, {"sys/kernel/domainname", dn},
                             {"sys/kernel/msgmax", "8192\n"}, {"sys/kernel/msgmnb", "16384\n"}, {"sys/kernel/msgmni", "32000\n"},
                             {"sys/kernel/sem", "32000\t1024000000\t500\t32000\n"}, {"sys/kernel/threads-max", tmax}, {"sys/net/core/somaxconn", "4096\n"},
                             {"sys/vm/overcommit_memory", "1\n"}};
   for (unsigned k = 0; k < sizeof files / sizeof *files; k++) {
-    snprintf(p, sizeof p, "%s/%s", proc_dir, files[k][0]);
+    const char *leaf = !strcmp(files[k][0], "sys/kernel/hostname") ? "hostname" :
+                       !strcmp(files[k][0], "sys/kernel/domainname") ? "domainname" : NULL;
+    if (ns && leaf) {
+      snprintf(p, sizeof p, "%s-threads", proc_dir); mkdir(p, 0700);
+      snprintf(p, sizeof p, "%s-threads/uts-%llu-%s", proc_dir, (unsigned long long)ns, leaf);
+    } else snprintf(p, sizeof p, "%s/%s", proc_dir, files[k][0]);
     put_file(p, files[k][1]);
   }
   char n[256];
@@ -273,7 +334,9 @@ static int sys_tree(const char *name, char *out) {
   for (int k = 0; !known && sys_dirs[k]; k++) known = !strcmp(n, sys_dirs[k]);
   for (unsigned k = 0; !known && k < sizeof files / sizeof *files; k++) if (!strcmp(n, files[k][0])) { if (slash) return -20; known = 1; }  // a file's name/: ENOTDIR
   if (!known) return -2;
-  snprintf(out, 4096, "%s/%s", proc_dir, n);
+  if (ns && (!strcmp(n, "sys/kernel/hostname") || !strcmp(n, "sys/kernel/domainname")))
+    snprintf(out, 4096, "%s-threads/uts-%llu-%s", proc_dir, (unsigned long long)ns, n + 11);
+  else snprintf(out, 4096, "%s/%s", proc_dir, n);
   return 0;
 }
 
@@ -327,7 +390,8 @@ static int populate_proc(const char *guest, char *out, int follow) {
   for (char *p = flat; *p; p++) if (*p == '/') *p = '_';
   snprintf(out, 4096, "%s/%s", proc_dir, flat);
   FILE *f = NULL;
-  #define OPEN() (f = open_private(out))
+  char tmp[320];
+  #define OPEN() (f = open_private(tmp))
   if (rest && !strcmp(name, "stat")) {
     if (OPEN()) fprintf(f, "%d (%s) R %d %d %d 0 -1 4194304 0 0 0 0 0 0 0 0 20 0 1 0 0 0 0\n", getpid(),
                         strrchr(dkl_exe_guest, '/') ? strrchr(dkl_exe_guest, '/') + 1 : "dockless", getppid(), getpgrp(), getsid(0));
@@ -371,9 +435,7 @@ static int populate_proc(const char *guest, char *out, int follow) {
     if (OPEN()) sys_mounts_print(f, 0);
   }
   #undef OPEN
-  if (!f) return -2;
-  fclose(f);
-  return 0;
+  return f ? publish(f, tmp, out) : -2;
 }
 
 // a path below /proc without its doubled slashes and its "." names, one at the end left as a slash (a directory

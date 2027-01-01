@@ -83,7 +83,7 @@ int proc_dump_reopen(int h) {
   if (h < 0 || h >= HREF_MAX || !proc_dump_fd[h] || !proc_root || !self || self->last_nr != 56) return -2;
   if (!dump_target(h)) return -2;  // its process gone: the fd itself (it answers ESRCH), not another's with that pid
   char path[4096];
-  snprintf(path, sizeof path, "%s/%d/%s", proc_root, proc_dump_fd[h], tune_names[dump_fd_kind[h]]);
+  if (fcntl(h, F_GETPATH, path) < 0) return -2;
   // with the access the open asks for (it is that open's lookup): what the guest opened it for is the host's
   // too, kept wherever the fd goes (SCM_RIGHTS)
   int acc = (int)(self->ctx.x[2] & 3);
@@ -98,13 +98,14 @@ int proc_noted_open(int h) {  // its process's pid, 0 when h is not one
   char path[PATH_MAX], want[PATH_MAX];
   int pid;
   if (h < 0 || h >= HREF_MAX || !proc_root || fcntl(h, F_GETPATH, path) < 0) return 0;
-  size_t l = strlen(proc_root);
-  if (strncmp(path, proc_root, l) || path[l] != '/' || sscanf(path + l + 1, "%d/", &pid) != 1 || pid <= 0) return 0;
+  const char *rel = proc_root_rel(path);
+  if (!rel || sscanf(rel, "/%d/", &pid) != 1 || pid <= 0) return 0;
   int kind = TUNES;
   while (kind--) {
-    snprintf(want, sizeof want, "%s/%d/%s", proc_root, pid, tune_names[kind]);
-    if (!strcmp(path, want)) break;
+    snprintf(want, sizeof want, "/%d/%s", pid, tune_names[kind]);
+    if (!strcmp(rel, want)) break;
   }
+  pid = guest_pid_at_path_locked(path, pid);
   if (kind < 0) return 0;
   proc_t *p = proc_by_pid(pid);
   if (!p) return 0;
@@ -120,9 +121,10 @@ int proc_noted_open(int h) {  // its process's pid, 0 when h is not one
 static int dump_filter_file(proc_t *p, const char *dir, int kind, char *out) {
   char want[16], now[16];
   int l = tune_text(p, kind, want, sizeof want);
-  snprintf(out, 4096, "%s/%d", dir, p->pid);
+  int pid = guest_pid_view_local_locked(guest_pid_view_at_path(dir), p->pid);
+  snprintf(out, 4096, "%s/%d", dir, pid);
   mkdir(out, 0700);
-  snprintf(out, 4096, "%s/%d/%s", dir, p->pid, tune_names[kind]);
+  snprintf(out, 4096, "%s/%d/%s", dir, pid, tune_names[kind]);
   int fd = open(out, O_RDWR | O_CREAT | O_NOFOLLOW, 0600);
   if (fd < 0) return -2;
   ssize_t n = read(fd, now, sizeof now);
@@ -142,7 +144,14 @@ static int dump_mode_of(int h) { return dump_fd_mode[h] ? dump_fd_mode[h] - 1 : 
 // a host path under /proc's directory: the rest of it ("" for that directory), or NULL
 const char *proc_root_rel(const char *path) {
   size_t l = proc_root ? strlen(proc_root) : 0;
-  return l && !strncmp(path, proc_root, l) && (path[l] == '/' || !path[l]) ? path + l : NULL;
+  if (!l || strncmp(path, proc_root, l) || (path[l] && path[l] != '/')) return NULL;
+  const char *rel = path + l;
+  if (!strncmp(rel, "/.pidns-", 8)) {
+    const char *end = rel + 8;
+    while (*end >= '0' && *end <= '9') end++;
+    if (!*end || *end == '/') rel = end;
+  }
+  return rel;
 }
 void proc_closed_fd(int h) {
   if (h >= 0 && h < HREF_MAX) dump_fd_mode[h] = 0;
@@ -234,8 +243,8 @@ static void fdinfo_lines(FILE *f, proc_t *p, int g, int h) {
   if (fl < 0) fl = 0;
   if (fasync_is(h)) fl |= 020000;
   if (p->files->cloexec[g]) fl |= 02000000;
-  int tm = tmpfs_index(NULL, h);
-  fprintf(f, "pos:\t%lld\nflags:\t0%o\nmnt_id:\t%d\nino:\t%llu\n", (long long)(pos < 0 ? 0 : pos), fl, tm >= 0 ? tm + 2 : 1,
+  unsigned mid = sys_mount_id(NULL, h);
+  fprintf(f, "pos:\t%lld\nflags:\t0%o\nmnt_id:\t%u\nino:\t%llu\n", (long long)(pos < 0 ? 0 : pos), fl, mid,
           (unsigned long long)sys_fd_ino(h));
   if (ino < 0) return;
   vino_t *v = &vinos[ino];
@@ -410,7 +419,7 @@ static void stat_line(FILE *f, int pid, const char *comm, char state, int ppid, 
 static void status_lines(FILE *f, int pid, int tid, const char *comm, char state, int ppid, const vtask_t *t, const uint32_t *u, const uint32_t *g, const struct dkl_ids *groups, uint64_t lck_kb, uint64_t rss_kb, int nth) {
   fprintf(f, "Name:\t%.15s\nState:\t%s\nTgid:\t%d\nPid:\t%d\nPPid:\t%d\nTracerPid:\t%d\nUid:\t%u\t%u\t%u\t%u\nGid:\t%u\t%u\t%u\t%u\n",
           comm, state == 'Z' ? "Z (zombie)" : state == 'T' ? "T (stopped)" : state == 't' ? "t (tracing stop)" : "S (sleeping)",
-          pid, tid, ppid, t && t->pt.tracer ? t->pt.tracer->proc->pid : 0, u[0], u[1], u[2], u[3], g[0], g[1], g[2], g[3]);
+          pid, tid, ppid, t && t->pt.tracer ? guest_pid_view_local_locked(gm_proc_view, t->pt.tracer->proc->pid) : 0, u[0], u[1], u[2], u[3], g[0], g[1], g[2], g[3]);
   if (groups) {
     fputs("Groups:\t", f);
     for (uint32_t k = 0; k < groups->ngroups; k++) fprintf(f, "%u ", groups->groups[k]);
@@ -418,9 +427,9 @@ static void status_lines(FILE *f, int pid, int tid, const char *comm, char state
   }
   fprintf(f, "VmLck:\t%llu kB\nVmRSS:\t%llu kB\nThreads:\t%d\n", lck_kb, rss_kb, nth);
 }
-// the files whose contents are the same for every process
-static int fixed_file(FILE *f, const char *name) {
-  if (!strcmp(name, "cgroup")) fputs("0::/\n", f);
+// Hierarchy membership and the mount table shown to the reader.
+static int fixed_file(FILE *f, const char *name, proc_t *p) {
+  if (!strcmp(name, "cgroup")) cgroup_proc_print_locked(f, p);
   else if (!strcmp(name, "mountinfo") || !strcmp(name, "mounts")) sys_mounts_print(f, !strcmp(name, "mountinfo"));
   else return 0;
   return 1;
@@ -487,11 +496,17 @@ static int sysvipc(const char *name, char *out, const char *dir) {
   for (size_t l = l0; l && n[l - 1] == '/'; l--) n[l - 1] = 0;
   if (strcmp(n, "sysvipc") && strcmp(n, "sysvipc/msg") && strcmp(n, "sysvipc/sem") && strcmp(n, "sysvipc/shm")) return -2;
   if (strlen(n) != l0 && strcmp(n, "sysvipc")) return -20;  // sysvipc/msg/: ENOTDIR
-  snprintf(p, sizeof p, "%s/sysvipc", dir);
+  char base[4096];
+  uint64_t ns = ipc_namespace();
+  if (ns) {
+    snprintf(base, sizeof base, "%s-threads", dir); mkdir(base, 0700);
+    snprintf(base, sizeof base, "%s-threads/ipc-%llu", dir, (unsigned long long)ns); mkdir(base, 0700);
+  } else strlcpy(base, dir, sizeof base);
+  snprintf(p, sizeof p, "%s/sysvipc", base);
   mkdir(p, 0700);
   static const char *const files[] = {"msg", "sem", "shm"};
   for (int k = 0; k < 3; k++) {
-    snprintf(p, sizeof p, "%s/sysvipc/%s", dir, files[k]);
+    snprintf(p, sizeof p, "%s/sysvipc/%s", base, files[k]);
     snprintf(tmp, sizeof tmp, "%s.XXXXXX", p);
     int fd = mkstemp(tmp);
     FILE *f = fd < 0 ? NULL : fdopen(fd, "w");
@@ -499,71 +514,57 @@ static int sysvipc(const char *name, char *out, const char *dir) {
     if (k < 2) ipc_proc_print(f, k); else shm_proc_print(f);
     if (fclose(f) || rename(tmp, p)) unlink(tmp);
   }
-  snprintf(out, 4096, "%s/%s", dir, n);
+  snprintf(out, 4096, "%s/%s", base, n);
   return 0;
 }
-// /proc/<pid>/ns: the namespaces, the container's one of each kind, every process's: a link "uts:[N]" whose
-// file, when followed, is an empty one of the container's own with N its inode number (stat's, as nsfs has
-// it), by which an ioctl on it tells what it is (vm_ns_ioctl)
+// /proc/<pid>/ns and /proc/<pid>/task/<tid>/ns: each link names its task's namespace.
+// A followed link is the private nsfs backing inode, also recognized by setns and the nsfs ioctls.
 static const struct { const char *name, *kind; uint32_t clone; } ns_kinds[] = {
     {"cgroup", "cgroup", 0x02000000}, {"ipc", "ipc", 0x08000000}, {"mnt", "mnt", 0x00020000}, {"net", "net", 0x40000000},
     {"pid", "pid", 0x20000000}, {"pid_for_children", "pid", 0x20000000}, {"time", "time", 0x80}, {"time_for_children", "time", 0x80},
     {"user", "user", 0x10000000}, {"uts", "uts", 0x04000000}};
 #define NS_KINDS (sizeof ns_kinds / sizeof *ns_kinds)
-static int ns_links(const char *dir, int pid, const char *rest, char *out, int follow) {
-  char d[4096], x[4200], f[4200], t[64];
+static int ns_links(const char *dir, proc_t *p, int pid, vtask_t *task, int taskdir, const char *rest, char *out, int follow) {
+  if (!task || task->dead) return -ENOENT;
+  char d[4096], x[4200], f[4096], t[64], old[64];
   snprintf(d, sizeof d, "%s/%d", dir, pid); mkdir(d, 0700);
-  snprintf(d, sizeof d, "%s/%d/ns", dir, pid); mkdir(d, 0700);
-  snprintf(f, sizeof f, "%s-threads", dir); mkdir(f, 0700);  // (beside the /proc directory, as thread_file's)
+  if (taskdir) {
+    snprintf(d, sizeof d, "%s/%d/task", dir, pid); mkdir(d, 0700);
+    snprintf(d, sizeof d, "%s/%d/task/%d", dir, pid, guest_pid_view_local_locked(guest_pid_view_at_path(dir), task->tid)); mkdir(d, 0700);
+    snprintf(d, sizeof d, "%s/%d/task/%d/ns", dir, pid, guest_pid_view_local_locked(guest_pid_view_at_path(dir), task->tid));
+  } else snprintf(d, sizeof d, "%s/%d/ns", dir, pid);
+  mkdir(d, 0700);
+  snprintf(f, sizeof f, "%s-threads", proc_root); mkdir(f, 0700);
   strlcpy(out, d, 4096);
-  int r = rest[0] ? -2 : 0;
+  int r = rest[0] ? -ENOENT : 0;
   for (size_t k = 0; k < NS_KINDS; k++) {
-    struct stat st;
-    snprintf(f, sizeof f, "%s-threads/ns-%s", dir, ns_kinds[k].kind);
-    int fd = open(f, O_CREAT | O_RDONLY | O_CLOEXEC, 0444);
-    if (fd < 0 || fstat(fd, &st)) { if (fd >= 0) close(fd); return -5; }
-    close(fd);
+    int match = rest[0] && !strcmp(rest + 1, ns_kinds[k].name);
+    ino_t ino;
+    int e = guest_namespace_file_locked(proc_root, task, p, ns_kinds[k].kind, ns_kinds[k].clone, f, &ino, match && follow, !strcmp(ns_kinds[k].name, "pid_for_children"));
+    if (e) return e;
     snprintf(x, sizeof x, "%s/%s", d, ns_kinds[k].name);
-    snprintf(t, sizeof t, "%s:[%llu]", ns_kinds[k].kind, (unsigned long long)st.st_ino);
-    if (symlink(t, x) && errno != EEXIST) return -5;
-    if (rest[0] && !strcmp(rest + 1, ns_kinds[k].name)) { r = 0; strlcpy(out, follow ? f : x, 4096); }
+    snprintf(t, sizeof t, "%s:[%llu]", ns_kinds[k].kind, (unsigned long long)ino);
+    ssize_t n = readlink(x, old, sizeof old);
+    if (n != (ssize_t)strlen(t) || memcmp(t, old, strlen(t))) {
+      unlink(x);
+      if (symlink(t, x)) return -EIO;
+    }
+    if (match) { r = 0; strlcpy(out, follow ? f : x, 4096); }
   }
   return r;
 }
-// an ioctl of nsfs's on host fd h: 1 with its result in *res (a descriptor of the namespace answered: the host's,
-// for the caller to give a guest fd), 0 h is no namespace's. The container's are seen from inside, the user
-// namespace the outermost: the owner of all but itself, no parent of any (EPERM; a kind that has none EINVAL)
-int vm_ns_ioctl(mm_t *m, int h, uint32_t req, uint64_t arg, int64_t *res, int *is_fd) {
-  char p[PATH_MAX], want[PATH_MAX];
-  *is_fd = 0;
-  if (req < 0xb701 || req > 0xb704 || !proc_root || fcntl(h, F_GETPATH, p) < 0) return 0;
-  char *s = strrchr(p, '/');
-  if (!s || strncmp(s, "/ns-", 4)) return 0;
-  size_t k = 0;
-  while (k < NS_KINDS && strcmp(s + 4, ns_kinds[k].kind)) k++;
-  if (k == NS_KINDS) return 0;
-  struct stat a, b;
-  snprintf(want, sizeof want, "%s-threads/ns-%s", proc_root, ns_kinds[k].kind);
-  if (fstat(h, &a) || stat(want, &b) || a.st_dev != b.st_dev || a.st_ino != b.st_ino) return 0;
-  int user = ns_kinds[k].clone == 0x10000000, pid = ns_kinds[k].clone == 0x20000000;
-  uint32_t root_uid = 0;
-  switch (req) {
-    case 0xb701:  // NS_GET_USERNS
-      if (user) { *res = -EPERM; break; }
-      snprintf(want, sizeof want, "%s-threads/ns-user", proc_root);
-      { int fd = open(want, O_CREAT | O_RDONLY | O_CLOEXEC, 0444); *res = fd < 0 ? -EMFILE : fd; *is_fd = fd >= 0; }
-      break;
-    case 0xb702: *res = user || pid ? -EPERM : -EINVAL; break;  // NS_GET_PARENT
-    case 0xb703: *res = ns_kinds[k].clone; break;               // NS_GET_NSTYPE
-    default: *res = !user ? -EINVAL : user_write(m, arg, &root_uid, 4) ? -EFAULT : 0;  // NS_GET_OWNER_UID
-  }
-  return 1;
-}
 int vm_proc(const char *guest, char *out, int follow, const char *dir) {
   proc_root = dir;  // (known from any lookup: a relative open from /proc/sys's directories too)
+  uint64_t ns = gm_proc_view;
+  char view_dir[PATH_MAX];
+  if (ns) {
+    snprintf(view_dir, sizeof view_dir, "%s/.pidns-%llu", dir, (unsigned long long)ns);
+    mkdir(view_dir, 0700);
+    dir = view_dir;
+  }
   if (!strcmp(guest, "/proc")) {  // the directory: one entry per live process
     pthread_mutex_lock(&proc_lock);
-    for (int i = 0; i < MAXPROC; i++) if (procs[i] && !procs[i]->reaped) { char d[4096]; snprintf(d, sizeof d, "%s/%d", dir, procs[i]->pid); mkdir(d, 0700); }
+    for (int i = 0; i < MAXPROC; i++) if (procs[i] && !procs[i]->reaped && guest_pid_view_visible_locked(ns, procs[i])) { char d[PATH_MAX]; snprintf(d, sizeof d, "%s/%d", dir, guest_pid_view_local_locked(ns, procs[i]->pid)); mkdir(d, 0700); }
     pthread_mutex_unlock(&proc_lock);
     DIR *dd = opendir(dir);
     struct dirent *de;
@@ -571,11 +572,11 @@ int vm_proc(const char *guest, char *out, int follow, const char *dir) {
       if (de->d_name[0] < '1' || de->d_name[0] > '9') continue;
       int n = atoi(de->d_name);
       pthread_mutex_lock(&proc_lock);
-      int live = proc_by_pid(n) != NULL;
+      int live = proc_by_pid(guest_pid_view_global_locked(ns, n)) != NULL;
       pthread_mutex_unlock(&proc_lock);
       if (live) continue;
-      char d[4096]; snprintf(d, sizeof d, "%s/%s", dir, de->d_name);
-      DIR *in = opendir(d); struct dirent *fe; char f[4096];
+      char d[PATH_MAX]; snprintf(d, sizeof d, "%s/%s", dir, de->d_name);
+      DIR *in = opendir(d); struct dirent *fe; char f[PATH_MAX];
       while (in && (fe = readdir(in))) if (fe->d_name[0] != '.') { snprintf(f, sizeof f, "%s/%s", d, fe->d_name); unlink(f); }
       if (in) closedir(in);
       static const char *const subs[] = {"fd", "fdinfo", "ns", "task"};
@@ -583,7 +584,7 @@ int vm_proc(const char *guest, char *out, int follow, const char *dir) {
       rmdir(d);
     }
     if (dd) closedir(dd);
-    char sv[4096];
+    char sv[PATH_MAX];
     snprintf(sv, sizeof sv, "%s/sysvipc", dir);
     mkdir(sv, 0700);
     strlcpy(out, dir, 4096);
@@ -593,16 +594,16 @@ int vm_proc(const char *guest, char *out, int follow, const char *dir) {
   const char *rest;
   int pid;
   vtask_t *thread = NULL;  // /proc/thread-self: the calling thread
-  if (!strncmp(guest, "/proc/self", 10) && (!guest[10] || guest[10] == '/')) { pid = self ? self->proc->pid : 1; rest = guest + 10; }
-  else if (!strncmp(guest, "/proc/thread-self", 17) && (!guest[17] || guest[17] == '/')) { pid = self ? self->proc->pid : 1; rest = guest + 17; thread = self; }
+  if (!strncmp(guest, "/proc/self", 10) && (!guest[10] || guest[10] == '/')) { pid = 1; if (self) { pthread_mutex_lock(&proc_lock); pid = guest_pid_view_local_locked(ns, self->proc->pid); pthread_mutex_unlock(&proc_lock); } rest = guest + 10; }
+  else if (!strncmp(guest, "/proc/thread-self", 17) && (!guest[17] || guest[17] == '/')) { pid = 1; if (self) { pthread_mutex_lock(&proc_lock); pid = guest_pid_view_local_locked(ns, self->proc->pid); pthread_mutex_unlock(&proc_lock); } rest = guest + 17; thread = self; }
   else if (guest[6] >= '1' && guest[6] <= '9') { char *e; pid = (int)strtol(guest + 6, &e, 10); if (*e && *e != '/') return 1; rest = e; }
   else return 1;
   char name[256];
   strlcpy(name, *rest ? rest + 1 : "", sizeof name);
   for (size_t l = strlen(name); l && name[l - 1] == '/'; l--) name[l - 1] = 0;
   pthread_mutex_lock(&proc_lock);
-  proc_t *p = proc_by_pid(pid);
-  if (!p) {
+  proc_t *p = pid > 0 ? proc_by_pid(guest_pid_view_global_locked(ns, pid)) : NULL;
+  if (!p || !guest_pid_view_visible_locked(ns, p)) {
     pthread_mutex_unlock(&proc_lock);
     return -2;
   }
@@ -610,7 +611,7 @@ int vm_proc(const char *guest, char *out, int follow, const char *dir) {
     // A per-thread name keeps a concurrent readlink in another process
     // from changing the answer between lookup and the host readlinkat.
     char target[64];
-    if (thread) snprintf(target, sizeof target, "%d/task/%d", pid, thread->tid);
+    if (thread) snprintf(target, sizeof target, "%d/task/%d", pid, guest_pid_view_local_locked(ns, thread->tid));
     else snprintf(target, sizeof target, "%d", pid);
     snprintf(out, 4096, "%s-threads", dir);
     mkdir(out, 0700);
@@ -623,20 +624,19 @@ int vm_proc(const char *guest, char *out, int follow, const char *dir) {
   int r = 0;
   FILE *f = NULL;
   const char *comm = p->name;
-  proc_root = dir;
   // a file of task/<tid>/ that is the process's whichever thread's directory it is in: the process's own
   static const char *const shared[] = {"auxv", "cmdline", "environ", "maps", "smaps", "statm", "cgroup", "mountinfo", "mounts", "mem", "pagemap"};
   char *sub = !strncmp(name, "task/", 5) ? strchr(name + 5, '/') : NULL;
   for (unsigned k = 0; sub && k < sizeof shared / sizeof *shared; k++) {
     if (strcmp(sub + 1, shared[k])) continue;
     int tid = atoi(name + 5), there = p->leader_gone && tid == pid;
-    for (vtask_t *u = p->tasks; u && !there; u = u->next) there = u->tid == tid && !u->dead;
+    for (vtask_t *u = p->tasks; u && !there; u = u->next) there = guest_pid_view_local_locked(ns, u->tid) == tid && !u->dead;
     if (!there) { pthread_mutex_unlock(&proc_lock); return -2; }
     strlcpy(name, shared[k], sizeof name);
     break;
   }
   if (tune_of(name) >= 0 || proc_mem_name(name) || !strcmp(name, "maps")) dump_looked = 1;  // an open of one, by whatever name (a link to it too), is noted
-  int nth = p->ntasks + p->leader_gone, ppid = p->parent ? p->parent->pid : 0;
+  int nth = p->ntasks + p->leader_gone, ppid = p->parent && guest_pid_view_visible_locked(ns, p->parent) ? guest_pid_view_local_locked(ns, p->parent->pid) : 0;
   vtask_t *lead = NULL;
   for (vtask_t *k = p->tasks; k; k = k->next) if (k->tid == p->pid) lead = k;
   // (an ended first thread's: Z, as Linux shows it; a process the first thread's state)
@@ -645,39 +645,50 @@ int vm_proc(const char *guest, char *out, int follow, const char *dir) {
   // comm; task/<tid>/... as that thread's own
   int task_tid = 0;
   if (!strcmp(name, "task") || !strncmp(name, "task/", 5)) {
-    char d[4096], x[4096];
+    char d[PATH_MAX], x[PATH_MAX];
     snprintf(d, sizeof d, "%s/%d", dir, pid); mkdir(d, 0700);
     snprintf(d, sizeof d, "%s/%d/task", dir, pid); mkdir(d, 0700);
     DIR *dd = opendir(d); struct dirent *de;
     while (dd && (de = readdir(dd))) {
       if (de->d_name[0] == '.') continue;
       int k = atoi(de->d_name), live = p->leader_gone && k == pid;
-      for (vtask_t *u = p->tasks; u && !live; u = u->next) live = u->tid == k && !u->dead;
+      for (vtask_t *u = p->tasks; u && !live; u = u->next) live = guest_pid_view_local_locked(ns, u->tid) == k && !u->dead;
       if (live) continue;
       snprintf(x, sizeof x, "%s/%s", d, de->d_name);
-      DIR *in = opendir(x); struct dirent *fe; char f2[4096];
+      DIR *in = opendir(x); struct dirent *fe; char f2[PATH_MAX];
       while (in && (fe = readdir(in))) if (fe->d_name[0] != '.') { snprintf(f2, sizeof f2, "%s/%s", x, fe->d_name); unlink(f2); }
       if (in) closedir(in);
       rmdir(x);
     }
     if (dd) closedir(dd);
-    for (vtask_t *u = p->tasks; u; u = u->next) if (!u->dead) { snprintf(x, sizeof x, "%s/%d", d, u->tid); mkdir(x, 0700); }
+    for (vtask_t *u = p->tasks; u; u = u->next) if (!u->dead) { snprintf(x, sizeof x, "%s/%d", d, guest_pid_view_local_locked(ns, u->tid)); mkdir(x, 0700); }
     if (p->leader_gone) { snprintf(x, sizeof x, "%s/%d", d, pid); mkdir(x, 0700); }
     if (!name[4]) { strlcpy(out, d, 4096); pthread_mutex_unlock(&proc_lock); return 0; }
     char *e;
     task_tid = (int)strtol(name + 5, &e, 10);
     vtask_t *u = NULL;
-    for (vtask_t *v = p->tasks; v; v = v->next) if (v->tid == task_tid && !v->dead) u = v;
+    for (vtask_t *v = p->tasks; v; v = v->next) if (guest_pid_view_local_locked(ns, v->tid) == task_tid && !v->dead) u = v;
     if (!u && !(p->leader_gone && task_tid == pid)) { pthread_mutex_unlock(&proc_lock); return -2; }
     snprintf(x, sizeof x, "%s/%d", d, task_tid);
     if (!*e || !strcmp(e, "/")) {
       static const char *files[] = {"status", "stat", "comm"};
-      for (unsigned k = 0; k < 3; k++) { char f2[4096]; snprintf(f2, sizeof f2, "%s/%s", x, files[k]); int fd = open(f2, O_CREAT | O_WRONLY, 0600); if (fd >= 0) close(fd); }
+      for (unsigned k = 0; k < 3; k++) { char f2[PATH_MAX]; snprintf(f2, sizeof f2, "%s/%s", x, files[k]); int fd = open(f2, O_CREAT | O_WRONLY, 0600); if (fd >= 0) close(fd); }
       strlcpy(out, x, 4096);
       pthread_mutex_unlock(&proc_lock);
       return 0;
     }
     const char *file = e + 1;
+    if (!strcmp(file, "cwd") || !strcmp(file, "root") || !strcmp(file, "exe")) {
+      if (!u) { pthread_mutex_unlock(&proc_lock); return -ENOENT; }
+      thread = u;
+      memmove(name, file, strlen(file) + 1);
+      goto proc_files;
+    }
+    if (!strcmp(file, "ns") || !strncmp(file, "ns/", 3)) {
+      int e = ns_links(dir, p, pid, u, 1, file + 2, out, follow);
+      pthread_mutex_unlock(&proc_lock);
+      return e;
+    }
     snprintf(out, 4096, "%s/%s", x, file);
     FILE *tf = !strcmp(file, "status") || !strcmp(file, "stat") || !strcmp(file, "comm") ? fopen(out, "w") : NULL;
     if (!tf) { pthread_mutex_unlock(&proc_lock); return -2; }
@@ -688,7 +699,7 @@ int vm_proc(const char *guest, char *out, int follow, const char *dir) {
       uint64_t cpu[4] = {0};  // (the thread's own; its process's children's)
       if (u) cpu_thread_add(u->mport, &cpu[0], &cpu[1]);
       cpu[2] = p->cpu[2]; cpu[3] = p->cpu[3];
-      stat_line(tf, task_tid, tcomm, ts, ppid, p->pgid, p->sid, nth, p->start_ns, 0, 0, cpu);
+      stat_line(tf, task_tid, tcomm, ts, ppid, guest_pid_view_local_locked(ns, p->pgid), guest_pid_view_local_locked(ns, p->sid), nth, p->start_ns, 0, 0, cpu);
     }
     else {
       pthread_mutex_lock(&dkl_ids_mu);
@@ -719,36 +730,52 @@ int vm_proc(const char *guest, char *out, int follow, const char *dir) {
     pthread_mutex_unlock(&proc_lock);
     return 0;
   }
+proc_files:
   if (!name[0]) {  // the process's directory
     snprintf(out, 4096, "%s/%d", dir, pid);
     mkdir(out, 0700);
     static const char *files[] = {"auxv", "cmdline", "comm", "environ", "maps", "smaps", "stat", "statm", "status", "cgroup", "mountinfo", "mounts", "mem", "pagemap"};
-    for (unsigned k = 0; k < sizeof files / sizeof *files; k++) { char x[4096]; snprintf(x, sizeof x, "%s/%s", out, files[k]); int fd = open(x, O_CREAT | O_WRONLY, 0600); if (fd >= 0) close(fd); }
-    char cf[4096];
+    for (unsigned k = 0; k < sizeof files / sizeof *files; k++) { char x[PATH_MAX]; snprintf(x, sizeof x, "%s/%s", out, files[k]); int fd = open(x, O_CREAT | O_WRONLY, 0600); if (fd >= 0) close(fd); }
+    char cf[PATH_MAX];
     snprintf(cf, sizeof cf, "%s/ns", out); mkdir(cf, 0700);
     for (int k = 0; k < TUNES; k++) dump_filter_file(p, dir, k, cf);  // with their values: an open of one relative to this directory finds it
   } else if (!strcmp(name, "exe") || !strcmp(name, "cwd") || !strcmp(name, "root")) {
     char target[4096];
+    struct guest_fs *fs = thread ? task_fs(thread) : lead ? task_fs(lead) : &p->fs;
+    if (name[0] != 'e' && !thread && !lead && (p->leader_gone || p->zombie)) { pthread_mutex_unlock(&proc_lock); return -ENOENT; }
     if (name[0] == 'e') strlcpy(target, p->exe, sizeof target);
-    else if (name[0] == 'c' && p->gcwd[0] == '/') strlcpy(target, p->gcwd, sizeof target);
-    else if (name[0] == 'c') sys_host_to_guest(p->cwd, target, sizeof target);
-    else strlcpy(target, p->root[0] ? p->root : "/", sizeof target);
+    else if (name[0] == 'c' && fs->gcwd[0] == '/') strlcpy(target, fs->gcwd, sizeof target);
+    else if (name[0] == 'c') sys_host_to_guest(fs->cwd, target, sizeof target);
+    else strlcpy(target, fs->root[0] ? fs->root : "/", sizeof target);
     if (follow) {
-      if (name[0] == 'c') strlcpy(out, p->cwd, 4096);
+      if (name[0] == 'e' && p->mm && p->mm->execfile) {
+        int h = call_dup_locked(p->mm->execfile->fd);
+        pthread_mutex_unlock(&proc_lock);
+        if (h < 0) return -24;
+        snprintf(out, 4096, "/dev/fd/%d", h);
+        return 0;
+      }
+      int direct = name[0] == 'c' || (name[0] == 'r' && fs->hroot[0]);
+      if (direct) strlcpy(out, name[0] == 'c' ? fs->cwd : fs->hroot, 4096);
       pthread_mutex_unlock(&proc_lock);
-      int e = name[0] == 'c' ? 0 : sys_resolve(target, out, 1);
+      int e = direct ? 0 : sys_resolve(target, out, 1);
       if (!e) strlcpy(dkl_proc_place, target, sizeof dkl_proc_place);  // (with out, as the process is now)
       return e;
     }
     snprintf(out, 4096, "%s/%d", dir, pid);
     mkdir(out, 0700);
-    snprintf(out, 4096, "%s/%d/%s", dir, pid, name);
+    if (thread) {
+      int tid = guest_pid_view_local_locked(ns, thread->tid);
+      snprintf(out, 4096, "%s/%d/task", dir, pid); mkdir(out, 0700);
+      snprintf(out, 4096, "%s/%d/task/%d", dir, pid, tid); mkdir(out, 0700);
+      snprintf(out, 4096, "%s/%d/task/%d/%s", dir, pid, tid, name);
+    } else snprintf(out, 4096, "%s/%d/%s", dir, pid, name);
     unlink(out);
     if (symlink(target, out)) r = -2;
   } else if (!strcmp(name, "ns") || !strncmp(name, "ns/", 3)) {
-    r = ns_links(dir, pid, name + 2, out, follow);
+    r = ns_links(dir, p, pid, thread ? thread : lead, thread != NULL, name + 2, out, follow);
   } else if (!strcmp(name, "fdinfo") || !strncmp(name, "fdinfo/", 7)) {  // each fd's file, written as it is asked for
-    char d[4096], x[4096];
+    char d[PATH_MAX], x[PATH_MAX];
     snprintf(d, sizeof d, "%s/%d", dir, pid); mkdir(d, 0700);
     snprintf(d, sizeof d, "%s/%d/fdinfo", dir, pid); mkdir(d, 0700);
     if (name[6] == '/') {  // one's: that alone, with its lines
@@ -773,10 +800,10 @@ int vm_proc(const char *guest, char *out, int follow, const char *dir) {
       strlcpy(out, d, 4096);
     }
   } else if (!strcmp(name, "fd") || !strncmp(name, "fd/", 3)) {
-    char d[4096];
+    char d[PATH_MAX];
     snprintf(d, sizeof d, "%s/%d", dir, pid); mkdir(d, 0700);
     snprintf(d, sizeof d, "%s/%d/fd", dir, pid); mkdir(d, 0700);
-    DIR *dd = opendir(d); struct dirent *de; char x[4096];
+    DIR *dd = opendir(d); struct dirent *de; char x[PATH_MAX];
     while (dd && (de = readdir(dd))) if (de->d_name[0] != '.') { snprintf(x, sizeof x, "%s/%s", d, de->d_name); unlink(x); }
     if (dd) closedir(dd);
     for (int g = 0; p->files && g < p->files->n; g++) {
@@ -830,7 +857,7 @@ int vm_proc(const char *guest, char *out, int follow, const char *dir) {
     else if (!strcmp(name, "stat")) {
       uint64_t cpu[4], vsize, rss = proc_rss_pages(p->mm, &vsize, NULL);
       proc_cpu_locked(p, cpu);
-      stat_line(f, pid, comm, thread ? task_state(p, thread) : pstate, ppid, p->pgid, p->sid, nth, p->start_ns, vsize, rss, cpu);
+      stat_line(f, pid, comm, thread ? task_state(p, thread) : pstate, ppid, guest_pid_view_local_locked(ns, p->pgid), guest_pid_view_local_locked(ns, p->sid), nth, p->start_ns, vsize, rss, cpu);
     } else if (!strcmp(name, "statm")) {
       uint64_t vsize, rss = proc_rss_pages(p->mm, &vsize, NULL);
       fprintf(f, "%llu %llu 0 0 0 0 0\n", vsize / PG, rss);
@@ -840,11 +867,11 @@ int vm_proc(const char *guest, char *out, int follow, const char *dir) {
       pthread_mutex_unlock(&dkl_ids_mu);
       uint32_t u[4] = {id.r_uid, id.e_uid, id.s_uid, id.fs_uid}, g[4] = {id.r_gid, id.e_gid, id.s_gid, id.fs_gid};
       uint64_t locked, rss = proc_rss_pages(p->mm, NULL, &locked);
-      status_lines(f, pid, thread ? thread->tid : pid, comm, thread ? task_state(p, thread) : pstate, ppid, thread ? thread : lead, u, g, &id, locked / 1024, rss * 4, nth);
+      status_lines(f, pid, thread ? guest_pid_view_local_locked(ns, thread->tid) : pid, comm, thread ? task_state(p, thread) : pstate, ppid, thread ? thread : lead, u, g, &id, locked / 1024, rss * 4, nth);
       // its signals and capabilities: the first thread's (thread-self's: the calling thread's own; an ended
       // first thread's as they were)
       vtask_t *lead = thread ? thread : p->tasks;
-      for (vtask_t *k = p->tasks; k && !thread; k = k->next) if (k->tid == pid) { lead = k; break; }
+      for (vtask_t *k = p->tasks; k && !thread; k = k->next) if (k->tid == p->pid) { lead = k; break; }
       struct thread_state s;
       thread_state_of(p, lead, &s);
       if (!thread && p->leader_gone) {
@@ -857,7 +884,7 @@ int vm_proc(const char *guest, char *out, int follow, const char *dir) {
       int nf = 0, sm = lead ? seccomp_status(lead, &nf) : 0;
       fprintf(f, "NoNewPrivs:\t%u\nSeccomp:\t%d\nSeccomp_filters:\t%d\n", id.no_new_privs, sm, nf);
     } else if (!strcmp(name, "limits")) limits_lines(f, p);
-    else if (!fixed_file(f, name)) { fclose(f); f = NULL; unlink(out); r = -2; }
+    else if (!fixed_file(f, name, p)) { fclose(f); f = NULL; unlink(out); r = -2; }
     if (f) fclose(f);
 
   } else r = -2;

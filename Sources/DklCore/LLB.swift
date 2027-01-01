@@ -98,7 +98,8 @@ struct LLBGraph {
         let inputs: [String]
         let kind: Int
     }
-    let vertices: [Vertex]
+    var vertices: [Vertex]
+    var rewritten: [String: String] = [:]
     var names: [String: String] = [:]
     var uncached = Set<String>()
 

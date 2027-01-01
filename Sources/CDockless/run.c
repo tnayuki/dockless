@@ -254,10 +254,12 @@ int dkl_exec(const dkl_options *o, const char *path, char *const argv[]) {
   if (o->tty && dkl_tty_open()) { fprintf(stderr, "dockless: -t: the input device is not a TTY\n"); exit(125); }
   if (sandbox_check(getpid(), NULL, 0) != 1) sys_prepare_resolv();
   vm_exec_listen();  // --accept-execs: docker exec's socket (vm/exec.c), bound before the sandbox (one not had: said, no execs)
+  sys_stage_prepare(rootbuf);
   memfd_sweep();
   atexit(memfd_cleanup);
   atexit(proc_cleanup);
   x86_cache_dir();
+  gm_setup();
   enter_sandbox(rootbuf, selfreal);
 
   char **genv = env_or_default(o);

@@ -32,45 +32,51 @@ extension Build.Builder {
     // (an entry, its steps' times and its own time read and written in one hold of locks/lcache: a
     // rebuild of the key meanwhile does not give one build's chain another's times)
     static func cacheStepsPath(_ key: String) -> String { cachePath(key) + ".steps" }
-    static func cacheHit(_ st: inout Stage) throws -> Bool {
-        do {
-            let (text, steps, time) = Store.withLock("lcache") {
-                (
-                    (try? String(contentsOfFile: cachePath(st.key), encoding: .utf8)) ?? "", ImageTimes.readSteps(file: cacheStepsPath(st.key)),
-                    ImageTimes.fileTime(cachePath(st.key))
-                )
-            }
-            let l = text.split(separator: "\n").map(String.init)
-            guard let top = l.first, top == "-" || Store.isID(top) else { return false }
+    static func cacheUsagePath(_ key: String) -> String { cachePath(key) + ".usage" }
+    static func cacheHit(_ st: inout Stage, detail: String = "") throws -> Bool {
+        let key = st.key
+        let pin = st.pin
+        let hit = try Store.withLock("lcache") { () -> (String?, [String], [String?]?, String?)? in
+            let text = (try? String(contentsOfFile: cachePath(key), encoding: .utf8)) ?? ""
+            let lines = text.split(separator: "\n").map(String.init)
+            guard let top = lines.first, top == "-" || Store.isID(top) else { return nil }
             let lower = top == "-" ? nil : "\(Store.home)/chains/\(top)"
-            let diffs = Array(l.dropFirst())
-            // (its chain and layers still here, pinned while the lock says no sweep runs: a prune may have taken them)
-            let here = Store.withLayersLock(exclusive: false) { () -> Bool in
-                guard lower.map(Layers.chainOK) ?? true, diffs.allSatisfy({ Store.exists("\(Store.home)/layers/\($0.dropFirst(7))") }) else { return false }
-                Store.pin(st.pin, lower.map { [$0] } ?? [], layers: diffs)
+            let diffs = Array(lines.dropFirst())
+            // Pin the cache key with its chain and layers before releasing the
+            // lookup lock. Prune uses this same lock order.
+            let here = Store.withLayersLock(exclusive: false) {
+                guard lower.map(Layers.chainOK) ?? true,
+                    diffs.allSatisfy({ Store.validDigest($0) && Store.exists("\(Store.home)/layers/\($0.dropFirst(7))") })
+                else { return false }
+                Store.pin(pin, lower.map { [$0] } ?? [], layers: diffs, cacheKeys: [key])
                 return true
             }
-            guard here else { return false }
-            st.chain = lower
-            try resetRoot(&st)
-            st.diffs = diffs
-            st.snap = st.key
-            if let steps { st.steps = steps }
-            st.cachedAt = time
-            return true
+            guard here else { return nil }
+            try CacheMetadata.touch(cacheUsagePath(key), entry: cachePath(key), detail: detail)
+            return (lower, diffs, ImageTimes.readSteps(file: cacheStepsPath(key)), ImageTimes.fileTime(cachePath(key)))
         }
+        guard let (lower, diffs, steps, time) = hit else { return false }
+        st.chain = lower
+        try resetRoot(&st)
+        st.diffs = diffs
+        st.snap = key
+        if let steps { st.steps = steps }
+        st.cachedAt = time
+        return true
     }
     // a new snapshot for the key: the image times kept for the old one go with it; a step that
     // changed nothing still makes a layer, an empty one, as BuildKit's snapshot of it does
-    static func cacheStore(_ st: inout Stage) throws {
-        Store.rmrf(createdDir(st.key))
+    static func cacheStore(_ st: inout Stage, detail: String = "") throws {
         try commit(&st, empty: true)
-        Store.mkdirs("\(Store.home)/b/lcache")
         let top = st.chain.map { ($0 as NSString).lastPathComponent } ?? "-"
         let key = st.key
         st.cachedAt = try Store.withLock("lcache") { [st] in
+            Store.mkdirs("\(Store.home)/b/lcache")
+            Store.rmrf(createdDir(key))
             ImageTimes.writeSteps(st.steps, file: cacheStepsPath(key))
             try ([top] + st.diffs).joined(separator: "\n").appending("\n").write(toFile: cachePath(key), atomically: true, encoding: .utf8)
+            Store.withLayersLock(exclusive: false) { Store.pin(st.pin, [], cacheKeys: [key]) }
+            try CacheMetadata.touch(cacheUsagePath(key), entry: cachePath(key), detail: detail, reset: true)
             return ImageTimes.fileTime(cachePath(key))
         }
         st.snap = st.key

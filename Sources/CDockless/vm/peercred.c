@@ -397,7 +397,7 @@ int peercred_get(int h, int32_t out[3]) {
     c = pn ? pn->own : outside;
   }
   pthread_mutex_unlock(&cred_lock);
-  out[0] = c.pid; out[1] = (int32_t)c.uid; out[2] = (int32_t)c.gid;
+  out[0] = guest_pid_local_current(c.pid); out[1] = (int32_t)c.uid; out[2] = (int32_t)c.gid;
   return 0;
 }
 

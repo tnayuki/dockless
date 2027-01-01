@@ -126,6 +126,7 @@ int dkl_test_exec_caps(const char *spec, uint64_t prm, uint64_t inh, uint64_t am
 }
 // the bounding set, as Docker gives a container's first process: what an exec may give root
 void sys_set_caps(uint64_t bnd) {
+  cgroup_set_writable((bnd >> 21) & 1);
   caps_global.nobnd = CAP_ALL & ~bnd;
   ids_exec_caps(IDS, &caps_global);
 }
@@ -567,7 +568,7 @@ void guest_made_mode(const char *path, int fd, mode_t asked) {
   struct stat st;
   if (path ? lstat(path, &st) : fstat(fd, &st)) return;
   if (S_ISLNK(st.st_mode)) return;
-  mode_t want = (st.st_mode & 06000) | (asked & 01777 & ~__atomic_load_n(&ov_umask, __ATOMIC_RELAXED));
+  mode_t want = (st.st_mode & 06000) | (asked & 01777 & ~__atomic_load_n(guest_umask(), __ATOMIC_RELAXED));
   if ((st.st_mode & 07777) != want) set_mode(path, fd, want);
 }
 // a file the guest made: its owner (the fs ids; the group a set-group-ID directory's, a directory set-group-ID
@@ -681,7 +682,7 @@ void stat_d2l(const struct stat *s, struct lstat *l, const char *path, int fd) {
   memset(l, 0, sizeof *l);
   int have = dk_xattrs(s, path, fd);  // one listing for both
   if ((have & 4) && stat_ns(s, l, path, fd)) return;
-  l->dev = dev_d2l(proc_dev(s->st_dev, path, fd)); l->ino = s->st_ino;
+  l->dev = dev_d2l(proc_dev(s->st_dev, path, fd)); l->ino = proc_ino(s->st_dev, s->st_ino);
   l->mode = guest_mode_m(s, path, fd, have); l->nlink = memfd_unnamed_at(path, fd) ? 0 : s->st_nlink;
   guest_owner_m(s, path, fd, &l->uid, &l->gid, have); l->rdev = rdev_d2l64(s->st_rdev); l->size = s->st_size;
   l->blksize = s->st_blksize; l->blocks = s->st_blocks;
@@ -695,8 +696,3 @@ void stat_d2l(const struct stat *s, struct lstat *l, const char *path, int fd) {
   l->mtime = s->st_mtimespec.tv_sec; l->mtime_ns = s->st_mtimespec.tv_nsec;
   l->ctime = s->st_ctimespec.tv_sec; l->ctime_ns = s->st_ctimespec.tv_nsec;
 }
-
-// the container's host name (--hostname, as Docker gives each container its own; else the Mac's)
-static char hostname[65];
-void sys_set_hostname(const char *h) { strlcpy(hostname, h, sizeof hostname); }
-void sys_hostname(char *out, size_t n) { if (hostname[0]) strlcpy(out, hostname, n); else if (gethostname(out, n)) strlcpy(out, "localhost", n); }

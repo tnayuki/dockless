@@ -73,13 +73,15 @@ static int64_t dump_io(mm_t *m, int h, int nr, const uint64_t *a) {
 
 // a name relative to a directory of /proc's (dirfd): its file written fresh first, through the /proc path it
 // is, as Linux's are made at each lookup. Use the very name the permission check and open see.
-static void proc_fresh_at(int dirfd, const char *name, int follow) {
+static void proc_fresh_at(int dirfd, sys_args_t *args, const uint64_t *a, int follow) {
+  const char *name = args->path[1];
   dkl_open_place[0] = 0;
   char dir[PATH_MAX], out[4096];
   struct stat ds;
   if (!name[0] || name[0] == '/' || fstat(dirfd, &ds) || !S_ISDIR(ds.st_mode) || fcntl(dirfd, F_GETPATH, dir) < 0) return;  // (not a directory: ENOTDIR, the open's)
   const char *rel = proc_root_rel(dir);
   if (!rel) return;
+  gm_proc_view = guest_pid_view_at_path(dir);
   // walked as a lookup walks it, from the directory's /proc path: . and doubled slashes gone; a .. only from
   // what procfs has as a directory (/proc's own names have no links), else the open fails as Linux's would
   // (what is not there ENOENT, a file ENOTDIR: the path given it is one that fails so)
@@ -117,6 +119,18 @@ static void proc_fresh_at(int dirfd, const char *name, int follow) {
                   (nl >= 3 && !strcmp(name + nl - 3, "/..")) || !strcmp(name, "..");
   struct stat fs;
   if (proc_path(cur, out, follow)) return;
+  if (follow && !strncmp(out, "/dev/fd/", 8) && vfd_is(atoi(out + 8))) {
+    // A name-store directory has no host descriptor. Reopen through its own mount, checking
+    // both the retained object and its current place before using that path.
+    int h = atoi(out + 8);
+    char place[4096], back[4096];
+    if (gm_fd(h, 1) && !sys_fd_guest(h, place, sizeof place) && gm_id(place) == (int)gm_fd(h, 1) &&
+        !gm_path(place, back, 0) && sys_same_file(h, back) && !(a[2] & (3 | 01000 | 0100))) {
+      strcpy(args->names[0], place);
+      if (gm_args(args, 56, a)) args->names[0][0] = 0;
+    }
+    return;
+  }
   if (dir_asked && (stat(out, &fs) || !S_ISDIR(fs.st_mode))) snprintf(dkl_open_host, sizeof dkl_open_host, "%s/x", out);
   else {
     strlcpy(dkl_open_host, out, sizeof dkl_open_host);
@@ -128,6 +142,8 @@ static void proc_fresh_at(int dirfd, const char *name, int follow) {
 // as the path is walked a name at a time in the guest's view from dir (its guest path): ".." and links followed
 // here, the path they lead to in out (absolute) for the open. A mount crossed: into or out of /proc, /sys, /dev
 static int mnt_class(const char *g) {
+  int mount = gm_id(g);
+  if (mount) return mount;
   static const char *const m[] = {"/proc", "/sys/fs/cgroup", "/sys", "/dev/shm", "/dev/pts", "/dev"};
   for (int k = 0; k < 6; k++) {
     size_t l = strlen(m[k]);
@@ -163,7 +179,9 @@ static int resolve_walk(const char *dir, const char *path, uint64_t res, int nof
     memcpy(name, p, k); name[k] = 0;
     p += k;
     while (*p == '/') p++;
-    int last = !*p, bad = perm_search(cur, 0);  // (a directory, and searchable: the open looks at the resolved path alone)
+    char actual[4096];
+    int last = !*p, bad = gm_path(cur, actual, 0);
+    if (!bad) bad = perm_search(actual, 0);  // (a directory, and searchable: the open looks at the resolved path alone)
     if (bad) return bad;
     if (!strcmp(name, ".")) continue;
     if (!strcmp(name, "..")) {
@@ -174,16 +192,17 @@ static int resolve_walk(const char *dir, const char *path, uint64_t res, int nof
     } else {
       char next[4096];
       if (snprintf(next, sizeof next, "%s%s%s", cur, strcmp(cur, "/") ? "/" : "", name) >= (int)sizeof next) return -36;
-      if (magic_link(next) && !(last && nofollow_last)) {
+      if ((bad = gm_path(next, actual, 0))) return bad;
+      if (magic_link(actual) && !(last && nofollow_last)) {
         if (res & 2) return -40;   // (ELOOP)
         if (beneath || inroot) return -18;
-      } else if (strncmp(next, "/proc/", 6)) {
+      } else if (strncmp(actual, "/proc/", 6)) {
         char lt[4096];
-        int64_t l = sys_guest_readlink(next, lt, sizeof lt - 1);
+        int64_t l = sys_guest_readlink(actual, lt, sizeof lt - 1);
         if (l >= 0 && !(last && nofollow_last)) {
           if (res & 4) return -40;
           if (++links > 40) return -40;
-          if (last && (bad = perm_link(next, 0))) return bad;
+          if (last && (bad = perm_link(actual, 0))) return bad;
           lt[l] = 0;
           if (lt[0] == '/') {
             if (beneath) return -18;
@@ -218,10 +237,11 @@ static uint64_t written_at(int h, int here, uint64_t pos, int64_t r) {
 // own dirfd), its directory's links followed, its last name kept; -1 when it has none (a name store's directory)
 static int rename_guest(proc_t *p, int raw, int h, const char *path, char *out) {
   char g[4096], dir[4096], c[4096];
-  if (path[0] == '/' || raw == -100) exe_path(p->cwd, p->gcwd, path, g, sizeof g);
+  struct guest_fs *fs = self && self->proc == p ? task_fs(self) : &p->fs;
+  if (path[0] == '/' || raw == -100) exe_path(fs->cwd, fs->gcwd, path, g, sizeof g);
   else if (!sys_fd_guest(h, dir, sizeof dir) && dir[0] == '/') {
     snprintf(dir + strlen(dir), sizeof dir - strlen(dir), "/%s", path);
-    exe_path(p->cwd, p->gcwd, dir, g, sizeof g);
+    exe_path(fs->cwd, fs->gcwd, dir, g, sizeof g);
   } else return -1;
   char *slash = strrchr(g, '/');
   if (!slash || !slash[1]) return -1;
@@ -271,11 +291,12 @@ static int seal_refuses(int nr, uint64_t *a, const uint64_t *saved, uint64_t siz
 // given, h that descriptor's host fd), its last link followed or not; -1 when it has none
 static int tev_path(proc_t *p, int raw, int h, const char *path, int follow, char *out) {
   char g[4096], dir[4096];
+  struct guest_fs *fs = self && self->proc == p ? task_fs(self) : &p->fs;
   if (!path || !path[0]) return -1;
-  if (path[0] == '/' || raw == -100) exe_path(p->cwd, p->gcwd, path, g, sizeof g);
+  if (path[0] == '/' || raw == -100) exe_path(fs->cwd, fs->gcwd, path, g, sizeof g);
   else if (!sys_fd_guest(h, dir, sizeof dir) && dir[0] == '/') {
     snprintf(dir + strlen(dir), sizeof dir - strlen(dir), "/%s", path);
-    exe_path(p->cwd, p->gcwd, dir, g, sizeof g);
+    exe_path(fs->cwd, fs->gcwd, dir, g, sizeof g);
   } else return -1;
   return sys_resolve(g, out, follow) || hostev_slot(out, -1) < 0 ? -1 : 0;
 }
@@ -288,42 +309,107 @@ static int guest_under(const char *g, const char *dir) {
   size_t n = strlen(dir);
   return !strncmp(g, dir, n) && (!g[n] || g[n] == '/');
 }
+// A renamed directory's physical location is independent of the caller's mount namespace.
+// Resolve the parents (the source name may already be gone) before taking proc_lock.
+static int rename_backing(const char *g, char *out) {
+  char parent[4096], host[4096], canon[4096];
+  strlcpy(parent, g, sizeof parent);
+  char *leaf = strrchr(parent, '/');
+  if (!leaf || !leaf[1]) return -EINVAL;
+  size_t at = (size_t)(leaf - parent);
+  if (!at) strcpy(parent, "/"); else *leaf = 0;
+  int r = sys_chdir_path(parent, host, canon);
+  if (r) return r;
+  return snprintf(out, 4096, "%s%s", !strcmp(host, "/") ? "" : host, g + at) >= 4096 ? -36 : 0;
+}
+static void replace_prefix(char *path, size_t prefix, const char *to) {
+  size_t size = strlen(path);
+  if (prefix > size) return;
+  size_t len = strlen(to), tail = size - prefix;
+  if (len + tail >= 4096) return;
+  memmove(path + len, path + prefix, tail + 1);
+  memcpy(path, to, len);
+}
+static size_t common_directory(const char *a, const char *b) {
+  size_t dir = 0;
+  for (size_t i = 0; a[i] && a[i] == b[i]; i++) if (a[i] == '/') dir = i;
+  size_t n = strlen(a);
+  if (n && !strncmp(a, b, n) && (!b[n] || b[n] == '/')) return n;
+  n = strlen(b);
+  if (n && !strncmp(a, b, n) && (!a[n] || a[n] == '/')) return n;
+  return dir;
+}
+// fs->gcwd/root names the place in the task's own mount view; fs->cwd/hroot names the physical
+// directory. The physical match prevents renaming one private tmpfs from changing a sibling's
+// identically named cwd. When a directory is named through a bind mount, preserve that alias.
+static void follow_directory(char *guest, char *host, const char *from, const char *to,
+                             const char *hfrom, const char *hto, int exchange, int same_view) {
+  if (!guest[0]) return;
+  if (host[0] && hfrom[0] && hto[0]) {
+    if (!guest_under(host, hfrom)) {
+      if (!exchange || !guest_under(host, hto)) return;
+      const char *swap = from; from = to; to = swap;
+      swap = hfrom; hfrom = hto; hto = swap;
+    }
+    if (guest_under(guest, from)) replace_prefix(guest, strlen(from), to);
+    else {
+      size_t common = common_directory(hfrom, hto), old = strlen(host + common), size = strlen(guest);
+      if (size >= old && !strcmp(guest + size - old, host + common)) {
+        char prefix[4096];
+        if (snprintf(prefix, sizeof prefix, "%.*s%s", (int)(size - old), guest, hto + common) < 4096)
+          replace_prefix(guest, size - strlen(host + strlen(hfrom)), prefix);
+      }
+    }
+    replace_prefix(host, strlen(hfrom), hto);
+  } else if (same_view) {
+    if (guest_under(guest, from)) replace_prefix(guest, strlen(from), to);
+    else if (exchange && guest_under(guest, to)) replace_prefix(guest, strlen(to), from);
+  }
+}
 static void cwd_follow(const char *from, const char *to, int exchange) {
-  struct { proc_t *p; char was[4096], g[4096]; } *moved = NULL;
-  int n = 0;
-  size_t fl = strlen(from), tl = strlen(to);
+  struct rename_paths { char from[4096], to[4096]; } *paths = calloc(1, sizeof *paths);
+  if (paths) {
+    if (rename_backing(from, paths->from) || rename_backing(to, paths->to)) paths->from[0] = paths->to[0] = 0;
+  }
+  gm_rename(from, to, exchange);
+  struct guest_namespace *mnt = self ? self->namespaces.mnt : NULL;
+  static uint64_t serial;
   pthread_mutex_lock(&proc_lock);
+  uint64_t event = ++serial;
   for (int i = 0; i < MAXPROC; i++) {
     proc_t *q = procs[i];
-    if (q && !q->reaped && q->root[0]) {
-      const char *in = guest_under(q->root, from) ? to : exchange && guest_under(q->root, to) ? from : NULL;
-      char g[4096];
-      if (in && snprintf(g, sizeof g, "%s%s", in, q->root + (in == to ? fl : tl)) < (int)sizeof g) strcpy(q->root, g);
+    if (!q || q->reaped) continue;
+    if (!q->tasks && !q->zombie) {  // registered external exec, still launching
+      follow_directory(q->fs.root, q->fs.hroot, from, to, paths ? paths->from : "", paths ? paths->to : "", exchange, !mnt);
+      follow_directory(q->fs.gcwd, q->fs.cwd, from, to, paths ? paths->from : "", paths ? paths->to : "", exchange, !mnt);
     }
-    if (!q || q->reaped || q->gcwd[0] != '/') continue;
-    const char *dst = NULL, *rest = NULL;
-    if (!strncmp(q->gcwd, from, fl) && (!q->gcwd[fl] || q->gcwd[fl] == '/')) { dst = to; rest = q->gcwd + fl; }
-    else if (exchange && !strncmp(q->gcwd, to, tl) && (!q->gcwd[tl] || q->gcwd[tl] == '/')) { dst = from; rest = q->gcwd + tl; }
-    if (!dst) continue;
-    void *more = realloc(moved, (size_t)(n + 1) * sizeof *moved);
-    if (!more) break;
-    moved = more;
-    moved[n].p = q;
-    strlcpy(moved[n].was, q->gcwd, sizeof moved[n].was);
-    snprintf(moved[n].g, sizeof moved[n].g, "%s%s", dst, rest);
-    n++;
+    for (vtask_t *u = q->tasks; u; u = u->next) {
+      struct guest_fs *fs = task_fs(u);
+      if (fs->rename_serial == event) continue;  // CLONE_FS can share a context across processes
+      fs->rename_serial = event;
+      const char *hfrom = paths ? paths->from : "", *hto = paths ? paths->to : "";
+      follow_directory(fs->root, fs->hroot, from, to, hfrom, hto, exchange, u->namespaces.mnt == mnt);
+      follow_directory(fs->gcwd, fs->cwd, from, to, hfrom, hto, exchange, u->namespaces.mnt == mnt);
+    }
   }
   pthread_mutex_unlock(&proc_lock);
-  for (int k = 0; k < n; k++) {  // (the host path looked up outside the lock; the process checked again after, and
-    // that it is still there: a chdir meanwhile stands)
-    char h[4096], g[4096];
-    if (sys_chdir_path(moved[k].g, h, g)) continue;
-    pthread_mutex_lock(&proc_lock);
-    for (int i = 0; i < MAXPROC; i++)
-      if (procs[i] == moved[k].p && !strcmp(procs[i]->gcwd, moved[k].was)) { strlcpy(moved[k].p->cwd, h, sizeof moved[k].p->cwd); strlcpy(moved[k].p->gcwd, g, sizeof moved[k].p->gcwd); }
-    pthread_mutex_unlock(&proc_lock);
+  free(paths);
+}
+// MS_MOVE changes the name of the mount in this namespace. The backing path stays the same.
+void guest_mount_moved(const char *from, const char *to) {
+  struct guest_namespace *mnt = self ? self->namespaces.mnt : NULL;
+  pthread_mutex_lock(&proc_lock);
+  for (int i = 0; i < MAXPROC; i++) {
+    proc_t *p = procs[i];
+    if (!p || p->reaped) continue;
+    for (vtask_t *t = p->tasks; t; t = t->next) {
+      if (t->namespaces.mnt != mnt) continue;
+      struct guest_fs *fs = task_fs(t);
+      if (guest_under(fs->gcwd, from)) replace_prefix(fs->gcwd, strlen(from), to);
+      if (guest_under(fs->root, from)) replace_prefix(fs->root, strlen(from), to);
+    }
   }
-  free(moved);
+  pthread_mutex_unlock(&proc_lock);
 }
 // whether a live process runs the program at guest path g (last: only its last name compared)
 static int exe_named(const char *g, int last) {
@@ -441,6 +527,7 @@ static int cpu_clock_check(proc_t *p, int id) {
   int who = ~(id >> 3);
   if (!who) return 0;
   pthread_mutex_lock(&proc_lock);
+  who = guest_pid_global_locked(p, who);
   int found = 0;
   if (id & 4) { for (vtask_t *k = p->tasks; k; k = k->next) found |= k->tid == who; }
   else found = proc_by_pid(who) != NULL;
@@ -454,6 +541,7 @@ static int64_t cpu_clock_ns(vtask_t *t, int id) {
   int who = id < 0 ? ~(id >> 3) : 0;
   uint64_t c[4] = {0};
   pthread_mutex_lock(&proc_lock);
+  who = guest_pid_global_locked(t->proc, who);
   if (id < 0 && (id & 4)) {
     for (vtask_t *k = t->proc->tasks; k; k = k->next) if (who ? k->tid == who : k == t) cpu_thread_add(k->mport, &c[0], &c[1]);
   } else {
@@ -616,7 +704,7 @@ int64_t vm_fdcall(vtask_t *t, int nr, int fd, uint64_t a1, uint64_t a2, uint64_t
   if (h < 0) return -EBADF;
   ctx_t c = {0};
   c.x[0] = (uint64_t)h; c.x[1] = a1; c.x[2] = a2; c.x[3] = a3; c.x[8] = (uint64_t)nr;
-  dkl_cwd = p->cwd; dkl_gcwd = p->gcwd;
+  dkl_cwd = task_fs(t)->cwd; dkl_gcwd = task_fs(t)->gcwd;
   sys_fsize = p->rlim[1][0]; sys_xfsz = 0;
   sys_x86 = 0; sys_x86_nr = -1;
   guest_io_t io;
@@ -661,8 +749,64 @@ static int rcv_limited(int h) {
   socklen_t l = sizeof tv;
   return !getsockopt(h, SOL_SOCKET, SO_RCVTIMEO, &tv, &l) && (tv.tv_sec || tv.tv_usec);
 }
+// Keep the directory-walk buffers off the common syscall stack, also used by deep /proc lookups.
+static int change_directory(vtask_t *t, int nr, const uint64_t *a) {
+  proc_t *p = t->proc;
+  struct guest_fs *fs = task_fs(t);
+  char h[4096], g[4096];
+  int r;
+  if (nr == 41) {
+    if ((r = gm_pivot(a, g, h))) return r;
+    pthread_mutex_lock(&proc_lock);
+    char old[4096];
+    strcpy(old, *fs->root ? fs->root : "/");
+    for (int i = 0; i < MAXPROC; i++) {
+      if (!procs[i]) continue;
+      for (vtask_t *u = procs[i]->tasks; u; u = u->next) {
+        if (u->namespaces.mnt != t->namespaces.mnt) continue;
+        struct guest_fs *other = task_fs(u);
+        if (!strcmp(other->gcwd, old)) { strcpy(other->gcwd, g); strcpy(other->cwd, h); }
+        if (!strcmp(*other->root ? other->root : "/", old)) { strcpy(other->root, g); strcpy(other->hroot, h); }
+      }
+    }
+    pthread_mutex_unlock(&proc_lock);
+    return 0;
+  }
+  if (nr == 50) {
+    pthread_mutex_lock(&proc_lock);
+    int hf = fd_host(p, (int)a[0]);
+    if (hf >= 0) href_get(hf);
+    pthread_mutex_unlock(&proc_lock);
+    if (hf < 0) return -9;
+    struct stat st;
+    r = sys_fd_path(hf, h) < 0 || sys_fd_fstat(hf, &st) ? -9 : !S_ISDIR(st.st_mode) ? -20 : perm_chdir(NULL, hf);
+    if (!r) sys_fd_place(hf, h, g, sizeof g);
+    pthread_mutex_lock(&proc_lock); href_put(hf); pthread_mutex_unlock(&proc_lock);
+    if (r) return r;
+  } else {
+    char path[4096], canon[4096];
+    if ((r = user_str(t->mm, a[0], path, sizeof path))) return r;
+    int mounted = gm_active();
+    if ((sys_rooted() || mounted) && ((r = sys_chroot_path(-100, path, 1, 0, g)) || (r = gm_path(g, path, 0)))) return r;
+    if ((r = perm_chdir(path, -1)) || (r = sys_chdir_path(path, h, mounted ? canon : g))) return r;
+    if (mounted) {
+      size_t n = strlen(g);
+      while (n > 1 && g[n - 1] == '/') g[--n] = 0;
+    }
+    if (nr == 51 && !dkl_cap(&t->caps, 18)) return -EPERM;
+  }
+  pthread_mutex_lock(&proc_lock);
+  if (nr == 51) { strcpy(fs->root, strcmp(g, "/") ? g : ""); strcpy(fs->hroot, fs->root[0] ? h : ""); }
+  else { strcpy(fs->cwd, h); strcpy(fs->gcwd, g); }
+  pthread_mutex_unlock(&proc_lock);
+  return 0;
+}
+
 int vm_syscall(vtask_t *t) {
   ctx_t *c = &t->ctx;
+  dkl_cwd = task_fs(t)->cwd; dkl_gcwd = task_fs(t)->gcwd; dkl_groot = task_fs(t)->root;
+  gm_proc_view = 0;
+  if (t->ns_lookup || guest_pid_sweep_needed()) { pthread_mutex_lock(&proc_lock); guest_ns_lookup_done_locked(t); guest_pid_sweep_locked(); pthread_mutex_unlock(&proc_lock); }
   sys_path_override = NULL;  // (openat2's, for its own open only: none left by one that stopped short of it)
   if (t->fex) {
     c->x[8] = DKL_X86 + fex_call(t->fex, c->x, &c->sp);
@@ -777,6 +921,29 @@ int vm_syscall(vtask_t *t) {
       masked = 1;
     }
   }
+  if (p->pidns) {
+    // These handlers use the engine's process numbers internally. Translate the PID/TID at the ABI
+    // boundary, before any lookup can address a process outside the caller's PID namespace.
+    int which = -1, second = -1;
+    switch (nr) {
+      case 100: case 118: case 119: case 120: case 121: case 122: case 123: case 127:
+      case 155: case 156: case 261: case 270: case 271: case 274: case 275: case 434: which = 0; break;
+      case 117: which = 1; break;
+      case 154: which = 0; second = 1; break;
+      case 140: case 141: if (a[0] <= 1) which = 1; break;
+      case 30: case 31: if (a[0] == 1 || a[0] == 2) which = 1; break;
+    }
+    if (which >= 0 && (int)a[which] > 0) {
+      int global = guest_pid_global(p, (int)a[which]);
+      if (!global) { r = -ESRCH; goto call_done; }
+      a[which] = global;
+    }
+    if (second >= 0 && (int)a[second] > 0) {
+      int global = guest_pid_global(p, (int)a[second]);
+      if (!global) { r = -EPERM; goto call_done; }
+      a[second] = global;
+    }
+  }
   switch (nr) {
     case 93:  // exit: this thread
       t->exit_status = ((int)a[0] & 255) << 8;
@@ -859,6 +1026,7 @@ int vm_syscall(vtask_t *t) {
     case 222: {
       int fd = (int)a[4];
       int file = !(a[3] & 0x20);
+      if (file && vm_cgroup_fd(t, fd)) { r = -19; break; }
       if (file) {  // keep the file (including a PRIME reader) pinned until the VMA owns its backing
         pthread_mutex_lock(&proc_lock);
         fd = fd_host(p, fd);
@@ -909,10 +1077,13 @@ int vm_syscall(vtask_t *t) {
       break;
     }
     case 227: pthread_mutex_lock(&m->lock); r = mm_msync(m, a[0], a[1], (int)a[2]); pthread_mutex_unlock(&m->lock); break;
-    case 96: t->clear_tid = a[0]; r = t->tid; break;  // set_tid_address
+    case 97: r = do_unshare(t, a[0]); break;
+    case 161: case 162: r = do_set_uts(t, a[0], a[1], nr == 162); break;
+    case 268: r = do_setns(t, (int)a[0], a[1]); break;
+    case 96: t->clear_tid = a[0]; r = guest_pid_local(p, t->tid); break;  // set_tid_address
     case 99: r = robust_set(t, a[0], a[1]); break;
     case 100: r = robust_get(t, (int)a[0], a[1], a[2]); break;
-    case 172: r = p->pid; break;
+    case 172: r = guest_pid_local(p, p->pid); break;
     case 90: case 91: {  // capget, capset: the header and the data copied in and out once here, as Linux's (EFAULT
       // for either nowhere, not a fault of the engine's; another thread changing them meanwhile changes nothing)
       uint32_t hp[2], d[6] = {0};
@@ -924,6 +1095,7 @@ int vm_syscall(vtask_t *t) {
         break;
       }
       if ((int)hp[1] < 0) { r = -EINVAL; break; }
+      if (hp[1] && p->pidns) { hp[1] = (uint32_t)guest_pid_global(p, (int)hp[1]); if (!hp[1]) { r = -ESRCH; break; } }
       if (nr == 91 && hp[1] && (int)hp[1] != t->tid) { r = -EPERM; break; }  // another thread's (before its data is looked at)
       if (nr == 90) {  // a thread's, by its tid (0: the calling one's), each its own as Linux's; ESRCH for none here
         uint64_t e = 0, q = 0, i = 0;
@@ -956,10 +1128,10 @@ int vm_syscall(vtask_t *t) {
       break;
     }
     case 277: r = do_seccomp(t, (unsigned)a[0], (unsigned)a[1], a[2]); break;  // seccomp (vm/seccomp.c)
-    case 178: r = t->tid; break;
-    case 173: pthread_mutex_lock(&proc_lock); r = p->parent ? p->parent->pid : 0; pthread_mutex_unlock(&proc_lock); break;
+    case 178: r = guest_pid_local(p, t->tid); break;
+    case 173: pthread_mutex_lock(&proc_lock); r = p->parent && guest_pid_visible(p, p->parent) ? guest_pid_local_locked(p, p->parent->pid) : 0; pthread_mutex_unlock(&proc_lock); break;
     case 155: case 156: {  // getpgid, getsid
-      pthread_mutex_lock(&proc_lock); proc_t *q = a[0] ? proc_by_pid((int)a[0]) : p; r = !q ? -3 : nr == 155 ? q->pgid : q->sid; pthread_mutex_unlock(&proc_lock);
+      pthread_mutex_lock(&proc_lock); proc_t *q = a[0] ? proc_by_pid((int)a[0]) : p; r = !q ? -3 : guest_pid_local_locked(p, nr == 155 ? q->pgid : q->sid); pthread_mutex_unlock(&proc_lock);
       break;
     }
     case 154: {  // setpgid: the caller or a child of its, into a group of its session
@@ -985,7 +1157,7 @@ int vm_syscall(vtask_t *t) {
       int taken = 0;
       for (int i = 0; i < MAXPROC && !taken; i++) taken = procs[i] && procs[i]->pgid == p->pid;  // (a zombie, until reaped, too)
       if (taken) r = -1;
-      else { p->sid = p->pgid = p->pid; r = p->sid; }
+      else { p->sid = p->pgid = p->pid; r = guest_pid_local_locked(p, p->sid); }
       pthread_mutex_unlock(&proc_lock);
       break;
     }
@@ -1033,10 +1205,11 @@ int vm_syscall(vtask_t *t) {
     case 449: r = do_futex_waitv(t, a[0], (unsigned)a[1], (unsigned)a[2], a[3], (int)a[4]); break;  // (vm/futex.c)
     case 117: r = do_ptrace(t, a[0], (int)a[1], a[2], a[3]); break;  // ptrace (vm/ptrace.c)
     case 270: case 271: r = do_process_vm(t, nr == 271, (int)a[0], a[1], a[2], a[3], a[4], a[5]); break;  // process_vm_readv, _writev
-    case 217: case 218: case 219: r = -EPERM; break;  // add_key, request_key, keyctl: the kernel's keyrings, not the
-    // container's (EPERM, as Docker's default seccomp profile refuses them)
+    case 217: case 218: r = -EPERM; break;  // add_key, request_key
+    case 219: r = do_keyctl(t, a); break;
     case 234: r = vm_remap_file_pages(m, a[0], a[1], a[2], a[3]); break;  // remap_file_pages (vm/mm.c)
     case 434: r = do_pidfd_open(t, (int)a[0], (unsigned)a[1]); break;  // pidfd_open (vm/pidfd.c)
+    case 438: r = do_pidfd_getfd(t, (int)a[0], (int)a[1], (unsigned)a[2]); break;
     case 424: r = do_pidfd_send_signal(t, (int)a[0], (int)a[1], a[2], (unsigned)a[3]); break;  // pidfd_send_signal
     case 130: r = do_tkill(t, 0, (int)a[0], (int)a[1]); break;
     case 131: r = (int)a[0] <= 0 ? -EINVAL : do_tkill(t, (int)a[0], (int)a[1], (int)a[2]); break;
@@ -1419,8 +1592,8 @@ int vm_syscall(vtask_t *t) {
         if (e) { r = e; break; }
         if (!g[0]) { r = -ENOENT; break; }
         if ((int)a[0] == -100) {
-          if (p->gcwd && p->gcwd[0] == '/') strlcpy(dir, p->gcwd, sizeof dir);
-          else sys_host_to_guest(p->cwd, dir, sizeof dir);
+          if (task_fs(t)->gcwd[0] == '/') strlcpy(dir, task_fs(t)->gcwd, sizeof dir);
+          else sys_host_to_guest(task_fs(t)->cwd, dir, sizeof dir);
         } else {
           pthread_mutex_lock(&proc_lock);
           int h = fd_host(p, (int)a[0]);
@@ -1491,6 +1664,7 @@ int vm_syscall(vtask_t *t) {
       if (notify == 4) {
         pthread_mutex_lock(&proc_lock);
         int mine = 0;
+        tid = guest_pid_global_locked(p, tid);
         for (vtask_t *k = p->tasks; k; k = k->next) mine |= k->tid == tid && !k->dead;
         pthread_mutex_unlock(&proc_lock);
         if (!mine) { r = -EINVAL; break; }
@@ -1549,8 +1723,8 @@ int vm_syscall(vtask_t *t) {
     }
     case 17: {  // getcwd
       char g[4096];
-      if (p->gcwd[0] == '/') strlcpy(g, p->gcwd, sizeof g);
-      else sys_host_to_guest(p->cwd, g, sizeof g);
+      if (task_fs(t)->gcwd[0] == '/') strlcpy(g, task_fs(t)->gcwd, sizeof g);
+      else sys_host_to_guest(task_fs(t)->cwd, g, sizeof g);
       if (sys_root_view(g)) {  // (outside its root: as Linux says it, no path to be used)
         char was[4096];
         strcpy(was, g);
@@ -1582,44 +1756,12 @@ int vm_syscall(vtask_t *t) {
       r = user_write(m, a[1], o, sizeof o) ? -EFAULT : 0;
       break;
     }
-    case 51: {  // chroot: Linux's checks (the path, a directory searchable on the way, then CAP_SYS_CHROOT); the
-      // working directory stays where it is (sys/chroot.c has what a root of its own means)
-      char path[4096], h[4096], g[4096];
-      int e = user_str(m, a[0], path, sizeof path);
-      if (!e && sys_rooted() && !(e = sys_chroot_path(-100, path, 1, 0, g))) strcpy(path, g);
-      if (!e) e = perm_chdir(path, -1);
-      if (!e) e = sys_chdir_path(path, h, g);
-      if (!e && !dkl_cap(&t->caps, 18)) e = -EPERM;
-      if (!e) {
-        pthread_mutex_lock(&proc_lock);
-        strlcpy(p->root, strcmp(g, "/") ? g : "", sizeof p->root);
-        pthread_mutex_unlock(&proc_lock);
-      }
-      r = e; break;
-    }
-    case 49: case 50: {  // chdir, fchdir
-      char h[4096], g[4096];
-      if (nr == 49) {
-        char path[4096];
-        int e = user_str(m, a[0], path, sizeof path);
-        if (!e && sys_rooted() && !(e = sys_chroot_path(-100, path, 1, 0, g))) strcpy(path, g);
-        if (!e) e = perm_chdir(path, -1);  // searchable, and each directory on the way
-        if (!e) e = sys_chdir_path(path, h, g);
-        if (e) { r = e; break; }
-      } else {
-        pthread_mutex_lock(&proc_lock); int hf = fd_host(p, (int)a[0]); pthread_mutex_unlock(&proc_lock);
-        struct stat st;
-        if (hf < 0 || sys_fd_path(hf, h) < 0 || sys_fd_fstat(hf, &st)) { r = -9; break; }
-        if (!S_ISDIR(st.st_mode)) { r = -20; break; }
-        if ((r = perm_chdir(NULL, hf))) break;
-        sys_fd_place(hf, h, g, sizeof g);  // (a directory's descriptor: the place it was opened through)
-      }
-      pthread_mutex_lock(&proc_lock);  // (cwd_follow's)
-      strlcpy(p->cwd, h, sizeof p->cwd);
-      strlcpy(p->gcwd, g, sizeof p->gcwd);
-      pthread_mutex_unlock(&proc_lock);
-      r = 0; break;
-    }
+    case 39: case 40:  // umount2, mount
+      r = gm_mount(nr, a);
+      break;
+    case 41: case 49: case 50: case 51:
+      r = change_directory(t, nr, a);
+      break;
     case 23: case 24: {  // dup, dup3 (its flags and the same fd twice looked at first, as Linux's)
       if (nr == 24 && ((a[2] & ~0x80000ull) || (int)a[0] == (int)a[1])) { r = -EINVAL; break; }
       pthread_mutex_lock(&proc_lock);
@@ -1881,8 +2023,11 @@ int vm_syscall(vtask_t *t) {
         if (handled) break;
       }
       goto through;
+    case 46: case 47:  // ftruncate, fallocate of a kernfs control file
+      if (vm_cgroup_fd(t, (int)a[0])) { r = -EINVAL; break; }
+      goto through;
     case 71: case 76: case 285:  // sendfile, splice, copy_file_range from one of vm_mem_io's
-      if (vm_mem_source(t, (int)a[nr == 71 ? 1 : 0])) { r = -EINVAL; break; }
+      if (vm_mem_source(t, (int)a[nr == 71 ? 1 : 0]) || vm_cgroup_fd(t, (int)a[nr == 71 ? 0 : 2])) { r = -EINVAL; break; }
       goto through;
     case 209:  // getsockopt(SOL_SOCKET, SO_PEERCRED): the peer's credentials as dockless noted them (vm/peercred.c)
       if (a[1] == 1 && a[2] == 17) {
@@ -1978,12 +2123,12 @@ int vm_syscall(vtask_t *t) {
         pthread_mutex_unlock(&proc_lock);
         sys_pollfds = hpf;
       }
-      dkl_cwd = p->cwd;
+      dkl_cwd = task_fs(t)->cwd;
       sys_fsize = p->rlim[1][0];
       sys_xfsz = 0;
       sys_x86 = is_x86 ? m->x86 : 0;
       sys_x86_nr = is_x86 ? (int)x86_nr : -1;
-      dkl_gcwd = p->gcwd;
+      dkl_gcwd = task_fs(t)->gcwd;
       guest_io_t io;
       sys_args_t args;
       int pe = io_plan(m, nr, a, &io);
@@ -1997,7 +2142,7 @@ int vm_syscall(vtask_t *t) {
           (((args.path[1][0] == '/' || (int)saved[0] == -100) && exe_named(args.path[1], 1)) || (saved[2] & 01000))) {
         char g[4096], dir[4096], c[4096];
         if (args.path[1][0] == '/' || (int)saved[0] == -100) {
-          exe_path(p->cwd, p->gcwd, args.path[1], g, sizeof g);
+          exe_path(task_fs(t)->cwd, task_fs(t)->gcwd, args.path[1], g, sizeof g);
         } else if (!sys_fd_guest((int)a[0], dir, sizeof dir)) snprintf(g, sizeof g, "%s/%s", dir, args.path[1]);
         else g[0] = 0;
         if (g[0] && !sys_guest_canon(g, c, sizeof c)) strlcpy(g, c, sizeof g);
@@ -2047,7 +2192,7 @@ int vm_syscall(vtask_t *t) {
       if (nr == 201) peercred_listening((int)a[0], p);  // the listener's, before a connect on another vCPU can reach it
       if (nr == 115 && (a[1] & 1)) sys_cpu_now = cpu_clock_ns(t, (int)a[0]);  // (a CPU clock's, for the time left)
       int in_proc = nr == 56 && (int)a[0] >= 0 && proc_under_root((int)a[0]);  // openat relative to an open /proc/<pid>
-      if (in_proc) proc_fresh_at((int)a[0], args.path[1], !(a[2] & 0100000));  // (its file written fresh, as a lookup by /proc's path writes it)
+      if (in_proc) proc_fresh_at((int)a[0], &args, a, !(a[2] & 0100000));  // (its file written fresh, as a lookup by /proc's path writes it)
       // (a wait that can go on after an EINTR keeps its vCPU till it is asked for: nothing is done yet then)
       // (not a receive with a time limit, which would begin again, nor recvmsg, whose msghdr would be read again)
       int again = parked && (nr == 63 || nr == 65 || nr == 202 || nr == 242 || nr == 207) && !rcv_limited((int)a[0]);

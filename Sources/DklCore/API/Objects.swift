@@ -256,7 +256,10 @@ extension API {
         return [
             "ID": Store.sha256(Data(Store.home.utf8)), "Containers": cs.count, "ContainersRunning": cs.filter { $0.state == "running" }.count,
             "ContainersPaused": 0, "ContainersStopped": cs.filter { $0.state != "running" }.count, "Images": imageIDs().count, "Driver": "dockless",
-            "DriverStatus": [[String]](), "DockerRootDir": Store.home, "OperatingSystem": "dockless", "OSType": "linux", "OSVersion": "", "Architecture": "aarch64",
+            // Buildx uses this driver status value as its OCI image-import
+            // capability probe. The actual storage driver is dockless.
+            "DriverStatus": [["driver-type", "io.containerd.snapshotter.v1"]], "DockerRootDir": Store.home, "OperatingSystem": "dockless", "OSType": "linux", "OSVersion": "",
+            "Architecture": "aarch64",
             "KernelVersion": versionInfo()["KernelVersion"] ?? "", "NCPU": ncpu, "MemTotal": mem, "Name": ProcessInfo.processInfo.hostName, "ServerVersion": serverVersion,
             "Labels": [String](), "ExperimentalBuild": false, "SecurityOptions": [String](), "CgroupDriver": "none", "CgroupVersion": "2", "LoggingDriver": "json-file",
             "Plugins": ["Volume": ["local"], "Network": ["bridge", "host", "null"], "Log": ["json-file"]], "MemoryLimit": true, "SwapLimit": false,

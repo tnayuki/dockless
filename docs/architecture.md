@@ -5,6 +5,10 @@ without a Linux kernel. A macOS process, the engine, handles the programs' syste
 calls and page faults. This lets a container start without booting a guest OS,
 use files directly on the Mac and release its memory when it exits.
 
+The [Buildx docker-container driver](buildkit-native.md) uses the same engine for the
+BuildKit daemon and its child processes. Linux mount operations, namespaces and
+cgroup files are implemented in CDockless.
+
 ## From a Docker command to a process
 
 1. The Docker CLI connects to `~/.dockless/docker.sock`. With the
@@ -64,9 +68,17 @@ usual size. A client that falls so far behind that a file it had not read is gon
   The generated files in `/proc` have their own filesystem device number,
   so a walk of the root with `find / -xdev` skips the changing process tree.
   `statfs` gives `/proc` its Linux type, by which systemd tells that it is mounted.
+  Its root also has Linux's reserved procfs inode number 1. `statx` reports
+  the mount ID used by `mountinfo` and `fdinfo`.
   Following a link out of `/proc` gives the target's device number.
-  `/sys/fs/cgroup` is a [cgroup v2 mount](../Sources/CDockless/sys/cgroup.c), read-only as Docker's is,
-  with one cgroup per container. The monitor holds the [limits](usage.md#cpu-and-memory-limits) and
+  `/sys/fs/cgroup` is a [cgroup v2 mount](../Sources/CDockless/sys/cgroup.c), read-only for ordinary
+  containers. A container explicitly given `CAP_SYS_ADMIN` can create child cgroups, move guest processes
+  and delegate the `pids` controller. Membership is inherited by fork and exposed in `/proc/<pid>/cgroup`.
+  A cgroup namespace sets the root of that view and newly mounted cgroup2 filesystems. A mount retains its
+  source cgroup until it and descriptors opened through it are released. The engine enforces hierarchical
+  process and thread count limits, tracks controller delegation and implements `cgroup.kill`.
+  CPU and memory accounting covers the entire container, so nested CPU and memory limits are unavailable.
+  The monitor holds the [limits](usage.md#cpu-and-memory-limits) and
   shows them, with its throttle counters, in a file mapped afresh for each run, which the engine reads
   (and can write: the monitor never takes a limit back from it). The memory limit is the guest's RAM:
   the engine holds itself to it when it hands out 16 KiB chunks, and an allocation over it ends the
@@ -114,7 +126,10 @@ usual size. A client that falls so far behind that a file it had not read is gon
   signals the owner `F_SETOWN` gave, kept as guest ids, whoever wrote the input.
   A [pidfd](../Sources/CDockless/vm/pidfd.c) keeps the identity of the process or
   thread it was opened for. `PIDFD_GET_INFO` can return its wait status even
-  after the process has been reaped.
+  after the process has been reaped. `pidfd_getfd` shares a target descriptor
+  with a caller that has ptrace attach access to it. A sealed memfd can be
+  executed through its procfs link, and the executable remains available
+  through `/proc/<pid>/exe` after its close-on-exec descriptor is closed.
 
 An anonymous pipe starts with 64 KiB. `F_SETPIPE_SZ` can grow one made by
 the guest up to the 1 MiB in `/proc/sys/fs/pipe-max-size`. The [queue used
@@ -132,6 +147,11 @@ registrations for that pipe share the announcement. Pipe edges and one-shot
 registrations have a new kqueue token each time they are armed, even when
 their user data stays the same. A one-shot event consumes the read and write
 filters together.
+For named FIFO readers, `FIONREAD` supplies the byte count because Darwin's
+`st_size` is zero. When the last writer of a container-private FIFO closes,
+epoll also queues a kqueue user event for a hangup; Darwin's FIFO filter would
+otherwise miss the transition to EOF. Local queued descriptor rights retain
+an open writer until they are received or discarded.
 
 For `IPV6_ADDRFORM` on a connected IPv4-mapped socket, the engine retains the
 host connection and translates the addresses and socket family seen by the guest.
@@ -157,6 +177,13 @@ The [engine](../Sources/CDockless/sys/inflight.c) therefore keeps a duplicate of
 message carries. It adds the reading end of a pipe to the message as a receipt, which the receiving
 engine takes off, and closes the duplicates once that end is closed: at the receipt of the message,
 or when the kernel drops it with its queue.
+
+On connected Unix sockets within an engine, the same receipt keeps references to
+guest mounts and private FIFO writers alive. The receiver inherits the mount
+identity and its restrictions even if the sender closed the file or detached the
+mount before receipt. A guest mount belongs to one engine. Sending a descriptor
+opened through it to a different engine or an explicitly addressed datagram
+destination returns `EOPNOTSUPP`.
 
 Two cases are left as macOS has them. A socket sent to a Mac program is not held, as the program
 would see the receipt. Neither is a socket sent into its own queue, which would never go. Sockets
@@ -191,8 +218,9 @@ Executables and libraries can share the same pages across containers through the
 Mac's page cache. ELF files and files of at least 1 MiB get their own 16 KiB pages.
 
 Each container has a writable directory over its image. The first write or
-metadata change copies an image entry into that directory. A whiteout hides a
-deleted entry. Bind mounts use the original Mac files. A mount's source can hold
+metadata change copies an image entry into that directory. An `O_PATH` descriptor
+for a FIFO in a name store retains its inode via a private hardlink without
+opening a reader or writer. A whiteout hides a deleted entry. Bind mounts use the original Mac files. A mount's source can hold
 the container's own root, as `-v ~:/home/me` does. A root file then has two guest
 paths: the engine reports the one it was reached by, or the root's when it does
 not know, and the mount's read-only option applies only through the mount. See

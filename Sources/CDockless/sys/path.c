@@ -476,7 +476,7 @@ int resolve_at(const char *base_host, const char *guest, char *out, int follow, 
 // them says only that path: the place it was opened through is kept by its host number (for such a
 // directory only, with the path it had then: a descriptor whose path has changed since, or a number
 // used again for another file, goes by its path again)
-#define FDPLACES 65536  // host fds (vm/'s MAXHOSTFD)
+#define FDPLACES (VFD_BASE + 65536)  // host fds and image directory descriptors
 static struct { char *g, *h; } fdplace[FDPLACES];
 static os_unfair_lock fdplace_lock = OS_UNFAIR_LOCK_INIT;
 static int mount_aliased(const char *host) {
@@ -500,6 +500,27 @@ static void place_set(int h, char *g, char *hp) {
   fdplace[h].g = g; fdplace[h].h = hp;
   os_unfair_lock_unlock(&fdplace_lock);
   free(og); free(oh);
+}
+void gm_place(int h, const char *g) {
+  char hp[4096];
+  if (h < 0 || h >= FDPLACES || !*g || sys_fd_path(h, hp)) return;
+  char *place = strdup(g), *host = strdup(hp);
+  if (!place || !host) { free(place); free(host); return; }
+  size_t n = strlen(place);
+  while (n > 1 && place[n - 1] == '/') place[--n] = 0;
+  place_set(h, place, host);
+}
+// MS_MOVE changes the guest prefix, while the host object and its path stay put.
+void gm_move_place(int h, const char *from, const char *to) {
+  if ((unsigned)h >= FDPLACES) return;
+  os_unfair_lock_lock(&fdplace_lock);
+  char *g = fdplace[h].g, *updated = NULL;
+  size_t len = strlen(from);
+  if (g && !strncmp(g, from, len) && (!g[len] || g[len] == '/') && asprintf(&updated, "%s%s", to, g + len) >= 0) {
+    fdplace[h].g = updated;
+    free(g);
+  }
+  os_unfair_lock_unlock(&fdplace_lock);
 }
 void sys_fd_place_note(int h, const char *host, const char *g) {
   if (h < 0 || h >= FDPLACES || !nmnt || !mount_aliased(host)) return;
@@ -556,10 +577,12 @@ void node_fd_copy(int to, int from) {
 void node_fd_clear(int fd) { if (node_fd(fd, NULL, NULL, 0)) node_fd_set(fd, NULL); }
 
 void sys_fd_place_clear(int h) {
+  gm_close(h);
   node_fd_clear(h);
   if (h >= 0 && h < FDPLACES && __atomic_load_n(&fdplace[h].g, __ATOMIC_RELAXED)) place_set(h, NULL, NULL);
 }
 void sys_fd_place_copy(int to, int from) {
+  gm_dup(to, from);
   node_fd_copy(to, from);
   if (to < 0 || to >= FDPLACES || from < 0 || from >= FDPLACES || !__atomic_load_n(&fdplace[from].g, __ATOMIC_RELAXED)) return;
   os_unfair_lock_lock(&fdplace_lock);
@@ -627,6 +650,11 @@ void sys_fd_place(int h, const char *hp, char *out, size_t n) {
     os_unfair_lock_lock(&fdplace_lock);
     int ok = fdplace[h].g && !strcmp(fdplace[h].h, hp);
     if (ok) strlcpy(out, fdplace[h].g, n);
+    else if (fdplace[h].g && gm_fd(h, 1)) {
+      // Never reveal the internal tmpfs mount prefix through a renamed or unlinked file.
+      snprintf(out, n, "%s (deleted)", fdplace[h].g);
+      ok = 1;
+    }
     else if (fdplace[h].g) {  // (renamed since: its path now in the mount it was opened through)
       char g[4096];
       for (int k = rootlen ? -1 : 0; k < nmnt && !ok; k++)
@@ -1011,6 +1039,43 @@ int sys_host_ours(const char *host) {
   return !strncmp(host, root, rootlen) && (host[rootlen] == '/' || host[rootlen] == 0);
 }
 
+// A copy-up and linkat of an unnamed tmpfs file must publish by rename on the destination
+// volume. If the per-user temporary directory is elsewhere, make a private sibling off the
+// guest tree before sandboxing. The sandbox only grants the new directory, never its parent.
+static struct { dev_t dev; char path[PATH_MAX]; } stages[65];  // root and at most 64 launch mounts
+static int nstages;
+static void stage_cleanup(void) {
+  for (int i = 0; i < nstages; i++) rmdir(stages[i].path);
+}
+static void stage_volume(const char *dir, dev_t home) {
+  struct stat st, parent;
+  if (stat(dir, &st) || st.st_dev == home) return;
+  for (int i = 0; i < nstages; i++) if (stages[i].dev == st.st_dev) return;
+  char *path = stages[nstages].path;
+  if (strlcpy(path, dir, PATH_MAX) >= PATH_MAX) return;
+  do {
+    char *cut = strrchr(path, '/');
+    if (!cut || cut == path) return;
+    *cut = 0;
+  } while (sys_host_ours(path) || ov_tree_of_host(path, NULL));
+  if (stat(path, &parent) || parent.st_dev != st.st_dev) return;
+  if (strlcat(path, "/.dockless-stage.XXXXXX", PATH_MAX) + 32 >= PATH_MAX || !mkdtemp(path)) return;
+  stages[nstages++].dev = st.st_dev;
+}
+void sys_stage_prepare(const char *rootdir) {
+  const char *home = sys_private_dir();
+  struct stat st;
+  if (!home || stat(home, &st)) return;
+  if (sys_ov_on() && !sys_ns_on()) stage_volume(rootdir, st.st_dev);
+  for (int i = 0; i < 64 && tmpfs_host(i); i++) stage_volume(tmpfs_host(i), st.st_dev);
+  if (nstages) atexit(stage_cleanup);
+}
+const char *sys_stage_path(int i) { return (unsigned)i < (unsigned)nstages ? stages[i].path : NULL; }
+const char *sys_stage_for(dev_t dev) {
+  for (int i = 0; i < nstages; i++) if (stages[i].dev == dev) return stages[i].path;
+  return sys_private_dir();
+}
+
 // whether a mount's place is guest path g (canonical) itself
 int sys_mount_point(const char *g) {
   for (int k = 0; k < nmnt; k++) if (!strcmp(mnts[k].guest, g)) return 1;
@@ -1322,6 +1387,7 @@ int in_host_mount(const char *path, int fd) {
   return 0;
 }
 int fd_read_only(int fd) {
+  if (gm_fd(fd, 0) & 1) return 1;
   if (!nmnt && !cgroup_made()) return 0;
   char h[4096];
   if (fcntl(fd, F_GETPATH, h) < 0) return 0;
@@ -1358,7 +1424,15 @@ void host_to_guest(const char *host, char *out, size_t n) {
     return;
   }
   if (pl && !strncmp(host, proc_dir, pl) && under(host + pl, "-cgroup")) { snprintf(out, n, "/sys/fs%s", host + pl + 7); return; }
-  if (pl && !strncmp(host, proc_dir, pl) && (!host[pl] || host[pl] == '/')) { snprintf(out, n, "/proc%s", host + pl); return; }
+  if (pl && !strncmp(host, proc_dir, pl) && (!host[pl] || host[pl] == '/')) {
+    const char *rel = host + pl;
+    if (!strncmp(rel, "/.pidns-", 8)) {
+      const char *end = rel + 8;
+      while (*end >= '0' && *end <= '9') end++;
+      if (!*end || *end == '/') rel = end;
+    }
+    snprintf(out, n, "/proc%s", rel); return;
+  }
   int t = sys_ns_on() && ov_ntrees ? ov_tree_of_host(host, NULL) : 0;
   size_t hl = t ? strlen(ov_tree_host(t, NULL)) : rootlen;
   if (sys_ns_on() && (t || !strncmp(host, root, rootlen)) && !strncmp(host + hl, "/data/", 6)) {

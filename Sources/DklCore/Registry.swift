@@ -49,6 +49,11 @@ public enum Registry {
         private(set) var status = 0
         private(set) var challenge = ""
         private(set) var lastModified: String?
+        private(set) var location: String?
+        private(set) var contentType: String?
+        private(set) var link: String?
+        private(set) var responseURL: URL?
+        var protectAuthorization = false
         var plainHTTP = false  // http:// too (ADD's URLs), never from https to http
         var loopbackOnly = false  // a registry on loopback: plain HTTP only while it stays there
         var followRedirects = true
@@ -79,6 +84,7 @@ public enum Registry {
             c.httpAdditionalHeaders = ["User-Agent": "dockless/0.1"]
             c.urlCache = nil
             c.httpCookieStorage = nil
+            c.urlCredentialStorage = nil
             return URLSession(configuration: c, delegate: Router(), delegateQueue: nil)
         }()
 
@@ -99,7 +105,11 @@ public enum Registry {
                 _ s: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse, newRequest request: URLRequest,
                 completionHandler: @escaping (URLRequest?) -> Void
             ) {
-                completionHandler(get(task)?.redirect(from: task.currentRequest, to: request))
+                let g = get(task)
+                // The response identifies the origin which produced the redirect.
+                // Do not assume the task's currentRequest still names that origin.
+                let old = g?.protectAuthorization == true ? response.url.map { URLRequest(url: $0) } : task.currentRequest
+                completionHandler(g?.redirect(from: old, to: request))
             }
             func urlSession(_ s: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
                 let g = get(task)
@@ -114,6 +124,10 @@ public enum Registry {
             status = h.statusCode
             challenge = h.value(forHTTPHeaderField: "WWW-Authenticate") ?? ""
             lastModified = h.value(forHTTPHeaderField: "Last-Modified")
+            location = h.value(forHTTPHeaderField: "Location")
+            contentType = h.value(forHTTPHeaderField: "Content-Type")
+            link = h.value(forHTTPHeaderField: "Link")
+            responseURL = h.url
             if status == 206 && from == 0 {  // (part of it, not asked for: refused before its body)
                 failed = true
                 return false
@@ -189,6 +203,7 @@ public enum Registry {
             redirects += 1
             guard followRedirects, redirects <= 5, new.url?.scheme == "https" || (plainHTTP && new.url?.scheme == "http" && old?.url?.scheme == "http") else { return nil }
             if loopbackOnly && new.url?.scheme == "http" && !Store.Ref.isLoopback(new.url?.host ?? "") { return nil }
+            if protectAuthorization && (new.url?.user != nil || new.url?.password != nil || new.url?.fragment != nil) { return nil }
             var r = new
             if new.url?.host != old?.url?.host || new.url?.port != old?.url?.port || new.url?.scheme != old?.url?.scheme {
                 r.setValue(nil, forHTTPHeaderField: "Authorization")
@@ -232,10 +247,11 @@ public enum Registry {
         return fields
     }
 
-    static func fetchToken(_ challenge: String) -> String? {
+    static func fetchToken(_ challenge: String, scope: String? = nil, followRedirects: Bool = true) -> String? {
         guard let fields = bearerFields(challenge), let realm = fields["realm"], realm.hasPrefix("https://"), var u = URLComponents(string: realm) else { return nil }
-        u.queryItems = [URLQueryItem(name: "service", value: fields["service"] ?? ""), URLQueryItem(name: "scope", value: fields["scope"] ?? "")]
+        u.queryItems = [URLQueryItem(name: "service", value: fields["service"] ?? ""), URLQueryItem(name: "scope", value: scope ?? fields["scope"] ?? "")]
         let g = Get(.memory)
+        g.followRedirects = followRedirects
         guard let url = u.url?.absoluteString, g.run(url, authorization: nil, accept: nil) == 200,
             let j = try? JSONSerialization.jsonObject(with: g.body) as? [String: Any],
             let t = (j["token"] as? String) ?? (j["access_token"] as? String),
@@ -248,11 +264,19 @@ public enum Registry {
     final class Client {
         let ref: Store.Ref
         private var authorization: String?
-        private let authorize: ((String) throws -> String)?
+        private let authorize: ((String, URL) throws -> String)?
+        private var authorizationOrigin: URL?
         var plain = false  // a loopback registry that did not answer HTTPS: plain HTTP from then on
         init(_ ref: Store.Ref, authorize: ((String) throws -> String)? = nil) {
             self.ref = ref
-            self.authorize = authorize
+            self.authorize = authorize.map { callback in { challenge, _ in try callback(challenge) } }
+        }
+
+        init(_ ref: Store.Ref, session: BuildStream) {
+            self.ref = ref
+            self.authorize = { challenge, origin in
+                try RegistrySessionAuth.authorization(challenge, reference: ref, origin: origin, session: session, pullOnly: true)
+            }
         }
 
         // file: where the content goes, holding from.offset bytes of it already (hashed into from.hasher); a
@@ -268,8 +292,16 @@ public enum Registry {
                 let n = Get(file.map { .file($0) } ?? .memory, limit: limit, from: have.flatMap { $0.offset > 0 ? $0 : nil })
                 n.plainHTTP = ref.loopback
                 n.loopbackOnly = ref.loopback
+                n.protectAuthorization = authorize != nil
                 g = n
-                return n.run(u, authorization: authorization, accept: accept)
+                var header = authorization
+                if authorize != nil {
+                    guard let request = URL(string: u), let origin = URL(string: address(ref.base)), BuildHTTP.sameOrigin(request, origin) else {
+                        throw Failure("invalid registry request origin")
+                    }
+                    if let authorizationOrigin, !BuildHTTP.sameOrigin(request, authorizationOrigin) { header = nil }
+                }
+                return n.run(u, authorization: header, accept: accept)
             }
             func address(_ u: String) -> String { plain && u.hasPrefix("https://") ? "http://" + u.dropFirst(8) : u }
             // Four failures in a row end it. One that took a file further than it has been does not count (the
@@ -285,14 +317,20 @@ public enum Registry {
                     furthest = 0
                     st = try fetch(address(url))
                 }
-                if st == 0 && ref.loopback && !plain {
+                if st == 0 && ref.loopback && !plain && (authorize == nil || authorization == nil) {
                     plain = true
                     st = try fetch(address(url))
                 }
                 if st == 401 && !authorized {  // a token on the first 401, then the same fetch again, its file as it is
                     authorized = true
                     if let authorize {
-                        authorization = try authorize(g!.challenge)
+                        // Blob redirects may end at storage hosts. A 401 from one of
+                        // those hosts must never trigger the requesting client's registry auth.
+                        guard let origin = URL(string: address(ref.base)), let reply = g!.responseURL, BuildHTTP.sameOrigin(reply, origin) else {
+                            return g!
+                        }
+                        authorization = try authorize(g!.challenge, origin)
+                        authorizationOrigin = origin
                     } else if let token = Registry.fetchToken(g!.challenge) {
                         authorization = "Bearer " + token
                     } else {
@@ -418,7 +456,8 @@ public enum Registry {
 
     // Policy checks need the digest of the manifest (or index) named by the
     // client, and must not move a local tag before the decision is known.
-    static func resolveImage(_ refstr: String, arch want: String?) throws -> (id: String, dir: String, digest: String) {
+    static func resolveImage(_ refstr: String, arch want: String?, session: BuildStream? = nil) throws -> (id: String, dir: String, digest: String, manifest: String) {
+        if session != nil { try RegistrySessionAuth.validateReference(refstr) }
         sweep()
         var ref = Store.Ref(refstr)
         // The upstream integration mirror serves pinned Docker Hub tags. Keep
@@ -431,16 +470,18 @@ public enum Registry {
             if let pin = pins[want.map { "\($0)/" + key } ?? key] {
                 let target = Store.Ref(pin)
                 guard target.registry == ref.registry, Store.validDigest(target.tag) else { throw Failure("invalid test image pin") }
+                if session != nil { try RegistrySessionAuth.validateReference(pin) }
                 ref = target
             }
         }
-        let c = Client(ref)
+        let c = session.map { Client(ref, session: $0) } ?? Client(ref)
         var g = try c.get("\(ref.base)/v2/\(ref.repo)/manifests/\(ref.tag)", accept: acceptAny)
         guard g.status == 200 else { throw Failure("\(refstr): manifest request failed (HTTP \(g.status))") }
         if ref.tag.hasPrefix("sha256:") && !(Store.validDigest(ref.tag) && Store.sha256(g.body) == ref.tag.dropFirst(7)) {
             throw Failure("\(refstr): manifest digest mismatch")
         }
         let digest = "sha256:" + Store.sha256(g.body)
+        var selected = digest
         guard var m = try? JSONSerialization.jsonObject(with: g.body) as? [String: Any] else { throw Failure("\(refstr): unreadable manifest") }
         var allowed = want.map { [$0] } ?? arches  // what the image's config may say it is
         if let list = m["manifests"] as? [[String: Any]] {  // an index: the architecture asked for, else in preference order
@@ -459,6 +500,7 @@ public enum Registry {
             }
             allowed = [((entry?["platform"] as? [String: Any])?["architecture"] as? String) ?? ""]
             guard Store.validDigest(pick) else { throw Failure("\(refstr): bad manifest digest") }
+            selected = pick
             g = try c.get("\(ref.base)/v2/\(ref.repo)/manifests/\(pick)", accept: acceptAny, limit: Registry.size(entry))
             guard g.status == 200 else { throw Failure("\(refstr): manifest request failed (HTTP \(g.status))") }
             guard Store.sha256(g.body) == pick.dropFirst(7) else { throw Failure("\(refstr): manifest digest mismatch") }
@@ -493,7 +535,7 @@ public enum Registry {
                 try pullLayers(c, dir: dir, cfg: cfg, cfgSize: Registry.size(cfgDesc), digests: digests.map { $0! }, sizes: sizes, arches: allowed)
             }
         }
-        return (id, dir, digest)
+        return (id, dir, digest, selected)
     }
 
     // the image as layers (Layers, CDockless's sys/index.c): each layer read once as it is, its files'
@@ -563,12 +605,20 @@ public enum Registry {
     }
 
     // the image's directory, pulled first if it is not here
-    static func image(_ ref: String, arch: String? = nil) throws -> String {
+    static func image(_ ref: String, arch: String? = nil, session: BuildStream? = nil) throws -> String {
+        if session != nil { try RegistrySessionAuth.validateReference(ref) }
         // the tag's image, or, for an architecture, the one a pull for it left (the tag maybe moved to
         // another's since): none to pull then
         if let d = arch.map({ Store.imageDir(ref, arch: $0) }) ?? Store.imageDir(ref) { return d }
         // the image the pull checked, not what the tag names now (another pull may have moved it)
-        let d = "\(Store.home)/i/\(try pull(ref, arch: arch))"
+        let d: String
+        if let session {
+            let resolved = try resolveImage(ref, arch: arch, session: session)
+            Store.setRef(ref, resolved.id, arch: Store.arch(ofImage: resolved.dir), digest: resolved.digest)
+            d = resolved.dir
+        } else {
+            d = "\(Store.home)/i/\(try pull(ref, arch: arch))"
+        }
         guard Store.isImage(d) else { throw Failure("\(ref): no such image") }
         return d
     }

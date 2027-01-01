@@ -97,7 +97,7 @@ int pgrp_orphaned(int pgid) {
 // the parent hears of a stop or a continue by SIGCHLD, unless it asked not to (SA_NOCLDSTOP)
 static void tell_parent(proc_t *p) {
   if (p->stopped && pt_by_parent_locked(p)) return;  // (its tracer: told by each thread's own stop)
-  struct sinfo si = {p->stopped ? 5 : 6, p->pid, (int32_t)p->ids.r_uid, p->stopped ? p->stop_sig : 18, 0};  // CLD_STOPPED, CLD_CONTINUED
+  struct sinfo si = {p->stopped ? 5 : 6, guest_pid_local_locked(p->parent, p->pid), (int32_t)p->ids.r_uid, p->stopped ? p->stop_sig : 18, 0};  // CLD_STOPPED, CLD_CONTINUED
   if (p->parent && !p->parent->zombie && !(p->parent->act[17].flags & 1)) signal_proc_from(p->parent, 17, &si);
   pthread_cond_broadcast(&proc_cond);
 }

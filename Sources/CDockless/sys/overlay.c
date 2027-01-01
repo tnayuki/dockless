@@ -601,6 +601,12 @@ static void ov_proc_link(char *path, int follow) {
   const char *p = strchr(path + 6, '/');
   if (!p) return;
   p++;
+  if (!strncmp(p, "task/", 5)) {
+    const char *tid = p + 5;
+    size_t digits = strspn(tid, "0123456789");
+    if (!digits || tid[digits] != '/') return;
+    p = tid + digits + 1;
+  }
   size_t n = !strncmp(p, "exe", 3) || !strncmp(p, "cwd", 3) ? 3 : !strncmp(p, "root", 4) ? 4 : !strncmp(p, "fd/", 3) ? 3 + strspn(p + 3, "0123456789") : 0;
   if (!n || (p[n] && p[n] != '/') || (n == 3 && p[0] == 'f')) return;
   if (!p[n] && !follow) return;
@@ -613,10 +619,12 @@ static void ov_proc_link(char *path, int follow) {
   t[k] = 0;
   // an open file with no name left (unlinked, an O_TMPFILE's, a memfd): the link kept, for the file itself (its
   // text is no path; O_CREAT would make a file by it); a device node's too, whatever has its path now
-  if (p[0] == 'f' && !p[n] && !proc_path(lp, host, 1) && !strncmp(host, "/dev/fd/", 8)) {
+  if ((p[0] == 'f' || p[0] == 'e') && !p[n] && !proc_path(lp, host, 1) && !strncmp(host, "/dev/fd/", 8)) {
     static const char gone[] = " (deleted)";
     struct stat st;
-    if (node_fd(atoi(host + 8), NULL, NULL, 0)) return;
+    // A guest mount can have moved, detached or been covered since open. Its old guest path
+    // must not be looked up in the caller's current mount table or in the underlying layers.
+    if (gm_fd(atoi(host + 8), 1) || node_fd(atoi(host + 8), NULL, NULL, 0)) return;
     if (!fstat(atoi(host + 8), &st) && S_ISREG(st.st_mode) &&
         (!st.st_nlink || ((size_t)k > sizeof gone - 1 && !strcmp(t + k - (sizeof gone - 1), gone)))) return;
   }
@@ -630,7 +638,15 @@ static void ov_proc_link(char *path, int follow) {
 // path (a directory: its path; not followed: the link)
 static int ov_dev_fd(char *path, int follow, struct ovr *o) {
   size_t at = !strncmp(path, "/dev/fd/", 8) ? 8 : !strncmp(path, "/proc/self/fd/", 14) ? 14 : 0;
-  if (!at) return 0;
+  if (!at) {
+    // A numeric /proc/<pid>/fd directory (including an open dirfd of it) also
+    // resolves directly to a virtual descriptor when it holds one.
+    const char *fd = !strncmp(path, "/proc/", 6) ? strstr(path + 6, "/fd/") : NULL;
+    if (!follow || !fd || !fd[4] || fd[4 + strspn(fd + 4, "0123456789")]) return 0;
+    char host[4096];
+    if (proc_path(path, host, 1) || strncmp(host, "/dev/fd/", 8)) return 0;
+    return vfd_entry(atoi(host + 8), o);
+  }
   size_t k = strspn(path + at, "0123456789");
   if (!k || path[at + k]) return 0;
   int h = host_fd(atoi(path + at));
@@ -905,7 +921,7 @@ static int ns_create_at(struct ovr *o, uint32_t mode, uint64_t rdev, const char 
   uint32_t u = fsuid, g = fsgid, ng = IDS->ngroups, groups[DKL_NGROUPS];
   memcpy(groups, IDS->groups, ng * sizeof *groups);
   pthread_mutex_unlock(&dkl_ids_mu);
-  if (!S_ISLNK(mode)) mode = (mode & S_IFMT) | (mode & 07777 & ~(uint32_t)__atomic_load_n(&ov_umask, __ATOMIC_RELAXED));
+  if (!S_ISLNK(mode)) mode = (mode & S_IFMT) | (mode & 07777 & ~(uint32_t)__atomic_load_n(guest_umask(), __ATOMIC_RELAXED));
   else mode = S_IFLNK | 0777;
   if ((ps.st_mode & S_ISGID) && !S_ISLNK(mode)) {
     uint32_t own = g;
@@ -1094,7 +1110,8 @@ static int copy_up_locked(const char *c, size_t n) {
   if (S_ISDIR(mode)) r = mkdir(h, 0700) && errno != EEXIST ? -lerr(errno) : 0;
   else if (S_ISREG(mode)) {  // made whole aside (dockless's private directory: the same volume), then put in place
     char tmp[1100];
-    const char *pd = sys_private_dir();
+    struct stat rs;
+    const char *pd = stat(root, &rs) ? NULL : sys_stage_for(rs.st_dev);
     snprintf(tmp, sizeof tmp, "%s/copyup.XXXXXX", pd ? pd : "/nonexistent");
     int fd = mkstemp(tmp);
     if (fd < 0) r = -lerr(errno);

@@ -27,6 +27,7 @@
 typedef struct ipcmsg { struct ipcmsg *next; int64_t type; size_t len; char data[]; } msg_t;
 typedef struct {
   struct iperm perm;
+  uint64_t ns;
   msg_t *head, *tail;
   uint64_t bytes, num, qbytes;
   int lspid, lrpid;
@@ -36,6 +37,7 @@ typedef struct {
 typedef struct { int16_t val; int pid; } sem_t_;
 typedef struct {
   struct iperm perm;
+  uint64_t ns;
   int nsems;
   int64_t otime, ctime;
   sem_t_ *sems;
@@ -142,7 +144,7 @@ static msq_t *msq_get(int id) {
   if (id < 0) return NULL;
   int slot = id % SEQ_MUL;
   msq_t *q = slot < IPC_MNI ? msqs[slot] : NULL;
-  return q && q->perm.seq == (uint16_t)(id / SEQ_MUL) ? q : NULL;
+  return q && q->ns == ipc_namespace() && q->perm.seq == (uint16_t)(id / SEQ_MUL) ? q : NULL;
 }
 static void msq_free(int slot) {
   msq_t *q = msqs[slot];
@@ -159,7 +161,7 @@ int64_t do_msgget(int key, int flg) {
   for (int k = 0; k < IPC_MNI; k++) {
     if (!msqs[k]) { if (free_slot < 0) free_slot = k; continue; }
     used++;
-    if (key && msqs[k]->perm.key == key) found = k;
+    if (msqs[k]->ns == ipc_namespace() && key && msqs[k]->perm.key == key) found = k;
   }
   if (found >= 0) {
     if ((flg & 01000) && (flg & 02000)) r = -EEXIST;
@@ -172,6 +174,7 @@ int64_t do_msgget(int key, int flg) {
     else {
       free_slot = ipc_cycle_slot(&msq_cyc, IPC_MNI, msq_busy);
       ipc_perm_new(&q->perm, key, flg, msq_cyc.seq);
+      q->ns = ipc_namespace();
       q->qbytes = MSGMNB;
       q->ctime = time(NULL);
       msqs[free_slot] = q;
@@ -288,7 +291,7 @@ int64_t do_msgctl(int id, int cmd, uint64_t buf) {
     pthread_mutex_lock(&ipc_lock);
     int top = 0, used = 0;
     uint64_t msgs = 0, bytes = 0;
-    for (int k = 0; k < IPC_MNI; k++) if (msqs[k]) { top = k; used++; msgs += msqs[k]->num; bytes += msqs[k]->bytes; }
+    for (int k = 0; k < IPC_MNI; k++) if (msqs[k] && msqs[k]->ns == ipc_namespace()) { top = k; used++; msgs += msqs[k]->num; bytes += msqs[k]->bytes; }
     pthread_mutex_unlock(&ipc_lock);
     int32_t info[8] = {cmd == 12 ? used : MSGMNB * IPC_MNI / 1024, cmd == 12 ? (int32_t)msgs : MSGMNB, MSGMAX, MSGMNB, IPC_MNI, 16,
                        cmd == 12 ? (int32_t)bytes : MSGMNB, 0xffff};
@@ -301,6 +304,7 @@ int64_t do_msgctl(int id, int cmd, uint64_t buf) {
   if (cmd == 11 || cmd == 13) {  // MSG_STAT, MSG_STAT_ANY: id a slot
     slot = id;
     q = id >= 0 && id < IPC_MNI ? msqs[id] : NULL;
+    if (q && q->ns != ipc_namespace()) q = NULL;
   } else {
     q = msq_get(id);
     slot = id >= 0 ? id % SEQ_MUL : -1;
@@ -312,7 +316,7 @@ int64_t do_msgctl(int id, int cmd, uint64_t buf) {
     ipc_perm_out(d, &q->perm);
     *(int64_t *)(d + 48) = q->stime; *(int64_t *)(d + 56) = q->rtime; *(int64_t *)(d + 64) = q->ctime;
     *(uint64_t *)(d + 72) = q->bytes; *(uint64_t *)(d + 80) = q->num; *(uint64_t *)(d + 88) = q->qbytes;
-    *(int32_t *)(d + 96) = q->lspid; *(int32_t *)(d + 100) = q->lrpid;
+    *(int32_t *)(d + 96) = guest_pid_local_current(q->lspid); *(int32_t *)(d + 100) = guest_pid_local_current(q->lrpid);
     int qid = id_of(slot, q->perm.seq);  // (under the lock: an IPC_RMID may free q once it is let go)
     pthread_mutex_unlock(&ipc_lock);
     if (copy_to_guest(buf, d, sizeof d)) return -EFAULT;
@@ -345,7 +349,7 @@ static semset_t *set_get(int id) {
   if (id < 0) return NULL;
   int slot = id % SEQ_MUL;
   semset_t *s = slot < IPC_MNI ? sets[slot] : NULL;
-  return s && s->perm.seq == (uint16_t)(id / SEQ_MUL) ? s : NULL;
+  return s && s->ns == ipc_namespace() && s->perm.seq == (uint16_t)(id / SEQ_MUL) ? s : NULL;
 }
 static void set_free(int slot) {
   for (undo_t **pp = &undos; *pp;) {
@@ -384,7 +388,7 @@ int64_t do_semget(int key, int nsems, int flg) {
   for (int k = 0; k < IPC_MNI; k++) {
     if (!sets[k]) { if (free_slot < 0) free_slot = k; continue; }
     used++;
-    if (key && sets[k]->perm.key == key) found = k;
+    if (sets[k]->ns == ipc_namespace() && key && sets[k]->perm.key == key) found = k;
   }
   if (found >= 0) {
     if ((flg & 01000) && (flg & 02000)) r = -EEXIST;
@@ -400,6 +404,7 @@ int64_t do_semget(int key, int nsems, int flg) {
     else {
       free_slot = ipc_cycle_slot(&set_cyc, IPC_MNI, set_busy);
       ipc_perm_new(&s->perm, key, flg, set_cyc.seq);
+      s->ns = ipc_namespace();
       s->nsems = nsems;
       s->ctime = time(NULL);
       sets[free_slot] = s;
@@ -488,7 +493,7 @@ int64_t do_semctl(int id, int semnum, int cmd, uint64_t arg) {
   if (cmd == 3 || cmd == 19) {  // IPC_INFO, SEM_INFO: struct seminfo; the highest slot in use
     pthread_mutex_lock(&ipc_lock);
     int top = 0, used = 0, total = 0;
-    for (int k = 0; k < IPC_MNI; k++) if (sets[k]) { top = k; used++; total += sets[k]->nsems; }
+    for (int k = 0; k < IPC_MNI; k++) if (sets[k] && sets[k]->ns == ipc_namespace()) { top = k; used++; total += sets[k]->nsems; }
     pthread_mutex_unlock(&ipc_lock);
     int32_t info[10] = {IPC_MNI, IPC_MNI, SEMMSL * IPC_MNI, IPC_MNI, SEMMSL, SEMOPM, SEMOPM, cmd == 19 ? used : 16, SEMVMX,
                         cmd == 19 ? total : SEMVMX};
@@ -501,6 +506,7 @@ int64_t do_semctl(int id, int semnum, int cmd, uint64_t arg) {
   if (cmd == 18 || cmd == 20) {  // SEM_STAT, SEM_STAT_ANY: id a slot
     slot = id;
     s = id >= 0 && id < IPC_MNI ? sets[id] : NULL;
+    if (s && s->ns != ipc_namespace()) s = NULL;
   } else {
     s = set_get(id);
     slot = id >= 0 ? id % SEQ_MUL : -1;
@@ -534,7 +540,7 @@ int64_t do_semctl(int id, int semnum, int cmd, uint64_t arg) {
     case 11: case 12: case 14: case 15: {  // GETPID, GETVAL, GETNCNT, GETZCNT
       if ((r = ipc_perms(&s->perm, 0444))) break;
       if (semnum < 0 || semnum >= s->nsems) { r = -EINVAL; break; }
-      if (cmd == 11) r = s->sems[semnum].pid;
+      if (cmd == 11) r = guest_pid_local_current(s->sems[semnum].pid);
       else if (cmd == 12) r = s->sems[semnum].val;
       else for (waiter_t *w = waiters; w; w = w->next) r += w->table == T_SEM && w->slot == slot && w->semnum == semnum && w->zero == (cmd == 15);
       break;
@@ -633,6 +639,7 @@ typedef struct pmsg { struct pmsg *next; unsigned prio; size_t len; char data[];
 typedef struct mq {
   struct mq *next;
   char name[256];
+  uint64_t ns;
   int unlinked, refs;  // refs: descriptors open on it
   uint32_t uid, gid, mode;
   long maxmsg, msgsize, cur;
@@ -664,7 +671,7 @@ static void mq_unnotify(mq_t *q, int woken) {
 // ipc_lock held: a process's mq_notify registrations dropped as it ends
 static void mq_exit(proc_t *p) { for (mq_t *q = mqs; q; q = q->next) if (q->notify_pid == p->pid) mq_unnotify(q, 0); }
 
-static mq_t *mq_named(const char *n) { for (mq_t *q = mqs; q; q = q->next) if (!q->unlinked && !strcmp(q->name, n)) return q; return NULL; }
+static mq_t *mq_named(const char *n) { for (mq_t *q = mqs; q; q = q->next) if (!q->unlinked && q->ns == ipc_namespace() && !strcmp(q->name, n)) return q; return NULL; }
 static mqd_t_ *mqd_of(int h) { for (mqd_t_ *d = mqds; d; d = d->next) if (d->h == h) return d; return NULL; }
 static void mq_put(mq_t *q) {
   if (--q->refs > 0 || !q->unlinked) return;
@@ -726,7 +733,8 @@ int64_t do_mq_open(proc_t *p, uint64_t nameva, int oflag, uint32_t mode, uint64_
   else if (!(q = calloc(1, sizeof *q))) r = -ENOMEM;
   else {
     strcpy(q->name, n);
-    q->uid = ipc_euid(); q->gid = ipc_egid(); q->mode = mode & 0777 & ~(uint32_t)ov_umask;
+    q->ns = ipc_namespace();
+    q->uid = ipc_euid(); q->gid = ipc_egid(); q->mode = mode & 0777 & ~(uint32_t)__atomic_load_n(guest_umask(), __ATOMIC_RELAXED);
     q->maxmsg = attr[1]; q->msgsize = attr[2];
     q->id = ++mq_ids;
     q->notify_nl = -1;
@@ -852,7 +860,7 @@ int64_t do_mq_timedsend(int h, uint64_t va, uint64_t len, uint64_t prio, uint64_
     struct sinfo si = {-3, ipc_pid(), (int32_t)ipc_euid(), 0, note.value};  // SI_MESGQ
     pthread_mutex_lock(&proc_lock);
     proc_t *t = proc_by_pid(note.pid);
-    if (t) signal_proc_from(t, note.sig, &si);
+    if (t) { si.pid = guest_pid_local_locked(t, si.pid); signal_proc_from(t, note.sig, &si); }
     pthread_mutex_unlock(&proc_lock);
   }
   return r;
@@ -958,16 +966,35 @@ void ipc_proc_print(FILE *f, int sem) {
     fputs("       key      msqid perms      cbytes       qnum lspid lrpid   uid   gid  cuid  cgid      stime      rtime      ctime\n", f);
     for (int k = 0; k < IPC_MNI; k++) {
       msq_t *q = msqs[k];
-      if (q) fprintf(f, "%10d %10d  %4o  %10llu %10llu %5d %5d %5u %5u %5u %5u %10lld %10lld %10lld\n", q->perm.key, id_of(k, q->perm.seq), q->perm.mode,
-                     q->bytes, q->num, q->lspid, q->lrpid, q->perm.uid, q->perm.gid, q->perm.cuid, q->perm.cgid, q->stime, q->rtime, q->ctime);
+      if (q && q->ns == ipc_namespace()) fprintf(f, "%10d %10d  %4o  %10llu %10llu %5d %5d %5u %5u %5u %5u %10lld %10lld %10lld\n", q->perm.key, id_of(k, q->perm.seq), q->perm.mode,
+                     q->bytes, q->num, guest_pid_local_current(q->lspid), guest_pid_local_current(q->lrpid), q->perm.uid, q->perm.gid, q->perm.cuid, q->perm.cgid, q->stime, q->rtime, q->ctime);
     }
   } else {
     fputs("       key      semid perms      nsems   uid   gid  cuid  cgid      otime      ctime\n", f);
     for (int k = 0; k < IPC_MNI; k++) {
       semset_t *s = sets[k];
-      if (s) fprintf(f, "%10d %10d  %4o %10d %5u %5u %5u %5u %10lld %10lld\n", s->perm.key, id_of(k, s->perm.seq), s->perm.mode, s->nsems, s->perm.uid,
+      if (s && s->ns == ipc_namespace()) fprintf(f, "%10d %10d  %4o %10d %5u %5u %5u %5u %10lld %10lld\n", s->perm.key, id_of(k, s->perm.seq), s->perm.mode, s->nsems, s->perm.uid,
                      s->perm.gid, s->perm.cuid, s->perm.cgid, s->otime, s->ctime);
     }
+  }
+  pthread_mutex_unlock(&ipc_lock);
+}
+
+// The last attachment to a guest IPC namespace is gone. Descriptor-owned POSIX queues can
+// survive unlink; all SysV queue names and semaphore sets are destroyed immediately.
+void ipc_namespace_drop_locked(uint64_t id) {
+  pthread_mutex_lock(&ipc_lock);
+  for (int k = 0; k < IPC_MNI; k++) {
+    if (msqs[k] && msqs[k]->ns == id) msq_free(k);
+    if (sets[k] && sets[k]->ns == id) set_free(k);
+  }
+  for (mq_t *q = mqs, *next; q; q = next) {
+    next = q->next;
+    if (q->ns != id || q->unlinked) continue;
+    q->unlinked = 1;
+    mq_count--;
+    q->refs++;
+    mq_put(q);
   }
   pthread_mutex_unlock(&ipc_lock);
 }

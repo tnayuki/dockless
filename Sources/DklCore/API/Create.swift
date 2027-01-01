@@ -118,6 +118,19 @@ extension API {
         }
         let id = newID()
         if str(cfg["Hostname"]) == nil { cfg["Hostname"] = String(id.prefix(12)) }
+        // The CLI sends -v /path in Config.Volumes. Treat it as an anonymous
+        // volume unless the caller also specified the target in HostConfig.
+        if let requested = b["Volumes"] as? [String: Any], !requested.isEmpty {
+            let explicit = Set(ContainerMount.parse(hc).map(\.target))
+            var mounts = hc["Mounts"] as? [[String: Any]] ?? []
+            for target in requested.keys.sorted() where !explicit.contains(target) {
+                guard target.hasPrefix("/"), target != "/", !target.contains(":"), !target.split(separator: "/").contains("..") else {
+                    throw APIError(400, "invalid anonymous volume target")
+                }
+                mounts.append(["Type": "volume", "Target": target])
+            }
+            hc["Mounts"] = mounts
+        }
         // anonymous volumes get their names now, so every start mounts the same ones
         var anon: [String] = []
         if var ms = hc["Mounts"] as? [[String: Any]] {

@@ -591,6 +591,12 @@ enum Wire {
         let mounts = Wire.call("GET", "/containers/unit-vc/json").json["Mounts"] as? [[String: Any]] ?? []
         #expect(Set(mounts.compactMap { $0["Destination"] as? String }) == ["/data", "/anon"])
         remove("unit-vc")
+        _ = create("unit-cli-volume", ["Cmd": ["true"], "Volumes": ["/var/lib/buildkit": [:], "/data": [:]], "HostConfig": ["Binds": ["unit-vol:/data"]]])
+        let cli = Wire.call("GET", "/containers/unit-cli-volume/json").json["Mounts"] as? [[String: Any]] ?? []
+        #expect(cli.count == 2)
+        #expect((cli.first { $0["Destination"] as? String == "/var/lib/buildkit" }?["Name"] as? String)?.count == 64)
+        #expect(cli.first { $0["Destination"] as? String == "/data" }?["Name"] as? String == "unit-vol")
+        remove("unit-cli-volume")
         // prune: anonymous ones only, unless all
         API.lock.lock()
         try? API.ensureVolume(anon, labels: [:], anonymous: true)

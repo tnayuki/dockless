@@ -122,12 +122,13 @@ final class Conn: @unchecked Sendable {
     deinit { close(fd) }
 
     private func fill() -> Bool {
-        if pos > 0 && pos == buf.count {
-            buf.removeAll(keepingCapacity: true)
+        if pos > 0 {
+            buf.removeFirst(pos)
             pos = 0
         }
         var tmp = [UInt8](repeating: 0, count: 65536)
-        let n = read(fd, &tmp, tmp.count)
+        var n: Int
+        repeat { n = read(fd, &tmp, tmp.count) } while n < 0 && errno == EINTR
         if n <= 0 { return false }
         buf += tmp[0..<n]
         return true
@@ -139,12 +140,12 @@ final class Conn: @unchecked Sendable {
         pos = 0
         return r
     }
-    func readLine() -> String? {
+    func readLine(requireCRLF: Bool = false) -> String? {
         while true {
             if let i = buf[pos...].firstIndex(of: 10) {
                 var line = buf[pos..<i]
-                if line.last == 13 { line = line.dropLast() }
                 pos = i + 1
+                if line.last == 13 { line = line.dropLast() } else if requireCRLF { return nil }
                 return String(decoding: line, as: UTF8.self)
             }
             if buf.count - pos > 1 << 20 || !fill() { return nil }
@@ -185,10 +186,20 @@ final class Conn: @unchecked Sendable {
                 r.query[k, default: []].append(p.count > 1 ? p[1] : "")
             }
         }
-        while let h = readLine(), !h.isEmpty {
+        let archiveLoad = r.method == "POST" && r.path.split(separator: "/") == ["images", "load"]
+        while true {
+            guard let h = readLine(requireCRLF: archiveLoad) else { return nil }
+            if h.isEmpty { break }
             guard let c = h.firstIndex(of: ":") else { continue }
-            r.headers[h[..<c].lowercased()] = h[h.index(after: c)...].trimmingCharacters(in: .whitespaces)
+            let key = h[..<c].lowercased()
+            if archiveLoad, ["content-length", "transfer-encoding"].contains(key), r.headers[key] != nil {
+                error(APIError(400, "duplicate archive framing header"))
+                return nil
+            }
+            r.headers[key] = h[h.index(after: c)...].trimmingCharacters(in: .whitespaces)
         }
+        // Image load reads its own body in bounded chunks straight to disk.
+        if archiveLoad { return r }
         if r.headers["transfer-encoding"]?.lowercased().contains("chunked") == true {
             while let sz = readLine(), let n = Int(sz.split(separator: ";").first ?? "", radix: 16), n >= 0, r.body.count + n <= Conn.maxBody {
                 if n == 0 {
@@ -205,6 +216,51 @@ final class Conn: @unchecked Sendable {
             r.body = d
         }
         return r
+    }
+
+    // Consume a complete archive body, including every chunk delimiter and
+    // the final trailer terminator, before an image can be published.
+    func receiveArchive(_ request: Request, to file: FileHandle) throws {
+        let encoding = request.headers["transfer-encoding"]?.lowercased()
+        let length = request.headers["content-length"]
+        guard encoding == nil || (encoding == "chunked" && length == nil),
+            request.headers["content-encoding"].map({ $0.lowercased() == "identity" }) ?? true
+        else { throw APIError(400, "unsupported archive transfer encoding") }
+        if request.headers["expect"]?.lowercased() == "100-continue" {
+            guard write(Data("HTTP/1.1 100 Continue\r\n\r\n".utf8)) else { throw Failure("archive client disconnected") }
+        }
+        func copy(_ count: Int) throws {
+            var remaining = count
+            while remaining > 0 {
+                let size = min(remaining, 1 << 16)
+                guard let bytes = readExact(size) else { throw APIError(400, "truncated archive body") }
+                try file.write(contentsOf: bytes)
+                remaining -= bytes.count
+            }
+        }
+        if encoding == "chunked" {
+            var total = 0
+            while true {
+                guard let line = readLine(requireCRLF: true), let field = line.split(separator: ";", maxSplits: 1, omittingEmptySubsequences: false).first,
+                    !field.isEmpty, field.utf8.allSatisfy({ (48...57).contains($0) || (65...70).contains($0) || (97...102).contains($0) }),
+                    let size = Int(field, radix: 16), size <= Self.maxBody - total
+                else { throw APIError(400, "invalid archive chunk size") }
+                if size == 0 {
+                    while true {
+                        guard let trailer = readLine(requireCRLF: true) else { throw APIError(400, "truncated archive trailers") }
+                        if trailer.isEmpty { return }
+                        guard trailer.contains(":") else { throw APIError(400, "invalid archive trailer") }
+                    }
+                }
+                try copy(size)
+                total += size
+                guard readExact(2) == Data([13, 10]) else { throw APIError(400, "invalid archive chunk delimiter") }
+            }
+        }
+        guard let length, !length.isEmpty, length.utf8.allSatisfy({ (48...57).contains($0) }), let count = Int(length), count > 0, count <= Self.maxBody else {
+            throw APIError(400, "invalid archive content length")
+        }
+        try copy(count)
     }
 
     @discardableResult

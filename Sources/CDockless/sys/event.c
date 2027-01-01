@@ -316,6 +316,7 @@ struct epreg {
   int owed;
   int64_t unread;
   int missed, fired;
+  int fifo, fifo_hup;  // a private named FIFO whose Darwin knote cannot see its writer close
 };
 static uintptr_t next_tag;
 // A token for registrations with delivery state. Ordinary guest data passes
@@ -326,7 +327,7 @@ static void *event_tag(void *data, int track) {
   return (void *)(EPOLL_TAG | __atomic_add_fetch(&next_tag, 1, __ATOMIC_RELAXED));
 }
 static struct epreg *regs;
-static int nregs, capregs, pipe_edges;
+static int nregs, capregs, pipe_edges, fifo_watches;
 static pthread_mutex_t regs_lock = PTHREAD_MUTEX_INITIALIZER;
 #define KQ_SERIALS 65536
 static uint32_t kq_ser[KQ_SERIALS], kq_next;
@@ -340,7 +341,67 @@ static int reg_live(const struct epreg *r) {
   struct stat st;
   return r->ser == ser_of(r->ep) && !fstat(r->fd, &st) && st.st_dev == r->dev && st.st_ino == r->ino;
 }
+// Darwin's named FIFO reports neither POLLHUP nor EV_EOF when its last writer
+// closes. For a container-private FIFO, all its writer descriptors are here.
+static int private_fifo_reader(int fd, const struct stat *st) {
+  if (!S_ISFIFO(st->st_mode) || pipe_reader_key(fd) || not_a_pipe(fd)) return 0;
+  int fl = fcntl(fd, F_GETFL);
+  char path[PATH_MAX];
+  return fl >= 0 && (fl & O_ACCMODE) != O_WRONLY && fcntl(fd, F_GETPATH, path) >= 0 &&
+         sys_host_ours(path) && !in_host_mount(path, fd) && !ov_tree_of_host(path, NULL);
+}
+static int fifo_has_writer(dev_t dev, ino_t ino) {
+  int n = proc_pidinfo(getpid(), PROC_PIDLISTFDS, 0, NULL, 0);
+  if (n <= 0) return 1;
+  int cap = n + 64 * (int)sizeof(struct proc_fdinfo);
+  struct proc_fdinfo *fds = malloc((size_t)cap);
+  if (!fds) return 1;
+  n = proc_pidinfo(getpid(), PROC_PIDLISTFDS, 0, fds, cap);
+  int writer = n <= 0 || n >= cap;
+  for (int i = 0; !writer && i < n / (int)sizeof *fds; i++) {
+    if (fds[i].proc_fdtype != PROX_FDTYPE_VNODE && fds[i].proc_fdtype != PROX_FDTYPE_PIPE) continue;
+    int fd = fds[i].proc_fd;
+    struct stat st;
+    if (fstat(fd, &st) || st.st_dev != dev || st.st_ino != ino || !S_ISFIFO(st.st_mode)) continue;
+    int fl = fcntl(fd, F_GETFL);
+    writer = fl >= 0 && (fl & O_ACCMODE) != O_RDONLY;
+  }
+  free(fds);
+  return writer;
+}
+// regs_lock held. Queue a normal epoll user event backed by a kqueue user knote.
+// A level-triggered interest is requeued when delivered; oneshot and edge are not.
+static void fifo_hup_event(struct epreg *g) {
+  struct kevent k;
+  EV_SET(&k, g->fd, EVFILT_USER, EV_ADD | EV_ONESHOT, NOTE_TRIGGER, 0, g->tag);
+  kevent(g->ep, &k, 1, NULL, 0, NULL);
+}
+int epoll_host_close(int fd) {
+  struct stat st;
+  int flags, writer = __atomic_load_n(&fifo_watches, __ATOMIC_RELAXED) && !fstat(fd, &st) && S_ISFIFO(st.st_mode) &&
+      !pipe_reader_key(fd) && (flags = fcntl(fd, F_GETFL)) >= 0 && (flags & O_ACCMODE) != O_RDONLY;
+  int r = close(fd), saved = errno;
+  if (!r && writer) {
+    pthread_mutex_lock(&regs_lock);
+    for (int i = 0, checked = 0, remaining = 1; i < nregs; i++) {
+      struct epreg *g = &regs[i];
+      if (!g->fifo || g->fired || g->dev != st.st_dev || g->ino != st.st_ino || !reg_live(g)) continue;
+      if (!checked) { checked = 1; remaining = fifo_has_writer(st.st_dev, st.st_ino); }
+      if (!remaining) { g->fifo_hup = 1; fifo_hup_event(g); }
+    }
+    pthread_mutex_unlock(&regs_lock);
+  }
+  errno = saved;
+  return r;
+}
+
 static void reg_remove(int i) {
+  if (regs[i].fifo) {
+    struct kevent k;
+    EV_SET(&k, regs[i].fd, EVFILT_USER, EV_DELETE, 0, 0, NULL);
+    if (regs[i].ser == ser_of(regs[i].ep)) kevent(regs[i].ep, &k, 1, NULL, 0, NULL);
+    __atomic_sub_fetch(&fifo_watches, 1, __ATOMIC_RELAXED);
+  }
   if (regs[i].unread >= 0) __atomic_sub_fetch(&pipe_edges, 1, __ATOMIC_RELAXED);
   regs[i] = regs[--nregs];
 }
@@ -356,8 +417,8 @@ static int reg_find(int ep, int fd) {
     }
   return -1;
 }
-static void reg_set(int ep, int fd, int on, void *ud, void *tag, uint32_t events, int pipe_edge) {
-  int i = reg_find(ep, fd);
+static void reg_set(int ep, int fd, int on, void *ud, void *tag, uint32_t events, int pipe_edge, int fifo) {
+  int i = reg_find(ep, fd), hup = i >= 0 && regs[i].fifo_hup;
   if (i >= 0) reg_remove(i);
   if (!on) return;
   struct stat st;
@@ -369,7 +430,12 @@ static void reg_set(int ep, int fd, int on, void *ud, void *tag, uint32_t events
     regs = n; capregs = c;
   }
   uint64_t reader = S_ISFIFO(st.st_mode) ? pipe_reader_key(fd) : 0;
-  regs[nregs++] = (struct epreg){ep, fd, ser_of(ep), st.st_dev, st.st_ino, ud, tag, reader, events, 1, pipe_edge ? 0 : -1, 0, 0};
+  struct epreg *g = &regs[nregs++];
+  *g = (struct epreg){ep, fd, ser_of(ep), st.st_dev, st.st_ino, ud, tag, reader, events, 1, pipe_edge ? 0 : -1, 0, 0, fifo, fifo && hup};
+  if (fifo) {
+    __atomic_add_fetch(&fifo_watches, 1, __ATOMIC_RELAXED);
+    if (hup && !fifo_has_writer(g->dev, g->ino)) fifo_hup_event(g);
+  }
   if (pipe_edge) __atomic_add_fetch(&pipe_edges, 1, __ATOMIC_RELAXED);
 }
 
@@ -451,6 +517,14 @@ static int give_event(int ep, const struct kevent *k, void **ud, uint32_t *event
   pthread_mutex_lock(&regs_lock);
   int i = event_reg(ep, k);
   int give = i >= 0 && !regs[i].fired;
+  if (give && k->filter == EVFILT_USER) {
+    struct epreg *g = &regs[i];
+    if (!g->fifo || !g->fifo_hup || fifo_has_writer(g->dev, g->ino)) { g->fifo_hup = 0; give = 0; }
+    else {
+      *events = EPOLLHUP | ((g->events & EPOLLIN) && pipe_bytes(g->fd, 0) > 0 ? EPOLLIN : 0);
+      if (!(g->events & (EPOLLET | EPOLLONESHOT))) fifo_hup_event(g);
+    }
+  }
   if (give && k->filter == EVFILT_READ && !(k->flags & (EV_EOF | EV_ERROR))) give = pipe_edge_locked(&regs[i]);
   if (give) {
     if (regs[i].events & EPOLLONESHOT) fire_once(&regs[i], k->filter, events);
@@ -545,7 +619,7 @@ int64_t do_epoll_ctl(int ep, int op, int fd, struct lepoll_event *ev) {
     int n2 = kevent(ep, k, 2, got, 2, NULL), gone = 0;
     for (int i = 0; i < n2; i++) gone += !(got[i].flags & EV_ERROR) || !got[i].data;
     int had = reg_find(ep, fd) >= 0;
-    reg_set(ep, fd, 0, NULL, NULL, 0, 0);
+    reg_set(ep, fd, 0, NULL, NULL, 0, 0, 0);
     pthread_mutex_unlock(&regs_lock);
     return had || gone ? 0 : -2;
   }
@@ -577,7 +651,8 @@ int64_t do_epoll_ctl(int ep, int op, int fd, struct lepoll_event *ev) {
   unsigned short extra = ((e & EPOLLET) ? EV_CLEAR : 0) | ((e & EPOLLONESHOT) ? EV_DISPATCH : 0);
   void *ud;
   memcpy(&ud, (char *)ev + (sys_x86 ? 4 : 8), sizeof ud);  // packed on x86-64
-  void *tag = event_tag(ud, pipe_edge || (e & EPOLLONESHOT));
+  int fifo = !fstat(fd, &st) && private_fifo_reader(fd, &st);
+  void *tag = event_tag(ud, fifo || pipe_edge || (e & EPOLLONESHOT));
   struct kevent m[4], got[4];
   int nm = 0;
   if (op == 3) {  // MOD: both go, and what is wanted is added afresh (EV_ADD on a knote that exists keeps its
@@ -604,7 +679,7 @@ int64_t do_epoll_ctl(int ep, int op, int fd, struct lepoll_event *ev) {
     pthread_mutex_unlock(&regs_lock);
     return -2;
   }
-  reg_set(ep, fd, 1, ud, tag, e, pipe_edge);
+  reg_set(ep, fd, 1, ud, tag, e, pipe_edge, fifo);
   pthread_mutex_unlock(&regs_lock);
   return 0;
 }

@@ -2,8 +2,8 @@
 // made paths of that tree as they come in (sys_chroot_path, from sys_prepare_args and the few calls that read
 // their own), walked a name at a time as Linux's walk goes, links followed and ".." held at the root, so none
 // is left on the way for a later lookup to follow out of it. What a call answers with a path (getcwd, a unix
-// socket's address, /proc's links) has the root taken off again. A process with the container's root, as
-// nearly every one is, never comes here (dkl_groot empty).
+// socket's address, /proc's links) has the root taken off again. The same walk resolves dynamic guest
+// mounts, where the path visible to the caller can differ from the path in the backing filesystem.
 #include "sys.h"
 
 __thread const char *dkl_groot;  // the current process's root, a canonical guest path; "" or NULL the container's own
@@ -31,7 +31,7 @@ static int start_of(int dirfd, char *cur, size_t n) {
   struct stat st;
   char h[4096];
   if (sys_fd_fstat(dirfd, &st) || !S_ISDIR(st.st_mode)) return 1;
-  if (!vfd_is(dirfd) && (fcntl(dirfd, F_GETPATH, h) < 0 || !sys_host_ours(h))) return 1;
+  if (!vfd_is(dirfd) && !gm_fd(dirfd, 1) && (fcntl(dirfd, F_GETPATH, h) < 0 || !sys_host_ours(h))) return 1;
   return sys_fd_guest(dirfd, cur, n) || cur[0] != '/';
 }
 
@@ -53,22 +53,39 @@ static int wc_key(const char *from, const char *path, uint64_t who, char key[WC_
   return (int)((h ^ h >> 32) % WC_SIZE);
 }
 
+// A procfs descriptor is a reference to the open file. Only take its named shortcut when both
+// the mount and the object are still the ones held, even if a different mount now covers the name.
+static int mounted_link(const char *actual, char *out) {
+  char link[4096], place[4096], back[4096];
+  if (!gm_active() || !strstr(actual, "/fd/") || proc_path(actual, link, 1) || strncmp(link, "/dev/fd/", 8)) return 0;
+  int h = atoi(link + 8);
+  unsigned id = gm_fd(h, 1);
+  if (!vfd_is(h)) return 0;  // the host descriptor itself is the stable reference, even after rename
+  if (!id || sys_fd_guest(h, place, sizeof place) || place[0] != '/' || gm_id(place) != (int)id) return 0;
+  uint64_t view = gm_proc_view;
+  int same = !gm_path(place, back, 0) && sys_same_file(h, back);
+  gm_proc_view = view;
+  if (same) strcpy(out, place);
+  return same;
+}
+
 // path, as a call of the rooted process names it from dirfd (a host fd, or -100), in the container's tree: 0 or
 // -errno. follow: 1 the last link followed, 0 not (one with a slash after it is), -1 never (a call that makes or
 // removes the entry itself). real: searched as access asks, by the real ids.
 int sys_chroot_path(int dirfd, const char *path, int follow, int real, char out[4096]) {
-  char cur[4096], rest[8192];
+  char cur[4096], rest[8192], actual[4096];
+  const char *top = sys_rooted() ? dkl_groot : "/";
   size_t n = strlen(path);
   if (n >= 4096) return -36;
   if (!n) { out[0] = 0; return 0; }  // (AT_EMPTY_PATH's, or ENOENT: the call's)
   int entry = follow < 0, trail = path[n - 1] == '/', links = 0, r;
   if (entry && strspn(path, "/") == n) { strcpy(out, "/"); return 0; }  // (the root itself, made or removed: refused as the container's is)
-  if (path[0] == '/') strlcpy(cur, dkl_groot, sizeof cur);
+  if (path[0] == '/') strlcpy(cur, top, sizeof cur);
   else if (start_of(dirfd, cur, sizeof cur)) { memcpy(out, path, n + 1); return 0; }
   char key[WC_LEN];
   uint32_t gen = sys_perm_gen();  // (before the walk: a change during it leaves an old one)
   uint64_t who = perm_who(real);
-  int how = follow + 1, through = 0, slot = wc_key(cur, path, who, key);
+  int how = follow + 1, through = 0, slot = !sys_rooted() || gm_active() ? -1 : wc_key(cur, path, who, key);
   if (slot >= 0) {
     struct walked *w = &wcache[slot];
     pthread_mutex_lock(&wc_mu);
@@ -87,26 +104,31 @@ int sys_chroot_path(int dirfd, const char *path, int follow, int real, char out[
     while (*after == '/') after++;
     int last = !*after;
     if (k > 255) return -36;
-    if ((r = perm_search(cur, real))) return r;  // (a directory, and searchable)
+    if ((r = gm_path(cur, actual, 0)) || (r = perm_search(actual, real))) return r;  // (a directory, and searchable)
     if (snprintf(next, sizeof next, "%s/%.*s", strcmp(cur, "/") ? cur : "", (int)k, p) >= (int)sizeof next) return -36;
     int dots = k == 1 && p[0] == '.' ? 1 : k == 2 && p[0] == '.' && p[1] == '.' ? 2 : 0;
     if (dots && last && entry) { strcpy(out, next); return 0; }  // (refused by its name: rmdir's EINVAL, unlink's EISDIR)
     p += k;
-    if (dots == 2 && strcmp(cur, dkl_groot)) parent(cur);
+    if (dots == 2 && strcmp(cur, top)) parent(cur);
     if (dots) continue;
     // (a process's links in /proc are to files, not to names; the last one is the call's to follow)
-    int proc = !strncmp(next, "/proc/", 6);
+    if ((r = gm_path(next, actual, 0))) return r;
+    int proc = !strncmp(actual, "/proc/", 6);
     through |= proc;
-    if (last && (proc || entry || (!follow && !trail))) { strcpy(cur, next); break; }
+    if (last && (entry || (!follow && !trail))) { strcpy(cur, next); break; }
+    if (last && proc) {
+      if (!mounted_link(actual, cur)) strcpy(cur, next);
+      break;
+    }
     char t[4096];
-    int64_t tl = sys_guest_readlink(next, t, sizeof t - 1);
+    int64_t tl = sys_guest_readlink(actual, t, sizeof t - 1);
     if (tl < 0) { strcpy(cur, next); continue; }  // (not there: the next name's search says so, or the call)
     t[tl] = 0;
     if (++links > 40) return -40;
-    if (last && (r = perm_link(next, real))) return r;
+    if (last && (r = perm_link(actual, real))) return r;
     if (last && tl && t[tl - 1] == '/') trail = 1;  // (what the link names is to be a directory)
     if (proc && t[0] == '/') { strlcpy(cur, t, sizeof cur); continue; }
-    if (t[0] == '/') strlcpy(cur, dkl_groot, sizeof cur);
+    if (t[0] == '/') strlcpy(cur, top, sizeof cur);
     char more[8192];
     if (snprintf(more, sizeof more, "%s%s", t, p) >= (int)sizeof more) return -36;
     memcpy(rest, more, strlen(more) + 1);

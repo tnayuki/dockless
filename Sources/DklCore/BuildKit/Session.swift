@@ -51,12 +51,12 @@ final class SessionCall: ChannelInboundHandler {
         return (file, "sha256:" + Store.hex(digest))
     }
 
-    static func request(_ mux: BuildStream, path: String, message: some SwiftProtobuf.Message, optionalAgent: Bool = false) throws -> Data? {
+    static func request(_ mux: BuildStream, path: String, message: some SwiftProtobuf.Message, optionalAgent: Bool = false, deadline: TimeAmount = .seconds(30)) throws -> Data? {
         let promise = BuildRPC.group.next().makePromise(of: Data?.self)
         let stream = try mux.createStreamChannel { ch in
             ch.eventLoop.makeCompletedFuture { try ch.pipeline.syncOperations.addHandler(SessionCall(promise, optionalAgent: optionalAgent)) }
         }.wait()
-        let timeout = stream.eventLoop.scheduleTask(in: .seconds(30)) { stream.close(promise: nil) }
+        let timeout = stream.eventLoop.scheduleTask(in: deadline) { stream.close(promise: nil) }
         defer {
             timeout.cancel()
             stream.close(promise: nil)
@@ -119,60 +119,116 @@ final class SessionCall: ChannelInboundHandler {
 // Buildx owns the Rego evaluator. Only an explicit ALLOW from the session
 // authorizes the source, including sources of cached operations.
 struct SourcePolicy {
-    let session: BuildStream
+    let verifierSession: BuildStream?
+    let sourceSession: BuildStream?
     let sources: BuildSources
+    let rules: [SourceRules]
 
-    func check(_ source: Data, arch: String) throws -> String? {
-        let op = try Bk_SourceOp(serializedBytes: source)
+    static func make(
+        _ request: Bk_Solve, sourceSession: BuildStream, sources: BuildSources, extra: [Data] = [], lookup: (String) throws -> BuildStream
+    ) throws -> Self? {
+        let bytes = (request.policy.isEmpty ? [] : [request.policy]) + extra
+        if request.policySession.isEmpty && bytes.isEmpty { return nil }
+        let verifier: BuildStream?
+        if request.policySession.isEmpty {
+            verifier = nil
+        } else if request.policySession == request.session {
+            verifier = sourceSession
+        } else {
+            verifier = try lookup(request.policySession)
+        }
+        return try Self(verifierSession: verifier, sourceSession: sourceSession, sources: sources, rules: bytes.map(SourceRules.init))
+    }
+
+    static func adding(_ extra: [Data], to parent: Self?, sources: BuildSources) throws -> Self? {
+        if extra.isEmpty { return parent }
+        return try Self(
+            verifierSession: parent?.verifierSession, sourceSession: parent?.sourceSession, sources: sources, rules: (parent?.rules ?? []) + extra.map(SourceRules.init))
+    }
+
+    func resolve(_ source: Bk_SourceOp, arch: String, allowMeta: Bool = true) throws -> (op: Bk_SourceOp, id: String?) {
+        var op = source
+        for _ in 0...20 {
+            op = try SourceRules.apply(rules, to: op)
+            guard let verifierSession else { return (op, nil) }
+            let decision = try evaluate(op, arch: arch, session: verifierSession, allowMeta: allowMeta)
+            guard let replacement = decision.update else { return (op, decision.id) }
+            try SourceRules.validate(replacement, replacing: op)
+            op = replacement
+        }
+        throw Failure("too many session policy conversions")
+    }
+
+    private func evaluate(_ op: Bk_SourceOp, arch: String, session: BuildStream, allowMeta: Bool) throws -> (update: Bk_SourceOp?, id: String?) {
+        let source = try op.serializedData()
         var request = Bk_PolicyRequest.with {
             $0.source.op = source
             $0.platform.os = "linux"
             $0.platform.arch = arch
         }
         var checkedID: String?
-        while true {
-            guard let bytes = try SessionCall.request(session, path: "/moby.buildkit.v1.sourcepolicy.policysession.PolicyVerifier/CheckPolicy", message: request)
+        for _ in 0..<20 {
+            guard
+                let bytes = try SessionCall.request(
+                    session, path: "/moby.buildkit.v1.sourcepolicy.policysession.PolicyVerifier/CheckPolicy", message: request, deadline: .minutes(5))
             else { throw Failure("missing policy response") }
             let reply = try Bk_PolicyResponse(serializedBytes: bytes)
-            if reply.hasDecision && reply.request.isEmpty {
-                if reply.decision.action == 2 { throw Failure("source policy conversion unsupported") }
+            if reply.hasDecision && reply.request.isEmpty && reply.unknownFields.data.isEmpty && reply.decision.unknownFields.data.isEmpty {
+                if reply.decision.action == 2 {
+                    guard reply.decision.hasUpdate, reply.decision.update != op else { throw Failure("invalid source policy conversion") }
+                    return (reply.decision.update, nil)
+                }
                 guard reply.decision.action == 0 else {
                     let detail = reply.decision.denials.map { $0.message }.joined(separator: ", ")
                     let name = op.identifier.hasPrefix("docker-image://") ? op.identifier : String(op.identifier.prefix { $0 != ":" })
                     throw Failure("source \(String(reflecting: name)) not allowed by policy: action DENY" + (detail.isEmpty ? "" : ": " + detail))
                 }
-                return checkedID
+                return (nil, checkedID)
             }
-            guard !reply.hasDecision, checkedID == nil, op.identifier.hasPrefix("docker-image://") else {
+            guard allowMeta, !reply.hasDecision, !reply.request.isEmpty, reply.unknownFields.data.isEmpty else {
                 throw Failure("policy requires unsupported source metadata")
             }
-            let meta = try LLBMessage(reply.request)
-            try meta.check([1, 2, 3, 4, 6])
-            guard try Bk_SourceOp(serializedBytes: meta.one(1)) == op,
-                try meta.all(2).isEmpty || Bk_Platform(serializedBytes: meta.one(2)) == request.platform
+            let meta = try Bk_PolicyMetaRequest(serializedBytes: reply.request)
+            guard meta.hasSource, meta.source == op, meta.policies.isEmpty,
+                !meta.hasPlatform || ((meta.platform.os.isEmpty || meta.platform.os == "linux") && (meta.platform.arch.isEmpty || meta.platform.arch == arch))
             else { throw Failure("policy metadata source mismatch") }
-            let image = try meta.message(6)
-            try image.check([], [1])
-            let ref = String(op.identifier.dropFirst("docker-image://".count))
-            let resolved = try sources.policyImage(ref, arch: arch)
-            checkedID = resolved.id
-            request.source.image.digest = resolved.digest
-            if image.int(1) == 0 {
-                request.source.image.config = try Data(contentsOf: URL(fileURLWithPath: resolved.dir + "/config.json"))
+            // Source credentials and files belong to Solve.session. The
+            // policy verifier may run on a different client session entirely.
+            request.source = try request.source.adding(sources.policyMeta(meta, arch: arch, session: sourceSession))
+            if request.source.hasImage {
+                let ref = String(op.identifier.dropFirst("docker-image://".count))
+                let resolved = try sources.policyImage(ref, arch: arch, session: sourceSession)
+                guard resolved.digest == request.source.image.digest else { throw Failure("policy image changed during verification") }
+                checkedID = resolved.id
             }
         }
+        throw Failure("too many source metadata requests")
     }
 
-    func checkImage(_ ref: String, arch: String) throws -> String? {
-        try check(Bk_SourceOp.with { $0.identifier = "docker-image://" + ref }.serializedData(), arch: arch)
+    func image(_ ref: String, arch: String) throws -> (ref: String, id: String?) {
+        let prefix = "docker-image://"
+        let result = try resolve(Bk_SourceOp.with { $0.identifier = prefix + ref }, arch: arch)
+        return (String(result.op.identifier.dropFirst(prefix.count)), result.id)
     }
 
+    // Keep original vertex IDs for dependencies and progress. Rewritten source
+    // digests feed the same downstream cache-key normalization as proxy metadata.
     @discardableResult
-    func check(_ graph: LLBGraph, arch: String) throws -> [String: String] {
+    func check(_ graph: inout LLBGraph, arch: String) throws -> [String: String] {
         var checked: [String: String] = [:]
-        for vertex in graph.vertices where vertex.kind == 3 {
+        for (index, vertex) in graph.vertices.enumerated() where vertex.kind == 3 {
             let target = try vertex.op.all(10).isEmpty ? arch : vertex.op.message(10).text(1)
-            checked[vertex.digest] = try check(vertex.op.one(3), arch: target)
+            let original = try Bk_SourceOp(serializedBytes: vertex.op.one(3))
+            let result = try resolve(original, arch: target)
+            checked[vertex.digest] = result.id
+            if result.op != original {
+                var options = BinaryEncodingOptions()
+                options.useDeterministicOrdering = true
+                let source = try result.op.serializedData(options: options)
+                let updated = vertex.op.replacing(3) { _ in source }
+                graph.vertices[index] = try .init(digest: vertex.digest, op: LLBMessage(updated), inputs: vertex.inputs, kind: 3)
+                graph.rewritten[vertex.digest] = "sha256:" + Store.sha256(updated)
+            }
         }
         return checked
     }

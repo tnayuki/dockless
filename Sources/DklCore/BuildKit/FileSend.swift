@@ -72,7 +72,7 @@ final class FileSend: ChannelInboundHandler, @unchecked Sendable {
     }
 
     static func export(_ mux: BuildStream, index: Int, exporter: Bk_Exporter, images: [String: String], oci: OCIOutput?) throws {
-        if images.count > 1 && exporter.attrs["platform-split"] == "false" { throw Failure("merged multi-platform exports are unsupported") }
+        let split = try exporter.attrs["platform-split"].map { try ImageTimes.bool($0, key: "platform-split") } ?? (images.count > 1)
         let rawSource = oci != nil ? "/" : exporter.attrs["src"] ?? "/"
         guard !rawSource.utf8.contains(0) else { throw Failure("invalid export source") }
         let source = Build.Builder.cleanPath(rawSource)
@@ -82,7 +82,7 @@ final class FileSend: ChannelInboundHandler, @unchecked Sendable {
             let dir = Store.home + "/i/" + id
             guard Store.isImage(dir) else { throw Failure("missing export image") }
             let lower = try Store.effectiveLower(Store.lower(ofImage: dir))
-            roots.append((images.count > 1 || exporter.attrs["platform-split"] == "true" ? "linux_" + arch : "", lower))
+            roots.append((split ? "linux_" + arch : "", lower))
         }
         let pin = UUID().uuidString
         Store.pin(pin, roots.map { $0.1 })
@@ -94,6 +94,13 @@ final class FileSend: ChannelInboundHandler, @unchecked Sendable {
                 guard mode & 0o170000 == 0o040000 else { throw Failure("src=\(rawSource): not a directory") }
             }
         }
+        // Resolve conflicts before opening FileSend. A failed build must never
+        // send a partial tree or let a tar entry overwrite another platform.
+        var views: [UnsafeMutableRawPointer] = []
+        defer { for view in views { dkl_export_close(view) } }
+        let local = exporter.kind == "local"
+        let merged = !split && roots.count > 1
+        let entries = try oci == nil && (local || merged) ? layout(roots, source, views: &views) : []
         let handler = FileSend()
         let stream = try mux.createStreamChannel { ch in
             ch.eventLoop.makeCompletedFuture { try ch.pipeline.syncOperations.addHandler(handler) }
@@ -117,7 +124,7 @@ final class FileSend: ChannelInboundHandler, @unchecked Sendable {
             try archive(roots, source, stream)
             try closeSend(stream)
         } else {
-            try handler.local(roots, source, stream)
+            try handler.local(entries, stream)
         }
         _ = try handler.receive(trailers: true)
     }
@@ -175,18 +182,14 @@ final class FileSend: ChannelInboundHandler, @unchecked Sendable {
         let inode: UInt64
     }
 
-    private func local(_ roots: [(String, String)], _ source: String, _ stream: Channel) throws {
+    private static func layout(_ roots: [(String, String)], _ source: String, views: inout [UnsafeMutableRawPointer]) throws -> [Entry] {
         // Compare guest filenames byte for byte, including the directory boundary.
         let base = source == "/" ? [] : Array(source.utf8)
-        var views: [UnsafeMutableRawPointer] = []
-        defer { for view in views { dkl_export_close(view) } }
-        var files: [UInt32: Entry] = [:]
-        var next: UInt32 = 0
+        var entries: [Entry] = []
         for (prefix, lower) in roots {
             var count: UInt32 = 0
             guard let view = dkl_export_open(lower, &count) else { throw Failure("cannot open export chain") }
             views.append(view)
-            var entries: [Entry] = []
             for index in 0..<count {
                 var item = dkl_export_entry()
                 guard dkl_export_stat(view, index, &item) == 0 else { throw Failure("cannot stat export entry") }
@@ -216,24 +219,42 @@ final class FileSend: ChannelInboundHandler, @unchecked Sendable {
                 }
                 entries.append(Entry(stat: stat, view: view, index: index, inode: item.ino))
             }
-            // fsutil.ComparePath orders a slash before every other path byte.
-            entries.sort { a, b in
-                a.stat.path.utf8.lexicographicallyPrecedes(b.stat.path.utf8) { $0 != $1 && ($0 == 47 || ($1 != 47 && $0 < $1)) }
-            }
-            var links: [UInt64: String] = [:]
-            for var entry in entries {
-                if entry.stat.mode & 0x8800_0000 == 0 {
-                    if let first = links[entry.inode] {
-                        entry.stat.link = first
-                        entry.stat.size = 0
-                    } else {
-                        links[entry.inode] = entry.stat.path
-                        files[next] = entry
-                    }
+        }
+        // fsutil.ComparePath orders '/' before every other path byte. Sort
+        // across all platforms, since files in a merged directory interleave.
+        entries.sort { a, b in
+            a.stat.path.utf8.lexicographicallyPrecedes(b.stat.path.utf8) { $0 != $1 && ($0 == 47 || ($1 != 47 && $0 < $1)) }
+        }
+        var unique: [Entry] = []
+        for entry in entries {
+            if let prev = unique.last, prev.stat.path.utf8.elementsEqual(entry.stat.path.utf8) {
+                guard prev.stat.mode & (1 << 31) != 0 && entry.stat.mode & (1 << 31) != 0 else {
+                    throw Failure("duplicate export path across platforms: \(entry.stat.path)")
                 }
-                try Self.send(Bk_Packet.with { $0.stat = entry.stat }, to: stream)
-                next += 1
+                continue
             }
+            unique.append(entry)
+        }
+        return unique
+    }
+
+    private func local(_ entries: [Entry], _ stream: Channel) throws {
+        var files: [UInt32: Entry] = [:]
+        // Inodes are unique within a view, not across platform roots.
+        var links: [UnsafeMutableRawPointer: [UInt64: String]] = [:]
+        for (index, item) in entries.enumerated() {
+            var entry = item
+            if entry.stat.mode & 0x8800_0000 == 0 {
+                if let first = links[entry.view]?[entry.inode] {
+                    entry.stat.link = first
+                    entry.stat.size = 0
+                } else {
+                    links[entry.view, default: [:]][entry.inode] = entry.stat.path
+                    guard let id = UInt32(exactly: index) else { throw Failure("too many export entries") }
+                    files[id] = entry
+                }
+            }
+            try Self.send(Bk_Packet.with { $0.stat = entry.stat }, to: stream)
         }
         try Self.send(Bk_Packet(), to: stream)
         while true {

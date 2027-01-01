@@ -84,6 +84,7 @@ int sys_record_socket(int fd);
 // At most two paths in one call. Keep their storage on the host thread's stack.
 typedef struct sys_args {
   const char *path[4];
+  unsigned mount_flags, mount_id;  // openat keeps its place in names[1]
   union {
     char names[2][4096];
     _Alignas(8) uint8_t addr[128];  // bind or connect, also used by peer credential tracking
@@ -91,6 +92,33 @@ typedef struct sys_args {
   };
   int64_t times[4], in, out;
 } sys_args_t;
+extern mode_t ov_umask;
+mode_t *guest_umask(void);
+enum { GM_RDONLY = 1, GM_NOSUID = 2, GM_NODEV = 4, GM_NOEXEC = 8 };
+int gm_active(void);
+int gm_id(const char *g);
+int gm_path(const char *in, char *out, int exec);
+int gm_args(sys_args_t *a, int nr, const uint64_t *x);
+int gm_mount(int nr, const uint64_t *x);
+void guest_mount_moved(const char *from, const char *to);
+void gm_print(FILE *f, int info);
+void gm_setup(void);
+int gm_pivot(const uint64_t *x, char *g, char *h);
+struct mount_entry;
+int gm_open_begin(struct mount_entry **slot, unsigned id, int from, unsigned flags);
+void gm_open_end(struct mount_entry *m, int h, const char *place, unsigned flags);
+// The Linux mount ID for an already resolved path, descriptor, or name-store entry.
+unsigned sys_mount_id(const char *host, int fd);
+unsigned sys_mount_id_guest(const char *guest);
+unsigned gm_fd(int fd, int id);
+unsigned gm_flags(const char *g);
+struct mount_entry *gm_shared_mount(int h, int writable);
+struct mount_entry *gm_shared_get(struct mount_entry *m, int writable);
+void gm_shared_put(struct mount_entry *m, int writable);
+void gm_close(int h);
+void gm_dup(int to, int from);
+void gm_rename(const char *from, const char *to, int exchange);
+int gm_internal(const char *g);
 int sys_prepare_args(sys_args_t *args, int nr, const uint64_t *x);
 extern __thread struct pollfd *sys_pollfds;  // vm/: a ppoll's host copy
 
@@ -172,9 +200,29 @@ int snd_revents(int h);
 int snd_fd_node(int h);
 void snd_closed(int h);
 
-// sys/cgroup.c: the container's cgroup, read-only at /sys/fs/cgroup. Its files whose text is made as they are
-// read (vm/cgroup.c), by their place in cgroup_files; the others hold theirs
-enum cgroup_live { CG_FIXED, CG_PROCS, CG_THREADS, CG_CPU_STAT, CG_MEM_CURRENT, CG_MEM_PEAK, CG_MEM_STAT, CG_PIDS, CG_MEM_MAX, CG_CPU_MAX };
+// sys/cgroup.c: the container's cgroup v2 hierarchy at /sys/fs/cgroup. Live control files read and write
+// engine state (vm/cgroup.c); the others hold fixed text.
+enum cgroup_live {
+  CG_FIXED, CG_PROCS, CG_THREADS, CG_CPU_STAT, CG_MEM_CURRENT, CG_MEM_PEAK, CG_MEM_STAT, CG_PIDS, CG_MEM_MAX, CG_CPU_MAX,
+  CG_CONTROLLERS, CG_EVENTS, CG_STAT, CG_SUBTREE, CG_PIDS_MAX, CG_PIDS_EVENTS, CG_MAX_DEPTH, CG_MAX_DESC, CG_KILL
+};
+int cgroup_writable(void);  // the engine was given CAP_SYS_ADMIN explicitly
+int cgroup_can_write(void);  // this guest thread may administer the hierarchy
+void cgroup_set_writable(int enabled);
+const char *cgroup_host_rel(const char *host);  // absolute path within hierarchy, including / for root
+int cgroup_backing_path(const char *rel, char *out);
+struct cgroup_mount_ref;
+int cgroup_mount_namespace(char *out, struct cgroup_mount_ref **ref);
+int cgroup_mount_source(const char *source, const struct lstat *st, struct cgroup_mount_ref **ref);
+struct cgroup_mount_ref *cgroup_mount_get(struct cgroup_mount_ref *ref);
+void cgroup_mount_put(struct cgroup_mount_ref *ref);
+int cgroup_dir_create(const char *host, int pids);
+int cgroup_dir_remove(const char *host);
+int cgroup_pids_files(const char *host, int enable);
+int cgroup_mkdir(const char *host);
+int cgroup_rmdir(const char *host);
+int cgroup_control_writable(const char *host);
+int cgroup_control_open(const char *host, int flags);
 int resources_open(const char *path);
 int cgroup_path(const char *guest, char *out);  // its host file (out NULL: only whether the path is the view's)
 int cgroup_on(void);  // 0: a mount of the container's own is there instead
@@ -212,6 +260,7 @@ struct stat;
 // The image as a lower layer (sys/overlay.c). Its open files are numbers past the host's
 // fds (sys/vfd.c); vm/ holds them in its tables as host fds and uses these on them.
 #define VFD_BASE 65536
+int vfd_is(int h);
 #define DKL_RELEASE "6.8.0-dockless"     // uname's release
 #define DKL_VERSION "#1 SMP dockless"  // uname's version, /proc/sys/kernel/version
 // a Linux clockid_t: 0 if it names a clock, -EINVAL (-22) if not. The fixed ones (CLOCK_REALTIME to
@@ -392,5 +441,17 @@ int sys_mount_count(void);
 const char *sys_mount_host(int i, int *ro);
 void sys_set_hostname(const char *h);
 void sys_hostname(char *out, size_t n);
+void sys_domainname(char *out, size_t n);
+uint64_t gm_namespace(void);
+uint64_t uts_namespace(void);
+uint64_t ipc_namespace(void);
+uint64_t pid_namespace(void);
+extern __thread uint64_t gm_proc_view;  // PID namespace of the proc filesystem selected by mount path translation
+struct guest_namespace *guest_pid_mount_current(void);
+void guest_pid_mount_get(struct guest_namespace *ns);
+void guest_pid_mount_put(struct guest_namespace *ns);
+uint64_t guest_pid_mount_id(struct guest_namespace *ns);
+int gm_namespace_copy(uint64_t oldid, uint64_t newid);
+void gm_namespace_drop(uint64_t id);
 int sys_net_public(int i);  // published port i's, when it is listened on at every address (0: on loopback; -1: no such)
 void sys_net_config(const char *dir, const char *ip, char **publish, int n);

@@ -9,7 +9,24 @@ struct temporary_mount {
   uint64_t used;  // bytes in it as last counted, plus each growth since (growth held): at least what it holds
   int counted;
 };
-static struct temporary_mount mounts[64];
+// Appended slots retain accounting for a detached mount's descriptors through engine exit.
+// Keep their indices separate from the launch-time mounts used by host file event routing.
+#define GUEST_TMPFS 4096
+static struct temporary_mount mounts[64 + GUEST_TMPFS];
+static int guest_count;
+static pthread_mutex_t append = PTHREAD_MUTEX_INITIALIZER;
+int tmpfs_guest_add(const char *host, const char *guest, uint64_t limit) {
+  if (strlen(host) >= PATH_MAX || strlen(guest) >= PATH_MAX) return -36;
+  pthread_mutex_lock(&append);
+  int n = __atomic_load_n(&guest_count, __ATOMIC_RELAXED);
+  if (n < GUEST_TMPFS) {
+    struct temporary_mount *m = &mounts[64 + n];
+    strcpy(m->host, host); strcpy(m->guest, guest); m->limit = limit;
+    __atomic_store_n(&guest_count, n + 1, __ATOMIC_RELEASE);
+  }
+  pthread_mutex_unlock(&append);
+  return n < GUEST_TMPFS ? 0 : -28;
+}
 static int count;
 static pthread_mutex_t growth = PTHREAD_MUTEX_INITIALIZER;
 
@@ -27,12 +44,19 @@ int sys_tmpfs_add(const char *host, const char *guest, const char *size) {
 }
 
 void sys_mounts_print(FILE *f, int info) {
-  fputs(info ? "1 0 0:1 / / rw - overlay overlay rw\n" : "overlay / overlay rw 0 0\n", f);
+  if (!sys_rooted() || !gm_id(dkl_groot))
+    fputs(info ? "1 0 0:1 / / rw - overlay overlay rw\n" : "overlay / overlay rw 0 0\n", f);
+  if (!sys_rooted() && !gm_id("/proc"))
+    fputs(info ? "66 1 0:66 / /proc rw,nosuid,nodev,noexec,relatime - proc proc rw\n"
+               : "proc /proc proc rw,nosuid,nodev,noexec,relatime 0 0\n", f);
   for (int i = 0; i < count; i++) {
     const struct temporary_mount *m = &mounts[i];
+    char target[PATH_MAX];
+    strcpy(target, m->guest);
+    if (sys_root_view(target) || gm_id(m->guest)) continue;
     if (info) fprintf(f, "%d 1 0:%d / ", i + 2, i + 2);
     else fputs("tmpfs ", f);
-    for (const unsigned char *p = (const unsigned char *)m->guest; *p; p++) {
+    for (const unsigned char *p = (const unsigned char *)target; *p; p++) {
       if (strchr(" \t\n\\", *p)) fprintf(f, "\\%03o", *p);
       else fputc(*p, f);
     }
@@ -41,12 +65,17 @@ void sys_mounts_print(FILE *f, int info) {
     fputs(info ? "\n" : " 0 0\n", f);
   }
   // (its number and device after the root's and the 64 possible tmpfs mounts', /proc's device: sys/procfs.c proc_dev)
-  if (cgroup_on()) fputs(info ? "67 1 0:67 / /sys/fs/cgroup ro,nosuid,nodev,noexec,relatime - cgroup2 cgroup rw\n"
-                              : "cgroup /sys/fs/cgroup cgroup2 ro,nosuid,nodev,noexec,relatime 0 0\n", f);
+  if (cgroup_on() && !sys_rooted() && !gm_id("/sys/fs/cgroup")) {
+    const char *rw = cgroup_writable() ? "rw" : "ro";
+    fprintf(f, info ? "67 1 0:67 / /sys/fs/cgroup %s,nosuid,nodev,noexec,relatime - cgroup2 cgroup rw\n"
+                    : "cgroup /sys/fs/cgroup cgroup2 %s,nosuid,nodev,noexec,relatime 0 0\n", rw);
+  }
+  gm_print(f, info);
 }
 
 static const struct temporary_mount *lookup(const char *path, int fd) {
-  if (!count) return NULL;
+  int guests = __atomic_load_n(&guest_count, __ATOMIC_ACQUIRE);
+  if (!count && !guests) return NULL;
   char buf[PATH_MAX];
   if (!path) {
     int t = memfd_tmpfile_mount(fd);  // (an O_TMPFILE file: elsewhere until it is named)
@@ -54,7 +83,8 @@ static const struct temporary_mount *lookup(const char *path, int fd) {
     if (fcntl(fd, F_GETPATH, buf) < 0) return NULL;
     path = buf;
   }
-  for (int i = 0; i < count; i++) {
+  for (int k = 0; k < count + guests; k++) {
+    int i = k < count ? k : 64 + k - count;
     size_t n = strlen(mounts[i].host);
     if (!strncmp(path, mounts[i].host, n) && (!path[n] || path[n] == '/')) return &mounts[i];
   }
