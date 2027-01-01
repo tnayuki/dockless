@@ -8,6 +8,8 @@ extension Build.Builder {
         let paths = Store.cachePaths(m.id)
         let failure = Failure("--mount id=\(m.id): cannot lock the cache")
         Store.mkdirs("\(Store.home)/b/mounts")
+        guard let use = Store.cacheMountUseLock(paths.old, exclusive: false) else { throw failure }
+        undo.append { close(use) }
         let fd = open(paths.old + ".lock", O_CREAT | O_RDWR | O_CLOEXEC, 0o600)
         guard fd >= 0 else { throw failure }
         var keep = false
@@ -34,10 +36,12 @@ extension Build.Builder {
             if path == paths.store {
                 guard Layers.isStore(path) else { throw Failure("--mount id=\(m.id): cannot read cache store at \(path)") }
             }
+            try CacheMetadata.touch(paths.old + ".usage", entry: path, detail: "cache mount " + m.id)
             return path
         }
         Store.mkdirs("\(Store.home)/store.noindex/m")
         try makeCache(m, at: paths.store)
+        try CacheMetadata.touch(paths.old + ".usage", entry: paths.store, detail: "cache mount " + m.id, reset: true)
         return paths.store
     }
 

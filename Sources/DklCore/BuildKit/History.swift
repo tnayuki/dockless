@@ -1,6 +1,37 @@
 import Foundation
 import SwiftProtobuf
 
+// BuildKit's history format is a stream of StatusResponse messages, each
+// prefixed by a four-byte little-endian length. Keep only complete messages.
+struct BuildLog {
+    static let limit = 4 << 20
+    private(set) var data = Data()
+    private(set) var truncated = false
+
+    mutating func append(_ event: Bk_Progress) {
+        guard !truncated else { return }
+        guard let bytes = try? event.serializedData(), bytes.count + 4 <= Self.limit - data.count else {
+            truncated = true
+            return
+        }
+        withUnsafeBytes(of: UInt32(bytes.count).littleEndian) { data.append(contentsOf: $0) }
+        data.append(bytes)
+    }
+
+    static func replay(_ data: Data, send: (Bk_Progress) throws -> Void) throws {
+        guard data.count <= limit else { throw Failure("oversized build log") }
+        var rest = data[...]
+        while !rest.isEmpty {
+            guard rest.count >= 4 else { throw Failure("truncated build log header") }
+            let length = rest.prefix(4).reversed().reduce(0) { ($0 << 8) | Int($1) }
+            rest = rest.dropFirst(4)
+            guard length > 0, length <= rest.count else { throw Failure("invalid build log frame") }
+            try send(Bk_Progress(serializedBytes: rest.prefix(length)))
+            rest = rest.dropFirst(length)
+        }
+    }
+}
+
 enum BuildHistory {
     private static var root: URL { URL(fileURLWithPath: Store.home + "/b/history", isDirectory: true) }
     private static func file(_ ref: String) -> URL { root.appendingPathComponent(Store.sha256(Data(ref.utf8))) }
@@ -80,14 +111,27 @@ enum BuildHistory {
     }
 
     private static func digests(_ record: Bk_HistoryRecord) -> Set<String> {
-        Set(([record.result] + Array(record.results.values)).flatMap { $0.attestations.map { $0.digest } })
+        var ids = Set(([record.result] + Array(record.results.values)).flatMap { $0.attestations.map { $0.digest } })
+        if record.hasLogs { ids.insert(record.logs.digest) }
+        return ids
     }
 
     private static func discard(_ digests: Set<String>) {
         for digest in digests { try? FileManager.default.removeItem(at: blob(digest)) }
     }
 
-    static func save(_ original: Bk_HistoryRecord, architectures: [String] = []) throws {
+    static func log(_ ref: String) throws -> Data? {
+        try Store.withLock("build-history") {
+            guard let data = try? Data(contentsOf: file(ref)) else { return nil }
+            let record = try Bk_HistoryRecord(serializedBytes: data)
+            guard record.ref == ref, record.hasLogs else { throw Failure("no logs saved for this build") }
+            let bytes = try content(Bk_ContentRead.with { $0.digest = record.logs.digest })
+            guard bytes.count == record.logs.size else { throw Failure("incorrect build log length") }
+            return bytes
+        }
+    }
+
+    static func save(_ original: Bk_HistoryRecord, architectures: [String] = [], log: BuildLog? = nil) throws {
         var record = original
         try Store.withLock("build-history") {
             try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
@@ -98,6 +142,17 @@ enum BuildHistory {
             defer {
                 let new = digests(record)
                 discard(saved ? old.subtracting(new) : new.subtracting(old))
+            }
+            if let log, !log.data.isEmpty {
+                try FileManager.default.createDirectory(at: blobs, withIntermediateDirectories: true)
+                let digest = "sha256:" + Store.sha256(log.data)
+                try log.data.write(to: blob(digest), options: .atomic)
+                record.logs = Bk_Descriptor.with {
+                    $0.mediaType = "application/vnd.buildkit.status.v0"
+                    $0.digest = digest
+                    $0.size = Int64(log.data.count)
+                    if log.truncated { $0.annotations["io.dockless.truncated"] = "true" }
+                }
             }
             if !architectures.isEmpty && !record.hasError && record.hasCompleted {
                 try FileManager.default.createDirectory(at: blobs, withIntermediateDirectories: true)

@@ -1,18 +1,24 @@
+import CryptoKit
 import Darwin
 import Foundation
+import SwiftProtobuf
 
 // Keep one checkout per source for the lifetime of Solve. Policy lookup,
 // Dockerfile loading and COPY must see the same tree even if a branch moves.
 final class BuildSources: @unchecked Sendable {
     static let caps = [
-        "source.git", "source.git.fullurl", "source.git.subdir", "source.git.checksum", "source.git.httpauth", "source.git.keepgitdir", "source.git.skipsubmodules",
+        "source.image.resolvemode", "source.git", "source.git.fullurl", "source.git.subdir", "source.git.checksum", "source.git.httpauth", "source.git.keepgitdir",
+        "source.git.skipsubmodules",
         "source.git.knownsshhosts", "source.git.mountsshsock",
     ]
     private let lock = NSLock()
     private var roots: [String: String] = [:]
     private let dir = NSTemporaryDirectory() + "dockless-inputs-" + UUID().uuidString
-    private var images: [String: (id: String, dir: String, digest: String)] = [:]
+    private var images: [String: (id: String, dir: String, digest: String, manifest: String)] = [:]
     private var commits = [String: String]()
+    private var gitMetadata: [String: Bk_PolicyGit] = [:]
+    private var gitPreparation: [String: (path: String, remote: String)] = [:]
+    private var gitFetched: [String: String] = [:]
 
     func materials(arch: String) throws -> [[String: Any]] {
         try lock.withLock {
@@ -43,14 +49,24 @@ final class BuildSources: @unchecked Sendable {
 
     // The frontend, policy lookup and final solve can run in different builders.
     // Keep the same bytes even when the remote tag or URL changes mid-build.
-    func policyImage(_ ref: String, arch: String) throws -> (id: String, dir: String, digest: String) {
+    func policyImage(_ ref: String, arch: String, session: BuildStream? = nil) throws -> (id: String, dir: String, digest: String, manifest: String) {
         try lock.withLock {
             let key = arch + "/" + ref
             if let image = images[key] { return image }
-            let image = try Registry.resolveImage(ref, arch: arch)
+            let image = try Registry.resolveImage(ref, arch: arch, session: session)
             images[key] = image
             return image
         }
+    }
+
+    // A force-pull resolves the tag once for this build. The config
+    // requested by the frontend and the layers used by the solver must
+    // still describe the same image if a tag moves between the two calls.
+    func imageDirectory(_ ref: String, arch: String, mode: String, session: BuildStream?, checked: String?) throws -> String {
+        guard ["", "default", "local", "pull"].contains(mode) else { throw Failure("unsupported image resolve mode") }
+        if let checked { return Store.home + "/i/" + checked }
+        if mode == "pull" { return try policyImage(ref, arch: arch, session: session).dir }
+        return try Registry.image(ref, arch: arch, session: session)
     }
 
     func http(_ source: String, checksum: String?, fetch: () throws -> (path: String, digest: String)) throws -> String {
@@ -66,6 +82,55 @@ final class BuildSources: @unchecked Sendable {
             try FileManager.default.copyItem(atPath: download.path, toPath: path)
             downloads[source] = (path, download.digest)
             return path
+        }
+    }
+
+    func policyHTTP(_ source: Bk_SourceOp, request: Bk_PolicyHTTPRequest, session: BuildStream?) throws -> Bk_PolicyHTTP {
+        guard let url = URL(string: source.identifier), ["http", "https"].contains(url.scheme ?? ""), url.host != nil,
+            url.user == nil, url.password == nil, url.fragment == nil,
+            source.attrs.keys.allSatisfy({ ["http.checksum", "http.filename", "http.perm", "http.uid", "http.gid"].contains($0) })
+        else { throw Failure("invalid HTTP policy source") }
+        if let checksum = source.attrs["http.checksum"], !Store.validDigest(checksum) { throw Failure("invalid HTTP checksum") }
+        let tmp = NSTemporaryDirectory() + "dockless-policy-" + UUID().uuidString
+        defer { Store.rmrf(tmp) }
+        let path = try http(source.identifier, checksum: source.attrs["http.checksum"]) {
+            if url.host?.lowercased() == "buildkit-session" {
+                guard let session else { throw Failure("missing upload session") }
+                return try SessionCall.upload(session, path: url.path, to: tmp)
+            }
+            return try Build.Builder.fetchHTTP(source.identifier, to: tmp)
+        }
+        guard let digest = lock.withLock({ downloads[source.identifier]?.digest }) else { throw Failure("missing HTTP policy checksum") }
+        var response = try Bk_PolicyHTTP.with {
+            $0.checksum = digest
+            $0.filename = try Build.Builder.httpFileName(url, override: source.attrs["http.filename"])
+        }
+        if request.hasChecksumRequest {
+            response.checksumResponse = try Self.checksum(path: path, request: request.checksumRequest)
+        }
+        return response
+    }
+
+    static func checksum(path: String, request: Bk_ChecksumRequest) throws -> Bk_ChecksumResponse {
+        guard request.unknownFields.data.isEmpty, request.suffix.count <= 4096 else { throw Failure("invalid HTTP signature checksum request") }
+        func hash<H: HashFunction>(_ initial: H, name: String) throws -> String {
+            let handle = try FileHandle(forReadingFrom: URL(fileURLWithPath: path))
+            defer { try? handle.close() }
+            var hasher = initial
+            while let data = try handle.read(upToCount: 1 << 20), !data.isEmpty { hasher.update(data: data) }
+            hasher.update(data: request.suffix)
+            return name + ":" + Store.hex(hasher.finalize())
+        }
+        let digest: String
+        switch request.algo {
+        case 0: digest = try hash(SHA256(), name: "sha256")
+        case 1: digest = try hash(SHA384(), name: "sha384")
+        case 2: digest = try hash(SHA512(), name: "sha512")
+        default: throw Failure("unsupported HTTP signature checksum algorithm")
+        }
+        return Bk_ChecksumResponse.with {
+            $0.digest = digest
+            $0.suffix = request.suffix
         }
     }
 
@@ -93,9 +158,20 @@ final class BuildSources: @unchecked Sendable {
             let pair = try LLBMessage(bytes)
             attrs[try pair.text(1)] = try pair.all(2).isEmpty ? "" : pair.text(2)
         }
+        let op = Bk_SourceOp.with {
+            $0.identifier = name
+            $0.attrs = attrs
+        }
+        return try resolve(op, session: session).root
+    }
+
+    private func resolve(_ source: Bk_SourceOp, session: BuildStream, metadataOnly: Bool = false) throws -> (root: String, git: Bk_PolicyGit?) {
+        let name = source.identifier
+        let attrs = source.attrs
         return try lock.withLock {
             let key = name + "\n" + Store.sha256(try JSONEncoder().encode(attrs.keys.sorted().map { [$0, attrs[$0]!] }))
-            if let path = roots[key] { return path }
+            if let path = roots[key] { return (path, gitMetadata[key]) }
+            if metadataOnly, let git = gitMetadata[key] { return ("", git) }
             try FileManager.default.createDirectory(atPath: dir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
             let path = dir + "/" + UUID().uuidString
             let root: String
@@ -106,22 +182,60 @@ final class BuildSources: @unchecked Sendable {
                 try FileSync.receive(session, name: local, into: path, exclude: exclude)
                 root = path
             } else {
-                let checkout = try Self.checkout(name, attrs, path, session)
-                root = checkout.path
                 guard let remote = attrs["git.fullurl"] else { throw Failure("missing Git remote") }
                 // The frontend passes the branch and subdirectory in the LLB
                 // identifier separately from git.fullurl. Record both for provenance.
                 let base = String(remote.prefix { $0 != "#" })
                 let uri = base + name.drop { $0 != "#" }
-                guard commits[uri] == nil || commits[uri] == checkout.commit else { throw Failure("Git source changed during build") }
+                let prepared = gitPreparation[key]
+                let checkout = try Self.checkout(
+                    name, attrs, prepared?.path ?? path, session, metadataOnly: metadataOnly, preparedRemote: prepared?.remote,
+                    expectedFetched: gitFetched[uri], expectedCommit: commits[uri])
                 commits[uri] = checkout.commit
+                gitFetched[uri] = checkout.metadata.checksum
+                gitMetadata[key] = checkout.metadata
+                if metadataOnly {
+                    gitPreparation[key] = (checkout.path, checkout.remote)
+                    return ("", checkout.metadata)
+                }
+                gitPreparation.removeValue(forKey: key)
+                root = checkout.path
             }
             roots[key] = root
-            return root
+            return (root, gitMetadata[key])
         }
     }
 
-    private static func checkout(_ name: String, _ attrs: [String: String], _ path: String, _ session: BuildStream) throws -> (path: String, commit: String) {
+    func policyGit(_ source: Bk_SourceOp, request: Bk_PolicyGitRequest, session: BuildStream) throws -> Bk_PolicyGit {
+        guard var metadata = try resolve(source, session: session, metadataOnly: true).git else { throw Failure("missing Git source metadata") }
+        if request.returnObject {
+            guard !metadata.commitObject.isEmpty, metadata.commitChecksum.isEmpty || !metadata.tagObject.isEmpty else {
+                throw Failure("Git policy object unavailable or too large")
+            }
+        } else {
+            metadata.commitObject = Data()
+            metadata.tagObject = Data()
+        }
+        return metadata
+    }
+
+    static func gitAuthorization(_ authority: String, scopedOnly: Bool, secret: (String) throws -> Data?) throws -> String? {
+        for suffix in scopedOnly ? ["." + authority] : ["." + authority, ""] {
+            if let value = try secret("GIT_AUTH_TOKEN" + suffix), !value.isEmpty {
+                return "Basic " + (Data("x-access-token:".utf8) + value).base64EncodedString()
+            }
+            if let value = try secret("GIT_AUTH_HEADER" + suffix) {
+                guard !value.isEmpty, value.allSatisfy({ (32...126).contains($0) }) else { throw Failure("invalid Git authorization header") }
+                return String(decoding: value, as: UTF8.self)
+            }
+        }
+        return nil
+    }
+
+    private static func checkout(
+        _ name: String, _ attrs: [String: String], _ path: String, _ session: BuildStream, metadataOnly: Bool,
+        preparedRemote: String?, expectedFetched: String?, expectedCommit: String?
+    ) throws -> (path: String, commit: String, metadata: Bk_PolicyGit, remote: String) {
         guard name.hasPrefix("git://"), var full = attrs["git.fullurl"] else { throw Failure("invalid Git source") }
         if !full.contains("://"), full.contains("@"), let colon = full.firstIndex(of: ":") {
             full = "ssh://" + full[..<colon] + "/" + full[full.index(after: colon)...]
@@ -145,13 +259,13 @@ final class BuildSources: @unchecked Sendable {
         }
         url.fragment = nil
         url.query = nil
-        guard let remote = url.string else { throw Failure("invalid Git URL") }
+        guard var remote = preparedRemote ?? url.string else { throw Failure("invalid Git URL") }
         let fragment = name.components(separatedBy: "#").dropFirst().first ?? ""
         let parts = fragment.split(separator: ":", maxSplits: 1, omittingEmptySubsequences: false)
         let ref = parts.first.map(String.init) ?? ""
         guard !ref.hasPrefix("-"), !ref.contains(".."), ref.utf8.allSatisfy({ (33...126).contains($0) && !"~^:?*[\\".utf8.contains($0) }) else { throw Failure("invalid Git ref") }
         let fm = FileManager.default
-        try fm.createDirectory(atPath: path, withIntermediateDirectories: false)
+        if preparedRemote == nil { try fm.createDirectory(atPath: path, withIntermediateDirectories: false) }
         var env = [
             "PATH": "/usr/bin:/bin", "HOME": "/var/empty", "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": "/dev/null", "GIT_TERMINAL_PROMPT": "0",
             "GIT_ALLOW_PROTOCOL": url.scheme!, "GIT_HTTP_LOW_SPEED_LIMIT": "1", "GIT_HTTP_LOW_SPEED_TIME": "30",
@@ -174,7 +288,7 @@ final class BuildSources: @unchecked Sendable {
                 "/usr/bin/ssh -F /dev/null -oBatchMode=yes -oIdentityFile=none -oForwardAgent=no -oStrictHostKeyChecking=yes -oGlobalKnownHostsFile=/dev/null -oUserKnownHostsFile="
                 + hosts
         }
-        func git(_ args: [String]) throws -> String {
+        func gitData(_ args: [String]) throws -> Data {
             let process = Process()
             process.executableURL = URL(fileURLWithPath: "/usr/bin/git")
             process.arguments = ["-c", "credential.helper=", "-c", "http.followRedirects=false", "-c", "core.hooksPath=/dev/null"] + args
@@ -188,43 +302,90 @@ final class BuildSources: @unchecked Sendable {
             let out = pipe.fileHandleForReading.readDataToEndOfFile()
             process.waitUntilExit()
             guard process.terminationStatus == 0 else { throw Failure("Git " + args[0] + " failed for " + host) }
-            return String(decoding: out, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
+            return out
         }
-        _ = try git(["init", "-q"])
-        let fetch = ["fetch", "-q", "--no-recurse-submodules", "--no-tags", remote, ref.isEmpty ? "HEAD" : ref]
-        do {
-            _ = try git(fetch)
-        } catch {
-            if ssh { throw error }
-            // Bake uses the full authority for scoped Git credentials.
-            let authority = host + (url.port.map { ":" + String($0) } ?? "")
-            var header: String?
-            for key in ["GIT_AUTH_TOKEN", "GIT_AUTH_HEADER"] {
-                if let value = try SessionCall.secret(session, key + "." + authority) ?? SessionCall.secret(session, key) {
-                    header = key == "GIT_AUTH_TOKEN" ? "Basic " + (Data("x-access-token:".utf8) + value).base64EncodedString() : String(decoding: value, as: UTF8.self)
-                    break
+        func git(_ args: [String]) throws -> String {
+            String(decoding: try gitData(args), as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        let authority = host + (url.port.map { ":" + String($0) } ?? "")
+        func credentials(scopedOnly: Bool) throws -> String? {
+            try Self.gitAuthorization(authority, scopedOnly: scopedOnly) { try SessionCall.secret(session, $0) }
+        }
+        // Never put credentials on argv, in .git/config or in a stored remote.
+        func authenticated(_ args: [String], scope: String, header: String) throws {
+            env["GIT_CONFIG_COUNT"] = "1"
+            env["GIT_CONFIG_KEY_0"] = "http." + scope + ".extraHeader"
+            env["GIT_CONFIG_VALUE_0"] = "Authorization: " + header
+            defer {
+                for key in ["GIT_CONFIG_COUNT", "GIT_CONFIG_KEY_0", "GIT_CONFIG_VALUE_0"] { env.removeValue(forKey: key) }
+            }
+            _ = try git(args)
+        }
+        func fetch() -> [String] {
+            ["fetch", "-q", "--no-recurse-submodules", "--no-tags", remote, ref.isEmpty ? "HEAD" : ref]
+        }
+        if preparedRemote == nil {
+            _ = try git(["init", "-q"])
+            do {
+                _ = try git(fetch())
+            } catch {
+                if ssh { throw error }
+                let header = try credentials(scopedOnly: false)
+                let canonical = try BuildHTTP.gitRemote(remote, authorization: header)
+                guard header != nil || canonical != remote else { throw error }
+                remote = canonical
+                if let header {
+                    try authenticated(fetch(), scope: remote, header: header)
+                } else {
+                    _ = try git(fetch())
                 }
             }
-            guard let header, header.utf8.allSatisfy({ (32...126).contains($0) }) else { throw error }
-            env["GIT_CONFIG_COUNT"] = "1"
-            env["GIT_CONFIG_KEY_0"] = "http." + remote + ".extraHeader"
-            env["GIT_CONFIG_VALUE_0"] = "Authorization: " + header
-            _ = try git(fetch)
-            env.removeValue(forKey: "GIT_CONFIG_VALUE_0")
-            env.removeValue(forKey: "GIT_CONFIG_COUNT")
         }
         let commit = try git(["rev-parse", "--verify", "FETCH_HEAD^{commit}"])
-        if let checksum = attrs["git.checksum"], checksum.count < 4 || !commit.hasPrefix(checksum) { throw Failure("expected checksum to match \(checksum), got \(commit)") }
+        let fetched = try git(["rev-parse", "--verify", "FETCH_HEAD"])
+        guard expectedFetched == nil || expectedFetched == fetched, expectedCommit == nil || expectedCommit == commit else {
+            throw Failure("Git source changed during build")
+        }
+        if let checksum = attrs["git.checksum"], checksum.count < 4 || (!commit.hasPrefix(checksum) && !fetched.hasPrefix(checksum)) {
+            throw Failure("expected checksum to match \(checksum), got \(commit)")
+        }
+        var metadata = Bk_PolicyGit.with { $0.checksum = fetched }
+        if fetched != commit { metadata.commitChecksum = commit }
+        let note = try String(contentsOfFile: path + "/.git/FETCH_HEAD", encoding: .utf8)
+        let short = ref.hasPrefix("refs/heads/") ? String(ref.dropFirst(11)) : (ref.hasPrefix("refs/tags/") ? String(ref.dropFirst(10)) : ref)
+        if note.hasPrefix(fetched + "\t\tbranch '\(short)' of ") {
+            metadata.ref = "refs/heads/" + short
+        } else if note.hasPrefix(fetched + "\t\ttag '\(short)' of ") {
+            metadata.ref = "refs/tags/" + short
+        } else {
+            metadata.ref = ref.isEmpty ? "HEAD" : ref
+        }
+        func object(_ type: String, digest: String) throws -> Data {
+            guard let size = Int(try git(["cat-file", "-s", digest])), (0...Registry.maxDoc).contains(size) else { return Data() }
+            let data = try gitData(["cat-file", type, digest])
+            guard data.count == size else { throw Failure("Git policy object size mismatch") }
+            try Self.verifyGitObject(data, type: type, digest: digest)
+            return data
+        }
+        metadata.commitObject = try object("commit", digest: commit)
+        if fetched != commit { metadata.tagObject = try object("tag", digest: fetched) }
+        if metadataOnly { return (path, commit, metadata, remote) }
         _ = try git(["checkout", "-q", "--detach", commit])
         let modules = attrs["git.skipsubmodules"] != "true" && fm.fileExists(atPath: path + "/.gitmodules")
         if modules {
-            // Relative module URLs resolve against origin. Nested fetches use
-            // anonymous HTTPS only, without the parent repository's agent.
+            // Relative URLs resolve against the final origin. Only an explicitly
+            // host-scoped secret may be shared with sibling repositories. Git
+            // applies that header by URL, including during recursive fetches.
             env.removeValue(forKey: "SSH_AUTH_SOCK")
             env.removeValue(forKey: "GIT_SSH_COMMAND")
             env["GIT_ALLOW_PROTOCOL"] = localHTTP ? "http" : "https"
             _ = try git(["remote", "add", "origin", remote])
-            _ = try git(["submodule", "update", "--init", "--recursive", "--checkout"])
+            let update = ["submodule", "update", "--init", "--recursive", "--checkout"]
+            if !ssh, let header = try credentials(scopedOnly: true) {
+                try authenticated(update, scope: (localHTTP ? "http://" : "https://") + authority + "/", header: header)
+            } else {
+                _ = try git(update)
+            }
         }
         if attrs["git.keepgitdir"] != "true" {
             try fm.removeItem(atPath: path + "/.git")
@@ -235,7 +396,18 @@ final class BuildSources: @unchecked Sendable {
                 }
             }
         }
-        return (try Build.Builder.inside(path, parts.count == 2 ? String(parts[1]) : "/"), commit)
+        return (try Build.Builder.inside(path, parts.count == 2 ? String(parts[1]) : "/"), commit, metadata, remote)
+    }
+
+    static func verifyGitObject(_ data: Data, type: String, digest: String) throws {
+        let bytes = Data("\(type) \(data.count)\0".utf8) + data
+        let actual: String
+        switch digest.count {
+        case 40: actual = Store.hex(Insecure.SHA1.hash(data: bytes))
+        case 64: actual = Store.sha256(bytes)
+        default: throw Failure("invalid Git object checksum")
+        }
+        guard actual == digest else { throw Failure("Git object checksum mismatch") }
     }
 
     static func statFile(_ request: Bk_Read, from root: String) throws -> Bk_StatResponse {

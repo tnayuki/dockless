@@ -71,6 +71,9 @@ enum Build {
         var secretProvider: ((String) throws -> Data?)?
         var downloads: [String: (path: String, digest: String)] = [:]  // ADD's URLs, fetched once a build
         var buildSession: BuildStream?
+        var proxyNetwork = false
+        var networkSourcePolicy: SourcePolicy?
+        var networkCapture: NetworkProxyCapture?
         var sources = BuildSources()
         var checkedImages: [String: String] = [:]
         var result: Stage?  // the last solve's result
@@ -81,6 +84,7 @@ enum Build {
         // ref until the frontend's image is made of it (held), so no second image
         var holdResult: String?
         var held: Build.Held?
+        var retainScanVertices = false
         // the build an image the solve registers is held by (Store.registerLayers): one its outputs may
         // replace (an exporter's times), let go once they are made
         var holdImage: String?

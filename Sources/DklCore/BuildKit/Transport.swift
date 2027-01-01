@@ -27,8 +27,28 @@ enum BuildRPC {
         }
         do {
             try serve(fd, buffered: conn.takeBuffered(), session: session ? id : nil)
-        } catch { warn("dockless build: HTTP/2: \(error)") }
+        } catch {
+            // Buildx opens an upgrade probe and can hang up immediately after
+            // the 101 response, while NIO is setting F_SETNOSIGPIPE on Darwin.
+            if error is NIOFcntlFailedError {
+                var byte: UInt8 = 0
+                let received = recv(conn.fd, &byte, 1, MSG_PEEK | MSG_DONTWAIT)
+                if received == 0 || (received < 0 && (errno == ENOTCONN || errno == ECONNRESET)) { return false }
+            }
+            warn("dockless build: HTTP/2: \(error)")
+        }
         return false
+    }
+
+    // The raw gRPC endpoint is local to the account that owns the server.
+    static func authorizeRemote(_ fd: Int32) -> Bool {
+        var uid: uid_t = 0
+        var gid: gid_t = 0
+        return getpeereid(fd, &uid, &gid) == 0 && uid == getuid() && fcntl(fd, F_SETFD, FD_CLOEXEC) == 0
+    }
+
+    static func serveRemote(_ fd: Int32) {
+        do { try serve(fd, buffered: [], session: nil) } catch { warn("dockless build: HTTP/2: \(error)") }
     }
 
     static func serve(_ fd: Int32, buffered: [UInt8], session: String?, frontend: DockerfileFrontend? = nil) throws {
@@ -88,13 +108,22 @@ struct RPCBuffer {
 
 // Control.Session carries an HTTP/2 client connection inside a bidirectional
 // stream of protobuf BytesMessages. Keep both flow-control loops on NIO.
-private final class SessionEncoder: ChannelOutboundHandler {
+final class SessionEncoder: ChannelOutboundHandler {
     typealias OutboundIn = IOData
     typealias OutboundOut = HTTP2Frame.FramePayload
 
     func write(context: ChannelHandlerContext, data: NIOAny, promise: EventLoopPromise<Void>?) {
         do {
             guard case .byteBuffer(let bytes) = unwrapOutboundIn(data) else { throw Failure("invalid session payload") }
+            // HTTP/2 separates a DATA frame's header and payload writes, even
+            // when the payload is empty (the gRPC client's CloseSend). Only
+            // forward actual bytes; an empty BytesMessage is not a TCP write.
+            // BuildKit's gRPC session peer otherwise resets that half-closed
+            // stream before returning the FileSend status trailers.
+            guard bytes.readableBytes > 0 else {
+                promise?.succeed(())
+                return
+            }
             let packet = try Bk_Content.with { $0.data = Data(bytes.readableBytesView) }.serializedData()
             context.write(wrapOutboundOut(BuildRPC.packet(packet)), promise: promise)
         } catch {

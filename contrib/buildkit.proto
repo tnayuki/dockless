@@ -2,7 +2,7 @@
 // Definitions stay opaque so the original Op bytes define the cache key.
 syntax = "proto3";
 package bk;
-message Platform { string arch = 1 [json_name="Architecture"]; string os = 2 [json_name="OS"]; }
+message Platform { string arch = 1 [json_name="Architecture"]; string os = 2 [json_name="OS"]; string variant = 3; string os_version = 4; repeated string os_features = 5; }
 message Version { string package = 1; string version = 2; }
 message Worker { string id = 1; map<string,string> labels = 2; repeated Platform platforms = 3; Version version = 5; }
 message Workers { repeated Worker records = 1; }
@@ -40,7 +40,21 @@ message Cap { string id = 1; bool enabled = 2; }
 message Pong { repeated Cap frontend = 1; repeated Cap llb = 2; repeated Worker workers = 3; }
 message GatewaySolve { bytes definition = 1; string frontend = 2; map<string,string> options = 3; bool allowResult = 5; bool allowArray = 6; bool final = 10; repeated Exporter cacheImports = 12; map<string,bytes> inputs = 13; bool evaluate = 14; repeated bytes policies = 15; }
 message Ref { string id = 1; bytes definition = 2; }
-message Result { string legacy = 1; Ref ref = 3; map<string,bytes> metadata = 10; }
+message Result {
+  string legacy = 1;
+  Ref ref = 3;
+  map<string,bytes> metadata = 10;
+  map<string,Attestations> attestations = 12;
+}
+message Attestations { repeated Attestation attestation = 1; }
+message Attestation {
+  int32 kind = 1;
+  map<string,bytes> metadata = 2;
+  Ref ref = 3;
+  string path = 4;
+  string in_toto_predicate_type = 5;
+  repeated bytes in_toto_subjects = 6;
+}
 message GatewayResponse { string ref = 1; Result result = 3; }
 message Return { Result result = 1; bytes error = 2; }
 message Stat { string path = 1; uint32 mode = 2; uint32 uid = 3; uint32 gid = 4; int64 size = 5; int64 modTime = 6; string link = 7; }
@@ -50,21 +64,46 @@ message SecretResponse { bytes data = 1; }
 message Read { string ref = 1; string path = 2; FileRange range = 3; }
 message Content { bytes data = 1; }
 message Resolve {
- string ref = 1; Platform platform = 2;
+ string ref = 1; Platform platform = 2; string resolve_mode = 3;
  int32 resolver = 5; string session = 6; string store = 7; repeated bytes policies = 8;
 }
 message Image { string digest = 1; bytes config = 2; string ref = 3; }
 message FileRange { int64 offset = 1; int64 length = 2; }
 message StatResponse { Stat stat = 1; }
-message Usage { string id = 1; int64 size = 4; Timestamp created = 6; Timestamp lastUsed = 7; string detail = 9; string kind = 10; bool shared = 11; }
+message Usage {
+ string id = 1; bool mutable = 2; bool inUse = 3; int64 size = 4;
+ Timestamp created = 6; Timestamp lastUsed = 7; int64 usageCount = 8;
+ string detail = 9; string kind = 10; bool shared = 11; repeated string parents = 12;
+}
 message DiskUsage { repeated Usage records = 1; }
 message CacheOptions { string exportRef = 1; repeated string importRefs = 2; repeated Exporter exports = 4; repeated Exporter imports = 5; }
 message Inputs { map<string,bytes> definitions = 1; }
+message PolicyMetaRequest {
+  SourceOp source = 1; Platform platform = 2; string log_name = 3; string resolve_mode = 4;
+  PolicyGitRequest git = 5; PolicyImageRequest image = 6; PolicyHTTPRequest http = 7; repeated bytes policies = 8;
+}
+message PolicyGitRequest { bool return_object = 1; }
+message PolicyImageRequest { bool no_config = 1; bool attestation_chain = 2; repeated string resolve_attestations = 3; }
+message PolicyHTTPRequest { ChecksumRequest checksum_request = 1; }
+message ChecksumRequest { int32 algo = 1; bytes suffix = 2; }
 message PolicyRequest { Platform platform = 1; PolicySource source = 2; }
-message PolicySource { bytes op = 1; Image image = 2; }
+message PolicySource { bytes op = 1; PolicyImage image = 2; PolicyGit git = 3; PolicyHTTP http = 4; }
+message PolicyImage { string digest = 1; bytes config = 2; AttestationChain attestation_chain = 3; }
+message PolicyGit { string checksum = 1; string ref = 2; string commit_checksum = 3; bytes commit_object = 4; bytes tag_object = 5; }
+message PolicyHTTP { string checksum = 1; string filename = 2; Timestamp last_modified = 3; ChecksumResponse checksum_response = 4; }
+message AttestationChain {
+  string root = 1; string image_manifest = 2; string attestation_manifest = 3;
+  repeated string signature_manifests = 4; map<string,PolicyBlob> blobs = 5;
+}
+message PolicyBlob { Descriptor descriptor = 1; bytes data = 2; }
+message ChecksumResponse { string digest = 1; bytes suffix = 2; }
 message SourceOp { string identifier = 1; map<string,string> attrs = 2; }
 message PolicyResponse { Decision decision = 1; bytes request = 2; }
-message Decision { int32 action = 1; repeated Denial denials = 2; }
+message Decision { int32 action = 1; repeated Denial denials = 2; SourceOp update = 3; }
+message Policy { int64 version = 1; repeated Rule rules = 2; }
+message Rule { int32 action = 1; Selector selector = 2; SourceOp updates = 3; }
+message Selector { string identifier = 1; int32 matchType = 2; repeated AttrConstraint constraints = 3; }
+message AttrConstraint { string key = 1; string value = 2; int32 condition = 3; }
 message Denial { string message = 1; }
 // Minimal LLB to pass a completed, immutable Bake target to a dependent job.
 message Definition { repeated bytes ops = 1; map<string,OpMetadata> metadata = 2; }
@@ -84,6 +123,7 @@ message HistoryRecord {
  HistoryError error = 5;
  Timestamp created = 6;
  Timestamp completed = 7;
+ Descriptor logs = 8;
  map<string,string> response = 9;
  HistoryResult result = 10;
  map<string,HistoryResult> results = 11;

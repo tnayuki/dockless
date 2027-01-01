@@ -221,10 +221,8 @@ final class ExternalCache: @unchecked Sendable {
             temp = try OCIOutput()
             if entry.kind == "registry" {
                 let ref = entry.attrs["ref"]!
-                let remote = try RegistryPush(ref)
-                registry = Registry.Client(Store.Ref(ref)) { challenge in
-                    try remote.authorization(challenge, session: session, pullOnly: true)
-                }
+                _ = try RegistryPush(ref)
+                registry = Registry.Client(Store.Ref(ref), session: session)
             } else {
                 registry = nil
             }

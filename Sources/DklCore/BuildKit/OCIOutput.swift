@@ -241,13 +241,29 @@ final class OCIOutput {
         let index = try document(body, type: Self.indexType)
         self.index = index
         let layout = directory.appendingPathComponent("index.json")
-        if indexDescriptor.isEmpty {
+        let names = (attrs["name"] ?? "").split(separator: ",").map(String.init)
+        if docker && indexDescriptor.isEmpty {
             try FileManager.default.copyItem(at: index.file, to: layout)
         } else {
-            var desc = index.descriptor
-            desc["annotations"] = indexDescriptor
-            let outer: JSON = ["schemaVersion": 2, "mediaType": Self.indexType, "manifests": [desc]]
-            try JSONSerialization.data(withJSONObject: outer, options: [.sortedKeys]).write(to: layout)
+            // Containerd's archive layout uses a separate outer index, whose
+            // named descriptors point to the exported image or image index.
+            // Do not put tag annotations in the image index being identified
+            // by the root digest: its contents are independent of tag names.
+            let root = self.root
+            var desc = root.type == Self.manifestType ? descriptors[0] : root.descriptor
+            var labels = root.type == Self.manifestType ? (desc["annotations"] as? [String: String] ?? [:]) : indexDescriptor
+            if !labels.isEmpty { desc["annotations"] = labels }
+            var entries = [JSON]()
+            for name in names {
+                let ref = Store.Ref(name)
+                let host = ref.registry == "registry-1.docker.io" ? "docker.io" : ref.registry
+                labels["io.containerd.image.name"] = "\(host)/\(ref.repo):\(ref.tag)"
+                labels["org.opencontainers.image.ref.name"] = ref.tag
+                desc["annotations"] = labels
+                entries.append(desc)
+            }
+            let outer: JSON = ["schemaVersion": 2, "mediaType": Self.indexType, "manifests": entries.isEmpty ? [desc] : entries]
+            try JSONSerialization.data(withJSONObject: outer, options: [.sortedKeys, .withoutEscapingSlashes]).write(to: layout)
         }
         try Data(#"{"imageLayoutVersion":"1.0.0"}"#.utf8).write(to: directory.appendingPathComponent("oci-layout"))
     }

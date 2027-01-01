@@ -154,34 +154,38 @@ extension Build.Builder {
         var got = downloads[url]
         if got == nil {
             let path = scratch("d")
-            var g: Registry.Get? = nil
-            for attempt in 0..<3 {  // a dropped connection or a server error: once more
-                if attempt > 0 { sleep(UInt32(attempt * 2)) }
-                let fd = open(path, O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW | O_CLOEXEC, 0o600)
-                guard fd >= 0 else { throw Failure("\(path): \(String(cString: strerror(errno)))") }
-                let fh = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
-                g = Registry.Get(.file(fh))
-                g!.plainHTTP = true
-                warn("dockless: fetching HTTP source")
-                let st = g!.run(url, authorization: nil, accept: nil)
-                try? fh.close()
-                if st != 0 && st < 500 && st != 429 { break }
-            }
-            guard let g, (200..<300).contains(g.status) else { throw Failure("ADD: download failed (HTTP \(g?.status ?? 0))") }
-            if let lm = g.lastModified {  // the file's time, as Docker sets it
-                let f = DateFormatter()
-                f.locale = Locale(identifier: "en_US_POSIX")
-                f.dateFormat = "EEE, dd MMM yyyy HH:mm:ss zzz"
-                if let d = f.date(from: lm) {
-                    var tv = [timeval(tv_sec: Int(d.timeIntervalSince1970), tv_usec: 0), timeval(tv_sec: Int(d.timeIntervalSince1970), tv_usec: 0)]
-                    utimes(path, &tv)
-                }
-            }
-            got = (path, "sha256:" + Store.hex(g.hasher.finalize()))
+            got = try Self.fetchHTTP(url, to: path) { warn("dockless: fetching HTTP source") }
             downloads[url] = got
         }
         if let c = checksum, c != got!.digest { throw Failure("ADD: checksum mismatch (got \(got!.digest))") }
         return got!
+    }
+
+    static func fetchHTTP(_ url: String, to path: String, warning: () -> Void = {}) throws -> (path: String, digest: String) {
+        var g: Registry.Get? = nil
+        for attempt in 0..<3 {  // a dropped connection or a server error: once more
+            if attempt > 0 { sleep(UInt32(attempt * 2)) }
+            let fd = open(path, O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW | O_CLOEXEC, 0o600)
+            guard fd >= 0 else { throw Failure("\(path): \(String(cString: strerror(errno)))") }
+            let fh = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
+            g = Registry.Get(.file(fh))
+            g!.plainHTTP = true
+            warning()
+            let st = g!.run(url, authorization: nil, accept: nil)
+            try? fh.close()
+            if st != 0 && st < 500 && st != 429 { break }
+        }
+        guard let g, (200..<300).contains(g.status) else { throw Failure("ADD: download failed (HTTP \(g?.status ?? 0))") }
+        if let lm = g.lastModified {  // the file's time, as Docker sets it
+            let f = DateFormatter()
+            f.locale = Locale(identifier: "en_US_POSIX")
+            f.dateFormat = "EEE, dd MMM yyyy HH:mm:ss zzz"
+            if let d = f.date(from: lm) {
+                var tv = [timeval(tv_sec: Int(d.timeIntervalSince1970), tv_usec: 0), timeval(tv_sec: Int(d.timeIntervalSince1970), tv_usec: 0)]
+                utimes(path, &tv)
+            }
+        }
+        return (path, "sha256:" + Store.hex(g.hasher.finalize()))
     }
 
     // Copy directly between name stores, preserving Linux filenames and links.

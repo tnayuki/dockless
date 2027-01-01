@@ -380,6 +380,21 @@ import Testing
         #expect(store ? storeRoot(up).isEmpty : contents(up).isEmpty)
     }
 
+    @Test(arguments: [false, true]) func readsRunningImageAfterUnlink(store: Bool) throws {
+        let up = upper("running-image", store: store)
+        let script = """
+            set -e
+            cp /bin/busybox /tmp/busybox
+            /tmp/busybox cmp /proc/$$/exe /tmp/busybox
+            /tmp/busybox mv /bin/busybox /bin/original
+            /tmp/busybox cmp /proc/$$/exe /tmp/busybox
+            /tmp/busybox rm /bin/original
+            /tmp/busybox cmp /proc/$$/exe /tmp/busybox
+            """
+        let result = try layered(up, ["/bin/sh", "-c", script])
+        #expect(result.status == 0, "\(result.stderr.prefix(300))")
+    }
+
     // writing: what a copy of the unpacked root shows, run after run; the root holds only the changes
     @Test(arguments: [false, true]) func writesAsUnpacked(store: Bool) throws {
         _ = try Self.chain.get()  // (first: making the chain makes its store anew)

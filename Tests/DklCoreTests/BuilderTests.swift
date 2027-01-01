@@ -135,6 +135,38 @@ import Testing
         #expect(try BuildHistory.list(query, active: []).isEmpty)
     }
 
+    @Test func historyLogLifecycle() throws {
+        let record = Bk_HistoryRecord.with {
+            $0.ref = UUID().uuidString
+            $0.created = BuildHistory.now()
+            $0.completed = BuildHistory.now()
+        }
+        var log = BuildLog()
+        let event = Bk_Progress.with { $0.vertices = [Bk_Vertex.with { $0.digest = record.ref }] }
+        let line = Bk_Progress.with { $0.logs = [Bk_VertexLog.with { $0.msg = Data("hello".utf8) }] }
+        log.append(event)
+        log.append(line)
+        log.append(Bk_Progress.with { $0.logs = [Bk_VertexLog.with { $0.msg = Data(count: BuildLog.limit) }] })
+        #expect(log.truncated)
+        try BuildHistory.save(record, log: log)
+        let bytes = try #require(try BuildHistory.log(record.ref))
+        var seen = [Bk_Progress]()
+        try BuildLog.replay(bytes) { seen.append($0) }
+        #expect(seen == [event, line])
+        #expect(throws: Failure.self) { try BuildLog.replay(bytes.dropLast()) { _ in } }
+        #expect(throws: Failure.self) { try BuildLog.replay(Data([1, 0])) { _ in } }
+        let query = Bk_HistoryQuery.with { $0.ref = record.ref }
+        let saved = try #require(BuildHistory.list(query, active: []).first)
+        #expect(saved.logs.annotations["io.dockless.truncated"] == "true")
+        try BuildHistory.update(
+            Bk_HistoryUpdate.with {
+                $0.ref = record.ref
+                $0.remove = true
+            })
+        #expect(try BuildHistory.log(record.ref) == nil)
+        #expect(throws: (any Error).self) { try BuildHistory.content(Bk_ContentRead.with { $0.digest = saved.logs.digest }) }
+    }
+
     @Test func provenanceContentLifecycle() throws {
         let record = Bk_HistoryRecord.with {
             $0.ref = UUID().uuidString

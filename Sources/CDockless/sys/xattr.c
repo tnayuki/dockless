@@ -3,6 +3,12 @@
 // as Docker Desktop's, whose shares are mounted no_xattr). Read (getxattr, listxattr), set (setxattr) and removed (removexattr), by path, by the l-
 // path and by a descriptor (the image's files and the store's directories: sys/vfd.c's).
 #include "sys.h"
+#include "guestoverlay.h"
+
+// A merged name must not expose or let a caller forge the backing layer's control attributes.
+int sys_overlay_attr(const char *name) {
+  return !strncmp(name, "user.overlay.", 13) || !strncmp(name, "trusted.overlay.", 16);
+}
 
 #define XATTR_MAX 65536  // XATTR_SIZE_MAX, XATTR_LIST_MAX
 
@@ -71,7 +77,7 @@ static int64_t src_list(const struct xsrc *s, char *out, size_t n) {
 // CAP_SYS_ADMIN (ENODATA, and not listed, for another); a user.* value only from a regular file or a directory
 // the caller may read, through a descriptor too (xattr_permission). NTFS metadata (system.ntfs_*) is answered
 // when asked for by name and never listed, as ntfs-3g does; what is not listed does not count toward the 64 KB
-int64_t sys_xattr_answer(int get, const struct xsrc *s, const struct lstat *l, uint64_t name_va, uint64_t buf, uint64_t size) {
+int64_t sys_xattr_answer(int get, int overlay, const struct xsrc *s, const struct lstat *l, uint64_t name_va, uint64_t buf, uint64_t size) {
   static __thread char v[XATTR_MAX];
   int64_t r;
   int admin = ids_cap(21);
@@ -82,7 +88,7 @@ int64_t sys_xattr_answer(int get, const struct xsrc *s, const struct lstat *l, u
     int k = guest_str(name_va, name, sizeof name);
     if (k == -36 || (!k && (!name[0] || strlen(name) > 255))) return -34;
     if (k) return k;
-    if (!admin && !strncmp(name, "trusted.", 8)) return -61;
+    if ((overlay && sys_overlay_attr(name)) || (!admin && !strncmp(name, "trusted.", 8))) return -61;
     if (!strncmp(name, "user.", 5)) {
       if (!S_ISREG(l->mode) && !S_ISDIR(l->mode)) return -61;
       if ((r = perm_read(l))) return r;
@@ -100,7 +106,7 @@ int64_t sys_xattr_answer(int get, const struct xsrc *s, const struct lstat *l, u
     int64_t n = 0;
     for (int64_t at = 0; r > 0 && at < r;) {
       size_t len = strnlen(all + at, (size_t)(r - at));
-      if (strncmp(all + at, "system.ntfs_", 12) && (admin || strncmp(all + at, "trusted.", 8))) {
+      if ((!overlay || !sys_overlay_attr(all + at)) && strncmp(all + at, "system.ntfs_", 12) && (admin || strncmp(all + at, "trusted.", 8))) {
         memmove(all + n, all + at, len); all[n + (int64_t)len] = 0; n += (int64_t)len + 1;
       }
       at += (int64_t)len + 1;
@@ -301,19 +307,20 @@ int64_t sys_xattr_apply(int set, struct xtgt *t, const char *name, uint8_t *v, s
 // ---- the calls (sys_dispatch's; the image's open files and the store's directories: sys/vfd.c's)
 // by path: setxattr (5), lsetxattr (6), getxattr (8), lgetxattr (9), listxattr (11), llistxattr (12), removexattr
 // (14), lremovexattr (15); the file looked up once, after the arguments, as Linux's
-int64_t sys_xattr_path(int nr, const char *gp, const uint64_t *x) {
+int64_t sys_xattr_path(int nr, const char *gp, const uint64_t *x, int overlay) {
   int follow = nr == 5 || nr == 8 || nr == 11 || nr == 14;
   struct ovr o;
   struct xtgt t = {0};
   struct xsrc s;
   if (nr == 8 || nr == 9 || nr == 11 || nr == 12) {
     int r = tgt_at(gp, follow, &o, &t, &s);
-    return r ? r : sys_xattr_answer(nr <= 9, &s, &t.l, x[1], nr <= 9 ? x[2] : x[1], nr <= 9 ? x[3] : x[2]);
+    return r ? r : sys_xattr_answer(nr <= 9, overlay, &s, &t.l, x[1], nr <= 9 ? x[2] : x[1], nr <= 9 ? x[3] : x[2]);
   }
   char name[257];
   uint8_t *v = NULL;
   int set = nr <= 6;
   int r = sys_xattr_args(set, x[1], x[2], x[3], x[4], name, &v);
+  if (!r && overlay && sys_overlay_attr(name)) return -1;
   if (!r) r = tgt_at(gp, follow, &o, &t, &s);
   return r ? r : sys_xattr_apply(set, &t, name, v, set ? (size_t)x[3] : 0, (int)x[4]);
 }
@@ -323,7 +330,7 @@ int64_t sys_xattr_fd(int nr, int h, const uint64_t *x) {
   struct xsrc s;
   if (nr == 10 || nr == 13) {
     int r = tgt_fd(h, &t, &s);
-    return r ? r : sys_xattr_answer(nr == 10, &s, &t.l, x[1], nr == 10 ? x[2] : x[1], nr == 10 ? x[3] : x[2]);
+    return r ? r : sys_xattr_answer(nr == 10, go_fd(h), &s, &t.l, x[1], nr == 10 ? x[2] : x[1], nr == 10 ? x[3] : x[2]);
   }
   char name[257];
   uint8_t *v = NULL;

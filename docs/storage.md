@@ -9,6 +9,12 @@ portable or intended for other programs. The structs in `Sources/CDockless/sys/s
 `index.c` and the `CREATE TABLE` statements in `store.c` define the exact layouts. A format
 change updates its version and this page in the same commit.
 
+Image references use a SHA-256 filename over the normalized registry, repository and
+tag or digest, separated by NUL bytes. A legacy filename with underscores is used
+only when its stored reference matches the requested name. A legacy record containing
+only a config ID cannot prove which repository owned it. Its image is still available
+by ID and can be tagged again.
+
 ## The home directory
 
 `~/.dockless`, or `$DOCKLESS_HOME`. The path is kept short because a container's unix sockets become host
@@ -153,13 +159,20 @@ name is gone or another's; any other is `EPERM`, as Docker's device cgroup answe
 (`EPERM`). `name_to_handle_at` gives a file's inode number as its handle. `open_by_handle_at` opens none:
 `EPERM` without `CAP_DAC_READ_SEARCH`, as in Docker's default container, and `ENOSYS` with it.
 
-`O_TMPFILE` works in a tmpfs mount; elsewhere it is `EOPNOTSUPP`, as on a Linux file system without it.
-The file is made in dockless's private directory, as a memfd's is, so the directory stays empty and the
-file goes with its last reference; its bytes count against the mount's size. `linkat` from its descriptor
-(`/proc/self/fd/N` followed, or `AT_EMPTY_PATH`) renames the host file to its name in the mount, so its
-descriptors and mappings stay on it. A name in another mount is `EXDEV`. A mount whose host directory is on
-another Mac volume than the private directory has no `O_TMPFILE` (`EOPNOTSUPP`): the file could not be renamed
-to it. One opened `O_EXCL` never takes a name (`ENOENT`).
+`O_TMPFILE` creates an unnamed file on a tmpfs mount. Its bytes count against the
+mount's size, and the last reference releases the file. An open with `O_EXCL` prevents
+the file from ever taking a name (`ENOENT`). Otherwise `linkat` can give it a name
+through `/proc/self/fd/N` with `AT_SYMLINK_FOLLOW` or through the descriptor with
+`AT_EMPTY_PATH`. Open descriptors and mappings continue to refer to the same file.
+A destination on another mount returns `EXDEV`.
+
+The engine prepares unnamed files and copies of image files in a private directory on
+the destination volume so that it can publish them with an atomic rename. When the Mac's
+temporary directory is on another volume, the engine creates a private directory outside
+the guest tree before sandboxing. The sandbox grants access to that directory alone
+for staging. The engine removes it on normal exit. A crash or forced termination
+can leave a `.dockless-stage.*` directory behind. If no such directory is available,
+`O_TMPFILE` on that volume returns `EOPNOTSUPP`.
 
 `setxattr`, `lsetxattr`, `fsetxattr`, `removexattr`, `lremovexattr` and `fremovexattr` change them in the
 store, with Linux's checks in Linux's order (`fs/xattr.c`, `security/commoncap.c`):
@@ -255,6 +268,72 @@ Threads and containers can change a name between an open's lookup and the open i
 starts over from the lookup, permissions included: `O_CREAT` alone opens the file another made, or makes
 one again if it has gone, `O_EXCL` gives `EEXIST` for one that is there, and an open without `O_CREAT`
 gives `ENOENT` only when the name is missing. The host file of a name found is never created by an open.
+
+### Guest OverlayFS
+
+A privileged program in a container can mount an overlay over directories it can
+already reach. This is how the [BuildKit container driver](buildkit-native.md)
+assembles a snapshot to run the next command in a Dockerfile. The backing
+directories can be in the container's filesystem, a volume or a guest tmpfs.
+Both `mount` and the [descriptor API](architecture.md#guest-mount-descriptors)
+use [guestoverlay.c](../Sources/CDockless/sys/guestoverlay.c).
+
+* `lowerdir` lists directories in decreasing priority, separated by colons.
+  `fsconfig` can also append individual directories with `lowerdir+`. An overlay
+  with only lower layers is read-only. To write, provide both `upperdir` and
+  `workdir` on the same writable filesystem and mount. Keep them separate from
+  each other and from the lower directories.
+* A lookup searches each component in priority order. A non-directory entry,
+  whiteout or opaque directory cuts off lower layers at that point. Directory
+  reads merge the names, hiding whiteouts and reporting each name once.
+  `statfs` and `fstatfs` identify the mounted filesystem as OverlayFS.
+* A write copies the selected lower file and its metadata into the upper
+  directory, creating missing parent directories as needed.
+  [layerio.c](../Sources/CDockless/sys/layerio.c) stages copies in the work
+  directory and publishes them by rename. Deletion leaves a whiteout where
+  the name would otherwise reappear. A directory created over a whiteout is
+  opaque so that old children stay hidden. The markers persist across unmount
+  and remount. With `userxattr` the engine reads and writes markers under
+  `user.overlay.` instead of `trusted.overlay.`. Both control prefixes are
+  private in the merged view. A character device with device number 0:0
+  marks a whiteout in either mode.
+* A bind mount or cloned mount namespace retains the same overlay. A different
+  upper directory and work directory can share the same lower layers. Use a
+  single writer for a given upper and work pair across container engines.
+* A lower directory can be a merged directory from another guest overlay.
+  Each layer holds a reference to the inner mount, even after a lazy unmount.
+  The stack can contain up to four overlays. Escape a control attribute
+  intended for the next overlay with one extra `overlay.` prefix per level.
+  Upper and work directories must be ordinary writable directories. An
+  [ID-mapped mount](idmapped-mounts.md) cannot serve as a backing layer.
+* `redirect_dir=on` permits renaming a merged or lower directory. The engine
+  moves the upper directory and records where to look for its lower children.
+  Redirects stay inside the layer. Without redirect creation, such a rename
+  returns `EXDEV`.
+* `metacopy=on` copies metadata into a sparse upper file on a permission,
+  ownership, timestamp or xattr change. Reads still use the lower data.
+  Opening for writing promotes the data into the same upper inode. If a
+  tmpfs runs out of space, the lower data remains readable and the write
+  can be retried. Reading a pending copy after remounting with `metacopy=off`
+  fails with `EIO`. Remount with `metacopy=on` to read it again.
+  Indexed hard links and copies of existing split files use full copy-up.
+  Executing a split file honors the upper mode and suppresses set-ID and
+  file capabilities. `metacopy=on` cannot be combined with `userxattr`.
+* A double colon in `lowerdir=metadata::data` starts the data-only layers.
+  `fsconfig` can append these with `datadir+`. Only redirected file data
+  comes from these layers. Their names are hidden in the merged directory.
+* `index=on` keeps a hard link under `workdir/index` for each copied-up
+  lower hard-link group. That link can affect the link count and lifetime.
+  The engine verifies the upper and ordered lower directory identities
+  before reusing the index. `xino=on` encodes the backing device in the
+  high bits of inode numbers when they fit.
+
+Keep the backing directories in place while mounted. The engine resolves their
+guest paths and verifies their identities. An open file may retain its lower
+contents after copy-up. A descriptor mutation can return `ESTALE` if the
+visible name has changed identity. Export handles are unsupported. The engine
+accepts `volatile` and `xino=auto` with its usual backing-store durability
+and inode numbering.
 
 ### Containers and build stages
 

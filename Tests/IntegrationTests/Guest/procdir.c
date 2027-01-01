@@ -6,6 +6,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <signal.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -15,6 +16,15 @@
 #include <sys/sysmacros.h>
 #include <sys/wait.h>
 #include <unistd.h>
+
+#ifndef STATX_MNT_ID
+#define STATX_MNT_ID 0x1000
+#endif
+static uint64_t statx_mount_id(const struct statx *x) {
+  uint64_t id;
+  memcpy(&id, (const char *)x + 144, sizeof id);  // the Linux ABI, including older libc headers
+  return id;
+}
 
 static const char *e(long r) { return r >= 0 ? "ok" : errno == ENOENT ? "ENOENT" : errno == ENOTDIR ? "ENOTDIR" : strerror(errno); }
 // d's numbers: how many (cap: at most), whether they rise, whether a name comes after them, whether mine is there
@@ -58,6 +68,43 @@ static int proc_device(void) {
   close(f);
   close(d);
   return 0;
+}
+
+// The root has PROC_ROOT_INO (1) on Linux, also when reached by an open directory descriptor.
+static int proc_inode(void) {
+  struct stat s;
+  struct statx x;
+  if (stat("/proc", &s) || s.st_ino != 1) return 1;
+  if (statx(AT_FDCWD, "/proc", 0, STATX_INO | STATX_MNT_ID, &x) ||
+      (x.stx_mask & (STATX_INO | STATX_MNT_ID)) != (STATX_INO | STATX_MNT_ID) || x.stx_ino != 1) return 2;
+  uint64_t mount_id = statx_mount_id(&x);
+  int fd = open("/proc", O_PATH | O_DIRECTORY);
+  if (fd < 0 || fstat(fd, &s) || s.st_ino != 1) return 3;
+  if (statx(fd, "", AT_EMPTY_PATH, STATX_INO | STATX_MNT_ID, &x) ||
+      (x.stx_mask & (STATX_INO | STATX_MNT_ID)) != (STATX_INO | STATX_MNT_ID) || x.stx_ino != 1 || statx_mount_id(&x) != mount_id) return 4;
+  char info[64];
+  snprintf(info, sizeof info, "/proc/self/fdinfo/%d", fd);
+  FILE *fp = fopen(info, "r");
+  uint64_t id = 0;
+  if (!fp) return 9;
+  char line[256];
+  while (fgets(line, sizeof line, fp)) if (!strncmp(line, "mnt_id:", 7)) id = strtoull(line + 7, NULL, 10);
+  fclose(fp);
+  if (id != mount_id) return 10;
+  char via[64];
+  snprintf(via, sizeof via, "/proc/self/fd/%d", fd);
+  if (stat(via, &s) || s.st_ino != 1) return 5;
+  close(fd);
+  DIR *d = opendir("/proc");
+  if (!d) return 6;
+  int dots = 0;
+  for (struct dirent *e; (e = readdir(d));) {
+    if (strcmp(e->d_name, ".") && strcmp(e->d_name, "..")) continue;
+    if (e->d_ino != 1) { closedir(d); return 7; }
+    dots++;
+  }
+  closedir(d);
+  return dots == 2 ? 0 : 8;
 }
 
 // /proc's type, by path and by descriptor, as systemd asks for it (an O_PATH one); a link out of it the target's
@@ -107,6 +154,8 @@ int main(void) {
   if (failure) { fprintf(stderr, "virtual names failed at %d\n", failure); return 1; }
   failure = proc_device();
   if (failure) { fprintf(stderr, "proc device failed at %d\n", failure); return 1; }
+  failure = proc_inode();
+  if (failure) { fprintf(stderr, "proc inode failed at %d\n", failure); return 1; }
   failure = proc_type();
   if (failure) { fprintf(stderr, "proc type failed at %d\n", failure); return 1; }
   pid_t kids[12];

@@ -27,21 +27,16 @@ extension BuildCoordinator {
         condition.lock()
         var snapshot = job.history
         snapshot.completed = BuildHistory.now()
-        let provenance = job.attest ? snapshot : nil
-        let captures = job.provenance
-        let scanner = job.scanner
         condition.unlock()
-        var sboms = [String: [OCIOutput.JSON]]()
-        if let scanner {
+        let provenance = output.attest ? snapshot : nil
+        let captures = output.provenance
+        let sboms = output.sboms
+        if output.scan {
             guard exporters.contains(where: { $0.kind == "oci" || $0.attrs["push"] == "true" }) else {
                 throw Failure("SBOM requires an OCI or registry output")
             }
-            let mux = try waitForSession(request.session, channel)
-            let policy = request.policySession.isEmpty ? nil : SourcePolicy(session: mux, sources: job.sources)
-            for (arch, image) in output.images {
-                let step = start(job, "[linux/" + arch + "] generating SBOM using " + scanner.generator)
-                defer { step() }
-                sboms[arch] = try scanner.scan(image, sources: job.sources, policy: policy, step: step)
+            guard output.images.keys.allSatisfy({ sboms[$0]?.isEmpty == false }) else {
+                throw Failure("missing SBOM for build platform")
             }
         }
         var digest = "sha256:" + id
@@ -139,9 +134,10 @@ extension BuildCoordinator {
             images[arch] = made
         }
         guard images != output.images, let id = Registry.preferredImage(images) else { return out }
-        var clamped = Output(id: id, names: output.names, images: images, metadata: output.metadata, definition: output.definition)
-        (clamped.epochs, clamped.frontendEpochs) = (out.epochs, output.frontendEpochs)
-        return clamped
+        out.id = id
+        out.images = images
+        out.unclamped = false
+        return out
     }
 
     // rewrite-timestamp=true on an output, with SOURCE_DATE_EPOCH (its own source-date-epoch, else the
@@ -180,8 +176,10 @@ extension BuildCoordinator {
                 }.serializedData())
         }
         guard images != output.images, let id = Registry.preferredImage(images) else { return output }
-        var out = Output(id: id, names: output.names, images: images, metadata: output.metadata, definition: output.definition)
-        (out.epochs, out.frontendEpochs) = (output.epochs, output.frontendEpochs)
+        var out = output
+        out.id = id
+        out.images = images
+        out.unclamped = false
         return out
     }
 

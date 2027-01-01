@@ -1,5 +1,6 @@
 // The hooks vm/ gives this layer, its setup, and sys_dispatch: every call vm/ passes on.
 #include "sys.h"
+#include "guestoverlay.h"
 #include <copyfile.h>
 #include <sys/clonefile.h>
 #include <mach/thread_switch.h>
@@ -87,9 +88,10 @@ static int64_t tmpfile_open(int dirfd, const char *gp, int64_t flags, int64_t mo
   if (tm < 0) return -95;
   if (read_only_found(p1)) return -30;
   struct stat ps;
-  if (!sys_private_dir() || stat(sys_private_dir(), &ps) || ps.st_dev != ds.st_dev) return -95;  // (a mount on another Mac volume: no rename to it)
+  const char *stage = sys_stage_for(ds.st_dev);
+  if (!stage || stat(stage, &ps) || ps.st_dev != ds.st_dev) return -95;
   char t[1100], g[4096];
-  snprintf(t, sizeof t, "%s/memfd.%d.XXXXXX", sys_private_dir(), getpid());
+  snprintf(t, sizeof t, "%s/memfd.%d.XXXXXX", stage, getpid());
   int made = mkstemp(t);
   if (made < 0) return R(-1);
   int fd = open(t, oflags_l2d((int)flags & ~(040000 | 0200 | 01000 | 0100000 | 020000000)));  // (as asked: the access, O_APPEND, O_CLOEXEC)
@@ -98,7 +100,7 @@ static int64_t tmpfile_open(int dirfd, const char *gp, int64_t flags, int64_t mo
   if ((r = memfd_made(fd, t)) < 0) { close(fd); unlink(t); return r; }
   tmpfs_to_guest(tm, p1, g, sizeof g);
   memfd_tmpfile(fd, tm, (flags & 0200) != 0, g);
-  fchmod(fd, (mode_t)(mode & 07777 & ~__atomic_load_n(&ov_umask, __ATOMIC_RELAXED)));
+  fchmod(fd, (mode_t)(mode & 07777 & ~__atomic_load_n(guest_umask(), __ATOMIC_RELAXED)));
   guest_made_mode(NULL, fd, (mode_t)mode);
   created_set_id(fd, (mode_t)mode);
   owned_by_creator_in(p1, fd, (int)(mode & 07777));
@@ -535,8 +537,12 @@ int stat_host(int fd, const char *path, struct stat *st) {
     device_stat(st);
     return 0;
   }
-  if (!strncmp(path, "/dev/fd/", 8) && path[8] && strspn(path + 8, "0123456789") == strlen(path + 8) &&
-      !fstat(atoi(path + 8), st) && device_stat(st)) return 0;
+  if (!strncmp(path, "/dev/fd/", 8) && path[8] && strspn(path + 8, "0123456789") == strlen(path + 8)) {
+    int h = atoi(path + 8);
+    // Darwin's devfs has its own device number and mode. For a procfs descriptor,
+    // translate the backing descriptor's identity just as fstat on it does.
+    if (!fstat(h, st) && (device_stat(st) || proc_dev(st->st_dev, NULL, h) != st->st_dev || memfd_seals(h) >= 0)) return 0;
+  }
   return fstatat(AT_FDCWD, path, st, NFA);
 }
 
@@ -635,8 +641,18 @@ static int fsize_ok(int fd, uint64_t end) {
 
 
 int sys_prepare_args(sys_args_t *args, int nr, const uint64_t *x) {
+  args->overlay = NULL;
+  args->on_overlay = 0;
+  args->mount_id = args->mount_flags = 0;
+  args->overlay_stat = NULL;
+  args->overlay_fd = 0;
+  args->overlay_data = NULL;
+  args->mount_id = args->mount_flags = 0;
   int first, second = -1;
   if (nr != 291) { int e = path_flags(nr, x); if (e) return e; }
+  // An image entry may have no host descriptor. Check its retained mount before selecting the backend.
+  if ((nr == 7 || nr == 16 || nr == 52 || nr == 55 || (nr == 88 && !x[1])) &&
+      (gm_fd((int)x[0], 0) & GM_RDONLY)) return -30;
   switch (nr) {
     case 5: case 6: case 8: case 9: case 11: case 12: case 14: case 15: case 43: case 45: first = 0; break;
     case 33: case 34: case 35: case 48: case 439: case 53: case 54: case 56: case 78: case 79: case 264: case 291: first = 1; break;
@@ -690,7 +706,9 @@ int sys_prepare_args(sys_args_t *args, int nr, const uint64_t *x) {
     r = guest_str(x[second], args->names[1], sizeof args->names[1]);
   }
   // (openat2's own walk has kept to the root already)
-  return r || !sys_rooted() || (sys_path_override && nr == 56) ? r : sys_root_args(args, nr, x);
+  int mounted = gm_active();
+  if (!r && (sys_rooted() || mounted) && !(sys_path_override && nr == 56)) r = sys_root_args(args, nr, x);
+  return r || !mounted ? r : gm_args(args, nr, x);
 }
 
 // socket(2)'s arguments, checked in Linux's order before Darwin sees them (the sandbox
@@ -715,13 +733,13 @@ static int sock_args(int fam, uint32_t type, int proto) {
     default: return -94;
   }
 }
-// name_to_handle_at's answer for the file l in tmpfs mount tm (-1: none), its handle at va and its mount's id at
+// name_to_handle_at's answer for the file l, its handle at va and its mount's id at
 // id_va (64 bits, unique): EOVERFLOW with the size it takes when the caller's has no room, as Linux's
-int64_t handle_out(uint64_t va, uint64_t id_va, int unique, const struct lstat *l, int tm) {
+int64_t handle_out(uint64_t va, uint64_t id_va, int unique, const struct lstat *l, unsigned mount_id) {
   uint32_t h[5];
   if (copy_from_guest(va, h, 8)) return -14;
   if (h[0] > 128) return -22;
-  uint64_t id = tm >= 0 ? (uint64_t)tm + 2 : 1;  // (mountinfo's: sys/tmpfs.c)
+  uint64_t id = mount_id;
   int fits = h[0] >= 12;
   h[0] = 12; h[1] = 0x81;
   memcpy(h + 2, &l->ino, 8);
@@ -743,6 +761,10 @@ void sys_dispatch(ctx_t *c) {
   uint64_t *x = c->x;
   int64_t r = -38;
   char p1[4096], p2[4096];
+  struct mount_entry *opening = NULL;
+  struct socket_binding binding = {0};
+  struct guest_idmap *previous_idmap = sys_active_idmap;
+  int reopened = 0;
   int nr = (int)x[8];
   DBG("sys %d (%llx, %llx, %llx, %llx, %llx) pc=%llx lr=%llx\n", nr, x[0], x[1], x[2], x[3], x[4], c->pc, x[30]);
 #define A0 x[0]
@@ -853,28 +875,39 @@ void sys_dispatch(ctx_t *c) {
       if (dev && !(type == 0020000 && !rdev) && !ids_cap(27)) { r = -1; break; }  // (0:0, overlayfs's whiteout, anyone's)
       if (sys_ns_on() && (r = ov_ns_create((int)A0, c->args->path[1], (type ? type : 0100000) | (mode & 07777), rdev, NULL, NULL)) != 1) break;
       if ((r = at_path_w((int)A0, c->args->path[1], p1, OV_CREATE))) break;
-      if (node) { int k = hostev_slot(p1, -1); if (k < 0 || hostev_bind(k)) { r = -1; break; } }
+      if (node && !tmpfs_holds(p1, -1)) { r = -1; break; }
       const char *b; int d = parent_fd(p1, &b);
       if (d < 0) { r = top_exists(p1) ? -17 : R(-1); break; }
       // (the set-ID bits recorded after: the Mac makes no FIFO set-group-ID for a group its user is not in)
-      mode_t um = __atomic_load_n(&ov_umask, __ATOMIC_RELAXED);
+      mode_t um = __atomic_load_n(guest_umask(), __ATOMIC_RELAXED);
       if (type == 0010000) r = R(mkfifoat(d, b, mode & 01777 & ~um));
-      else { int f = openat(d, b, O_CREAT | O_EXCL | O_WRONLY | O_NOFOLLOW | O_CLOEXEC, mode & 01777 & ~um); r = f < 0 ? R(-1) : (close(f), 0); }
+      else {
+        int f = openat(d, b, O_CREAT | O_EXCL | O_WRONLY | O_NOFOLLOW | O_CLOEXEC, mode & 01777 & ~um);
+        if (f < 0) r = R(-1);
+        else {
+          r = node ? tmp_node_add_fd(f, type, rdev) : 0;
+          if (r) unlinkat(d, b, 0);
+          close(f);
+        }
+      }
       close(d);
-      if (!r && node && (r = tmp_node_add(p1, type, rdev))) { unlink(p1); break; }
+      if (r) break;
       if (!r) guest_made_mode(p1, -1, mode);
       struct stat ms;
       if (!r && (mode & 06000) && !fstatat(AT_FDCWD, p1, &ms, NFA)) set_mode(p1, -1, (guest_mode(&ms, p1, -1) & 01777) | (mode & 06000));  // (the guest's mode: the host's may be kept usable)
       if (!r) owned_by_creator_asked(p1, -1, (int)(mode & 07777));
       break;
     }
-    case 34: if (sys_ns_on() && (r = ov_ns_create((int)A0, c->args->path[1], S_IFDIR | ((mode_t)A2 & 07777), 0, NULL, NULL)) != 1) break;
-      if (!(r = at_path_w((int)A0, c->args->path[1], p1, OV_CREATE)) && !(r = R(mkdir_nfa(p1, (mode_t)A2 & 07777 & ~__atomic_load_n(&ov_umask, __ATOMIC_RELAXED))))) { guest_made_mode(p1, -1, (mode_t)A2); owned_by_creator(p1, -1); if (sys_ov_on()) ov_made_dir(p1); } break;
+    case 34:
+      if (cgroup_writable() && !(r = at_path((int)A0, c->args->path[1], p1, 0)) && cgroup_host_rel(p1)) { r = cgroup_mkdir(p1); break; }
+      if (sys_ns_on() && (r = ov_ns_create((int)A0, c->args->path[1], S_IFDIR | ((mode_t)A2 & 07777), 0, NULL, NULL)) != 1) break;
+      if (!(r = at_path_w((int)A0, c->args->path[1], p1, OV_CREATE)) && !(r = R(mkdir_nfa(p1, (mode_t)A2 & 07777 & ~__atomic_load_n(guest_umask(), __ATOMIC_RELAXED))))) { guest_made_mode(p1, -1, (mode_t)A2); owned_by_creator(p1, -1); if (sys_ov_on()) ov_made_dir(p1); } break;
     case 35: {
       int dir = (A2 & 0x200) != 0;
       // "x/." and "x/..": no name to remove, as Linux's: EINVAL and ENOTEMPTY for rmdir, EISDIR for unlink (and the root: EBUSY)
       if ((r = sys_last_dot((int)A0, c->args->path[1]))) { if (r > 0) r = !dir ? -21 : r == 1 ? -22 : r == 2 ? -39 : -16; break; }
       if ((r = sys_slash_entry((int)A0, c->args->path[1]))) break;  // ("link/": ENOTDIR, the link's target left as it is)
+      if (dir && cgroup_writable() && !(r = at_path((int)A0, c->args->path[1], p1, 0)) && cgroup_host_rel(p1)) { r = cgroup_rmdir(p1); break; }
       if (sys_ov_on() && (r = ov_unlink((int)A0, c->args->path[1], dir)) != 1) break;
       if ((r = at_path_w((int)A0, c->args->path[1], p1, OV_ENTRY)) && r != -30) break;
       { struct mtop m; int e; sys_lookup_place(p1, &m); if ((e = sys_busy_unlink(&m, dir))) { r = e; break; } }  // (a mount's place: EBUSY, before its own EROFS)
@@ -886,7 +919,22 @@ void sys_dispatch(ctx_t *c) {
     }
     case 36: if (sys_ns_on() && (r = ov_ns_create((int)A1, c->args->path[2], S_IFLNK | 0777, 0, c->args->path[0], NULL)) != 1) break;
       if (!(r = at_path_w((int)A1, c->args->path[2], p1, OV_CREATE)) && !(r = R(symlink_nfa(c->args->path[0], p1)))) owned_by_creator(p1, -1); break;
-    case 37: if (sys_ns_on()) {
+    case 37:
+      if (memfd_tmpfile_any() && (((A4 & 0x1000) && !c->args->path[1][0]) || ((A4 & 0x400) && !strncmp(c->args->path[1], "/proc/", 6)))) {
+        // an O_TMPFILE file's descriptor, by AT_EMPTY_PATH or its /proc link followed (/dev/fd/N: vm/procfs.c)
+        int src = (int)A0;
+        if (c->args->path[1][0]) src = !at_path((int)A0, c->args->path[1], p1, 1) && !strncmp(p1, "/dev/fd/", 8) ? atoi(p1 + 8) : -1;
+        if (src >= 0 && memfd_tmpfile_mount(src) >= 0) {
+          if (sys_ns_on()) {
+            struct ovr dest;
+            int layer = ov_at((int)A2, c->args->path[3], OV_CREATE, &dest);
+            if (layer <= 0) { r = layer ? layer : -18; break; }  // a tmpfs file cannot be linked into the name store
+          }
+          if (!(r = at_path_w((int)A2, c->args->path[3], p2, OV_CREATE))) r = memfd_tmpfile_name(src, p2);
+          break;
+        }
+      }
+      if (sys_ns_on()) {
         struct ovr d;
         uint64_t ino;
         int a = ov_ns_entry((int)A0, c->args->path[1], (A4 & 0x400) ? 1 : 0, &ino, NULL), b = ov_at((int)A2, c->args->path[3], OV_CREATE, &d);
@@ -903,15 +951,6 @@ void sys_dispatch(ctx_t *c) {
           size_t nl;
           r = ov_ns_parent(d.canon, d.cl, &p, &nm, &nl) ? -2 : ns_link(ov_ns(), ino, p, nm, nl);
           ov_bump();
-          break;
-        }
-      }
-      if (memfd_tmpfile_any() && (((A4 & 0x1000) && !c->args->path[1][0]) || ((A4 & 0x400) && !strncmp(c->args->path[1], "/proc/", 6)))) {
-        // an O_TMPFILE file's descriptor, by AT_EMPTY_PATH or its /proc link followed (/dev/fd/N: vm/procfs.c)
-        int src = (int)A0;
-        if (c->args->path[1][0]) src = !at_path((int)A0, c->args->path[1], p1, 1) && !strncmp(p1, "/dev/fd/", 8) ? atoi(p1 + 8) : -1;
-        if (src >= 0 && memfd_tmpfile_mount(src) >= 0) {
-          if (!(r = at_path_w((int)A2, c->args->path[3], p2, OV_CREATE))) r = memfd_tmpfile_name(src, p2);
           break;
         }
       }
@@ -966,6 +1005,9 @@ void sys_dispatch(ctx_t *c) {
       o[8] = 255; o[9] = sf.f_bsize;
       tmpfs_statfs(nr == 43 ? p1 : NULL, (int)A0, o);
       proc_statfs(nr == 43 ? p1 : NULL, (int)A0, o);
+      if (nr == 43 ? c->args->on_overlay : go_fd((int)A0)) o[0] = 0x794c7630;  // OVERLAYFS_SUPER_MAGIC
+      o[10] |= nr == 43 ? gm_statfs_flags(c->args->mount_flags, c->args->mount_id != 0)
+                        : gm_statfs_flags(gm_fd((int)A0, 0), gm_fd((int)A0, 1) != 0);
       r = copy_to_guest(A1, o, sizeof o); break; }
     case 45: if ((r = sys_resolve(c->args->path[0], p1, 1)) == -95) { r = -21; break; }  // (a name store's directory: no host file)
       { struct stat ts; if (!r && read_only_found(p1) && !fstatat(AT_FDCWD, p1, &ts, NFA) && S_ISREG(ts.st_mode)) { r = -30; break; } }
@@ -991,7 +1033,7 @@ void sys_dispatch(ctx_t *c) {
       int mode = (int)A2;
       if (mode & 1) { struct stat xs; if (fstatat(AT_FDCWD, p1, &xs, NFA) < 0) { r = R(-1); break; } if (!S_ISDIR(xs.st_mode) && !(xs.st_mode & 0111)) { r = -13; break; } }
       struct stat ws;
-      if ((mode & 2) && read_only_found(p1) && !fstatat(AT_FDCWD, p1, &ws, NFA) && (S_ISREG(ws.st_mode) || S_ISDIR(ws.st_mode))) { r = -30; break; }  // EROFS, before the mode
+      if ((mode & 2) && read_only_found(p1) && !cgroup_control_writable(p1) && !fstatat(AT_FDCWD, p1, &ws, NFA) && (S_ISREG(ws.st_mode) || S_ISDIR(ws.st_mode))) { r = -30; break; }  // EROFS, before the mode
       r = R(faccessat(AT_FDCWD, p1, mode & ~1, NFA));
       break;
     }
@@ -1035,6 +1077,7 @@ void sys_dispatch(ctx_t *c) {
     case 56: { // openat
       DBG("open %s\n", c->args->path[1]);
       dkl_open_created = dkl_open_tty = 0;
+      if (c->args->mount_id && (r = gm_open_begin(&opening, c->args->mount_id, -1, (unsigned)A2))) break;
       if ((A2 & 020000000) && !(A2 & 010000000)) { r = tmpfile_open((int)A0, c->args->path[1], (int64_t)A2, (int64_t)A3, p1); break; }  // O_TMPFILE
       { const char *gp = c->args->path[1]; size_t gl = strlen(gp); if ((A2 & 0100) && gl && gp[gl - 1] == '/') { r = sys_create_slash((int)A0, gp); break; } }
       // a name store's entry made, removed or replaced between the lookup and what is done by it, by another
@@ -1073,7 +1116,7 @@ void sys_dispatch(ctx_t *c) {
           else {
             int merged = o.where == 1 && S_ISDIR(m) && o.e && S_ISDIR(idx_mode(o.e)) && !(o.ust.st_flags & UF_OPAQUE) && ov_lower_visible(o.canon, o.cl);
             // (a name store's: a directory, a link (O_PATH), anything without a host file opened as one of the image's is)
-            int ns_own = sys_ns_on() && o.where == 1 && !S_ISREG(m) && !S_ISFIFO(m);
+            int ns_own = sys_ns_on() && o.where == 1 && !S_ISREG(m) && (!S_ISFIFO(m) || (A2 & 010000000));
             if (ns_own && wr && S_ISDIR(m)) early = -21;
             else if (ns_own && !S_ISDIR(m) && !S_ISLNK(m) && !(A2 & 010000000)) {  // (a device every container has, or not opened)
               if ((early = node_open(m, (uint64_t)o.ust.st_rdev, p1)) == 0) {
@@ -1104,6 +1147,12 @@ void sys_dispatch(ctx_t *c) {
           if (o.held == 1) { held = 1; held_ino = o.e->st.ino; }
           else ns_found = sys_ns_on();
         } else if (o.host[0]) {  // (in a mount, walked already; O_CREAT|O_EXCL: a link itself, as Linux)
+          if (o.held == 4) {
+            if (A2 & 040000) { r = -20; break; }
+            if ((A2 & 0300) == 0300) { r = -17; break; }
+            if (A2 & 010000000) { r = vfd_open(&o, (int)A2); break; }
+            held = 4;  // stable private link to the exact FIFO, opened with the requested blocking mode
+          }
           if (o.held == 2) { held = 2; held_st = o.ust; }
           strlcpy(p1, o.host, sizeof p1);
           strlcpy(place, o.canon, sizeof place);
@@ -1142,8 +1191,19 @@ void sys_dispatch(ctx_t *c) {
       char via_dev[24] = "";
       if (!strncmp(p1, "/dev/fd/", 8) && p1[8] && strspn(p1 + 8, "0123456789") == strlen(p1 + 8)) {
         hn = atoi(p1 + 8);
+        struct guest_idmap *held_map = gm_idmap_fd_get(hn);
+        int wrong_map = held_map && held_map != sys_active_idmap;
+        guest_idmap_put(held_map);
+        if (wrong_map) { r = -116; break; }  // an unresolved magic link must retain its mount's ownership view
+        // A live overlay entry was routed through its merged name by mounted_link.
+        // Never reopen the physical lower inode for writing after unlink or detach.
+        if (go_fd(hn) && !(A2 & 010000000) && (A2 & (3 | 01000 | 0100))) { r = -116; break; }
+        reopened = 1;
+        if ((opening || gm_fd(hn, 1)) && (r = gm_open_begin(&opening, 0, hn, (unsigned)A2))) break;
         char real[PATH_MAX];
         int have = !fstat(hn, &via_st);
+        if (have && !(A2 & 010000000) && (gm_fd(hn, 0) & GM_NODEV) &&
+            (S_ISCHR(via_st.st_mode) || S_ISBLK(via_st.st_mode) || node_fd(hn, NULL, NULL, 0))) { r = -13; break; }
         if (have && (sound = snd_fd_node(hn))) { r = snd_open(sound, (int)A2); break; }
         if (have && gpu_pipe_st(&via_st)) { r = gpu_open((int)A2); break; }
         if (have && S_ISSOCK(via_st.st_mode)) { r = -6; break; }
@@ -1163,6 +1223,13 @@ void sys_dispatch(ctx_t *c) {
       // O_CREAT through it: the file is there already (O_EXCL EEXIST, as on a link), nothing made by its
       // path, which may be gone or renamed meanwhile
       if (via_fd && (A2 & 0300) == 0300) { r = -17; break; }
+      if (cgroup_live(p1)) proc_looked();
+      if (cgroup_writable() && cgroup_host_rel(p1) && (A2 & 01003) && !(A2 & 010000000)) {
+        if (ns_fd >= 0) close(ns_fd);
+        r = cgroup_control_open(p1, (int)A2);
+        if (r >= 0) fd_closed((int)r);
+        break;
+      }
       if ((A2 & 3) && read_only_at(p1, place[0] ? place : NULL)) { if (ns_fd >= 0) close(ns_fd); r = -30; break; }  // EROFS
       int fl = (oflags_l2d((int)A2) & ~O_NOFOLLOW) | O_NOFOLLOW_ANY | (dkl_open_tty ? O_NOCTTY : 0), created = 0;  // (ANY covers the last too; both together is EINVAL)
       // O_TRUNC with O_RDONLY, or through /dev/fd/N: the file opened first, then what it is decides, as
@@ -1170,7 +1237,8 @@ void sys_dispatch(ctx_t *c) {
       // or a device's ignored), by the descriptor itself, whatever is put at its path meanwhile
       int trunc = (A2 & 01000) && (held || via_fd || !(A2 & 3));
       if (trunc) fl &= ~O_TRUNC;
-      if (held) fl = (fl & ~(O_CREAT | O_EXCL)) | O_NONBLOCK;  // (nonblocking: a FIFO put there is not waited on)
+      if (held) fl &= ~(O_CREAT | O_EXCL);
+      if (held && held != 4) fl |= O_NONBLOCK;  // (nonblocking: a FIFO put there is not waited on)
       if (via_fd) fl &= ~(O_CREAT | O_EXCL);
       if (ns_new || ns_found) {  // (named in the store, owned already; one just made is empty: no host file made here, which would have no name)
         r = ns_fd >= 0 ? ns_fd : R(open(p1, fl & ~(O_CREAT | O_EXCL | (ns_new ? O_TRUNC : 0))));
@@ -1196,7 +1264,7 @@ void sys_dispatch(ctx_t *c) {
         }
       } else if ((A2 & 0100) && !(A2 & 0200) && !held && !via_fd) {  // O_CREAT alone: whether this call made the file, from an exclusive try
         for (int tries = 0; tries < 8; tries++) {  // (an entry removed between the two: try again)
-          int h = open(p1, fl | O_EXCL, (int)(A3 & 07777 & ~__atomic_load_n(&ov_umask, __ATOMIC_RELAXED)));
+          int h = open(p1, fl | O_EXCL, (int)(A3 & 07777 & ~__atomic_load_n(guest_umask(), __ATOMIC_RELAXED)));
           if (h >= 0) { r = h; created = 1; break; }
           if (errno != EEXIST) { r = R(h); break; }
           struct stat ds;
@@ -1206,7 +1274,7 @@ void sys_dispatch(ctx_t *c) {
           if (r != -2) break;
         }
       } else {
-        r = R(open(p1, fl, (int)(A3 & 07777 & ~__atomic_load_n(&ov_umask, __ATOMIC_RELAXED))));
+        r = R(open(p1, fl, (int)(A3 & 07777 & ~__atomic_load_n(guest_umask(), __ATOMIC_RELAXED))));
         created = r >= 0 && (A2 & 0100) && !held && !via_fd;  // (a file reopened by its descriptor: made before)
         // O_PATH | O_NOFOLLOW on a link: the link itself (the Mac's O_SYMLINK)
         if (r == -40 && (A2 & 010000000) && (A2 & 0100000)) r = R(open(p1, O_SYMLINK | O_RDONLY | (fl & O_CLOEXEC)));
@@ -1220,7 +1288,7 @@ void sys_dispatch(ctx_t *c) {
           created = 0;
         }
       }
-      if (r >= 0 && held) {
+      if (r >= 0 && held && held != 4) {
         struct stat st;
         char got[24] = "", want[24];
         ssize_t gn = held == 1 ? fgetxattr((int)r, ORIGIN_XATTR, got, sizeof got - 1, 0, 0) : 0;
@@ -1254,7 +1322,7 @@ void sys_dispatch(ctx_t *c) {
       if (r >= 0) {
         fd_closed((int)r);
         dkl_open_created = created || ns_new;
-        if (hn >= 0) { memfd_copy(hn, (int)r); tee_copy(hn, (int)r); node_fd_copy((int)r, hn); }
+        if (hn >= 0) { memfd_copy(hn, (int)r); tee_copy(hn, (int)r); sys_fd_place_copy((int)r, hn); }
         if (dev) node_fd_note((int)r, &node_l, node_g);
         if (place[0]) sys_fd_place_note((int)r, p1, place);
         if (created) { guest_made_mode(NULL, (int)r, (mode_t)A3); created_set_id((int)r, (mode_t)A3); owned_by_creator_asked(NULL, (int)r, (int)(A3 & 07777)); }
@@ -1533,16 +1601,23 @@ void sys_dispatch(ctx_t *c) {
       const char *gp = c->args->path[1];
       struct lstat l;
       if ((uint32_t)A3 & ~0x7900u) { r = -22; break; }
-      r = sys_stat_at((int)A0, gp, (int)A3, &l, NULL);
-      if (!r) r = copy_to_guest(A2, &l, sizeof l);
+      if (c->args->overlay_stat) { l = *c->args->overlay_stat; r = 0; }
+      else r = sys_stat_at((int)A0, gp, (int)A3, &l, NULL);
+      if (!r) { idmap_export_stat(&l); r = copy_to_guest(A2, &l, sizeof l); }
       break;
     }
     case 264: {  // name_to_handle_at: the file's inode number and its filesystem's, as FILEID_INO64_GEN has them, and its mount's id
       const char *gp = c->args->path[1];
       struct lstat l;
       if (!gp[0] && !(A4 & 0x1000)) { r = -2; break; }
-      if ((r = sys_stat_at((int)A0, gp, (gp[0] ? 0 : 0x1000) | ((A4 & 0x400) ? 0 : 0x100), &l, NULL))) break;
-      r = handle_out(A2, A3, (A4 & 1) != 0, &l, !gp[0] ? tmpfs_index(NULL, (int)A0) : at_path((int)A0, gp, p1, (A4 & 0x400) != 0) ? -1 : tmpfs_index(p1, -1));
+      if (c->args->overlay_stat) l = *c->args->overlay_stat;
+      else if ((r = sys_stat_at((int)A0, gp, (gp[0] ? 0 : 0x1000) | ((A4 & 0x400) ? 0 : 0x100), &l, NULL))) break;
+      unsigned id = c->args->mount_id;
+      if (!gp[0]) id = sys_mount_id(NULL, (int)A0);
+      else if (!at_path((int)A0, gp, p1, (A4 & 0x400) != 0)) {
+        if (!id || !strncmp(p1, "/dev/fd/", 8)) id = sys_mount_id(p1, -1);
+      } else if (!id) id = sys_mount_id_guest(gp);
+      r = handle_out(A2, A3, (A4 & 1) != 0, &l, id);
       break;
     }
     case 265:  // open_by_handle_at: CAP_DAC_READ_SEARCH's, which a container has not unless given; then none is opened here
@@ -1550,7 +1625,7 @@ void sys_dispatch(ctx_t *c) {
       unsupported_note(U_SYSCALL, nr, 0);
       r = -38;
       break;
-    case 80: { struct stat s; if (stat_host((int)A0, NULL, &s) < 0) { r = R(-1); break; } struct lstat l; stat_d2l(&s, &l, NULL, (int)A0); r = copy_to_guest(A1, &l, sizeof l); break; }
+    case 80: { struct stat s; if (stat_host((int)A0, NULL, &s) < 0) { r = R(-1); break; } struct lstat l; stat_d2l(&s, &l, NULL, (int)A0); idmap_export_stat(&l); r = copy_to_guest(A1, &l, sizeof l); break; }
     case 82: case 83: {  // fsync, fdatasync: a pipe, FIFO, socket or character device has nothing to sync, EINVAL (the Mac's says 0)
       struct stat st;
       if (fstat((int)A0, &st)) { r = R(-1); break; }
@@ -1681,7 +1756,7 @@ void sys_dispatch(ctx_t *c) {
     // user ones answers (ls -l asks for security.selinux and the ACLs: ENODATA, not ENOSYS, which it prints);
     // none set there (EOPNOTSUPP). (The host's own, dockless's ownership and modes among them, are not the guest's.)
     case 5: case 6: case 8: case 9: case 11: case 12: case 14: case 15:  // by path; the l ones not following
-      r = c->args->path[0] ? sys_xattr_path(nr, c->args->path[0], x) : -14;
+      r = c->args->path[0] ? sys_xattr_path(nr, c->args->path[0], x, c->args->on_overlay) : -14;
       break;
     case 7: case 10: case 13: case 16:  // by fd (the image's files: vfd.c's; an O_PATH one: EBADF, vm/syscall.c's)
       r = fcntl((int)A0, F_GETFD) < 0 ? -9 : sys_xattr_fd(nr, (int)A0, x);
@@ -1760,7 +1835,7 @@ void sys_dispatch(ctx_t *c) {
     case 160: {
       struct lutsname u = {0};
       strcpy(u.s[0], "Linux"); sys_hostname(u.s[1], 65); strcpy(u.s[2], dkl_uname26 ? DKL_RELEASE26 : DKL_RELEASE);
-      strcpy(u.s[3], DKL_VERSION); strcpy(u.s[4], "aarch64"); strcpy(u.s[5], "(none)");
+      strcpy(u.s[3], DKL_VERSION); strcpy(u.s[4], "aarch64"); sys_domainname(u.s[5], 65);
       r = copy_to_guest(A0, &u, sizeof u);
       break;
     }
@@ -1774,7 +1849,7 @@ void sys_dispatch(ctx_t *c) {
       }
       break;
     }
-    case 166: r = __atomic_exchange_n(&ov_umask, (mode_t)A0 & 0777, __ATOMIC_RELAXED); break;  // (the guest's alone: guest_made_mode)
+    case 166: r = __atomic_exchange_n(guest_umask(), (mode_t)A0 & 0777, __ATOMIC_RELAXED); break;  // (the guest's alone: guest_made_mode)
     case 167: r = sys_prctl(x); break;  // (vm/ answers the thread's and process's own first: PDEATHSIG, NAME, ...)
     case 90: case 91: { // capget / capset: the process's own (sys/identity.c), as setuid and its kin left them
       uint32_t version, d[6];
@@ -1805,10 +1880,10 @@ void sys_dispatch(ctx_t *c) {
       if (!r && A1) r = copy_to_guest(A1, &(uint64_t){0}, 8);
       break;
     }
-    case 174: r = ruid; break;
-    case 175: r = euid; break;
-    case 176: r = rgid; break;
-    case 177: r = egid; break;
+    case 174: r = guest_user_id_export(ruid, 0); break;
+    case 175: r = guest_user_id_export(euid, 0); break;
+    case 176: r = guest_user_id_export(rgid, 1); break;
+    case 177: r = guest_user_id_export(egid, 1); break;
     case 171: r = adjtimex_read(A0); break;  // adjtimex
     case 266: r = (int)A0 == 0 ? adjtimex_read(A1) : (uint64_t)A0 < 12 ? -95 : -22; break;  // clock_adjtime: only CLOCK_REALTIME adjusts
     case 179: {  // sysinfo: as /proc/uptime and /proc/meminfo have it (the Mac's uptime and memory)
@@ -1862,7 +1937,11 @@ void sys_dispatch(ctx_t *c) {
         struct sockaddr_storage me; socklen_t ml = sizeof me;
         if (!getsockname((int)A0, (void *)&me, &ml) && (me.ss_family == AF_INET || me.ss_family == AF_INET6)) { r = -97; break; }
       }
-      struct sockaddr_storage ss; socklen_t dl; if ((r = sockaddr_l2d(la, ln, &ss, &dl))) break;
+      struct sockaddr_storage ss; socklen_t dl;
+      if (nr == 200) {
+        if ((r = sockaddr_bind_l2d(la, ln, &ss, &dl, &binding))) break;
+        if (binding.idmap) sys_active_idmap = binding.idmap;
+      } else if ((r = sockaddr_l2d(la, ln, &ss, &dl))) break;
       if (nr == 203) any_to_loopback(&ss);
       if (so_addrform((int)A0)) {
         if (nr == 203 && ss.ss_family == AF_UNSPEC && ln >= 2) { r = so_disconnect4((int)A0); break; }
@@ -1892,9 +1971,10 @@ void sys_dispatch(ctx_t *c) {
       if (nr == 203 && un && ln > 2) {  // (the caller's write permission on the socket's file, as Linux's unix_find_bsd)
         char gp[110] = {0};
         memcpy(gp, la + 2, ln - 2 < sizeof gp - 1 ? ln - 2 : sizeof gp - 1);
-        char rp[4096];
-        if (sys_rooted() && (r = sys_chroot_path(-100, gp, 1, 0, rp))) break;
-        if ((r = perm_connect(sys_rooted() ? rp : gp))) break;
+        char rp[4096], place[4096] = "";
+        int walk = sys_rooted() || gm_active();
+        if (walk && ((r = sys_chroot_path(-100, gp, 1, 0, place)) || (r = gm_path(place, rp, 0)))) break;
+        if ((r = perm_connect_mapped(walk ? rp : gp, walk ? place : NULL))) break;
       }
       if (nr == 203 && un && (r = sp_connecting((int)A0, sun))) break;
       int abstract = ln > 2 && *(const uint16_t *)la == 1 && !la[2];  // an abstract name (socket.c)
@@ -1903,9 +1983,35 @@ void sys_dispatch(ctx_t *c) {
       else r = R(nr == 200 ? bind((int)A0, (void *)&ss, dl) : connect((int)A0, (void *)&ss, dl));
       if (nr == 203) net_count_connected((int)A0, own, &ss, r);
       if (nr == 203 && abstract && r == -2) r = -111;  // nothing bound to the name: Linux's ECONNREFUSED, not its file's ENOENT
-      if (nr == 200 && !r && un) sp_bound((int)A0, sun);
-      if (nr == 200 && !r && un && sys_ns_on() && ov_ns_sock_bound()) {}  // (named in the name store, the binder's)
-      else if (nr == 200 && !r && un && sun[0] == '/') { guest_made_mode(sun, -1, 0777); owned_by_creator(sun, -1); hostev_event(0x100, sun, -1, NULL, 0, 0); }  // (its file the binder's; IN_CREATE)
+      if (nr == 200 && !r && un) {
+        // An abstract bind has no guest directory entry and never called ov_ns_sock.
+        int named = !abstract && sys_ns_on() ? ov_ns_sock_bound() : 0;
+        if (named < 0) r = named;
+        else if (!named && sun[0] == '/') {
+          if (binding.idmap) {
+            // The host socket was created relative to the verified, pinned directory.
+            // Use the same relative name for mode and ownership even if the directory moved.
+            const char *path = ((const struct sockaddr_un *)&ss)->sun_path;
+            struct stat made;
+            if (!binding.pinned_path) r = -116;
+            else if (lstat(path, &made)) r = R(-1);
+            else if (!S_ISSOCK(made.st_mode)) r = -116;
+            else {
+              guest_made_mode(path, -1, 0777);
+              r = R(set_owner(path, -1, binding.uid, binding.gid));
+              // A relative host path cannot identify a caller-owned bind mount by its prefix.
+              // Record zero IDs explicitly so such a mount cannot reinterpret them as the caller's.
+              if (!r && !binding.uid && !binding.gid) r = R(setxattr(path, OWNER_XATTR, "0:0", 3, 0, XATTR_NOFOLLOW_ANY));
+              if (r) {
+                struct stat now;
+                if (!lstat(path, &now) && now.st_dev == made.st_dev && now.st_ino == made.st_ino) unlink(path);
+              }
+            }
+          } else { guest_made_mode(sun, -1, 0777); owned_by_creator(sun, -1); }
+          if (!r) hostev_event(0x100, sun, -1, NULL, 0, 0);  // (its file the binder's; IN_CREATE)
+        }
+        if (!r) sp_bound((int)A0, sun);
+      }
       // a TCP connection under way has its own address, peer or not yet (or no more), as an accepted one does
       int st = 0; socklen_t sl = sizeof st;
       if (nr == 203 && (!r || r == -115) && !net_dir[0] && (ss.ss_family == AF_INET || ss.ss_family == AF_INET6) && !getsockopt((int)A0, SOL_SOCKET, SO_TYPE, &st, &sl) && st == SOCK_STREAM) net_asked((int)A0, 0);
@@ -2002,7 +2108,16 @@ void sys_dispatch(ctx_t *c) {
         if (!r && (copy_to_guest(A3, opt, len < cap ? len : cap) || copy_to_guest(A4, &len, 4))) r = -14;
       }
       break; }
-    case 210: r = R(shutdown((int)A0, (int)A1)); break;
+    case 210: {  // Linux unix_shutdown permits a shutdown after the peer closed its end.
+      if ((unsigned)A1 > 2) { r = -22; break; }
+      r = R(shutdown((int)A0, (int)A1));
+      if (r == -107) {
+        struct sockaddr_storage local;
+        socklen_t len = sizeof local;
+        if (!getsockname((int)A0, (struct sockaddr *)&local, &len) && local.ss_family == AF_UNIX) r = 0;
+      }
+      break;
+    }
     case 211: case 212: r = call_msg(c, A1, (int)A2, nr == 211); break;
     case 269: {  // sendmmsg: a sendmsg each, as many as go
       unsigned n = A2 > 1024 ? 1024 : (unsigned)A2;
@@ -2065,7 +2180,9 @@ void sys_dispatch(ctx_t *c) {
     case 291: { // statx
       const char *gp = c->args->path[1];
       if (!gp || !A4) { r = -14; break; }
+      if (c->args->overlay_stat) { r = statx_lstat(A4, c->args->overlay_stat, c->args->mount_id); break; }
       struct stat st; int rr; int byfd = !gp[0] && (A2 & 0x1000);
+      unsigned mount_id = c->args->mount_id;
       int walked = 0;  // (in a mount: p1 found by the layers' lookup already)
       if (sys_ov_on() && !byfd && gp[0]) {
         struct ovr o;
@@ -2073,24 +2190,28 @@ void sys_dispatch(ctx_t *c) {
         if (ir < 0) { r = ir; break; }
         if (ir == 1 && o.host[0]) { strlcpy(p1, o.host, sizeof p1); walked = 1; }
         if (ir == 0 && o.where == 0) { r = -2; break; }
-        if (ir == 0 && o.where == 2) { struct lstat l; idx_stat(o.e, &l); r = statx_lstat(A4, &l); break; }
-        if (ir == 0) { struct lstat l; ov_upper_lstat(&o, &l); r = statx_lstat(A4, &l); break; }
+        if (!mount_id && ir == 0) mount_id = sys_mount_id_guest(o.canon);
+        if (ir == 0 && o.where == 2) { struct lstat l; idx_stat(o.e, &l); r = statx_lstat(A4, &l, mount_id); break; }
+        if (ir == 0) { struct lstat l; ov_upper_lstat(&o, &l); r = statx_lstat(A4, &l, mount_id); break; }
       }
       if (!byfd && !walked && (r = at_path((int)A0, gp, p1, !(A2 & 0x100)))) break;
       rr = stat_host((int)A0, byfd ? NULL : p1, &st);
+      if (byfd || !mount_id || !strncmp(p1, "/dev/fd/", 8)) mount_id = sys_mount_id(byfd ? NULL : p1, (int)A0);
       if (rr < 0) { r = R(-1); break; }
       struct lstat l;
       if (node_fd_at(&st, byfd ? NULL : p1, (int)A0, &l) || stat_ns(&st, &l, byfd ? NULL : p1, byfd ? (int)A0 : -1)) {
-        r = statx_lstat(A4, &l); break;
+        r = statx_lstat(A4, &l, mount_id); break;
       }
       uint32_t ou, og;
       guest_owner(&st, byfd ? NULL : p1, byfd ? (int)A0 : -1, &ou, &og);
+      idmap_export_ids(&ou, &og);
       _Alignas(8) uint8_t o[256] = {0};
-      *(uint32_t *)(o + 0) = 0x7ff;  // STATX_BASIC_STATS | STATX_BTIME
+      *(uint32_t *)(o + 0) = 0x17ff;  // STATX_BASIC_STATS | STATX_MNT_ID
+      *(uint64_t *)(o + 144) = mount_id;
       *(uint32_t *)(o + 4) = st.st_blksize;
       *(uint32_t *)(o + 16) = memfd_unnamed_at(byfd ? NULL : p1, (int)A0) ? 0 : st.st_nlink; *(uint32_t *)(o + 20) = ou; *(uint32_t *)(o + 24) = og;
       *(uint16_t *)(o + 28) = (uint16_t)guest_mode(&st, byfd ? NULL : p1, byfd ? (int)A0 : -1);
-      *(uint64_t *)(o + 32) = st.st_ino; *(uint64_t *)(o + 40) = st.st_size; *(uint64_t *)(o + 48) = st.st_blocks;
+      *(uint64_t *)(o + 32) = proc_ino(st.st_dev, st.st_ino); *(uint64_t *)(o + 40) = st.st_size; *(uint64_t *)(o + 48) = st.st_blocks;
       struct timespec ts[4] = {st.st_atimespec, st.st_birthtimespec, st.st_ctimespec, st.st_mtimespec};
       for (int k = 0; k < 4; k++) { *(int64_t *)(o + 64 + 16 * k) = ts[k].tv_sec; *(uint32_t *)(o + 72 + 16 * k) = (uint32_t)ts[k].tv_nsec; }
       rdev_d2l(st.st_rdev, (uint32_t *)(o + 128), (uint32_t *)(o + 132));
@@ -2110,6 +2231,14 @@ void sys_dispatch(ctx_t *c) {
       r = -38;
     }
   }
+  if (nr == 200) {
+    go_bound(!r);
+    sys_active_idmap = previous_idmap;
+    guest_idmap_put(binding.idmap);
+    gm_change_end(binding.mount);
+    socket_bind_done(&binding);
+  }
+  if (opening) gm_open_end(opening, (int)r, reopened ? NULL : c->args->names[1], (unsigned)A2);
   if (r > 0 && (nr == 63 || nr == 65 || nr == 76 || nr == 286 ||
                 (nr == 75 && (sys_fd_getfl((int)A0) & O_ACCMODE) == O_RDONLY))) epoll_pipe_read((int)A0, (size_t)r);
   if (r > 0 && net_counts) net_count_call(nr, x, r);

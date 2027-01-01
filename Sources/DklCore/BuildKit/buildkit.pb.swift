@@ -37,6 +37,12 @@ nonisolated struct Bk_Platform: Sendable {
 
   var os: String = String()
 
+  var variant: String = String()
+
+  var osVersion: String = String()
+
+  var osFeatures: [String] = []
+
   var unknownFields = SwiftProtobuf.UnknownStorage()
 
   init() {}
@@ -507,6 +513,51 @@ nonisolated struct Bk_Result: Sendable {
 
   var metadata: Dictionary<String,Data> = [:]
 
+  var attestations: Dictionary<String,Bk_Attestations> = [:]
+
+  var unknownFields = SwiftProtobuf.UnknownStorage()
+
+  init() {}
+
+  fileprivate var _ref: Bk_Ref? = nil
+}
+
+nonisolated struct Bk_Attestations: Sendable {
+  // SwiftProtobuf.Message conformance is added in an extension below. See the
+  // `Message` and `Message+*Additions` files in the SwiftProtobuf library for
+  // methods supported on all messages.
+
+  var attestation: [Bk_Attestation] = []
+
+  var unknownFields = SwiftProtobuf.UnknownStorage()
+
+  init() {}
+}
+
+nonisolated struct Bk_Attestation: Sendable {
+  // SwiftProtobuf.Message conformance is added in an extension below. See the
+  // `Message` and `Message+*Additions` files in the SwiftProtobuf library for
+  // methods supported on all messages.
+
+  var kind: Int32 = 0
+
+  var metadata: Dictionary<String,Data> = [:]
+
+  var ref: Bk_Ref {
+    get {_ref ?? Bk_Ref()}
+    set {_ref = newValue}
+  }
+  /// Returns true if `ref` has been explicitly set.
+  var hasRef: Bool {self._ref != nil}
+  /// Clears the value of `ref`. Subsequent reads from it will return its default value.
+  mutating func clearRef() {self._ref = nil}
+
+  var path: String = String()
+
+  var inTotoPredicateType: String = String()
+
+  var inTotoSubjects: [Data] = []
+
   var unknownFields = SwiftProtobuf.UnknownStorage()
 
   init() {}
@@ -688,6 +739,8 @@ nonisolated struct Bk_Resolve: Sendable {
   /// Clears the value of `platform`. Subsequent reads from it will return its default value.
   mutating func clearPlatform() {self._platform = nil}
 
+  var resolveMode: String = String()
+
   var resolver: Int32 = 0
 
   var session: String = String()
@@ -761,6 +814,10 @@ nonisolated struct Bk_Usage: Sendable {
 
   var id: String = String()
 
+  var mutable: Bool = false
+
+  var inUse: Bool = false
+
   var size: Int64 = 0
 
   var created: Bk_Timestamp {
@@ -781,11 +838,15 @@ nonisolated struct Bk_Usage: Sendable {
   /// Clears the value of `lastUsed`. Subsequent reads from it will return its default value.
   mutating func clearLastUsed() {self._lastUsed = nil}
 
+  var usageCount: Int64 = 0
+
   var detail: String = String()
 
   var kind: String = String()
 
   var shared: Bool = false
+
+  var parents: [String] = []
 
   var unknownFields = SwiftProtobuf.UnknownStorage()
 
@@ -837,6 +898,136 @@ nonisolated struct Bk_Inputs: Sendable {
   init() {}
 }
 
+nonisolated struct Bk_PolicyMetaRequest: Sendable {
+  // SwiftProtobuf.Message conformance is added in an extension below. See the
+  // `Message` and `Message+*Additions` files in the SwiftProtobuf library for
+  // methods supported on all messages.
+
+  var source: Bk_SourceOp {
+    get {_source ?? Bk_SourceOp()}
+    set {_source = newValue}
+  }
+  /// Returns true if `source` has been explicitly set.
+  var hasSource: Bool {self._source != nil}
+  /// Clears the value of `source`. Subsequent reads from it will return its default value.
+  mutating func clearSource() {self._source = nil}
+
+  var platform: Bk_Platform {
+    get {_platform ?? Bk_Platform()}
+    set {_platform = newValue}
+  }
+  /// Returns true if `platform` has been explicitly set.
+  var hasPlatform: Bool {self._platform != nil}
+  /// Clears the value of `platform`. Subsequent reads from it will return its default value.
+  mutating func clearPlatform() {self._platform = nil}
+
+  var logName: String = String()
+
+  var resolveMode: String = String()
+
+  var git: Bk_PolicyGitRequest {
+    get {_git ?? Bk_PolicyGitRequest()}
+    set {_git = newValue}
+  }
+  /// Returns true if `git` has been explicitly set.
+  var hasGit: Bool {self._git != nil}
+  /// Clears the value of `git`. Subsequent reads from it will return its default value.
+  mutating func clearGit() {self._git = nil}
+
+  var image: Bk_PolicyImageRequest {
+    get {_image ?? Bk_PolicyImageRequest()}
+    set {_image = newValue}
+  }
+  /// Returns true if `image` has been explicitly set.
+  var hasImage: Bool {self._image != nil}
+  /// Clears the value of `image`. Subsequent reads from it will return its default value.
+  mutating func clearImage() {self._image = nil}
+
+  var http: Bk_PolicyHTTPRequest {
+    get {_http ?? Bk_PolicyHTTPRequest()}
+    set {_http = newValue}
+  }
+  /// Returns true if `http` has been explicitly set.
+  var hasHTTP: Bool {self._http != nil}
+  /// Clears the value of `http`. Subsequent reads from it will return its default value.
+  mutating func clearHTTP() {self._http = nil}
+
+  var policies: [Data] = []
+
+  var unknownFields = SwiftProtobuf.UnknownStorage()
+
+  init() {}
+
+  fileprivate var _source: Bk_SourceOp? = nil
+  fileprivate var _platform: Bk_Platform? = nil
+  fileprivate var _git: Bk_PolicyGitRequest? = nil
+  fileprivate var _image: Bk_PolicyImageRequest? = nil
+  fileprivate var _http: Bk_PolicyHTTPRequest? = nil
+}
+
+nonisolated struct Bk_PolicyGitRequest: Sendable {
+  // SwiftProtobuf.Message conformance is added in an extension below. See the
+  // `Message` and `Message+*Additions` files in the SwiftProtobuf library for
+  // methods supported on all messages.
+
+  var returnObject: Bool = false
+
+  var unknownFields = SwiftProtobuf.UnknownStorage()
+
+  init() {}
+}
+
+nonisolated struct Bk_PolicyImageRequest: Sendable {
+  // SwiftProtobuf.Message conformance is added in an extension below. See the
+  // `Message` and `Message+*Additions` files in the SwiftProtobuf library for
+  // methods supported on all messages.
+
+  var noConfig: Bool = false
+
+  var attestationChain: Bool = false
+
+  var resolveAttestations: [String] = []
+
+  var unknownFields = SwiftProtobuf.UnknownStorage()
+
+  init() {}
+}
+
+nonisolated struct Bk_PolicyHTTPRequest: Sendable {
+  // SwiftProtobuf.Message conformance is added in an extension below. See the
+  // `Message` and `Message+*Additions` files in the SwiftProtobuf library for
+  // methods supported on all messages.
+
+  var checksumRequest: Bk_ChecksumRequest {
+    get {_checksumRequest ?? Bk_ChecksumRequest()}
+    set {_checksumRequest = newValue}
+  }
+  /// Returns true if `checksumRequest` has been explicitly set.
+  var hasChecksumRequest: Bool {self._checksumRequest != nil}
+  /// Clears the value of `checksumRequest`. Subsequent reads from it will return its default value.
+  mutating func clearChecksumRequest() {self._checksumRequest = nil}
+
+  var unknownFields = SwiftProtobuf.UnknownStorage()
+
+  init() {}
+
+  fileprivate var _checksumRequest: Bk_ChecksumRequest? = nil
+}
+
+nonisolated struct Bk_ChecksumRequest: Sendable {
+  // SwiftProtobuf.Message conformance is added in an extension below. See the
+  // `Message` and `Message+*Additions` files in the SwiftProtobuf library for
+  // methods supported on all messages.
+
+  var algo: Int32 = 0
+
+  var suffix: Data = Data()
+
+  var unknownFields = SwiftProtobuf.UnknownStorage()
+
+  init() {}
+}
+
 nonisolated struct Bk_PolicyRequest: Sendable {
   // SwiftProtobuf.Message conformance is added in an extension below. See the
   // `Message` and `Message+*Additions` files in the SwiftProtobuf library for
@@ -868,27 +1059,185 @@ nonisolated struct Bk_PolicyRequest: Sendable {
   fileprivate var _source: Bk_PolicySource? = nil
 }
 
-nonisolated struct Bk_PolicySource: Sendable {
+nonisolated struct Bk_PolicySource: @unchecked Sendable {
   // SwiftProtobuf.Message conformance is added in an extension below. See the
   // `Message` and `Message+*Additions` files in the SwiftProtobuf library for
   // methods supported on all messages.
 
-  var op: Data = Data()
+  var op: Data {
+    get {_storage._op}
+    set {_uniqueStorage()._op = newValue}
+  }
 
-  var image: Bk_Image {
-    get {_image ?? Bk_Image()}
-    set {_image = newValue}
+  var image: Bk_PolicyImage {
+    get {_storage._image ?? Bk_PolicyImage()}
+    set {_uniqueStorage()._image = newValue}
   }
   /// Returns true if `image` has been explicitly set.
-  var hasImage: Bool {self._image != nil}
+  var hasImage: Bool {_storage._image != nil}
   /// Clears the value of `image`. Subsequent reads from it will return its default value.
-  mutating func clearImage() {self._image = nil}
+  mutating func clearImage() {_uniqueStorage()._image = nil}
+
+  var git: Bk_PolicyGit {
+    get {_storage._git ?? Bk_PolicyGit()}
+    set {_uniqueStorage()._git = newValue}
+  }
+  /// Returns true if `git` has been explicitly set.
+  var hasGit: Bool {_storage._git != nil}
+  /// Clears the value of `git`. Subsequent reads from it will return its default value.
+  mutating func clearGit() {_uniqueStorage()._git = nil}
+
+  var http: Bk_PolicyHTTP {
+    get {_storage._http ?? Bk_PolicyHTTP()}
+    set {_uniqueStorage()._http = newValue}
+  }
+  /// Returns true if `http` has been explicitly set.
+  var hasHTTP: Bool {_storage._http != nil}
+  /// Clears the value of `http`. Subsequent reads from it will return its default value.
+  mutating func clearHTTP() {_uniqueStorage()._http = nil}
 
   var unknownFields = SwiftProtobuf.UnknownStorage()
 
   init() {}
 
-  fileprivate var _image: Bk_Image? = nil
+  fileprivate var _storage = _StorageClass.defaultInstance
+}
+
+nonisolated struct Bk_PolicyImage: Sendable {
+  // SwiftProtobuf.Message conformance is added in an extension below. See the
+  // `Message` and `Message+*Additions` files in the SwiftProtobuf library for
+  // methods supported on all messages.
+
+  var digest: String = String()
+
+  var config: Data = Data()
+
+  var attestationChain: Bk_AttestationChain {
+    get {_attestationChain ?? Bk_AttestationChain()}
+    set {_attestationChain = newValue}
+  }
+  /// Returns true if `attestationChain` has been explicitly set.
+  var hasAttestationChain: Bool {self._attestationChain != nil}
+  /// Clears the value of `attestationChain`. Subsequent reads from it will return its default value.
+  mutating func clearAttestationChain() {self._attestationChain = nil}
+
+  var unknownFields = SwiftProtobuf.UnknownStorage()
+
+  init() {}
+
+  fileprivate var _attestationChain: Bk_AttestationChain? = nil
+}
+
+nonisolated struct Bk_PolicyGit: Sendable {
+  // SwiftProtobuf.Message conformance is added in an extension below. See the
+  // `Message` and `Message+*Additions` files in the SwiftProtobuf library for
+  // methods supported on all messages.
+
+  var checksum: String = String()
+
+  var ref: String = String()
+
+  var commitChecksum: String = String()
+
+  var commitObject: Data = Data()
+
+  var tagObject: Data = Data()
+
+  var unknownFields = SwiftProtobuf.UnknownStorage()
+
+  init() {}
+}
+
+nonisolated struct Bk_PolicyHTTP: Sendable {
+  // SwiftProtobuf.Message conformance is added in an extension below. See the
+  // `Message` and `Message+*Additions` files in the SwiftProtobuf library for
+  // methods supported on all messages.
+
+  var checksum: String = String()
+
+  var filename: String = String()
+
+  var lastModified: Bk_Timestamp {
+    get {_lastModified ?? Bk_Timestamp()}
+    set {_lastModified = newValue}
+  }
+  /// Returns true if `lastModified` has been explicitly set.
+  var hasLastModified: Bool {self._lastModified != nil}
+  /// Clears the value of `lastModified`. Subsequent reads from it will return its default value.
+  mutating func clearLastModified() {self._lastModified = nil}
+
+  var checksumResponse: Bk_ChecksumResponse {
+    get {_checksumResponse ?? Bk_ChecksumResponse()}
+    set {_checksumResponse = newValue}
+  }
+  /// Returns true if `checksumResponse` has been explicitly set.
+  var hasChecksumResponse: Bool {self._checksumResponse != nil}
+  /// Clears the value of `checksumResponse`. Subsequent reads from it will return its default value.
+  mutating func clearChecksumResponse() {self._checksumResponse = nil}
+
+  var unknownFields = SwiftProtobuf.UnknownStorage()
+
+  init() {}
+
+  fileprivate var _lastModified: Bk_Timestamp? = nil
+  fileprivate var _checksumResponse: Bk_ChecksumResponse? = nil
+}
+
+nonisolated struct Bk_AttestationChain: Sendable {
+  // SwiftProtobuf.Message conformance is added in an extension below. See the
+  // `Message` and `Message+*Additions` files in the SwiftProtobuf library for
+  // methods supported on all messages.
+
+  var root: String = String()
+
+  var imageManifest: String = String()
+
+  var attestationManifest: String = String()
+
+  var signatureManifests: [String] = []
+
+  var blobs: Dictionary<String,Bk_PolicyBlob> = [:]
+
+  var unknownFields = SwiftProtobuf.UnknownStorage()
+
+  init() {}
+}
+
+nonisolated struct Bk_PolicyBlob: Sendable {
+  // SwiftProtobuf.Message conformance is added in an extension below. See the
+  // `Message` and `Message+*Additions` files in the SwiftProtobuf library for
+  // methods supported on all messages.
+
+  var descriptor: Bk_Descriptor {
+    get {_descriptor ?? Bk_Descriptor()}
+    set {_descriptor = newValue}
+  }
+  /// Returns true if `descriptor` has been explicitly set.
+  var hasDescriptor: Bool {self._descriptor != nil}
+  /// Clears the value of `descriptor`. Subsequent reads from it will return its default value.
+  mutating func clearDescriptor() {self._descriptor = nil}
+
+  var data: Data = Data()
+
+  var unknownFields = SwiftProtobuf.UnknownStorage()
+
+  init() {}
+
+  fileprivate var _descriptor: Bk_Descriptor? = nil
+}
+
+nonisolated struct Bk_ChecksumResponse: Sendable {
+  // SwiftProtobuf.Message conformance is added in an extension below. See the
+  // `Message` and `Message+*Additions` files in the SwiftProtobuf library for
+  // methods supported on all messages.
+
+  var digest: String = String()
+
+  var suffix: Data = Data()
+
+  var unknownFields = SwiftProtobuf.UnknownStorage()
+
+  init() {}
 }
 
 nonisolated struct Bk_SourceOp: Sendable {
@@ -936,6 +1285,96 @@ nonisolated struct Bk_Decision: Sendable {
   var action: Int32 = 0
 
   var denials: [Bk_Denial] = []
+
+  var update: Bk_SourceOp {
+    get {_update ?? Bk_SourceOp()}
+    set {_update = newValue}
+  }
+  /// Returns true if `update` has been explicitly set.
+  var hasUpdate: Bool {self._update != nil}
+  /// Clears the value of `update`. Subsequent reads from it will return its default value.
+  mutating func clearUpdate() {self._update = nil}
+
+  var unknownFields = SwiftProtobuf.UnknownStorage()
+
+  init() {}
+
+  fileprivate var _update: Bk_SourceOp? = nil
+}
+
+nonisolated struct Bk_Policy: Sendable {
+  // SwiftProtobuf.Message conformance is added in an extension below. See the
+  // `Message` and `Message+*Additions` files in the SwiftProtobuf library for
+  // methods supported on all messages.
+
+  var version: Int64 = 0
+
+  var rules: [Bk_Rule] = []
+
+  var unknownFields = SwiftProtobuf.UnknownStorage()
+
+  init() {}
+}
+
+nonisolated struct Bk_Rule: Sendable {
+  // SwiftProtobuf.Message conformance is added in an extension below. See the
+  // `Message` and `Message+*Additions` files in the SwiftProtobuf library for
+  // methods supported on all messages.
+
+  var action: Int32 = 0
+
+  var selector: Bk_Selector {
+    get {_selector ?? Bk_Selector()}
+    set {_selector = newValue}
+  }
+  /// Returns true if `selector` has been explicitly set.
+  var hasSelector: Bool {self._selector != nil}
+  /// Clears the value of `selector`. Subsequent reads from it will return its default value.
+  mutating func clearSelector() {self._selector = nil}
+
+  var updates: Bk_SourceOp {
+    get {_updates ?? Bk_SourceOp()}
+    set {_updates = newValue}
+  }
+  /// Returns true if `updates` has been explicitly set.
+  var hasUpdates: Bool {self._updates != nil}
+  /// Clears the value of `updates`. Subsequent reads from it will return its default value.
+  mutating func clearUpdates() {self._updates = nil}
+
+  var unknownFields = SwiftProtobuf.UnknownStorage()
+
+  init() {}
+
+  fileprivate var _selector: Bk_Selector? = nil
+  fileprivate var _updates: Bk_SourceOp? = nil
+}
+
+nonisolated struct Bk_Selector: Sendable {
+  // SwiftProtobuf.Message conformance is added in an extension below. See the
+  // `Message` and `Message+*Additions` files in the SwiftProtobuf library for
+  // methods supported on all messages.
+
+  var identifier: String = String()
+
+  var matchType: Int32 = 0
+
+  var constraints: [Bk_AttrConstraint] = []
+
+  var unknownFields = SwiftProtobuf.UnknownStorage()
+
+  init() {}
+}
+
+nonisolated struct Bk_AttrConstraint: Sendable {
+  // SwiftProtobuf.Message conformance is added in an extension below. See the
+  // `Message` and `Message+*Additions` files in the SwiftProtobuf library for
+  // methods supported on all messages.
+
+  var key: String = String()
+
+  var value: String = String()
+
+  var condition: Int32 = 0
 
   var unknownFields = SwiftProtobuf.UnknownStorage()
 
@@ -1165,6 +1604,15 @@ nonisolated struct Bk_HistoryRecord: @unchecked Sendable {
   /// Clears the value of `completed`. Subsequent reads from it will return its default value.
   mutating func clearCompleted() {_uniqueStorage()._completed = nil}
 
+  var logs: Bk_Descriptor {
+    get {_storage._logs ?? Bk_Descriptor()}
+    set {_uniqueStorage()._logs = newValue}
+  }
+  /// Returns true if `logs` has been explicitly set.
+  var hasLogs: Bool {_storage._logs != nil}
+  /// Clears the value of `logs`. Subsequent reads from it will return its default value.
+  mutating func clearLogs() {_uniqueStorage()._logs = nil}
+
   var response: Dictionary<String,String> {
     get {_storage._response}
     set {_uniqueStorage()._response = newValue}
@@ -1333,7 +1781,7 @@ fileprivate nonisolated let _protobuf_package = "bk"
 
 nonisolated extension Bk_Platform: SwiftProtobuf.Message, SwiftProtobuf._MessageImplementationBase, SwiftProtobuf._ProtoNameProviding {
   static let protoMessageName: String = _protobuf_package + ".Platform"
-  static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{5}arch\0Architecture\0\u{5}os\0OS\0")
+  static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{5}arch\0Architecture\0\u{5}os\0OS\0\u{1}variant\0\u{3}os_version\0\u{3}os_features\0")
 
   mutating func decodeMessage<D: SwiftProtobuf.Decoder>(decoder: inout D) throws {
     while let fieldNumber = try decoder.nextFieldNumber() {
@@ -1343,6 +1791,9 @@ nonisolated extension Bk_Platform: SwiftProtobuf.Message, SwiftProtobuf._Message
       switch fieldNumber {
       case 1: try { try decoder.decodeSingularStringField(value: &self.arch) }()
       case 2: try { try decoder.decodeSingularStringField(value: &self.os) }()
+      case 3: try { try decoder.decodeSingularStringField(value: &self.variant) }()
+      case 4: try { try decoder.decodeSingularStringField(value: &self.osVersion) }()
+      case 5: try { try decoder.decodeRepeatedStringField(value: &self.osFeatures) }()
       default: break
       }
     }
@@ -1355,12 +1806,24 @@ nonisolated extension Bk_Platform: SwiftProtobuf.Message, SwiftProtobuf._Message
     if !self.os.isEmpty {
       try visitor.visitSingularStringField(value: self.os, fieldNumber: 2)
     }
+    if !self.variant.isEmpty {
+      try visitor.visitSingularStringField(value: self.variant, fieldNumber: 3)
+    }
+    if !self.osVersion.isEmpty {
+      try visitor.visitSingularStringField(value: self.osVersion, fieldNumber: 4)
+    }
+    if !self.osFeatures.isEmpty {
+      try visitor.visitRepeatedStringField(value: self.osFeatures, fieldNumber: 5)
+    }
     try unknownFields.traverse(visitor: &visitor)
   }
 
   static func ==(lhs: Bk_Platform, rhs: Bk_Platform) -> Bool {
     if lhs.arch != rhs.arch {return false}
     if lhs.os != rhs.os {return false}
+    if lhs.variant != rhs.variant {return false}
+    if lhs.osVersion != rhs.osVersion {return false}
+    if lhs.osFeatures != rhs.osFeatures {return false}
     if lhs.unknownFields != rhs.unknownFields {return false}
     return true
   }
@@ -2332,7 +2795,7 @@ nonisolated extension Bk_Ref: SwiftProtobuf.Message, SwiftProtobuf._MessageImple
 
 nonisolated extension Bk_Result: SwiftProtobuf.Message, SwiftProtobuf._MessageImplementationBase, SwiftProtobuf._ProtoNameProviding {
   static let protoMessageName: String = _protobuf_package + ".Result"
-  static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{1}legacy\0\u{2}\u{2}ref\0\u{2}\u{7}metadata\0")
+  static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{1}legacy\0\u{2}\u{2}ref\0\u{2}\u{7}metadata\0\u{2}\u{2}attestations\0")
 
   mutating func decodeMessage<D: SwiftProtobuf.Decoder>(decoder: inout D) throws {
     while let fieldNumber = try decoder.nextFieldNumber() {
@@ -2343,6 +2806,7 @@ nonisolated extension Bk_Result: SwiftProtobuf.Message, SwiftProtobuf._MessageIm
       case 1: try { try decoder.decodeSingularStringField(value: &self.legacy) }()
       case 3: try { try decoder.decodeSingularMessageField(value: &self._ref) }()
       case 10: try { try decoder.decodeMapField(fieldType: SwiftProtobuf._ProtobufMap<SwiftProtobuf.ProtobufString,SwiftProtobuf.ProtobufBytes>.self, value: &self.metadata) }()
+      case 12: try { try decoder.decodeMapField(fieldType: SwiftProtobuf._ProtobufMessageMap<SwiftProtobuf.ProtobufString,Bk_Attestations>.self, value: &self.attestations) }()
       default: break
       }
     }
@@ -2362,6 +2826,9 @@ nonisolated extension Bk_Result: SwiftProtobuf.Message, SwiftProtobuf._MessageIm
     if !self.metadata.isEmpty {
       try visitor.visitMapField(fieldType: SwiftProtobuf._ProtobufMap<SwiftProtobuf.ProtobufString,SwiftProtobuf.ProtobufBytes>.self, value: self.metadata, fieldNumber: 10)
     }
+    if !self.attestations.isEmpty {
+      try visitor.visitMapField(fieldType: SwiftProtobuf._ProtobufMessageMap<SwiftProtobuf.ProtobufString,Bk_Attestations>.self, value: self.attestations, fieldNumber: 12)
+    }
     try unknownFields.traverse(visitor: &visitor)
   }
 
@@ -2369,6 +2836,96 @@ nonisolated extension Bk_Result: SwiftProtobuf.Message, SwiftProtobuf._MessageIm
     if lhs.legacy != rhs.legacy {return false}
     if lhs._ref != rhs._ref {return false}
     if lhs.metadata != rhs.metadata {return false}
+    if lhs.attestations != rhs.attestations {return false}
+    if lhs.unknownFields != rhs.unknownFields {return false}
+    return true
+  }
+}
+
+nonisolated extension Bk_Attestations: SwiftProtobuf.Message, SwiftProtobuf._MessageImplementationBase, SwiftProtobuf._ProtoNameProviding {
+  static let protoMessageName: String = _protobuf_package + ".Attestations"
+  static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{1}attestation\0")
+
+  mutating func decodeMessage<D: SwiftProtobuf.Decoder>(decoder: inout D) throws {
+    while let fieldNumber = try decoder.nextFieldNumber() {
+      // The use of inline closures is to circumvent an issue where the compiler
+      // allocates stack space for every case branch when no optimizations are
+      // enabled. https://github.com/apple/swift-protobuf/issues/1034
+      switch fieldNumber {
+      case 1: try { try decoder.decodeRepeatedMessageField(value: &self.attestation) }()
+      default: break
+      }
+    }
+  }
+
+  func traverse<V: SwiftProtobuf.Visitor>(visitor: inout V) throws {
+    if !self.attestation.isEmpty {
+      try visitor.visitRepeatedMessageField(value: self.attestation, fieldNumber: 1)
+    }
+    try unknownFields.traverse(visitor: &visitor)
+  }
+
+  static func ==(lhs: Bk_Attestations, rhs: Bk_Attestations) -> Bool {
+    if lhs.attestation != rhs.attestation {return false}
+    if lhs.unknownFields != rhs.unknownFields {return false}
+    return true
+  }
+}
+
+nonisolated extension Bk_Attestation: SwiftProtobuf.Message, SwiftProtobuf._MessageImplementationBase, SwiftProtobuf._ProtoNameProviding {
+  static let protoMessageName: String = _protobuf_package + ".Attestation"
+  static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{1}kind\0\u{1}metadata\0\u{1}ref\0\u{1}path\0\u{3}in_toto_predicate_type\0\u{3}in_toto_subjects\0")
+
+  mutating func decodeMessage<D: SwiftProtobuf.Decoder>(decoder: inout D) throws {
+    while let fieldNumber = try decoder.nextFieldNumber() {
+      // The use of inline closures is to circumvent an issue where the compiler
+      // allocates stack space for every case branch when no optimizations are
+      // enabled. https://github.com/apple/swift-protobuf/issues/1034
+      switch fieldNumber {
+      case 1: try { try decoder.decodeSingularInt32Field(value: &self.kind) }()
+      case 2: try { try decoder.decodeMapField(fieldType: SwiftProtobuf._ProtobufMap<SwiftProtobuf.ProtobufString,SwiftProtobuf.ProtobufBytes>.self, value: &self.metadata) }()
+      case 3: try { try decoder.decodeSingularMessageField(value: &self._ref) }()
+      case 4: try { try decoder.decodeSingularStringField(value: &self.path) }()
+      case 5: try { try decoder.decodeSingularStringField(value: &self.inTotoPredicateType) }()
+      case 6: try { try decoder.decodeRepeatedBytesField(value: &self.inTotoSubjects) }()
+      default: break
+      }
+    }
+  }
+
+  func traverse<V: SwiftProtobuf.Visitor>(visitor: inout V) throws {
+    // The use of inline closures is to circumvent an issue where the compiler
+    // allocates stack space for every if/case branch local when no optimizations
+    // are enabled. https://github.com/apple/swift-protobuf/issues/1034 and
+    // https://github.com/apple/swift-protobuf/issues/1182
+    if self.kind != 0 {
+      try visitor.visitSingularInt32Field(value: self.kind, fieldNumber: 1)
+    }
+    if !self.metadata.isEmpty {
+      try visitor.visitMapField(fieldType: SwiftProtobuf._ProtobufMap<SwiftProtobuf.ProtobufString,SwiftProtobuf.ProtobufBytes>.self, value: self.metadata, fieldNumber: 2)
+    }
+    try { if let v = self._ref {
+      try visitor.visitSingularMessageField(value: v, fieldNumber: 3)
+    } }()
+    if !self.path.isEmpty {
+      try visitor.visitSingularStringField(value: self.path, fieldNumber: 4)
+    }
+    if !self.inTotoPredicateType.isEmpty {
+      try visitor.visitSingularStringField(value: self.inTotoPredicateType, fieldNumber: 5)
+    }
+    if !self.inTotoSubjects.isEmpty {
+      try visitor.visitRepeatedBytesField(value: self.inTotoSubjects, fieldNumber: 6)
+    }
+    try unknownFields.traverse(visitor: &visitor)
+  }
+
+  static func ==(lhs: Bk_Attestation, rhs: Bk_Attestation) -> Bool {
+    if lhs.kind != rhs.kind {return false}
+    if lhs.metadata != rhs.metadata {return false}
+    if lhs._ref != rhs._ref {return false}
+    if lhs.path != rhs.path {return false}
+    if lhs.inTotoPredicateType != rhs.inTotoPredicateType {return false}
+    if lhs.inTotoSubjects != rhs.inTotoSubjects {return false}
     if lhs.unknownFields != rhs.unknownFields {return false}
     return true
   }
@@ -2697,7 +3254,7 @@ nonisolated extension Bk_Content: SwiftProtobuf.Message, SwiftProtobuf._MessageI
 
 nonisolated extension Bk_Resolve: SwiftProtobuf.Message, SwiftProtobuf._MessageImplementationBase, SwiftProtobuf._ProtoNameProviding {
   static let protoMessageName: String = _protobuf_package + ".Resolve"
-  static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{1}ref\0\u{1}platform\0\u{2}\u{3}resolver\0\u{1}session\0\u{1}store\0\u{1}policies\0")
+  static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{1}ref\0\u{1}platform\0\u{3}resolve_mode\0\u{2}\u{2}resolver\0\u{1}session\0\u{1}store\0\u{1}policies\0")
 
   mutating func decodeMessage<D: SwiftProtobuf.Decoder>(decoder: inout D) throws {
     while let fieldNumber = try decoder.nextFieldNumber() {
@@ -2707,6 +3264,7 @@ nonisolated extension Bk_Resolve: SwiftProtobuf.Message, SwiftProtobuf._MessageI
       switch fieldNumber {
       case 1: try { try decoder.decodeSingularStringField(value: &self.ref) }()
       case 2: try { try decoder.decodeSingularMessageField(value: &self._platform) }()
+      case 3: try { try decoder.decodeSingularStringField(value: &self.resolveMode) }()
       case 5: try { try decoder.decodeSingularInt32Field(value: &self.resolver) }()
       case 6: try { try decoder.decodeSingularStringField(value: &self.session) }()
       case 7: try { try decoder.decodeSingularStringField(value: &self.store) }()
@@ -2727,6 +3285,9 @@ nonisolated extension Bk_Resolve: SwiftProtobuf.Message, SwiftProtobuf._MessageI
     try { if let v = self._platform {
       try visitor.visitSingularMessageField(value: v, fieldNumber: 2)
     } }()
+    if !self.resolveMode.isEmpty {
+      try visitor.visitSingularStringField(value: self.resolveMode, fieldNumber: 3)
+    }
     if self.resolver != 0 {
       try visitor.visitSingularInt32Field(value: self.resolver, fieldNumber: 5)
     }
@@ -2745,6 +3306,7 @@ nonisolated extension Bk_Resolve: SwiftProtobuf.Message, SwiftProtobuf._MessageI
   static func ==(lhs: Bk_Resolve, rhs: Bk_Resolve) -> Bool {
     if lhs.ref != rhs.ref {return false}
     if lhs._platform != rhs._platform {return false}
+    if lhs.resolveMode != rhs.resolveMode {return false}
     if lhs.resolver != rhs.resolver {return false}
     if lhs.session != rhs.session {return false}
     if lhs.store != rhs.store {return false}
@@ -2865,7 +3427,7 @@ nonisolated extension Bk_StatResponse: SwiftProtobuf.Message, SwiftProtobuf._Mes
 
 nonisolated extension Bk_Usage: SwiftProtobuf.Message, SwiftProtobuf._MessageImplementationBase, SwiftProtobuf._ProtoNameProviding {
   static let protoMessageName: String = _protobuf_package + ".Usage"
-  static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{1}id\0\u{2}\u{3}size\0\u{2}\u{2}created\0\u{1}lastUsed\0\u{2}\u{2}detail\0\u{1}kind\0\u{1}shared\0")
+  static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{1}id\0\u{1}mutable\0\u{1}inUse\0\u{1}size\0\u{2}\u{2}created\0\u{1}lastUsed\0\u{1}usageCount\0\u{1}detail\0\u{1}kind\0\u{1}shared\0\u{1}parents\0")
 
   mutating func decodeMessage<D: SwiftProtobuf.Decoder>(decoder: inout D) throws {
     while let fieldNumber = try decoder.nextFieldNumber() {
@@ -2874,12 +3436,16 @@ nonisolated extension Bk_Usage: SwiftProtobuf.Message, SwiftProtobuf._MessageImp
       // enabled. https://github.com/apple/swift-protobuf/issues/1034
       switch fieldNumber {
       case 1: try { try decoder.decodeSingularStringField(value: &self.id) }()
+      case 2: try { try decoder.decodeSingularBoolField(value: &self.mutable) }()
+      case 3: try { try decoder.decodeSingularBoolField(value: &self.inUse) }()
       case 4: try { try decoder.decodeSingularInt64Field(value: &self.size) }()
       case 6: try { try decoder.decodeSingularMessageField(value: &self._created) }()
       case 7: try { try decoder.decodeSingularMessageField(value: &self._lastUsed) }()
+      case 8: try { try decoder.decodeSingularInt64Field(value: &self.usageCount) }()
       case 9: try { try decoder.decodeSingularStringField(value: &self.detail) }()
       case 10: try { try decoder.decodeSingularStringField(value: &self.kind) }()
       case 11: try { try decoder.decodeSingularBoolField(value: &self.shared) }()
+      case 12: try { try decoder.decodeRepeatedStringField(value: &self.parents) }()
       default: break
       }
     }
@@ -2893,6 +3459,12 @@ nonisolated extension Bk_Usage: SwiftProtobuf.Message, SwiftProtobuf._MessageImp
     if !self.id.isEmpty {
       try visitor.visitSingularStringField(value: self.id, fieldNumber: 1)
     }
+    if self.mutable != false {
+      try visitor.visitSingularBoolField(value: self.mutable, fieldNumber: 2)
+    }
+    if self.inUse != false {
+      try visitor.visitSingularBoolField(value: self.inUse, fieldNumber: 3)
+    }
     if self.size != 0 {
       try visitor.visitSingularInt64Field(value: self.size, fieldNumber: 4)
     }
@@ -2902,6 +3474,9 @@ nonisolated extension Bk_Usage: SwiftProtobuf.Message, SwiftProtobuf._MessageImp
     try { if let v = self._lastUsed {
       try visitor.visitSingularMessageField(value: v, fieldNumber: 7)
     } }()
+    if self.usageCount != 0 {
+      try visitor.visitSingularInt64Field(value: self.usageCount, fieldNumber: 8)
+    }
     if !self.detail.isEmpty {
       try visitor.visitSingularStringField(value: self.detail, fieldNumber: 9)
     }
@@ -2911,17 +3486,24 @@ nonisolated extension Bk_Usage: SwiftProtobuf.Message, SwiftProtobuf._MessageImp
     if self.shared != false {
       try visitor.visitSingularBoolField(value: self.shared, fieldNumber: 11)
     }
+    if !self.parents.isEmpty {
+      try visitor.visitRepeatedStringField(value: self.parents, fieldNumber: 12)
+    }
     try unknownFields.traverse(visitor: &visitor)
   }
 
   static func ==(lhs: Bk_Usage, rhs: Bk_Usage) -> Bool {
     if lhs.id != rhs.id {return false}
+    if lhs.mutable != rhs.mutable {return false}
+    if lhs.inUse != rhs.inUse {return false}
     if lhs.size != rhs.size {return false}
     if lhs._created != rhs._created {return false}
     if lhs._lastUsed != rhs._lastUsed {return false}
+    if lhs.usageCount != rhs.usageCount {return false}
     if lhs.detail != rhs.detail {return false}
     if lhs.kind != rhs.kind {return false}
     if lhs.shared != rhs.shared {return false}
+    if lhs.parents != rhs.parents {return false}
     if lhs.unknownFields != rhs.unknownFields {return false}
     return true
   }
@@ -3032,6 +3614,214 @@ nonisolated extension Bk_Inputs: SwiftProtobuf.Message, SwiftProtobuf._MessageIm
   }
 }
 
+nonisolated extension Bk_PolicyMetaRequest: SwiftProtobuf.Message, SwiftProtobuf._MessageImplementationBase, SwiftProtobuf._ProtoNameProviding {
+  static let protoMessageName: String = _protobuf_package + ".PolicyMetaRequest"
+  static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{1}source\0\u{1}platform\0\u{3}log_name\0\u{3}resolve_mode\0\u{1}git\0\u{1}image\0\u{1}http\0\u{1}policies\0")
+
+  mutating func decodeMessage<D: SwiftProtobuf.Decoder>(decoder: inout D) throws {
+    while let fieldNumber = try decoder.nextFieldNumber() {
+      // The use of inline closures is to circumvent an issue where the compiler
+      // allocates stack space for every case branch when no optimizations are
+      // enabled. https://github.com/apple/swift-protobuf/issues/1034
+      switch fieldNumber {
+      case 1: try { try decoder.decodeSingularMessageField(value: &self._source) }()
+      case 2: try { try decoder.decodeSingularMessageField(value: &self._platform) }()
+      case 3: try { try decoder.decodeSingularStringField(value: &self.logName) }()
+      case 4: try { try decoder.decodeSingularStringField(value: &self.resolveMode) }()
+      case 5: try { try decoder.decodeSingularMessageField(value: &self._git) }()
+      case 6: try { try decoder.decodeSingularMessageField(value: &self._image) }()
+      case 7: try { try decoder.decodeSingularMessageField(value: &self._http) }()
+      case 8: try { try decoder.decodeRepeatedBytesField(value: &self.policies) }()
+      default: break
+      }
+    }
+  }
+
+  func traverse<V: SwiftProtobuf.Visitor>(visitor: inout V) throws {
+    // The use of inline closures is to circumvent an issue where the compiler
+    // allocates stack space for every if/case branch local when no optimizations
+    // are enabled. https://github.com/apple/swift-protobuf/issues/1034 and
+    // https://github.com/apple/swift-protobuf/issues/1182
+    try { if let v = self._source {
+      try visitor.visitSingularMessageField(value: v, fieldNumber: 1)
+    } }()
+    try { if let v = self._platform {
+      try visitor.visitSingularMessageField(value: v, fieldNumber: 2)
+    } }()
+    if !self.logName.isEmpty {
+      try visitor.visitSingularStringField(value: self.logName, fieldNumber: 3)
+    }
+    if !self.resolveMode.isEmpty {
+      try visitor.visitSingularStringField(value: self.resolveMode, fieldNumber: 4)
+    }
+    try { if let v = self._git {
+      try visitor.visitSingularMessageField(value: v, fieldNumber: 5)
+    } }()
+    try { if let v = self._image {
+      try visitor.visitSingularMessageField(value: v, fieldNumber: 6)
+    } }()
+    try { if let v = self._http {
+      try visitor.visitSingularMessageField(value: v, fieldNumber: 7)
+    } }()
+    if !self.policies.isEmpty {
+      try visitor.visitRepeatedBytesField(value: self.policies, fieldNumber: 8)
+    }
+    try unknownFields.traverse(visitor: &visitor)
+  }
+
+  static func ==(lhs: Bk_PolicyMetaRequest, rhs: Bk_PolicyMetaRequest) -> Bool {
+    if lhs._source != rhs._source {return false}
+    if lhs._platform != rhs._platform {return false}
+    if lhs.logName != rhs.logName {return false}
+    if lhs.resolveMode != rhs.resolveMode {return false}
+    if lhs._git != rhs._git {return false}
+    if lhs._image != rhs._image {return false}
+    if lhs._http != rhs._http {return false}
+    if lhs.policies != rhs.policies {return false}
+    if lhs.unknownFields != rhs.unknownFields {return false}
+    return true
+  }
+}
+
+nonisolated extension Bk_PolicyGitRequest: SwiftProtobuf.Message, SwiftProtobuf._MessageImplementationBase, SwiftProtobuf._ProtoNameProviding {
+  static let protoMessageName: String = _protobuf_package + ".PolicyGitRequest"
+  static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{3}return_object\0")
+
+  mutating func decodeMessage<D: SwiftProtobuf.Decoder>(decoder: inout D) throws {
+    while let fieldNumber = try decoder.nextFieldNumber() {
+      // The use of inline closures is to circumvent an issue where the compiler
+      // allocates stack space for every case branch when no optimizations are
+      // enabled. https://github.com/apple/swift-protobuf/issues/1034
+      switch fieldNumber {
+      case 1: try { try decoder.decodeSingularBoolField(value: &self.returnObject) }()
+      default: break
+      }
+    }
+  }
+
+  func traverse<V: SwiftProtobuf.Visitor>(visitor: inout V) throws {
+    if self.returnObject != false {
+      try visitor.visitSingularBoolField(value: self.returnObject, fieldNumber: 1)
+    }
+    try unknownFields.traverse(visitor: &visitor)
+  }
+
+  static func ==(lhs: Bk_PolicyGitRequest, rhs: Bk_PolicyGitRequest) -> Bool {
+    if lhs.returnObject != rhs.returnObject {return false}
+    if lhs.unknownFields != rhs.unknownFields {return false}
+    return true
+  }
+}
+
+nonisolated extension Bk_PolicyImageRequest: SwiftProtobuf.Message, SwiftProtobuf._MessageImplementationBase, SwiftProtobuf._ProtoNameProviding {
+  static let protoMessageName: String = _protobuf_package + ".PolicyImageRequest"
+  static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{3}no_config\0\u{3}attestation_chain\0\u{3}resolve_attestations\0")
+
+  mutating func decodeMessage<D: SwiftProtobuf.Decoder>(decoder: inout D) throws {
+    while let fieldNumber = try decoder.nextFieldNumber() {
+      // The use of inline closures is to circumvent an issue where the compiler
+      // allocates stack space for every case branch when no optimizations are
+      // enabled. https://github.com/apple/swift-protobuf/issues/1034
+      switch fieldNumber {
+      case 1: try { try decoder.decodeSingularBoolField(value: &self.noConfig) }()
+      case 2: try { try decoder.decodeSingularBoolField(value: &self.attestationChain) }()
+      case 3: try { try decoder.decodeRepeatedStringField(value: &self.resolveAttestations) }()
+      default: break
+      }
+    }
+  }
+
+  func traverse<V: SwiftProtobuf.Visitor>(visitor: inout V) throws {
+    if self.noConfig != false {
+      try visitor.visitSingularBoolField(value: self.noConfig, fieldNumber: 1)
+    }
+    if self.attestationChain != false {
+      try visitor.visitSingularBoolField(value: self.attestationChain, fieldNumber: 2)
+    }
+    if !self.resolveAttestations.isEmpty {
+      try visitor.visitRepeatedStringField(value: self.resolveAttestations, fieldNumber: 3)
+    }
+    try unknownFields.traverse(visitor: &visitor)
+  }
+
+  static func ==(lhs: Bk_PolicyImageRequest, rhs: Bk_PolicyImageRequest) -> Bool {
+    if lhs.noConfig != rhs.noConfig {return false}
+    if lhs.attestationChain != rhs.attestationChain {return false}
+    if lhs.resolveAttestations != rhs.resolveAttestations {return false}
+    if lhs.unknownFields != rhs.unknownFields {return false}
+    return true
+  }
+}
+
+nonisolated extension Bk_PolicyHTTPRequest: SwiftProtobuf.Message, SwiftProtobuf._MessageImplementationBase, SwiftProtobuf._ProtoNameProviding {
+  static let protoMessageName: String = _protobuf_package + ".PolicyHTTPRequest"
+  static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{3}checksum_request\0")
+
+  mutating func decodeMessage<D: SwiftProtobuf.Decoder>(decoder: inout D) throws {
+    while let fieldNumber = try decoder.nextFieldNumber() {
+      // The use of inline closures is to circumvent an issue where the compiler
+      // allocates stack space for every case branch when no optimizations are
+      // enabled. https://github.com/apple/swift-protobuf/issues/1034
+      switch fieldNumber {
+      case 1: try { try decoder.decodeSingularMessageField(value: &self._checksumRequest) }()
+      default: break
+      }
+    }
+  }
+
+  func traverse<V: SwiftProtobuf.Visitor>(visitor: inout V) throws {
+    // The use of inline closures is to circumvent an issue where the compiler
+    // allocates stack space for every if/case branch local when no optimizations
+    // are enabled. https://github.com/apple/swift-protobuf/issues/1034 and
+    // https://github.com/apple/swift-protobuf/issues/1182
+    try { if let v = self._checksumRequest {
+      try visitor.visitSingularMessageField(value: v, fieldNumber: 1)
+    } }()
+    try unknownFields.traverse(visitor: &visitor)
+  }
+
+  static func ==(lhs: Bk_PolicyHTTPRequest, rhs: Bk_PolicyHTTPRequest) -> Bool {
+    if lhs._checksumRequest != rhs._checksumRequest {return false}
+    if lhs.unknownFields != rhs.unknownFields {return false}
+    return true
+  }
+}
+
+nonisolated extension Bk_ChecksumRequest: SwiftProtobuf.Message, SwiftProtobuf._MessageImplementationBase, SwiftProtobuf._ProtoNameProviding {
+  static let protoMessageName: String = _protobuf_package + ".ChecksumRequest"
+  static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{1}algo\0\u{1}suffix\0")
+
+  mutating func decodeMessage<D: SwiftProtobuf.Decoder>(decoder: inout D) throws {
+    while let fieldNumber = try decoder.nextFieldNumber() {
+      // The use of inline closures is to circumvent an issue where the compiler
+      // allocates stack space for every case branch when no optimizations are
+      // enabled. https://github.com/apple/swift-protobuf/issues/1034
+      switch fieldNumber {
+      case 1: try { try decoder.decodeSingularInt32Field(value: &self.algo) }()
+      case 2: try { try decoder.decodeSingularBytesField(value: &self.suffix) }()
+      default: break
+      }
+    }
+  }
+
+  func traverse<V: SwiftProtobuf.Visitor>(visitor: inout V) throws {
+    if self.algo != 0 {
+      try visitor.visitSingularInt32Field(value: self.algo, fieldNumber: 1)
+    }
+    if !self.suffix.isEmpty {
+      try visitor.visitSingularBytesField(value: self.suffix, fieldNumber: 2)
+    }
+    try unknownFields.traverse(visitor: &visitor)
+  }
+
+  static func ==(lhs: Bk_ChecksumRequest, rhs: Bk_ChecksumRequest) -> Bool {
+    if lhs.algo != rhs.algo {return false}
+    if lhs.suffix != rhs.suffix {return false}
+    if lhs.unknownFields != rhs.unknownFields {return false}
+    return true
+  }
+}
+
 nonisolated extension Bk_PolicyRequest: SwiftProtobuf.Message, SwiftProtobuf._MessageImplementationBase, SwiftProtobuf._ProtoNameProviding {
   static let protoMessageName: String = _protobuf_package + ".PolicyRequest"
   static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{1}platform\0\u{1}source\0")
@@ -3073,7 +3863,98 @@ nonisolated extension Bk_PolicyRequest: SwiftProtobuf.Message, SwiftProtobuf._Me
 
 nonisolated extension Bk_PolicySource: SwiftProtobuf.Message, SwiftProtobuf._MessageImplementationBase, SwiftProtobuf._ProtoNameProviding {
   static let protoMessageName: String = _protobuf_package + ".PolicySource"
-  static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{1}op\0\u{1}image\0")
+  static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{1}op\0\u{1}image\0\u{1}git\0\u{1}http\0")
+
+  fileprivate class _StorageClass {
+    var _op: Data = Data()
+    var _image: Bk_PolicyImage? = nil
+    var _git: Bk_PolicyGit? = nil
+    var _http: Bk_PolicyHTTP? = nil
+
+      // This property is used as the initial default value for new instances of the type.
+      // The type itself is protecting the reference to its storage via CoW semantics.
+      // This will force a copy to be made of this reference when the first mutation occurs;
+      // hence, it is safe to mark this as `nonisolated(unsafe)`.
+      static nonisolated(unsafe) let defaultInstance = _StorageClass()
+
+    private init() {}
+
+    init(copying source: _StorageClass) {
+      _op = source._op
+      _image = source._image
+      _git = source._git
+      _http = source._http
+    }
+  }
+
+  fileprivate mutating func _uniqueStorage() -> _StorageClass {
+    if !isKnownUniquelyReferenced(&_storage) {
+      _storage = _StorageClass(copying: _storage)
+    }
+    return _storage
+  }
+
+  mutating func decodeMessage<D: SwiftProtobuf.Decoder>(decoder: inout D) throws {
+    _ = _uniqueStorage()
+    try withExtendedLifetime(_storage) { (_storage: _StorageClass) in
+      while let fieldNumber = try decoder.nextFieldNumber() {
+        // The use of inline closures is to circumvent an issue where the compiler
+        // allocates stack space for every case branch when no optimizations are
+        // enabled. https://github.com/apple/swift-protobuf/issues/1034
+        switch fieldNumber {
+        case 1: try { try decoder.decodeSingularBytesField(value: &_storage._op) }()
+        case 2: try { try decoder.decodeSingularMessageField(value: &_storage._image) }()
+        case 3: try { try decoder.decodeSingularMessageField(value: &_storage._git) }()
+        case 4: try { try decoder.decodeSingularMessageField(value: &_storage._http) }()
+        default: break
+        }
+      }
+    }
+  }
+
+  func traverse<V: SwiftProtobuf.Visitor>(visitor: inout V) throws {
+    try withExtendedLifetime(_storage) { (_storage: _StorageClass) in
+      // The use of inline closures is to circumvent an issue where the compiler
+      // allocates stack space for every if/case branch local when no optimizations
+      // are enabled. https://github.com/apple/swift-protobuf/issues/1034 and
+      // https://github.com/apple/swift-protobuf/issues/1182
+      if !_storage._op.isEmpty {
+        try visitor.visitSingularBytesField(value: _storage._op, fieldNumber: 1)
+      }
+      try { if let v = _storage._image {
+        try visitor.visitSingularMessageField(value: v, fieldNumber: 2)
+      } }()
+      try { if let v = _storage._git {
+        try visitor.visitSingularMessageField(value: v, fieldNumber: 3)
+      } }()
+      try { if let v = _storage._http {
+        try visitor.visitSingularMessageField(value: v, fieldNumber: 4)
+      } }()
+    }
+    try unknownFields.traverse(visitor: &visitor)
+  }
+
+  static func ==(lhs: Bk_PolicySource, rhs: Bk_PolicySource) -> Bool {
+    if lhs._storage !== rhs._storage {
+      let storagesAreEqual: Bool = withExtendedLifetime((lhs._storage, rhs._storage)) { (_args: (_StorageClass, _StorageClass)) in
+        let _storage = _args.0
+        let rhs_storage = _args.1
+        if _storage._op != rhs_storage._op {return false}
+        if _storage._image != rhs_storage._image {return false}
+        if _storage._git != rhs_storage._git {return false}
+        if _storage._http != rhs_storage._http {return false}
+        return true
+      }
+      if !storagesAreEqual {return false}
+    }
+    if lhs.unknownFields != rhs.unknownFields {return false}
+    return true
+  }
+}
+
+nonisolated extension Bk_PolicyImage: SwiftProtobuf.Message, SwiftProtobuf._MessageImplementationBase, SwiftProtobuf._ProtoNameProviding {
+  static let protoMessageName: String = _protobuf_package + ".PolicyImage"
+  static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{1}digest\0\u{1}config\0\u{3}attestation_chain\0")
 
   mutating func decodeMessage<D: SwiftProtobuf.Decoder>(decoder: inout D) throws {
     while let fieldNumber = try decoder.nextFieldNumber() {
@@ -3081,8 +3962,9 @@ nonisolated extension Bk_PolicySource: SwiftProtobuf.Message, SwiftProtobuf._Mes
       // allocates stack space for every case branch when no optimizations are
       // enabled. https://github.com/apple/swift-protobuf/issues/1034
       switch fieldNumber {
-      case 1: try { try decoder.decodeSingularBytesField(value: &self.op) }()
-      case 2: try { try decoder.decodeSingularMessageField(value: &self._image) }()
+      case 1: try { try decoder.decodeSingularStringField(value: &self.digest) }()
+      case 2: try { try decoder.decodeSingularBytesField(value: &self.config) }()
+      case 3: try { try decoder.decodeSingularMessageField(value: &self._attestationChain) }()
       default: break
       }
     }
@@ -3093,18 +3975,245 @@ nonisolated extension Bk_PolicySource: SwiftProtobuf.Message, SwiftProtobuf._Mes
     // allocates stack space for every if/case branch local when no optimizations
     // are enabled. https://github.com/apple/swift-protobuf/issues/1034 and
     // https://github.com/apple/swift-protobuf/issues/1182
-    if !self.op.isEmpty {
-      try visitor.visitSingularBytesField(value: self.op, fieldNumber: 1)
+    if !self.digest.isEmpty {
+      try visitor.visitSingularStringField(value: self.digest, fieldNumber: 1)
     }
-    try { if let v = self._image {
-      try visitor.visitSingularMessageField(value: v, fieldNumber: 2)
+    if !self.config.isEmpty {
+      try visitor.visitSingularBytesField(value: self.config, fieldNumber: 2)
+    }
+    try { if let v = self._attestationChain {
+      try visitor.visitSingularMessageField(value: v, fieldNumber: 3)
     } }()
     try unknownFields.traverse(visitor: &visitor)
   }
 
-  static func ==(lhs: Bk_PolicySource, rhs: Bk_PolicySource) -> Bool {
-    if lhs.op != rhs.op {return false}
-    if lhs._image != rhs._image {return false}
+  static func ==(lhs: Bk_PolicyImage, rhs: Bk_PolicyImage) -> Bool {
+    if lhs.digest != rhs.digest {return false}
+    if lhs.config != rhs.config {return false}
+    if lhs._attestationChain != rhs._attestationChain {return false}
+    if lhs.unknownFields != rhs.unknownFields {return false}
+    return true
+  }
+}
+
+nonisolated extension Bk_PolicyGit: SwiftProtobuf.Message, SwiftProtobuf._MessageImplementationBase, SwiftProtobuf._ProtoNameProviding {
+  static let protoMessageName: String = _protobuf_package + ".PolicyGit"
+  static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{1}checksum\0\u{1}ref\0\u{3}commit_checksum\0\u{3}commit_object\0\u{3}tag_object\0")
+
+  mutating func decodeMessage<D: SwiftProtobuf.Decoder>(decoder: inout D) throws {
+    while let fieldNumber = try decoder.nextFieldNumber() {
+      // The use of inline closures is to circumvent an issue where the compiler
+      // allocates stack space for every case branch when no optimizations are
+      // enabled. https://github.com/apple/swift-protobuf/issues/1034
+      switch fieldNumber {
+      case 1: try { try decoder.decodeSingularStringField(value: &self.checksum) }()
+      case 2: try { try decoder.decodeSingularStringField(value: &self.ref) }()
+      case 3: try { try decoder.decodeSingularStringField(value: &self.commitChecksum) }()
+      case 4: try { try decoder.decodeSingularBytesField(value: &self.commitObject) }()
+      case 5: try { try decoder.decodeSingularBytesField(value: &self.tagObject) }()
+      default: break
+      }
+    }
+  }
+
+  func traverse<V: SwiftProtobuf.Visitor>(visitor: inout V) throws {
+    if !self.checksum.isEmpty {
+      try visitor.visitSingularStringField(value: self.checksum, fieldNumber: 1)
+    }
+    if !self.ref.isEmpty {
+      try visitor.visitSingularStringField(value: self.ref, fieldNumber: 2)
+    }
+    if !self.commitChecksum.isEmpty {
+      try visitor.visitSingularStringField(value: self.commitChecksum, fieldNumber: 3)
+    }
+    if !self.commitObject.isEmpty {
+      try visitor.visitSingularBytesField(value: self.commitObject, fieldNumber: 4)
+    }
+    if !self.tagObject.isEmpty {
+      try visitor.visitSingularBytesField(value: self.tagObject, fieldNumber: 5)
+    }
+    try unknownFields.traverse(visitor: &visitor)
+  }
+
+  static func ==(lhs: Bk_PolicyGit, rhs: Bk_PolicyGit) -> Bool {
+    if lhs.checksum != rhs.checksum {return false}
+    if lhs.ref != rhs.ref {return false}
+    if lhs.commitChecksum != rhs.commitChecksum {return false}
+    if lhs.commitObject != rhs.commitObject {return false}
+    if lhs.tagObject != rhs.tagObject {return false}
+    if lhs.unknownFields != rhs.unknownFields {return false}
+    return true
+  }
+}
+
+nonisolated extension Bk_PolicyHTTP: SwiftProtobuf.Message, SwiftProtobuf._MessageImplementationBase, SwiftProtobuf._ProtoNameProviding {
+  static let protoMessageName: String = _protobuf_package + ".PolicyHTTP"
+  static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{1}checksum\0\u{1}filename\0\u{3}last_modified\0\u{3}checksum_response\0")
+
+  mutating func decodeMessage<D: SwiftProtobuf.Decoder>(decoder: inout D) throws {
+    while let fieldNumber = try decoder.nextFieldNumber() {
+      // The use of inline closures is to circumvent an issue where the compiler
+      // allocates stack space for every case branch when no optimizations are
+      // enabled. https://github.com/apple/swift-protobuf/issues/1034
+      switch fieldNumber {
+      case 1: try { try decoder.decodeSingularStringField(value: &self.checksum) }()
+      case 2: try { try decoder.decodeSingularStringField(value: &self.filename) }()
+      case 3: try { try decoder.decodeSingularMessageField(value: &self._lastModified) }()
+      case 4: try { try decoder.decodeSingularMessageField(value: &self._checksumResponse) }()
+      default: break
+      }
+    }
+  }
+
+  func traverse<V: SwiftProtobuf.Visitor>(visitor: inout V) throws {
+    // The use of inline closures is to circumvent an issue where the compiler
+    // allocates stack space for every if/case branch local when no optimizations
+    // are enabled. https://github.com/apple/swift-protobuf/issues/1034 and
+    // https://github.com/apple/swift-protobuf/issues/1182
+    if !self.checksum.isEmpty {
+      try visitor.visitSingularStringField(value: self.checksum, fieldNumber: 1)
+    }
+    if !self.filename.isEmpty {
+      try visitor.visitSingularStringField(value: self.filename, fieldNumber: 2)
+    }
+    try { if let v = self._lastModified {
+      try visitor.visitSingularMessageField(value: v, fieldNumber: 3)
+    } }()
+    try { if let v = self._checksumResponse {
+      try visitor.visitSingularMessageField(value: v, fieldNumber: 4)
+    } }()
+    try unknownFields.traverse(visitor: &visitor)
+  }
+
+  static func ==(lhs: Bk_PolicyHTTP, rhs: Bk_PolicyHTTP) -> Bool {
+    if lhs.checksum != rhs.checksum {return false}
+    if lhs.filename != rhs.filename {return false}
+    if lhs._lastModified != rhs._lastModified {return false}
+    if lhs._checksumResponse != rhs._checksumResponse {return false}
+    if lhs.unknownFields != rhs.unknownFields {return false}
+    return true
+  }
+}
+
+nonisolated extension Bk_AttestationChain: SwiftProtobuf.Message, SwiftProtobuf._MessageImplementationBase, SwiftProtobuf._ProtoNameProviding {
+  static let protoMessageName: String = _protobuf_package + ".AttestationChain"
+  static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{1}root\0\u{3}image_manifest\0\u{3}attestation_manifest\0\u{3}signature_manifests\0\u{1}blobs\0")
+
+  mutating func decodeMessage<D: SwiftProtobuf.Decoder>(decoder: inout D) throws {
+    while let fieldNumber = try decoder.nextFieldNumber() {
+      // The use of inline closures is to circumvent an issue where the compiler
+      // allocates stack space for every case branch when no optimizations are
+      // enabled. https://github.com/apple/swift-protobuf/issues/1034
+      switch fieldNumber {
+      case 1: try { try decoder.decodeSingularStringField(value: &self.root) }()
+      case 2: try { try decoder.decodeSingularStringField(value: &self.imageManifest) }()
+      case 3: try { try decoder.decodeSingularStringField(value: &self.attestationManifest) }()
+      case 4: try { try decoder.decodeRepeatedStringField(value: &self.signatureManifests) }()
+      case 5: try { try decoder.decodeMapField(fieldType: SwiftProtobuf._ProtobufMessageMap<SwiftProtobuf.ProtobufString,Bk_PolicyBlob>.self, value: &self.blobs) }()
+      default: break
+      }
+    }
+  }
+
+  func traverse<V: SwiftProtobuf.Visitor>(visitor: inout V) throws {
+    if !self.root.isEmpty {
+      try visitor.visitSingularStringField(value: self.root, fieldNumber: 1)
+    }
+    if !self.imageManifest.isEmpty {
+      try visitor.visitSingularStringField(value: self.imageManifest, fieldNumber: 2)
+    }
+    if !self.attestationManifest.isEmpty {
+      try visitor.visitSingularStringField(value: self.attestationManifest, fieldNumber: 3)
+    }
+    if !self.signatureManifests.isEmpty {
+      try visitor.visitRepeatedStringField(value: self.signatureManifests, fieldNumber: 4)
+    }
+    if !self.blobs.isEmpty {
+      try visitor.visitMapField(fieldType: SwiftProtobuf._ProtobufMessageMap<SwiftProtobuf.ProtobufString,Bk_PolicyBlob>.self, value: self.blobs, fieldNumber: 5)
+    }
+    try unknownFields.traverse(visitor: &visitor)
+  }
+
+  static func ==(lhs: Bk_AttestationChain, rhs: Bk_AttestationChain) -> Bool {
+    if lhs.root != rhs.root {return false}
+    if lhs.imageManifest != rhs.imageManifest {return false}
+    if lhs.attestationManifest != rhs.attestationManifest {return false}
+    if lhs.signatureManifests != rhs.signatureManifests {return false}
+    if lhs.blobs != rhs.blobs {return false}
+    if lhs.unknownFields != rhs.unknownFields {return false}
+    return true
+  }
+}
+
+nonisolated extension Bk_PolicyBlob: SwiftProtobuf.Message, SwiftProtobuf._MessageImplementationBase, SwiftProtobuf._ProtoNameProviding {
+  static let protoMessageName: String = _protobuf_package + ".PolicyBlob"
+  static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{1}descriptor\0\u{1}data\0")
+
+  mutating func decodeMessage<D: SwiftProtobuf.Decoder>(decoder: inout D) throws {
+    while let fieldNumber = try decoder.nextFieldNumber() {
+      // The use of inline closures is to circumvent an issue where the compiler
+      // allocates stack space for every case branch when no optimizations are
+      // enabled. https://github.com/apple/swift-protobuf/issues/1034
+      switch fieldNumber {
+      case 1: try { try decoder.decodeSingularMessageField(value: &self._descriptor) }()
+      case 2: try { try decoder.decodeSingularBytesField(value: &self.data) }()
+      default: break
+      }
+    }
+  }
+
+  func traverse<V: SwiftProtobuf.Visitor>(visitor: inout V) throws {
+    // The use of inline closures is to circumvent an issue where the compiler
+    // allocates stack space for every if/case branch local when no optimizations
+    // are enabled. https://github.com/apple/swift-protobuf/issues/1034 and
+    // https://github.com/apple/swift-protobuf/issues/1182
+    try { if let v = self._descriptor {
+      try visitor.visitSingularMessageField(value: v, fieldNumber: 1)
+    } }()
+    if !self.data.isEmpty {
+      try visitor.visitSingularBytesField(value: self.data, fieldNumber: 2)
+    }
+    try unknownFields.traverse(visitor: &visitor)
+  }
+
+  static func ==(lhs: Bk_PolicyBlob, rhs: Bk_PolicyBlob) -> Bool {
+    if lhs._descriptor != rhs._descriptor {return false}
+    if lhs.data != rhs.data {return false}
+    if lhs.unknownFields != rhs.unknownFields {return false}
+    return true
+  }
+}
+
+nonisolated extension Bk_ChecksumResponse: SwiftProtobuf.Message, SwiftProtobuf._MessageImplementationBase, SwiftProtobuf._ProtoNameProviding {
+  static let protoMessageName: String = _protobuf_package + ".ChecksumResponse"
+  static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{1}digest\0\u{1}suffix\0")
+
+  mutating func decodeMessage<D: SwiftProtobuf.Decoder>(decoder: inout D) throws {
+    while let fieldNumber = try decoder.nextFieldNumber() {
+      // The use of inline closures is to circumvent an issue where the compiler
+      // allocates stack space for every case branch when no optimizations are
+      // enabled. https://github.com/apple/swift-protobuf/issues/1034
+      switch fieldNumber {
+      case 1: try { try decoder.decodeSingularStringField(value: &self.digest) }()
+      case 2: try { try decoder.decodeSingularBytesField(value: &self.suffix) }()
+      default: break
+      }
+    }
+  }
+
+  func traverse<V: SwiftProtobuf.Visitor>(visitor: inout V) throws {
+    if !self.digest.isEmpty {
+      try visitor.visitSingularStringField(value: self.digest, fieldNumber: 1)
+    }
+    if !self.suffix.isEmpty {
+      try visitor.visitSingularBytesField(value: self.suffix, fieldNumber: 2)
+    }
+    try unknownFields.traverse(visitor: &visitor)
+  }
+
+  static func ==(lhs: Bk_ChecksumResponse, rhs: Bk_ChecksumResponse) -> Bool {
+    if lhs.digest != rhs.digest {return false}
+    if lhs.suffix != rhs.suffix {return false}
     if lhs.unknownFields != rhs.unknownFields {return false}
     return true
   }
@@ -3186,7 +4295,7 @@ nonisolated extension Bk_PolicyResponse: SwiftProtobuf.Message, SwiftProtobuf._M
 
 nonisolated extension Bk_Decision: SwiftProtobuf.Message, SwiftProtobuf._MessageImplementationBase, SwiftProtobuf._ProtoNameProviding {
   static let protoMessageName: String = _protobuf_package + ".Decision"
-  static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{1}action\0\u{1}denials\0")
+  static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{1}action\0\u{1}denials\0\u{1}update\0")
 
   mutating func decodeMessage<D: SwiftProtobuf.Decoder>(decoder: inout D) throws {
     while let fieldNumber = try decoder.nextFieldNumber() {
@@ -3196,24 +4305,192 @@ nonisolated extension Bk_Decision: SwiftProtobuf.Message, SwiftProtobuf._Message
       switch fieldNumber {
       case 1: try { try decoder.decodeSingularInt32Field(value: &self.action) }()
       case 2: try { try decoder.decodeRepeatedMessageField(value: &self.denials) }()
+      case 3: try { try decoder.decodeSingularMessageField(value: &self._update) }()
       default: break
       }
     }
   }
 
   func traverse<V: SwiftProtobuf.Visitor>(visitor: inout V) throws {
+    // The use of inline closures is to circumvent an issue where the compiler
+    // allocates stack space for every if/case branch local when no optimizations
+    // are enabled. https://github.com/apple/swift-protobuf/issues/1034 and
+    // https://github.com/apple/swift-protobuf/issues/1182
     if self.action != 0 {
       try visitor.visitSingularInt32Field(value: self.action, fieldNumber: 1)
     }
     if !self.denials.isEmpty {
       try visitor.visitRepeatedMessageField(value: self.denials, fieldNumber: 2)
     }
+    try { if let v = self._update {
+      try visitor.visitSingularMessageField(value: v, fieldNumber: 3)
+    } }()
     try unknownFields.traverse(visitor: &visitor)
   }
 
   static func ==(lhs: Bk_Decision, rhs: Bk_Decision) -> Bool {
     if lhs.action != rhs.action {return false}
     if lhs.denials != rhs.denials {return false}
+    if lhs._update != rhs._update {return false}
+    if lhs.unknownFields != rhs.unknownFields {return false}
+    return true
+  }
+}
+
+nonisolated extension Bk_Policy: SwiftProtobuf.Message, SwiftProtobuf._MessageImplementationBase, SwiftProtobuf._ProtoNameProviding {
+  static let protoMessageName: String = _protobuf_package + ".Policy"
+  static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{1}version\0\u{1}rules\0")
+
+  mutating func decodeMessage<D: SwiftProtobuf.Decoder>(decoder: inout D) throws {
+    while let fieldNumber = try decoder.nextFieldNumber() {
+      // The use of inline closures is to circumvent an issue where the compiler
+      // allocates stack space for every case branch when no optimizations are
+      // enabled. https://github.com/apple/swift-protobuf/issues/1034
+      switch fieldNumber {
+      case 1: try { try decoder.decodeSingularInt64Field(value: &self.version) }()
+      case 2: try { try decoder.decodeRepeatedMessageField(value: &self.rules) }()
+      default: break
+      }
+    }
+  }
+
+  func traverse<V: SwiftProtobuf.Visitor>(visitor: inout V) throws {
+    if self.version != 0 {
+      try visitor.visitSingularInt64Field(value: self.version, fieldNumber: 1)
+    }
+    if !self.rules.isEmpty {
+      try visitor.visitRepeatedMessageField(value: self.rules, fieldNumber: 2)
+    }
+    try unknownFields.traverse(visitor: &visitor)
+  }
+
+  static func ==(lhs: Bk_Policy, rhs: Bk_Policy) -> Bool {
+    if lhs.version != rhs.version {return false}
+    if lhs.rules != rhs.rules {return false}
+    if lhs.unknownFields != rhs.unknownFields {return false}
+    return true
+  }
+}
+
+nonisolated extension Bk_Rule: SwiftProtobuf.Message, SwiftProtobuf._MessageImplementationBase, SwiftProtobuf._ProtoNameProviding {
+  static let protoMessageName: String = _protobuf_package + ".Rule"
+  static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{1}action\0\u{1}selector\0\u{1}updates\0")
+
+  mutating func decodeMessage<D: SwiftProtobuf.Decoder>(decoder: inout D) throws {
+    while let fieldNumber = try decoder.nextFieldNumber() {
+      // The use of inline closures is to circumvent an issue where the compiler
+      // allocates stack space for every case branch when no optimizations are
+      // enabled. https://github.com/apple/swift-protobuf/issues/1034
+      switch fieldNumber {
+      case 1: try { try decoder.decodeSingularInt32Field(value: &self.action) }()
+      case 2: try { try decoder.decodeSingularMessageField(value: &self._selector) }()
+      case 3: try { try decoder.decodeSingularMessageField(value: &self._updates) }()
+      default: break
+      }
+    }
+  }
+
+  func traverse<V: SwiftProtobuf.Visitor>(visitor: inout V) throws {
+    // The use of inline closures is to circumvent an issue where the compiler
+    // allocates stack space for every if/case branch local when no optimizations
+    // are enabled. https://github.com/apple/swift-protobuf/issues/1034 and
+    // https://github.com/apple/swift-protobuf/issues/1182
+    if self.action != 0 {
+      try visitor.visitSingularInt32Field(value: self.action, fieldNumber: 1)
+    }
+    try { if let v = self._selector {
+      try visitor.visitSingularMessageField(value: v, fieldNumber: 2)
+    } }()
+    try { if let v = self._updates {
+      try visitor.visitSingularMessageField(value: v, fieldNumber: 3)
+    } }()
+    try unknownFields.traverse(visitor: &visitor)
+  }
+
+  static func ==(lhs: Bk_Rule, rhs: Bk_Rule) -> Bool {
+    if lhs.action != rhs.action {return false}
+    if lhs._selector != rhs._selector {return false}
+    if lhs._updates != rhs._updates {return false}
+    if lhs.unknownFields != rhs.unknownFields {return false}
+    return true
+  }
+}
+
+nonisolated extension Bk_Selector: SwiftProtobuf.Message, SwiftProtobuf._MessageImplementationBase, SwiftProtobuf._ProtoNameProviding {
+  static let protoMessageName: String = _protobuf_package + ".Selector"
+  static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{1}identifier\0\u{1}matchType\0\u{1}constraints\0")
+
+  mutating func decodeMessage<D: SwiftProtobuf.Decoder>(decoder: inout D) throws {
+    while let fieldNumber = try decoder.nextFieldNumber() {
+      // The use of inline closures is to circumvent an issue where the compiler
+      // allocates stack space for every case branch when no optimizations are
+      // enabled. https://github.com/apple/swift-protobuf/issues/1034
+      switch fieldNumber {
+      case 1: try { try decoder.decodeSingularStringField(value: &self.identifier) }()
+      case 2: try { try decoder.decodeSingularInt32Field(value: &self.matchType) }()
+      case 3: try { try decoder.decodeRepeatedMessageField(value: &self.constraints) }()
+      default: break
+      }
+    }
+  }
+
+  func traverse<V: SwiftProtobuf.Visitor>(visitor: inout V) throws {
+    if !self.identifier.isEmpty {
+      try visitor.visitSingularStringField(value: self.identifier, fieldNumber: 1)
+    }
+    if self.matchType != 0 {
+      try visitor.visitSingularInt32Field(value: self.matchType, fieldNumber: 2)
+    }
+    if !self.constraints.isEmpty {
+      try visitor.visitRepeatedMessageField(value: self.constraints, fieldNumber: 3)
+    }
+    try unknownFields.traverse(visitor: &visitor)
+  }
+
+  static func ==(lhs: Bk_Selector, rhs: Bk_Selector) -> Bool {
+    if lhs.identifier != rhs.identifier {return false}
+    if lhs.matchType != rhs.matchType {return false}
+    if lhs.constraints != rhs.constraints {return false}
+    if lhs.unknownFields != rhs.unknownFields {return false}
+    return true
+  }
+}
+
+nonisolated extension Bk_AttrConstraint: SwiftProtobuf.Message, SwiftProtobuf._MessageImplementationBase, SwiftProtobuf._ProtoNameProviding {
+  static let protoMessageName: String = _protobuf_package + ".AttrConstraint"
+  static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{1}key\0\u{1}value\0\u{1}condition\0")
+
+  mutating func decodeMessage<D: SwiftProtobuf.Decoder>(decoder: inout D) throws {
+    while let fieldNumber = try decoder.nextFieldNumber() {
+      // The use of inline closures is to circumvent an issue where the compiler
+      // allocates stack space for every case branch when no optimizations are
+      // enabled. https://github.com/apple/swift-protobuf/issues/1034
+      switch fieldNumber {
+      case 1: try { try decoder.decodeSingularStringField(value: &self.key) }()
+      case 2: try { try decoder.decodeSingularStringField(value: &self.value) }()
+      case 3: try { try decoder.decodeSingularInt32Field(value: &self.condition) }()
+      default: break
+      }
+    }
+  }
+
+  func traverse<V: SwiftProtobuf.Visitor>(visitor: inout V) throws {
+    if !self.key.isEmpty {
+      try visitor.visitSingularStringField(value: self.key, fieldNumber: 1)
+    }
+    if !self.value.isEmpty {
+      try visitor.visitSingularStringField(value: self.value, fieldNumber: 2)
+    }
+    if self.condition != 0 {
+      try visitor.visitSingularInt32Field(value: self.condition, fieldNumber: 3)
+    }
+    try unknownFields.traverse(visitor: &visitor)
+  }
+
+  static func ==(lhs: Bk_AttrConstraint, rhs: Bk_AttrConstraint) -> Bool {
+    if lhs.key != rhs.key {return false}
+    if lhs.value != rhs.value {return false}
+    if lhs.condition != rhs.condition {return false}
     if lhs.unknownFields != rhs.unknownFields {return false}
     return true
   }
@@ -3589,7 +4866,7 @@ nonisolated extension Bk_HistoryResult: SwiftProtobuf.Message, SwiftProtobuf._Me
 
 nonisolated extension Bk_HistoryRecord: SwiftProtobuf.Message, SwiftProtobuf._MessageImplementationBase, SwiftProtobuf._ProtoNameProviding {
   static let protoMessageName: String = _protobuf_package + ".HistoryRecord"
-  static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{1}ref\0\u{1}frontend\0\u{1}attrs\0\u{1}exporters\0\u{1}error\0\u{1}created\0\u{1}completed\0\u{2}\u{2}response\0\u{1}result\0\u{1}results\0\u{1}generation\0\u{2}\u{2}pinned\0\u{1}cached\0\u{1}total\0\u{1}done\0\u{2}\u{2}warnings\0")
+  static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{1}ref\0\u{1}frontend\0\u{1}attrs\0\u{1}exporters\0\u{1}error\0\u{1}created\0\u{1}completed\0\u{1}logs\0\u{1}response\0\u{1}result\0\u{1}results\0\u{1}generation\0\u{2}\u{2}pinned\0\u{1}cached\0\u{1}total\0\u{1}done\0\u{2}\u{2}warnings\0")
 
   fileprivate class _StorageClass {
     var _ref: String = String()
@@ -3599,6 +4876,7 @@ nonisolated extension Bk_HistoryRecord: SwiftProtobuf.Message, SwiftProtobuf._Me
     var _error: Bk_HistoryError? = nil
     var _created: Bk_Timestamp? = nil
     var _completed: Bk_Timestamp? = nil
+    var _logs: Bk_Descriptor? = nil
     var _response: Dictionary<String,String> = [:]
     var _result: Bk_HistoryResult? = nil
     var _results: Dictionary<String,Bk_HistoryResult> = [:]
@@ -3625,6 +4903,7 @@ nonisolated extension Bk_HistoryRecord: SwiftProtobuf.Message, SwiftProtobuf._Me
       _error = source._error
       _created = source._created
       _completed = source._completed
+      _logs = source._logs
       _response = source._response
       _result = source._result
       _results = source._results
@@ -3659,6 +4938,7 @@ nonisolated extension Bk_HistoryRecord: SwiftProtobuf.Message, SwiftProtobuf._Me
         case 5: try { try decoder.decodeSingularMessageField(value: &_storage._error) }()
         case 6: try { try decoder.decodeSingularMessageField(value: &_storage._created) }()
         case 7: try { try decoder.decodeSingularMessageField(value: &_storage._completed) }()
+        case 8: try { try decoder.decodeSingularMessageField(value: &_storage._logs) }()
         case 9: try { try decoder.decodeMapField(fieldType: SwiftProtobuf._ProtobufMap<SwiftProtobuf.ProtobufString,SwiftProtobuf.ProtobufString>.self, value: &_storage._response) }()
         case 10: try { try decoder.decodeSingularMessageField(value: &_storage._result) }()
         case 11: try { try decoder.decodeMapField(fieldType: SwiftProtobuf._ProtobufMessageMap<SwiftProtobuf.ProtobufString,Bk_HistoryResult>.self, value: &_storage._results) }()
@@ -3700,6 +4980,9 @@ nonisolated extension Bk_HistoryRecord: SwiftProtobuf.Message, SwiftProtobuf._Me
       } }()
       try { if let v = _storage._completed {
         try visitor.visitSingularMessageField(value: v, fieldNumber: 7)
+      } }()
+      try { if let v = _storage._logs {
+        try visitor.visitSingularMessageField(value: v, fieldNumber: 8)
       } }()
       if !_storage._response.isEmpty {
         try visitor.visitMapField(fieldType: SwiftProtobuf._ProtobufMap<SwiftProtobuf.ProtobufString,SwiftProtobuf.ProtobufString>.self, value: _storage._response, fieldNumber: 9)
@@ -3744,6 +5027,7 @@ nonisolated extension Bk_HistoryRecord: SwiftProtobuf.Message, SwiftProtobuf._Me
         if _storage._error != rhs_storage._error {return false}
         if _storage._created != rhs_storage._created {return false}
         if _storage._completed != rhs_storage._completed {return false}
+        if _storage._logs != rhs_storage._logs {return false}
         if _storage._response != rhs_storage._response {return false}
         if _storage._result != rhs_storage._result {return false}
         if _storage._results != rhs_storage._results {return false}

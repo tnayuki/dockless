@@ -82,6 +82,12 @@ void enter_sandbox(const char *rootdir, const char *self) {
            vcpu_translate ? "(allow dynamic-code-generation)" : "",
            qself, qself2, qroot, qroot2, qpriv, qnet, sys_net_closed() ? "localhost" : "*", qroot, qroot, qabs, qabs);
   if (pn < 0 || pn >= (int)sizeof prof) sandbox_fail("profile too long");
+  for (int i = 0; sys_stage_path(i); i++) {
+    char quoted[2100], rule[2200];
+    sbpl_quote(quoted, sizeof quoted, sys_stage_path(i));
+    if (snprintf(rule, sizeof rule, "(allow file-read* file-write* (subpath %s))", quoted) >= (int)sizeof rule ||
+        strlcat(prof, rule, sizeof prof) >= sizeof prof) sandbox_fail("stage rule too long");
+  }
   for (int k = 0, port; (port = sys_net_public(k)) >= 0; k++) {  // ports published on every address (-p 0.0.0.0:...)
     char rule[160];
     if (!port) continue;

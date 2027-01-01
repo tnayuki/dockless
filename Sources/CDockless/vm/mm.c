@@ -407,6 +407,7 @@ void vma_add_obj(mm_t *m, uint64_t start, uint64_t end, int prot, sobj_t *o, uin
 static int remap_continues(const vma_t *v) {
   const vma_t *n = v->next;
   if (!n || n->start != v->end || v->special || n->special) return 0;
+  if (v->shared_mount != n->shared_mount || v->nowrite != n->nowrite || v->noexec != n->noexec) return 0;
   if (vma_continues(v)) return 1;
   return v->obj && n->obj == v->obj && n->obj_off == v->obj_off + (v->end - v->start) && n->prot == v->prot &&
          n->flags == v->flags && n->locked == v->locked;
@@ -466,13 +467,16 @@ int64_t vm_remap_file_pages(mm_t *m, uint64_t start, uint64_t size, uint64_t pro
   v = vma_find(m, start);
   int64_t r = -EINVAL;
   if (v && v->obj == o && (v->flags & MAP_SHARED) && !v->special && start + size <= v->end - v->pad) {
-    int vprot = v->prot, locked = v->locked, nowrite = v->nowrite;
+    int vprot = v->prot, locked = v->locked, nowrite = v->nowrite, noexec = v->noexec;
+    struct mount_entry *mount = gm_shared_get(v->shared_mount, !nowrite);
     uint64_t ooff = (uint64_t)((int64_t)(pgoff << 12) - sobj_base(o));
     vma_add_obj(m, start, start + size, vprot, o, ooff, !obj_lines_up(m, start, size, ooff));  // (o's reference its)
     o = NULL;
     vma_t *n = vma_find(m, start);
     n->locked = locked;
     n->nowrite = nowrite;
+    n->noexec = noexec;
+    n->shared_mount = mount;
     r = 0;
   }
   pthread_mutex_unlock(&m->lock);
@@ -483,6 +487,7 @@ int64_t vm_remap_file_pages(mm_t *m, uint64_t start, uint64_t size, uint64_t pro
 // [end, nend) free: the mapping whose last piece is last (ending at end) grown into it
 static void remap_grow(mm_t *m, vma_t *last, uint64_t end, uint64_t nend) {
   int prot = last->prot, vflags = last->flags, locked = last->locked;
+  int nowrite = last->nowrite, noexec = last->noexec;
   uint64_t rel = end - last->start;
   if (last->obj) {
     // the area itself made longer, unless it lines up with the object's chunks and its new last chunk has another
@@ -493,9 +498,14 @@ static void remap_grow(mm_t *m, vma_t *last, uint64_t end, uint64_t nend) {
       m->last_vma = NULL;
       return;
     }
+    struct mount_entry *mount = gm_shared_get(last->shared_mount, !nowrite);
     sobj_get(last->obj);
     vma_add_obj(m, end, nend, prot, last->obj, last->obj_off + rel, 1);
-    vma_find(m, end)->locked = locked;
+    vma_t *n = vma_find(m, end);
+    n->locked = locked;
+    n->nowrite = nowrite;
+    n->noexec = noexec;
+    n->shared_mount = mount;
     return;
   }
   // a file's: its bytes there now (an mmap's area holds no more of them than its own length)
@@ -503,6 +513,8 @@ static void remap_grow(mm_t *m, vma_t *last, uint64_t end, uint64_t nend) {
   if (guess > nend - end) guess = nend - end;
   uint64_t filesz = last->file ? file_bytes(last->file, off, nend - end, guess) : 0;
   vma_add_x(m, end, nend, prot, vflags, mapped_file_get(last->file), off, filesz, NULL, 0, 0);
+  vma_find(m, end)->noexec = noexec;
+  vma_find(m, end)->nowrite = nowrite;
   vm_mlock(m, end, nend, locked);  // (locked or not as the area, as Linux's VM_LOCKED goes with it)
 }
 
@@ -512,6 +524,7 @@ static int64_t remap_move(mm_t *m, uint64_t old, uint64_t olen, uint64_t nlen, i
   enum { FIXED = 2, DONTUNMAP = 4 };
   vma_t *v = vma_find(m, old);
   int prot = v->prot, vflags = v->flags, locked = v->locked, special = v->special, obj = v->obj != NULL;
+  int nowrite = v->nowrite, noexec = v->noexec;
   int hint = (flags & DONTUNMAP) && naddr && naddr + nlen <= m->mmap_top && !vma_overlaps(m, naddr, naddr + nlen);
   uint64_t dst;
   if (obj) {
@@ -525,11 +538,13 @@ static int64_t remap_move(mm_t *m, uint64_t old, uint64_t olen, uint64_t nlen, i
       if (!g) return -ENOMEM;
       dst = ((g + CH - 1) & ~(CH - 1)) + lead;
     }
+    struct mount_entry *mount = gm_shared_get(v->shared_mount, !nowrite);
     sobj_get(o);
     vma_add_obj(m, dst, dst + nlen, prot, o, ooff, skew);  // (no page copied: the object's own, wherever mapped)
     vma_t *n = vma_find(m, dst);
     n->locked = locked;
     n->special = special;
+    n->shared_mount = mount;
   } else {
     dst = (flags & FIXED) ? naddr : hint ? naddr : vma_gap(m, nlen);
     if (!dst) return -ENOMEM;
@@ -551,6 +566,8 @@ static int64_t remap_move(mm_t *m, uint64_t old, uint64_t olen, uint64_t nlen, i
     if (prot != (prot | PROT_READ | PROT_WRITE)) vm_mprotect(m, dst, nlen, prot);
     vm_mlock(m, dst, dst + nlen, locked);  // (locked or not as the area, as Linux's VM_LOCKED goes with it)
   }
+  vma_find(m, dst)->nowrite = nowrite;
+  vma_find(m, dst)->noexec = noexec;
   if (flags & DONTUNMAP) {
     // still mapped, without its pages, and no longer locked (Linux's dontunmap_complete); a shared file's
     // pages no object holds written back first, to come from the file again
@@ -845,6 +862,7 @@ mm_t *mm_fork(mm_t *p) {
   c->membarrier = p->membarrier;  // (membarrier's registrations: a fork's too, as Linux's)
   pthread_mutex_lock(&p->lock);
   c->x86 = p->x86;
+  if ((c->execfile = p->execfile)) __atomic_add_fetch(&c->execfile->refs, 1, __ATOMIC_RELAXED);
   memcpy(c->auxv, p->auxv, sizeof c->auxv);
   c->blobs = p->blobs;
   vma_t **tail = &c->vmas;
@@ -925,6 +943,9 @@ mm_t *mm_fork(mm_t *p) {
 void mm_put(mm_t *m) {
   if (__atomic_sub_fetch(&m->users, 1, __ATOMIC_SEQ_CST)) return;
   aio_mm_gone(m);
+  if (m->execfile && !__atomic_sub_fetch(&m->execfile->refs, 1, __ATOMIC_ACQ_REL)) {
+    sys_fd_close(m->execfile->fd); free(m->execfile);
+  }
   writeback(m, 0, VA_SIZE);
   fex_destroy(m->fex);
   bt_mm_destroy(m);
@@ -969,6 +990,7 @@ static int64_t vma_covered(mm_t *m, uint64_t addr, uint64_t end, int prot) {
   uint64_t covered = addr;
   for (vma_t *v = vma_from(m, addr); v && covered < end; v = v->next) {
     if (v->start > covered) return -ENOMEM;
+    if (v->noexec && (prot & PROT_EXEC)) return -EACCES;
     if ((v->special == VMA_VVAR || v->nowrite) && (prot & PROT_WRITE)) return -EACCES;  // (Linux's VM_MAYWRITE unset)
     covered = v->end;
   }

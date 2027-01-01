@@ -127,6 +127,13 @@ int pipe_bytes(int fd, int reserved) {
   pthread_mutex_lock(&tee_lock);
   struct stat st;
   int n = fstat(fd, &st) || !S_ISFIFO(st.st_mode) ? -1 : (int)st.st_size;
+  if (n >= 0) {
+    // Darwin's named FIFO has st_size == 0 even when it contains bytes.
+    // Its reading end has the byte count in FIONREAD; the anonymous pipe's
+    // write end instead needs st_size, because FIONREAD reports zero there.
+    int flags = fcntl(fd, F_GETFL), available;
+    if (flags >= 0 && (flags & O_ACCMODE) != O_WRONLY && !ioctl(fd, FIONREAD, &available)) n = available;
+  }
   if (n >= 0 && ntees) {
     uint64_t key = pipe_reader_key(fd);
     int i = find(key ? key : key_of(fd));

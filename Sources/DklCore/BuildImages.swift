@@ -24,7 +24,7 @@ extension Build.Builder {
                 idir = Store.home + "/i/" + image
                 guard Store.isID(image), Store.isImage(idir), Store.arch(ofImage: idir) == st.arch else { throw Failure("missing build snapshot") }
             } else {
-                idir = try Registry.image(image, arch: st.arch)
+                idir = try Registry.image(image, arch: st.arch, session: buildSession)
             }
             // the stage over the image's chain, found and pinned in one hold of the lock (an image removed
             // meanwhile is swept either before, and found gone, or after the pin)
@@ -99,21 +99,24 @@ extension Build.Builder {
     // snapshot, so a build all from the cache gives the same image again, as Docker's does; a
     // new snapshot for the key, or --no-cache, a new time. Builds of the same at once: the first one's
     static func created(_ st: Stage, noCache: Bool) throws -> String {
-        let path = "\(createdDir(st.snap))/\(Store.sha256(Data((st.key + "\n").utf8) + (try config(st, created: ""))))"
-        if !noCache, let s = try? String(contentsOfFile: path, encoding: .utf8), s.hasSuffix("Z") { return s }
-        let t = Date().timeIntervalSince1970
-        let f = ISO8601DateFormatter()
-        f.formatOptions = [.withInternetDateTime]
-        let now = String(f.string(from: Date(timeIntervalSince1970: t.rounded(.down))).dropLast()) + String(format: ".%09dZ", Int((t - t.rounded(.down)) * 1e9))
-        Store.mkdirs(createdDir(st.snap))
-        let tmp = "\(path).\(UUID().uuidString)"
-        defer { unlink(tmp) }
-        try? now.write(toFile: tmp, atomically: false, encoding: .utf8)
-        if noCache {
-            rename(tmp, path)  // (this build's time from now on)
-        } else if link(tmp, path) != 0, let s = try? String(contentsOfFile: path, encoding: .utf8), s.hasSuffix("Z") {
-            return s  // another build of the same got there first: its time
+        try Store.withLock("lcache") {
+            Store.withLayersLock(exclusive: false) { Store.pin(st.pin, [], cacheKeys: [st.snap]) }
+            let path = "\(createdDir(st.snap))/\(Store.sha256(Data((st.key + "\n").utf8) + (try config(st, created: ""))))"
+            if !noCache, let s = try? String(contentsOfFile: path, encoding: .utf8), s.hasSuffix("Z") { return s }
+            let t = Date().timeIntervalSince1970
+            let f = ISO8601DateFormatter()
+            f.formatOptions = [.withInternetDateTime]
+            let now = String(f.string(from: Date(timeIntervalSince1970: t.rounded(.down))).dropLast()) + String(format: ".%09dZ", Int((t - t.rounded(.down)) * 1e9))
+            Store.mkdirs(createdDir(st.snap))
+            let tmp = "\(path).\(UUID().uuidString)"
+            defer { unlink(tmp) }
+            try? now.write(toFile: tmp, atomically: false, encoding: .utf8)
+            if noCache {
+                rename(tmp, path)  // (this build's time from now on)
+            } else if link(tmp, path) != 0, let s = try? String(contentsOfFile: path, encoding: .utf8), s.hasSuffix("Z") {
+                return s  // another build of the same got there first: its time
+            }
+            return now
         }
-        return now
     }
 }

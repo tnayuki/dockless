@@ -1,6 +1,7 @@
 // BuildKit temporary mounts live in a fresh host directory per RUN. Account
 // logical lengths of named files, independently of the host APFS block size.
 #include "sys.h"
+#include "layerio.h"
 #include <fts.h>
 
 struct temporary_mount {
@@ -9,7 +10,24 @@ struct temporary_mount {
   uint64_t used;  // bytes in it as last counted, plus each growth since (growth held): at least what it holds
   int counted;
 };
-static struct temporary_mount mounts[64];
+// Appended slots retain accounting for a detached mount's descriptors through engine exit.
+// Keep their indices separate from the launch-time mounts used by host file event routing.
+#define GUEST_TMPFS 4096
+static struct temporary_mount mounts[64 + GUEST_TMPFS];
+static int guest_count;
+static pthread_mutex_t append = PTHREAD_MUTEX_INITIALIZER;
+int tmpfs_guest_add(const char *host, const char *guest, uint64_t limit) {
+  if (strlen(host) >= PATH_MAX || strlen(guest) >= PATH_MAX) return -36;
+  pthread_mutex_lock(&append);
+  int n = __atomic_load_n(&guest_count, __ATOMIC_RELAXED);
+  if (n < GUEST_TMPFS) {
+    struct temporary_mount *m = &mounts[64 + n];
+    strcpy(m->host, host); strcpy(m->guest, guest); m->limit = limit;
+    __atomic_store_n(&guest_count, n + 1, __ATOMIC_RELEASE);
+  }
+  pthread_mutex_unlock(&append);
+  return n < GUEST_TMPFS ? 0 : -28;
+}
 static int count;
 static pthread_mutex_t growth = PTHREAD_MUTEX_INITIALIZER;
 
@@ -27,26 +45,47 @@ int sys_tmpfs_add(const char *host, const char *guest, const char *size) {
 }
 
 void sys_mounts_print(FILE *f, int info) {
-  fputs(info ? "1 0 0:1 / / rw - overlay overlay rw\n" : "overlay / overlay rw 0 0\n", f);
+  const char *rootpath = sys_rooted() ? dkl_groot : "/";
+  if (!gm_id(rootpath)) {
+    if (info) { fputs("1 0 0:1 / / rw", f); gm_print_base_tags(f, rootpath); fputs(" - overlay overlay rw\n", f); }
+    else fputs("overlay / overlay rw 0 0\n", f);
+  }
+  if (!sys_rooted() && !gm_id("/proc")) {
+    if (info) {
+      fputs("66 1 0:66 / /proc rw,nosuid,nodev,noexec,relatime", f);
+      gm_print_base_tags(f, "/proc"); fputs(" - proc proc rw\n", f);
+    } else fputs("proc /proc proc rw,nosuid,nodev,noexec,relatime 0 0\n", f);
+  }
   for (int i = 0; i < count; i++) {
     const struct temporary_mount *m = &mounts[i];
+    char target[PATH_MAX];
+    strcpy(target, m->guest);
+    if (sys_root_view(target) || gm_id(m->guest)) continue;
     if (info) fprintf(f, "%d 1 0:%d / ", i + 2, i + 2);
     else fputs("tmpfs ", f);
-    for (const unsigned char *p = (const unsigned char *)m->guest; *p; p++) {
+    for (const unsigned char *p = (const unsigned char *)target; *p; p++) {
       if (strchr(" \t\n\\", *p)) fprintf(f, "\\%03o", *p);
       else fputc(*p, f);
     }
-    fputs(info ? " rw - tmpfs tmpfs rw" : " tmpfs rw", f);
+    if (info) { fputs(" rw", f); gm_print_base_tags(f, m->guest); fputs(" - tmpfs tmpfs rw", f); }
+    else fputs(" tmpfs rw", f);
     if (m->limit) fprintf(f, ",size=%lluk", (unsigned long long)((m->limit + 1023) / 1024));
     fputs(info ? "\n" : " 0 0\n", f);
   }
   // (its number and device after the root's and the 64 possible tmpfs mounts', /proc's device: sys/procfs.c proc_dev)
-  if (cgroup_on()) fputs(info ? "67 1 0:67 / /sys/fs/cgroup ro,nosuid,nodev,noexec,relatime - cgroup2 cgroup rw\n"
-                              : "cgroup /sys/fs/cgroup cgroup2 ro,nosuid,nodev,noexec,relatime 0 0\n", f);
+  if (cgroup_on() && !sys_rooted() && !gm_id("/sys/fs/cgroup")) {
+    const char *rw = cgroup_writable() ? "rw" : "ro";
+    if (info) {
+      fprintf(f, "67 1 0:67 / /sys/fs/cgroup %s,nosuid,nodev,noexec,relatime", rw);
+      gm_print_base_tags(f, "/sys/fs/cgroup"); fputs(" - cgroup2 cgroup rw\n", f);
+    } else fprintf(f, "cgroup /sys/fs/cgroup cgroup2 %s,nosuid,nodev,noexec,relatime 0 0\n", rw);
+  }
+  gm_print(f, info);
 }
 
 static const struct temporary_mount *lookup(const char *path, int fd) {
-  if (!count) return NULL;
+  int guests = __atomic_load_n(&guest_count, __ATOMIC_ACQUIRE);
+  if (!count && !guests) return NULL;
   char buf[PATH_MAX];
   if (!path) {
     int t = memfd_tmpfile_mount(fd);  // (an O_TMPFILE file: elsewhere until it is named)
@@ -54,7 +93,8 @@ static const struct temporary_mount *lookup(const char *path, int fd) {
     if (fcntl(fd, F_GETPATH, buf) < 0) return NULL;
     path = buf;
   }
-  for (int i = 0; i < count; i++) {
+  for (int k = 0; k < count + guests; k++) {
+    int i = k < count ? k : 64 + k - count;
     size_t n = strlen(mounts[i].host);
     if (!strncmp(path, mounts[i].host, n) && (!path[n] || path[n] == '/')) return &mounts[i];
   }
@@ -112,9 +152,8 @@ static uint32_t node_at(const struct node *t, uint32_t cap, uint64_t dev, uint64
   while (t[k].type && !(t[k].ino == ino && t[k].dev == dev)) k = (k + 1) & (cap - 1);
   return k;
 }
-int tmp_node_add(const char *path, uint32_t type, uint64_t rdev) {
-  struct stat st;
-  if (lstat(path, &st)) return -(int)lerr(errno);
+static int node_add(const struct stat *st, uint32_t type, uint64_t rdev) {
+  if (!S_ISREG(st->st_mode)) return -22;
   int r = 0;
   os_unfair_lock_lock(&nodes_lock);
   if ((nnodes + 1) * 2 > capnodes) {
@@ -128,11 +167,23 @@ int tmp_node_add(const char *path, uint32_t type, uint64_t rdev) {
     }
   }
   if (!r) {
-    nodes[node_at(nodes, capnodes, (uint64_t)st.st_dev, st.st_ino)] = (struct node){(uint64_t)st.st_dev, st.st_ino, rdev, type};
-    __atomic_store_n(&nnodes, nnodes + 1, __ATOMIC_RELEASE);
+    struct node *n = &nodes[node_at(nodes, capnodes, (uint64_t)st->st_dev, st->st_ino)];
+    int fresh = !n->type;
+    *n = (struct node){(uint64_t)st->st_dev, st->st_ino, rdev, type};
+    if (fresh) __atomic_store_n(&nnodes, nnodes + 1, __ATOMIC_RELEASE);
   }
   os_unfair_lock_unlock(&nodes_lock);
   return r;
+}
+int tmp_node_add(const char *path, uint32_t type, uint64_t rdev) {
+  struct stat st;
+  if (fstatat(AT_FDCWD, path, &st, NFA)) return -lerr(errno);
+  return node_add(&st, type, rdev);
+}
+int tmp_node_add_fd(int fd, uint32_t type, uint64_t rdev) {
+  struct stat st;
+  if (fstat(fd, &st)) return -lerr(errno);
+  return node_add(&st, type, rdev);
 }
 int tmp_node_any(void) { return __atomic_load_n(&nnodes, __ATOMIC_ACQUIRE) != 0; }
 int tmp_node(uint64_t dev, uint64_t ino, uint64_t *rdev) {
@@ -177,6 +228,12 @@ void hostev_event(uint32_t mask, const char *path, int fd, const struct stat *ob
   ov_ev_put(mask, dir, dir ? name : NULL, dir ? strlen(name) : 0, tag | ((uint64_t)obj->st_ino & low), obj->st_mode, last, cookie);
 }
 
+// This local xattr is written by the engine (and is outside the guest's xattr namespace).
+// A metacopy stub has logical size but no data pages. Charge that size only once data is copied.
+#define META_SPARSE "dev.tnayuki.dockless.metacopy-sparse"
+static int sparse_fd(int fd, const struct stat *st) {
+  return st->st_size && !st->st_blocks && fgetxattr(fd, META_SPARSE, NULL, 0, 0, 0) >= 0;
+}
 static uint64_t available(const struct temporary_mount *m) {
   char *paths[] = {(char *)m->host, NULL};
   FTS *tree = fts_open(paths, FTS_PHYSICAL | FTS_NOCHDIR | FTS_XDEV, NULL);
@@ -192,6 +249,7 @@ static uint64_t available(const struct temporary_mount *m) {
     if (e->fts_info == FTS_DNR || e->fts_info == FTS_ERR || e->fts_info == FTS_NS) { left = 0; break; }
     if (e->fts_info != FTS_F) continue;
     const struct stat *st = e->fts_statp;
+    if (st->st_size && !st->st_blocks && getxattr(e->fts_path, META_SPARSE, NULL, 0, 0, XATTR_NOFOLLOW_ANY) >= 0) continue;
     if (st->st_nlink > 1) {
       size_t j = 0;
       while (j < n && links[j] != st->st_ino) j++;
@@ -220,6 +278,49 @@ static int fits(struct temporary_mount *m, uint64_t grow) {
   return 1;
 }
 
+// Reserve the full length atomically with removing the quota exemption, before any data is
+// promoted into the sparse upper inode. Both the stub and the data stay in that same inode.
+int tmpfs_metacopy_resize(int fd, off_t size, int promote) {
+  if (size < 0) return -22;
+  struct temporary_mount *m = (struct temporary_mount *)lookup(NULL, fd);
+  int limited = m && m->limit;
+  if (limited) pthread_mutex_lock(&growth);
+  struct stat st;
+  int r = fstat(fd, &st) ? -lerr(errno) : !S_ISREG(st.st_mode) ? -22 : 0;
+  if (!r && limited && promote) {
+    uint64_t old = sparse_fd(fd, &st) ? 0 : (uint64_t)st.st_size;
+    m->counted = 0;
+    if ((uint64_t)size > old && !fits(m, (uint64_t)size - old)) r = -28;
+  }
+  if (!r && limited && !promote && fsetxattr(fd, META_SPARSE, "", 0, 0, 0)) r = -lerr(errno);
+  if (!r) {
+    if (ftruncate(fd, 0) || ftruncate(fd, size)) r = -lerr(errno);
+    if (!r && limited && promote && fremovexattr(fd, META_SPARSE, 0) && errno != ENOATTR) r = -lerr(errno);
+    if (r) {
+      ftruncate(fd, 0);
+      ftruncate(fd, st.st_size);
+      struct timespec times[2] = {st.st_atimespec, st.st_mtimespec};
+      futimens(fd, times);
+    }
+  }
+  if (limited) {
+    // A failed resize may have changed the physical length. The caller retains its Linux
+    // metacopy xattr for a retry, and the next accounting check sees the actual length.
+    m->counted = 0;
+    pthread_mutex_unlock(&growth);
+  }
+  return r;
+}
+
+// A client that acts directly on the backing file, outside its overlay mount, must never
+// get free tmpfs data pages by overwriting a sparse metadata stub.
+static int charge_sparse(struct temporary_mount *m, int fd, uint64_t size) {
+  m->counted = 0;
+  if (!fits(m, size)) { errno = ENOSPC; return -1; }
+  if (fremovexattr(fd, META_SPARSE, 0) && errno != ENOATTR) { m->counted = 0; return -1; }
+  return 0;
+}
+
 void tmpfs_grown(int fd) {
   struct temporary_mount *m = (struct temporary_mount *)lookup(NULL, fd);
   if (!m || !m->limit) return;
@@ -243,18 +344,24 @@ int tmpfs_truncate(int fd, off_t len, int allocate) {
   int limited = m && m->limit;
   if (limited) pthread_mutex_lock(&growth);
   struct stat st;
-  int r;
+  int r = 0;
   if ((limited || allocate) && fstat(fd, &st)) r = -1;
-  else if (limited && len > st.st_size && !fits((struct temporary_mount *)m, (uint64_t)(len - st.st_size))) { errno = ENOSPC; r = -1; }
   else if (allocate && len <= st.st_size) r = 0;
   else {
-    if (allocate) {
-      fstore_t fs = {F_ALLOCATEALL, F_PEOFPOSMODE, 0, len - st.st_size, 0};
-      fcntl(fd, F_PREALLOCATE, &fs);
+    if (limited && sparse_fd(fd, &st)) r = len < 0 ? (errno = EINVAL, -1) : charge_sparse((struct temporary_mount *)m, fd, (uint64_t)len);
+    else if (limited && len > st.st_size && !fits((struct temporary_mount *)m, (uint64_t)(len - st.st_size))) { errno = ENOSPC; r = -1; }
+    if (!r) {
+      if (allocate) {
+        fstore_t fs = {F_ALLOCATEALL, F_PEOFPOSMODE, 0, len - st.st_size, 0};
+        fcntl(fd, F_PREALLOCATE, &fs);
+      }
+      r = ftruncate(fd, len);
     }
-    r = ftruncate(fd, len);
   }
-  if (limited) pthread_mutex_unlock(&growth);
+  if (limited) {
+    if (r) ((struct temporary_mount *)m)->counted = 0;
+    pthread_mutex_unlock(&growth);
+  }
   return r;
 }
 
@@ -268,7 +375,11 @@ ssize_t tmpfs_splice_room(int fd, off_t offset, size_t len) {
   ssize_t room = -1;
   if (offset < 0) offset = lseek(fd, 0, SEEK_CUR);
   if (offset >= 0 && !fstat(fd, &st)) {
-    uint64_t end = (uint64_t)st.st_size + available(m);
+    uint64_t avail = available(m), end = avail + (uint64_t)st.st_size;
+    if (sparse_fd(fd, &st)) {
+      end = avail;
+      if (avail < (uint64_t)st.st_size) end = 0;
+    }
     if ((uint64_t)offset >= end) errno = ENOSPC;
     else {
       uint64_t left = end - (uint64_t)offset;
@@ -299,10 +410,16 @@ ssize_t tmpfs_write(int fd, const void *buf, size_t len, const struct iovec *iov
       }
     }
     uint64_t end = (uint64_t)at + len;
-    if (len && at >= 0 && (len > INT64_MAX || (end > (uint64_t)st.st_size && !fits((struct temporary_mount *)m, end - st.st_size)))) {
-      pthread_mutex_unlock(&growth);
-      errno = ENOSPC;
-      return -1;
+    if (len && at >= 0) {
+      int full = len > INT64_MAX || end > INT64_MAX;
+      int err = 0;
+      if (!full && sparse_fd(fd, &st)) err = charge_sparse((struct temporary_mount *)m, fd, end > (uint64_t)st.st_size ? end : (uint64_t)st.st_size);
+      else if (!full && end > (uint64_t)st.st_size) full = !fits((struct temporary_mount *)m, end - st.st_size);
+      if (full || err) {
+        pthread_mutex_unlock(&growth);
+        if (full) errno = ENOSPC;
+        return -1;
+      }
     }
   }
   ssize_t r;

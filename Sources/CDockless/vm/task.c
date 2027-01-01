@@ -232,12 +232,14 @@ int64_t vm_mmap(mm_t *m, uint64_t addr, uint64_t len, int prot, int lflags, int 
   // the mapping's type (MAP_SHARED_VALIDATE a file's: MAP_SHARED, no flag Linux's legacy mask lacks, else EOPNOTSUPP;
   // MAP_DROPPABLE anonymous memory's, private here) and the file's access (one open for reading, a shared writable
   // one for writing too, else EACCES; a shared one not open for writing never made writable)
-  int type = lflags & 0xf, nowrite = 0;
+  int type = lflags & 0xf, nowrite = 0, noexec = 0;
   if (lflags & 0x20 ? type != 1 && type != 2 && type != 8 : type != 1 && type != 2 && type != 3) return -EINVAL;
   if (!(lflags & 0x20)) {
     if (type == 3 && (lflags & ~0x407f933)) return -95;  // (EOPNOTSUPP)
     int acc = sys_fd_getfl(fd) & O_ACCMODE;
     if (acc == O_WRONLY || (type != 2 && (prot & PROT_WRITE) && acc != O_RDWR)) return -EACCES;
+    noexec = (gm_fd(fd, 0) & GM_NOEXEC) != 0;
+    if (noexec && (prot & PROT_EXEC)) return -EPERM;
     nowrite = type != 2 && acc != O_RDWR;
     // a memfd sealed against writes: no shared writable mapping (EPERM), and none made writable later (EACCES)
     if (type != 2 && __atomic_load_n(&memfd_restricting, __ATOMIC_RELAXED) && memfd_seal_check(fd, 4, -1)) {
@@ -313,12 +315,19 @@ int64_t vm_mmap(mm_t *m, uint64_t addr, uint64_t len, int prot, int lflags, int 
       vma_add_obj(m, addr, addr + len, prot & 7, o, (uint64_t)((int64_t)off - sobj_base(o)), !lined);
       vma_find(m, addr)->pad = len - PG_ROUND(requested);
       vma_find(m, addr)->nowrite = nowrite;
+      vma_find(m, addr)->noexec = noexec;
+      vma_find(m, addr)->shared_mount = gm_shared_mount(fd, !nowrite);
       return addr;
     }
   }
   // shared, but no object for the file: its process's alone (README)
   if ((lflags & 3) == MAP_SHARED) unsupported_note(U_MMAP_SHARED, anon != 0, 0);
   int err = vma_add(m, addr, addr + len, prot & 7, lflags & 3, anon ? -1 : fd, off, filesz);
+  if (!err && !anon) {
+    vma_t *v = vma_find(m, addr);
+    v->noexec = noexec;
+    v->nowrite = nowrite;
+  }
   return err ? err : (int64_t)addr;
 }
 
@@ -339,9 +348,11 @@ int cond_wait_until(pthread_cond_t *c, pthread_mutex_t *mu, const struct timespe
   }
 }
 
-vtask_t *task_new(proc_t *p, mm_t *m, regs_t *start) {
+vtask_t *task_new(proc_t *p, mm_t *m, regs_t *start, struct guest_fs *fs) {
   static uint64_t serials;
   vtask_t *t = calloc(1, sizeof *t);
+  if (!t) return NULL;
+  t->private_fs = fs;
   t->serial = __atomic_add_fetch(&serials, 1, __ATOMIC_RELAXED);
   t->proc = p;
   t->mm = m;
@@ -360,6 +371,7 @@ int task_start(vtask_t *t) {
   pthread_attr_setstacksize(&a, t->fex ? 8 << 20 : 1 << 20);
   pthread_t th;
   int e = pthread_create(&th, &a, task_thread, t);
+  pthread_attr_destroy(&a);
   if (e) { errno = e; return -11; }
   return 0;
 }
@@ -388,7 +400,7 @@ static void pdeath_locked(proc_t *p, int tid) {
     if (!q || q->parent != p || q->zombie || (tid && q->parent_tid != tid)) continue;
     for (vtask_t *u = q->tasks; u; u = u->next) {
       int sig = pdeath_live_locked(u);
-      struct sinfo si = {0, p->pid, (int32_t)p->ids.r_uid, 0, 0};  // SI_USER, from the parent going
+      struct sinfo si = {0, guest_pid_local_locked(q, p->pid), (int32_t)p->ids.r_uid, 0, 0};  // SI_USER, from the parent going
       if (sig) signal_proc_from(q, sig, &si);
     }
     if (tid) q->parent_tid = p->tasks ? p->tasks->tid : 0;
@@ -398,14 +410,21 @@ static void pdeath_locked(proc_t *p, int tid) {
 // SIGCHLD's of a child ended: CLD_EXITED and its code, CLD_KILLED (CLD_DUMPED) and its signal
 static struct sinfo child_si(const proc_t *c) {
   int st = c->status, sig = st & 0x7f;
-  struct sinfo si = {sig ? ((st & 0x80) ? 3 : 2) : 1, c->pid, (int32_t)c->ids.r_uid, sig ? sig : (st >> 8) & 0xff, 0};
+  struct sinfo si = {sig ? ((st & 0x80) ? 3 : 2) : 1, guest_pid_local_locked(c->parent, c->pid), (int32_t)c->ids.r_uid, sig ? sig : (st >> 8) & 0xff, 0};
   return si;
 }
 // its parent sent its exit signal (SIGCHLD), as Linux's exit_notify sends it: once it can be waited for, its
 // threads all ended (one killed, exit_group's caller, may end after it has become a zombie): a WNOHANG wait the
 // signal sets off finds it (tini's for its child, else waiting its next second out) (proc_lock held)
 void parent_told(proc_t *p) {
-  if (pt_told_first_locked(p)) return;  // (traced: its tracer waits for it first, vm/ptrace.c)
+  if (!guest_pid_init_ready_locked(p) || pt_told_first_locked(p)) return;
+  proc_t *parent = p->parent;
+  if (parent && parent->pidns && guest_pid_is_init(parent) && parent->exiting >= 2 && guest_pid_visible(parent, p)) {
+    // The exiting namespace init drains these descendants itself. Its outer parent hears only
+    // its eventual exit, after the last descendant has stopped and been reaped.
+    if (guest_pid_init_ready_locked(parent) && parent->zombie && !parent->ntasks) parent_told(parent);
+    return;
+  }  // (traced: its tracer waits for it first, vm/ptrace.c)
   if (p->parent && p->exit_signal) { struct sinfo si = child_si(p); signal_proc_from(p->parent, p->exit_signal, &si); }
 }
 // the process is gone: wake its parent, hand its children to init (proc_lock held)
@@ -425,8 +444,9 @@ void proc_exit_locked(proc_t *p, int status) {
   for (int i = 0; i < MAXVTIMERS; i++) if (vtimers[i].used && vtimers[i].p == p) vtimer_free(i);
   pdeath_locked(p, 0);  // (every child's PR_SET_PDEATHSIG, as its parent goes)
   // the orphans' new parent: the nearest ancestor that is a subreaper and lives, else init
-  proc_t *reaper = init_proc != p ? init_proc : NULL;
-  for (proc_t *a = p->parent; a; a = a->parent) if (a->subreaper && !a->zombie && a->exiting < 2) { reaper = a; break; }
+  guest_pid_exit_locked(p);
+  proc_t *reaper = guest_pid_reaper_locked(p);
+  for (proc_t *a = p->parent; a && a->pidns == p->pidns; a = a->parent) if (a->subreaper && !a->zombie && a->exiting < 2) { reaper = a; break; }
   for (int i = 0; i < MAXPROC; i++)
     if (procs[i] && procs[i]->parent == p) {
       procs[i]->parent = reaper;
@@ -472,6 +492,10 @@ static void task_done(vtask_t *t) {
     p->leader_blocked = t->blocked;
   }
   seccomp_drop(t);
+  guest_ns_lookup_done_locked(t);
+  guest_namespaces_drop_locked(&t->namespaces);
+  task_fs_drop(t);
+  session_leave_locked(t);
   if (--p->ntasks == 0 && !p->zombie) proc_exit_locked(p, p->exiting ? p->status : 0);
   else if (!p->ntasks) parent_told(p);  // (a zombie already: now one to be waited for)
   else if (!p->zombie) pdeath_locked(p, t->tid);  // (a thread's end: the children it made)
@@ -481,6 +505,7 @@ static void task_done(vtask_t *t) {
   x86_stop(t);
   mm_put(t->mm);
   for (int k = 0; k < 33; k++) free(t->rtq[k].v);
+  free(t->start);  // only non-NULL for a task whose host thread failed to start
   free(t);
 }
 
@@ -491,9 +516,9 @@ static void task_run(vtask_t *t) {
   int first = t->pt.tracer != NULL;  // (traced from its start: it stops before it runs)
   for (;;) {
     dkl_mm = t->mm;
-    dkl_cwd = t->proc->cwd;
-    dkl_gcwd = t->proc->gcwd;
-    dkl_groot = t->proc->root;
+    dkl_cwd = task_fs(t)->cwd;
+    dkl_gcwd = task_fs(t)->gcwd;
+    dkl_groot = task_fs(t)->root;
     dkl_ids_cur = &t->ids;
     dkl_pflags_cur = &t->proc->pflags;
     dkl_caps_cur = &t->caps;
@@ -744,6 +769,8 @@ static void task_run(vtask_t *t) {
 
 static void *task_thread(void *arg) {
   vtask_t *t = arg;
+  pthread_mutex_lock(&proc_lock);  // clone publishes PID and CHILD_SETTID before the guest can start
+  pthread_mutex_unlock(&proc_lock);
   self = t;
   t->host = pthread_self();
   t->mport = cpu_thread_self();
@@ -792,23 +819,36 @@ static void vm_dump(int sig) {
 // pid, fds, working directory and ids; path loaded and its first thread started. 0, or setup_exec's error (p
 // with no address space then)
 int proc_launch(proc_t *p, const char *path, char **argv, char **envp) {
+  pthread_mutex_lock(&proc_lock);
+  struct guest_fs *fs = guest_fs_copy(&p->fs);
+  pthread_mutex_unlock(&proc_lock);
+  if (!fs) return -ENOMEM;
   mm_t *m = mm_new();  // (the process's once loaded: till then no /proc reader walks it)
-  dkl_cwd = p->cwd;
-  dkl_gcwd = p->gcwd;
-  dkl_groot = p->root;
+  const char *was_cwd = dkl_cwd, *was_gcwd = dkl_gcwd, *was_root = dkl_groot;
+  dkl_cwd = fs->cwd;
+  dkl_gcwd = fs->gcwd;
+  dkl_groot = fs->root;
   uint64_t entry, sp;
   char ran[4096];  // what was loaded (for a script, its interpreter), whole until /proc normalizes it
   int r = setup_exec(m, path, argv, envp, &entry, &sp, &p->ids, ran, sizeof ran);
-  if (r) { mm_put(m); return r; }
-  exe_canon(p->cwd, p->gcwd, ran, sizeof ran);
+  if (!r) exe_canon(fs->cwd, fs->gcwd, ran, sizeof ran);
+  dkl_cwd = was_cwd; dkl_gcwd = was_gcwd; dkl_groot = was_root;
+  if (r) { guest_fs_put(fs); mm_put(m); return r; }
   p->x86 = m->x86;
   regs_t *start = calloc(1, sizeof *start);
+  if (!start) { guest_fs_put(fs); mm_put(m); return -ENOMEM; }
   start->sp = sp; start->pc = entry;
   pthread_mutex_lock(&proc_lock);
   p->mm = m;
-  proc_set_args_cwd(p, p->cwd, p->gcwd, ran, path, argv, envp);
+  proc_set_args_cwd(p, fs->cwd, fs->gcwd, ran, path, argv, envp);
   p->start_ns = mono_ns();
-  vtask_t *t = task_new(p, m, start);  // m's first reference stays with the process
+  vtask_t *t = task_new(p, m, start, fs);  // m's first reference stays with the process
+  if (!t) {
+    p->mm = NULL;
+    pthread_mutex_unlock(&proc_lock);
+    guest_fs_put(fs); free(start); mm_put(m);
+    return -ENOMEM;
+  }
   if (m->x86) x86_start(t, start, NULL, 0, 0, 0);
   t->tid = p->pid;
   t->ids = p->ids;

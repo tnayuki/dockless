@@ -20,7 +20,7 @@ typedef struct ctx {
   uint64_t sigmask, pending;
   pthread_t host;
   struct guest_io *io;  // only for the duration of sys_dispatch_fds
-  const struct sys_args *args;
+  struct sys_args *args;
 } ctx_t;
 
 extern int dkl_debug;
@@ -84,6 +84,12 @@ int sys_record_socket(int fd);
 // At most two paths in one call. Keep their storage on the host thread's stack.
 typedef struct sys_args {
   const char *path[4];
+  unsigned mount_flags, mount_id;  // openat keeps its place in names[1]
+  char (*overlay)[4096];  // untranslated overlay names for this thread's pending mutation
+  int on_overlay;
+  const char *overlay_data;  // lower payload when the visible inode holds only metadata
+  const struct lstat *overlay_stat;
+  int overlay_fd;  // descriptor + 1 when a metadata update must recheck the original inode
   union {
     char names[2][4096];
     _Alignas(8) uint8_t addr[128];  // bind or connect, also used by peer credential tracking
@@ -91,6 +97,56 @@ typedef struct sys_args {
   };
   int64_t times[4], in, out;
 } sys_args_t;
+extern mode_t ov_umask;
+mode_t *guest_umask(void);
+enum { GM_RDONLY = 1, GM_NOSUID = 2, GM_NODEV = 4, GM_NOEXEC = 8 };
+int gm_active(void);
+int gm_id(const char *g);
+int gm_path(const char *in, char *out, int exec);
+int go_exec_path(char *path, struct lstat *meta);
+int go_exec_fd(int fd, struct lstat *meta);
+int gm_raw(const char *in, char *out, int exec);
+int gm_detached_path(const char *g);
+int gm_context_fd(int h);
+// User namespace ID maps are immutable once populated. Mounts hold their own references.
+struct guest_idmap;
+int guest_idmap_acquire(int guest_fd, struct guest_idmap **out);
+struct guest_idmap *guest_idmap_get(struct guest_idmap *map);
+void guest_idmap_put(struct guest_idmap *map);
+struct guest_idmap *gm_idmap_mount_get(unsigned id);
+struct guest_idmap *gm_idmap_fd_get(int h);
+struct guest_idmap *gm_idmap_path_get(const char *canonical_guest);
+uint32_t guest_idmap_to_vfs(const struct guest_idmap *map, uint32_t id, int gid);
+uint32_t guest_idmap_from_vfs(const struct guest_idmap *map, uint32_t id, int gid);
+uint32_t guest_user_id_export(uint32_t id, int gid);
+uint32_t guest_user_id_import(uint32_t id, int gid);
+int guest_userns_active(void);
+int gm_origin(int fd, char *source, char *target);
+int gm_args(sys_args_t *a, int nr, const uint64_t *x);
+int gm_mount(int nr, const uint64_t *x);
+int gm_mount_api(int nr, const uint64_t *x);
+void guest_mount_moved(const char *from, const char *to);
+void gm_print(FILE *f, int info);
+void gm_setup(void);
+int gm_pivot(const uint64_t *x, char *g, char *h);
+struct mount_entry;
+int gm_open_begin(struct mount_entry **slot, unsigned id, int from, unsigned flags);
+void gm_open_end(struct mount_entry *m, int h, const char *place, unsigned flags);
+int gm_change_begin(struct mount_entry **slot, ctx_t *c);
+void gm_change_end(struct mount_entry *m);
+// The Linux mount ID for an already resolved path, descriptor, or name-store entry.
+unsigned sys_mount_id(const char *host, int fd);
+unsigned sys_mount_id_guest(const char *guest);
+unsigned gm_fd(int fd, int id);
+unsigned gm_flags(const char *g);
+unsigned gm_statfs_flags(unsigned flags, int mounted);
+struct mount_entry *gm_shared_mount(int h, int writable);
+struct mount_entry *gm_shared_get(struct mount_entry *m, int writable);
+void gm_shared_put(struct mount_entry *m, int writable);
+void gm_close(int h);
+void gm_dup(int to, int from);
+void gm_rename(const char *from, const char *to, int exchange);
+int gm_internal(const char *g);
 int sys_prepare_args(sys_args_t *args, int nr, const uint64_t *x);
 extern __thread struct pollfd *sys_pollfds;  // vm/: a ppoll's host copy
 
@@ -172,9 +228,29 @@ int snd_revents(int h);
 int snd_fd_node(int h);
 void snd_closed(int h);
 
-// sys/cgroup.c: the container's cgroup, read-only at /sys/fs/cgroup. Its files whose text is made as they are
-// read (vm/cgroup.c), by their place in cgroup_files; the others hold theirs
-enum cgroup_live { CG_FIXED, CG_PROCS, CG_THREADS, CG_CPU_STAT, CG_MEM_CURRENT, CG_MEM_PEAK, CG_MEM_STAT, CG_PIDS, CG_MEM_MAX, CG_CPU_MAX };
+// sys/cgroup.c: the container's cgroup v2 hierarchy at /sys/fs/cgroup. Live control files read and write
+// engine state (vm/cgroup.c); the others hold fixed text.
+enum cgroup_live {
+  CG_FIXED, CG_PROCS, CG_THREADS, CG_CPU_STAT, CG_MEM_CURRENT, CG_MEM_PEAK, CG_MEM_STAT, CG_PIDS, CG_MEM_MAX, CG_CPU_MAX,
+  CG_CONTROLLERS, CG_EVENTS, CG_STAT, CG_SUBTREE, CG_PIDS_MAX, CG_PIDS_EVENTS, CG_MAX_DEPTH, CG_MAX_DESC, CG_KILL
+};
+int cgroup_writable(void);  // the engine was given CAP_SYS_ADMIN explicitly
+int cgroup_can_write(void);  // this guest thread may administer the hierarchy
+void cgroup_set_writable(int enabled);
+const char *cgroup_host_rel(const char *host);  // absolute path within hierarchy, including / for root
+int cgroup_backing_path(const char *rel, char *out);
+struct cgroup_mount_ref;
+int cgroup_mount_namespace(char *out, struct cgroup_mount_ref **ref);
+int cgroup_mount_source(const char *source, const struct lstat *st, struct cgroup_mount_ref **ref);
+struct cgroup_mount_ref *cgroup_mount_get(struct cgroup_mount_ref *ref);
+void cgroup_mount_put(struct cgroup_mount_ref *ref);
+int cgroup_dir_create(const char *host, int pids);
+int cgroup_dir_remove(const char *host);
+int cgroup_pids_files(const char *host, int enable);
+int cgroup_mkdir(const char *host);
+int cgroup_rmdir(const char *host);
+int cgroup_control_writable(const char *host);
+int cgroup_control_open(const char *host, int flags);
 int resources_open(const char *path);
 int cgroup_path(const char *guest, char *out);  // its host file (out NULL: only whether the path is the view's)
 int cgroup_on(void);  // 0: a mount of the container's own is there instead
@@ -212,6 +288,8 @@ struct stat;
 // The image as a lower layer (sys/overlay.c). Its open files are numbers past the host's
 // fds (sys/vfd.c); vm/ holds them in its tables as host fds and uses these on them.
 #define VFD_BASE 65536
+int vfd_is(int h);
+int sys_fd_unlinked_image(int h);
 #define DKL_RELEASE "6.8.0-dockless"     // uname's release
 #define DKL_VERSION "#1 SMP dockless"  // uname's version, /proc/sys/kernel/version
 // a Linux clockid_t: 0 if it names a clock, -EINVAL (-22) if not. The fixed ones (CLOCK_REALTIME to
@@ -269,7 +347,7 @@ int sys_exec_open(const char *guest, int *fd, uint32_t *mode, uint32_t *uid, uin
 // capabilities read from
 struct dkl_fcaps { int has, eff; uint64_t prm, inh; };
 int sys_exec_fcaps(int fd, struct dkl_fcaps *f);
-int sys_exec_open_fd(int h, int *fd, uint32_t *mode, uint32_t *uid, uint32_t *gid);  // execveat's AT_EMPTY_PATH
+int sys_exec_open_fd(int h, int *fd, uint32_t *mode, uint32_t *uid, uint32_t *gid, uint32_t visible_mode);  // execveat's AT_EMPTY_PATH
 int sys_exec_open_below(int dirh, const char *name, int nofollow, int *fd, uint32_t *mode, uint32_t *uid, uint32_t *gid);  // execveat below a directory's descriptor, from the directory itself; 1: not so (look up by path)
 int sys_same_file(int h, const char *guest);  // a guest path names what host fd h has open
 int sys_chdir_path(const char *g, char *out, char *gout);
@@ -316,7 +394,9 @@ struct dkl_caps *sys_caps(void);  // the container's first process's (its boundi
 // descriptor's) and chdir's (a path) or fchdir's (fd): 0, or -EACCES
 int perm_exec(const char *path, uint32_t mode, uint32_t uid, uint32_t gid);
 int perm_chdir(const char *path, int fd);
+int perm_chdir_mapped(const char *path, int fd, const char *place);
 int perm_watch(const char *path, uint32_t mask);
+int perm_watch_mapped(const char *path, uint32_t mask, const char *place);
 // inotify in a name store (sys/overlay.c): an entry's inode (copied up first; 1: not the store's), the stores'
 // changes, one name of an inode, a store's directory (0: root's, then each mounted one's)
 struct stat;
@@ -336,6 +416,7 @@ const char *hostev_host(int k);  // tree k's host path, NULL past the last
 int hostev_bind(int k);  // whether tree k is a bind mount (its Mac-side changes from FSEvents)
 void hostev_event(uint32_t mask, const char *path, int fd, const struct stat *obj, uint32_t cookie, int last);
 int tmp_node_add(const char *path, uint32_t type, uint64_t rdev);  // a device or socket mknod made in a tmpfs mount: 0, or -errno
+int tmp_node_add_fd(int fd, uint32_t type, uint64_t rdev);  // the same, using a pinned host file
 int tmp_node_any(void);
 int tmp_node(uint64_t dev, uint64_t ino, uint64_t *rdev);  // the type of one (S_IFCHR, S_IFBLK, S_IFSOCK), 0 another file
 int hostev_watched(void);  // whether any tree's events are watched
@@ -376,6 +457,8 @@ int sys_guest_canon(const char *path, char *out, size_t n);
 extern __thread const char *sys_path_override;  // openat's path, in place of the guest's (openat2's resolved one)
 int perm_search(const char *dir, int real);  // a directory of a walk of its own (a rooted process's, openat2's), searchable: 0, -EACCES, -ENOTDIR (or a lookup's error)
 int perm_link(const char *link, int real);  // its last link, followed as protected_symlinks lets it
+int perm_search_mapped(const char *dir, int real, const char *place);
+int perm_link_mapped(const char *link, int real, const char *place);
 int proc_path(const char *guest, char *out, int follow);
 extern __thread int dkl_open_created;  // whether this call's open made its file
 extern __thread char dkl_proc_place[4096];  // the guest path of what the last /proc lookup followed a process's cwd, root or exe link to ("": none)
@@ -392,5 +475,17 @@ int sys_mount_count(void);
 const char *sys_mount_host(int i, int *ro);
 void sys_set_hostname(const char *h);
 void sys_hostname(char *out, size_t n);
+void sys_domainname(char *out, size_t n);
+uint64_t gm_namespace(void);
+uint64_t uts_namespace(void);
+uint64_t ipc_namespace(void);
+uint64_t pid_namespace(void);
+extern __thread uint64_t gm_proc_view;  // PID namespace of the proc filesystem selected by mount path translation
+struct guest_namespace *guest_pid_mount_current(void);
+void guest_pid_mount_get(struct guest_namespace *ns);
+void guest_pid_mount_put(struct guest_namespace *ns);
+uint64_t guest_pid_mount_id(struct guest_namespace *ns);
+int gm_namespace_copy(uint64_t oldid, uint64_t newid);
+void gm_namespace_drop(uint64_t id);
 int sys_net_public(int i);  // published port i's, when it is listened on at every address (0: on loopback; -1: no such)
 void sys_net_config(const char *dir, const char *ip, char **publish, int n);

@@ -6,6 +6,15 @@ struct BuildProvenance {
     typealias JSON = [String: Any]
     let options: [String: String]
     let definition: Data
+    var network: NetworkProxyCapture? = nil
+
+    static func requiresCompleteMaterials(_ options: [String: String]) -> Bool {
+        options["attest:provenance"]?.split(separator: ",").contains("complete-materials=true") == true
+    }
+
+    func validateNetworkMaterials() throws {
+        if Self.requiresCompleteMaterials(options) { try network?.validateMaterials() }
+    }
 
     func predicate(record: Bk_HistoryRecord, arch: String, sources: BuildSources) throws -> JSON {
         let platform = "linux/" + arch
@@ -68,20 +77,29 @@ struct BuildProvenance {
             "builderPlatform": "linux/arm64", "targetPlatform": platform,
             "buildConfig": ["llbDefinition": steps, "digestMapping": mapping] as JSON,
         ]
+        var materials = try sources.materials(arch: arch)
+        let captured = network?.snapshot()
+        materials += captured?.materials ?? []
+        try validateNetworkMaterials()
         let build: JSON = [
             "buildType": "https://github.com/moby/buildkit/blob/master/docs/attestations/slsa-definitions.md",
             "externalParameters": ["request": request, "configSource": config],
-            "internalParameters": internalParams, "resolvedDependencies": try sources.materials(arch: arch),
+            "internalParameters": internalParams, "resolvedDependencies": materials,
         ]
         let formatter = ISO8601DateFormatter()
         formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
         func date(_ t: Bk_Timestamp) -> String {
             formatter.string(from: Date(timeIntervalSince1970: Double(t.seconds) + Double(t.nanos) / 1e9))
         }
-        let details: JSON = [
-            "builder": ["id": "https://github.com/tnayuki/dockless"],
-            "metadata": ["invocationId": record.ref, "startedOn": date(record.created), "finishedOn": date(record.completed)],
-        ]
+        var metadata: JSON = ["invocationId": record.ref, "startedOn": date(record.created), "finishedOn": date(record.completed)]
+        if let captured {
+            metadata["hermetic"] = false
+            metadata["completeness"] = ["request": !record.frontend.isEmpty, "resolvedDependencies": captured.incomplete.isEmpty]
+            var networkMetadata: JSON = ["mode": "proxy"]
+            if !captured.incomplete.isEmpty { networkMetadata["proxy"] = ["incomplete": captured.incomplete] }
+            metadata["https://mobyproject.org/buildkit@v1#metadata"] = ["network": networkMetadata]
+        }
+        let details: JSON = ["builder": ["id": "https://github.com/tnayuki/dockless"], "metadata": metadata]
         return ["buildDefinition": build, "runDetails": details]
     }
 

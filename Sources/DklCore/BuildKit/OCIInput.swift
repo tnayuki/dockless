@@ -28,7 +28,7 @@ enum OCIInput {
                 $0.identifier = "oci-layout://" + request.ref
                 $0.attrs = ["oci.store": request.store, "oci.session": request.session]
             }
-            _ = try policy.check(source.serializedData(), arch: platform)
+            _ = try policy.resolve(source, arch: platform)
         }
         return try load(request.ref, store: request.store, platform: platform, session: session)
     }

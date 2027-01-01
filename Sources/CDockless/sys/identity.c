@@ -31,6 +31,23 @@ int ids_cap(int cap) {
   return r;
 }
 struct dkl_caps *sys_caps(void) { return &caps_global; }
+// Backing inode ownership is always stored in the initial filesystem ID space. Only a syscall's
+// VFS mount view translates it, and only the user-visible result applies the user's namespace.
+__thread struct guest_idmap *sys_active_idmap;
+void idmap_stat_to_vfs(struct lstat *l) {
+  l->uid = guest_idmap_to_vfs(sys_active_idmap, l->uid, 0);
+  l->gid = guest_idmap_to_vfs(sys_active_idmap, l->gid, 1);
+}
+void idmap_export_ids(uint32_t *uid, uint32_t *gid) {
+  *uid = guest_user_id_export(guest_idmap_to_vfs(sys_active_idmap, *uid, 0), 0);
+  *gid = guest_user_id_export(guest_idmap_to_vfs(sys_active_idmap, *gid, 1), 1);
+}
+void idmap_export_stat(struct lstat *l) { idmap_export_ids(&l->uid, &l->gid); }
+int idmap_creator_ids(uint32_t *uid, uint32_t *gid) {
+  *uid = guest_idmap_from_vfs(sys_active_idmap, *uid, 0);
+  *gid = guest_idmap_from_vfs(sys_active_idmap, *gid, 1);
+  return *uid == UINT32_MAX || *gid == UINT32_MAX ? -75 : 0;
+}
 
 void sys_set_ids(const char *spec) {
   ids_set(IDS, spec);
@@ -65,7 +82,7 @@ int64_t ids_getgroups(int n, uint32_t *out) {
   pthread_mutex_lock(&dkl_ids_mu);
   int64_t r = IDS->ngroups;
   if (n < 0 || (n && n < r)) r = -22;
-  else if (n) memcpy(out, IDS->groups, (size_t)r * sizeof *out);
+  else if (n) for (int64_t k = 0; k < r; k++) out[k] = guest_user_id_export(IDS->groups[k], 1);
   pthread_mutex_unlock(&dkl_ids_mu);
   return r;
 }
@@ -74,7 +91,14 @@ int64_t ids_setgroups(int n, const uint32_t *in) {
   if (n < 0 || n > DKL_NGROUPS) return n < 0 || n > 65536 ? -22 : -12;
   pthread_mutex_lock(&dkl_ids_mu);
   int64_t r = dkl_cap(CAPS, 6) ? 0 : -1;
-  if (!r) { IDS->ngroups = (uint32_t)n; memcpy(IDS->groups, in, (size_t)n * sizeof *in); groups_sort(IDS->groups, IDS->ngroups); }
+  if (!r) {
+    uint32_t mapped[DKL_NGROUPS];
+    for (int k = 0; k < n; k++) {
+      mapped[k] = guest_user_id_import(in[k], 1);
+      if (mapped[k] == UINT32_MAX) { r = -EINVAL; break; }
+    }
+    if (!r) { IDS->ngroups = (uint32_t)n; memcpy(IDS->groups, mapped, (size_t)n * sizeof *mapped); groups_sort(IDS->groups, IDS->ngroups); }
+  }
   pthread_mutex_unlock(&dkl_ids_mu);
   return r;
 }
@@ -126,6 +150,7 @@ int dkl_test_exec_caps(const char *spec, uint64_t prm, uint64_t inh, uint64_t am
 }
 // the bounding set, as Docker gives a container's first process: what an exec may give root
 void sys_set_caps(uint64_t bnd) {
+  cgroup_set_writable((bnd >> 21) & 1);
   caps_global.nobnd = CAP_ALL & ~bnd;
   ids_exec_caps(IDS, &caps_global);
 }
@@ -229,7 +254,9 @@ pthread_mutex_t dkl_ids_mu = PTHREAD_MUTEX_INITIALIZER;  // (a copy of them take
 // the real, effective and saved uids (u) or gids, as one state of them
 void ids_snapshot(int u, uint32_t *out) {
   pthread_mutex_lock(&dkl_ids_mu);
-  out[0] = u ? ruid : rgid; out[1] = u ? euid : egid; out[2] = u ? suid : sgid;
+  out[0] = guest_user_id_export(u ? ruid : rgid, !u);
+  out[1] = guest_user_id_export(u ? euid : egid, !u);
+  out[2] = guest_user_id_export(u ? suid : sgid, !u);
   pthread_mutex_unlock(&dkl_ids_mu);
 }
 int64_t ids_change(int nr, uint64_t a0, uint64_t a1, uint64_t a2, uint32_t moved[8]) {
@@ -238,6 +265,17 @@ int64_t ids_change(int nr, uint64_t a0, uint64_t a1, uint64_t a2, uint32_t moved
   int u = nr == 146 || nr == 145 || nr == 147 || nr == 151;  // the uids' (else the gids')
   uint32_t *re = u ? &ruid : &rgid, *ef = u ? &euid : &egid, *sv = u ? &suid : &sgid, *fs = u ? &fsuid : &fsgid;
   uint32_t none = (uint32_t)-1, a = (uint32_t)a0, b = (uint32_t)a1, c = (uint32_t)a2;
+  if (guest_userns_active()) {
+    a = guest_user_id_import(a, !u); b = guest_user_id_import(b, !u); c = guest_user_id_import(c, !u);
+    int invalid = ((uint32_t)a0 != none && a == none) ||
+                  ((nr == 145 || nr == 143 || nr == 147 || nr == 149) && (uint32_t)a1 != none && b == none) ||
+                  ((nr == 147 || nr == 149) && (uint32_t)a2 != none && c == none);
+    if (invalid) {
+      int64_t result = nr == 151 || nr == 152 ? (int64_t)guest_user_id_export(*fs, !u) : -EINVAL;
+      pthread_mutex_unlock(mu);
+      return result;
+    }
+  }
   // (privileged: CAP_SETUID effective for the uids, CAP_SETGID for the gids, as Linux asks; root's
   // unless capset dropped it)
   int root = dkl_cap(CAPS, u ? 7 : 6);
@@ -283,7 +321,7 @@ int64_t ids_change(int nr, uint64_t a0, uint64_t a1, uint64_t a2, uint32_t moved
   if (u && (nr == 151 || r >= 0)) caps_fix(CAPS, nr == 151, m);  // (the calling thread's own: each thread its own, as Linux's)
   if (moved) memcpy(moved, m, sizeof m);
   pthread_mutex_unlock(mu);
-  return r;
+  return nr == 151 || nr == 152 ? (int64_t)guest_user_id_export((uint32_t)r, !u) : r;
 }
 
 // the owner a guest sees: the recorded one, else root for what the Mac user owns
@@ -567,7 +605,7 @@ void guest_made_mode(const char *path, int fd, mode_t asked) {
   struct stat st;
   if (path ? lstat(path, &st) : fstat(fd, &st)) return;
   if (S_ISLNK(st.st_mode)) return;
-  mode_t want = (st.st_mode & 06000) | (asked & 01777 & ~__atomic_load_n(&ov_umask, __ATOMIC_RELAXED));
+  mode_t want = (st.st_mode & 06000) | (asked & 01777 & ~__atomic_load_n(guest_umask(), __ATOMIC_RELAXED));
   if ((st.st_mode & 07777) != want) set_mode(path, fd, want);
 }
 // a file the guest made: its owner (the fs ids; the group a set-group-ID directory's, a directory set-group-ID
@@ -595,9 +633,11 @@ static void owned_by(const char *path, int fd, const char *at, int asked) {
   pthread_mutex_unlock(&dkl_ids_mu);
   int in_sgid;
   uint32_t own_g = g;
+  if (idmap_creator_ids(&u, &g)) return;  // syscall permission checks reject unmapped creators before creation
   g = new_group(at, fd, g, &in_sgid);
-  int member = g == own_g;  // (in_group_p: the fs gid, or a supplementary group)
-  for (uint32_t k = 0; k < ng && !member; k++) member = groups[k] == g;
+  uint32_t visible_group = guest_idmap_to_vfs(sys_active_idmap, g, 1);
+  int member = visible_group == own_g;  // (in_group_p: the fs gid, or a supplementary group)
+  for (uint32_t k = 0; k < ng && !member; k++) member = groups[k] == visible_group;
   if (u || g || in_caller_mount(path, fd)) record_owner(path, fd, u, g, &st);
   if (!in_sgid || (path ? lstat(path, &st) : fstat(fd, &st)) || S_ISLNK(st.st_mode)) return;
   uint32_t m = guest_mode(&st, path, fd);
@@ -681,7 +721,7 @@ void stat_d2l(const struct stat *s, struct lstat *l, const char *path, int fd) {
   memset(l, 0, sizeof *l);
   int have = dk_xattrs(s, path, fd);  // one listing for both
   if ((have & 4) && stat_ns(s, l, path, fd)) return;
-  l->dev = dev_d2l(proc_dev(s->st_dev, path, fd)); l->ino = s->st_ino;
+  l->dev = dev_d2l(proc_dev(s->st_dev, path, fd)); l->ino = proc_ino(s->st_dev, s->st_ino);
   l->mode = guest_mode_m(s, path, fd, have); l->nlink = memfd_unnamed_at(path, fd) ? 0 : s->st_nlink;
   guest_owner_m(s, path, fd, &l->uid, &l->gid, have); l->rdev = rdev_d2l64(s->st_rdev); l->size = s->st_size;
   l->blksize = s->st_blksize; l->blocks = s->st_blocks;
@@ -695,8 +735,3 @@ void stat_d2l(const struct stat *s, struct lstat *l, const char *path, int fd) {
   l->mtime = s->st_mtimespec.tv_sec; l->mtime_ns = s->st_mtimespec.tv_nsec;
   l->ctime = s->st_ctimespec.tv_sec; l->ctime_ns = s->st_ctimespec.tv_nsec;
 }
-
-// the container's host name (--hostname, as Docker gives each container its own; else the Mac's)
-static char hostname[65];
-void sys_set_hostname(const char *h) { strlcpy(hostname, h, sizeof hostname); }
-void sys_hostname(char *out, size_t n) { if (hostname[0]) strlcpy(out, hostname, n); else if (gethostname(out, n)) strlcpy(out, "localhost", n); }

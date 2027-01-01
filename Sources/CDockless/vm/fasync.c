@@ -81,6 +81,7 @@ int64_t fown_set(int h, int type, int pid) {
   if (h < 0 || h >= HREF_MAX) return -9;
   if (type < 0 || type > 2) return -EINVAL;
   if (pid < 0) return -EINVAL;
+  if (pid && self && self->proc->pidns) { pid = guest_pid_global_locked(self->proc, pid); if (!pid) return -ESRCH; }
   if (pid) {  // (one that is not there: ESRCH, as Linux's find_vpid)
     int found = 0;
     for (int i = 0; i < MAXPROC && !found; i++) {
@@ -98,4 +99,5 @@ int64_t fown_set(int h, int type, int pid) {
 void fown_get(int h, int *type, int *pid) {
   *type = h >= 0 && h < HREF_MAX ? fowns[h].type : 0;
   *pid = h >= 0 && h < HREF_MAX ? fowns[h].pid : 0;
+  if (self && self->proc->pidns) *pid = guest_pid_local_locked(self->proc, *pid);
 }

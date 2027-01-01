@@ -31,7 +31,7 @@ static int find(vtask_t *t, int tid, struct target *g) {
   if (!tid || tid == t->tid) g->o = t;
   for (int i = 0; i < MAXPROC && !g->o; i++) {
     proc_t *q = procs[i];
-    if (!q || q->reaped) continue;
+    if (!q || q->reaped || !guest_pid_visible(t->proc, q)) continue;
     for (vtask_t *o = q->tasks; o; o = o->next) if (o->tid == tid && !o->dead) { g->o = o; break; }
   }
   if (g->o) { uids_of(g->o->proc, &g->ruid, &g->euid); return 1; }
@@ -147,7 +147,7 @@ static int64_t priority(vtask_t *t, int nr, int which, int who, int value) {
     if (!who) uids_of(t->proc, &uid, &unused);
     for (int i = 0; i < MAXPROC; i++) {
       proc_t *q = procs[i];
-      if (!q || q->reaped) continue;
+      if (!q || q->reaped || !guest_pid_visible(t->proc, q)) continue;
       uint32_t qr, qe;
       uids_of(q, &qr, &qe);
       if (which == 1 ? q->pgid != pgid : qr != uid) continue;
@@ -297,7 +297,7 @@ int64_t do_ioprio(vtask_t *t, int nr, const uint64_t *a) {
     uint32_t uid = (uint32_t)who;
     for (int i = 0; i < MAXPROC && !(nr == 30 && r < 0 && r != -ESRCH); i++) {
       proc_t *q = procs[i];
-      if (!q || q->reaped) continue;
+      if (!q || q->reaped || !guest_pid_visible(t->proc, q)) continue;
       uint32_t qr, qe;
       uids_of(q, &qr, &qe);
       if (which == 2 ? q->pgid != pgid : qr != uid) continue;

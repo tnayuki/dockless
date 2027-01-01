@@ -7,7 +7,7 @@
 #include "vm.h"
 
 enum { MEM = 1, PAGEMAP, MAPS, CGROUP };
-static struct memfd_of { uint8_t kind, mode; int pid; uint64_t start, serial; enum cgroup_live live; char *text; size_t len; } hmem[HREF_MAX];  // (proc_lock)
+static struct memfd_of { uint8_t kind, mode; int pid; uint64_t start, serial; enum cgroup_live live; uint64_t cg_id; char *text; size_t len; } hmem[HREF_MAX];  // (proc_lock)
 static int nmem;  // how many (atomic): none, and a read or write need not look
 
 int proc_mem_name(const char *name) { return !strcmp(name, "mem") ? MEM : !strcmp(name, "pagemap") ? PAGEMAP : 0; }
@@ -21,8 +21,12 @@ int vm_mem_noted(vtask_t *t, int h, int mode) {
   int pid, end = 0;
   if (h < 0 || h >= HREF_MAX || hmem[h].kind || fcntl(h, F_GETPATH, path) < 0) return 0;
   enum cgroup_live live = cgroup_live(path);
-  if (live) {
-    hmem[h] = (struct memfd_of){.kind = CGROUP, .mode = O_RDONLY, .live = live};
+  struct stat cg_st;
+  if (live && !fstat(h, &cg_st) && S_ISREG(cg_st.st_mode)) {
+    uint64_t id;
+    int r = cgroup_file_id(h, path, &id);
+    if (r) return r;
+    hmem[h] = (struct memfd_of){.kind = CGROUP, .mode = (uint8_t)(mode >= 0 ? mode : fcntl(h, F_GETFL) & O_ACCMODE), .live = live, .cg_id = id};
     __atomic_add_fetch(&nmem, 1, __ATOMIC_RELAXED);
     return 0;
   }
@@ -30,6 +34,7 @@ int vm_mem_noted(vtask_t *t, int h, int mode) {
   if (sscanf(rel, "/%d/%15[a-z]%n", &pid, name, &end) != 2 || rel[end]) return 0;
   int kind = !strcmp(name, "maps") ? MAPS : proc_mem_name(name);
   if (!kind) return 0;
+  pid = guest_pid_at_path_locked(path, pid);
   proc_t *q = proc_by_pid(pid);
   int may = q && !q->zombie && q->mm && t && vm_ptrace_may(t, q);
   if (!may && mode >= 0) return q && !q->zombie ? -EACCES : -ESRCH;
@@ -37,7 +42,7 @@ int vm_mem_noted(vtask_t *t, int h, int mode) {
   if (kind != MAPS && mode >= 0 && __atomic_load_n(&q->pflags.undumpable, __ATOMIC_RELAXED) && t->ids.fs_uid && !dkl_cap(&t->caps, 1) &&
       !(mode == O_RDONLY && dkl_cap(&t->caps, 2)))
     return -EACCES;
-  hmem[h] = (struct memfd_of){(uint8_t)kind, (uint8_t)(mode >= 0 ? mode : fcntl(h, F_GETFL) & O_ACCMODE), may ? pid : 0, may ? q->start_ns : 0, may ? q->mm->serial : 0, CG_FIXED, NULL, 0};
+  hmem[h] = (struct memfd_of){(uint8_t)kind, (uint8_t)(mode >= 0 ? mode : fcntl(h, F_GETFL) & O_ACCMODE), may ? pid : 0, may ? q->start_ns : 0, may ? q->mm->serial : 0, CG_FIXED, 0, NULL, 0};
   if (kind != MAPS) __atomic_add_fetch(&nmem, 1, __ATOMIC_RELAXED);
   return 0;
 }
@@ -48,19 +53,21 @@ void vm_mem_closed(int h) {
   hmem[h].text = NULL;
   hmem[h].kind = 0;
 }
-int vm_mem_source(vtask_t *t, int fd) {
+static int mem_kind(vtask_t *t, int fd) {
   if (!__atomic_load_n(&nmem, __ATOMIC_RELAXED)) return 0;
   pthread_mutex_lock(&proc_lock);
-  int h = fd_host(t->proc, fd), is = h >= 0 && h < HREF_MAX && hmem[h].kind && hmem[h].kind != MAPS;
+  int h = fd_host(t->proc, fd), kind = h >= 0 && h < HREF_MAX ? hmem[h].kind : 0;
   pthread_mutex_unlock(&proc_lock);
-  return is;
+  return kind;
 }
+int vm_mem_source(vtask_t *t, int fd) { int kind = mem_kind(t, fd); return kind && kind != MAPS; }
+int vm_cgroup_fd(vtask_t *t, int fd) { return mem_kind(t, fd) == CGROUP; }
 // h's text for a read at off (proc_lock held)
 static char *text_at(int h, uint64_t off, size_t *len) {
   struct memfd_of *f = &hmem[h];
   if (!off || !f->text) {
     free(f->text);
-    f->text = cgroup_text(f->live, &f->len);
+    f->text = cgroup_text(f->live, f->cg_id, &f->len);
   }
   *len = f->len;
   return f->text;
@@ -139,7 +146,9 @@ int vm_mem_io(vtask_t *t, int nr, const uint64_t *a, int64_t *r) {
   int locked = f.kind == CGROUP;  // (to the end: its text is the descriptor's, and two readers share one position)
   if (!locked) pthread_mutex_unlock(&proc_lock);
 
-  if (f.kind == CGROUP && rd && !text) e = -ENOMEM;
+  struct stat cg_st;
+  if (f.kind == CGROUP && (fstat(h, &cg_st) || !cg_st.st_nlink)) e = -19;
+  else if (f.kind == CGROUP && rd && !text) e = -ENOMEM;
   if (f.mode == (rd ? O_WRONLY : O_RDONLY)) e = -EBADF;
   else if (!rd && f.kind == PAGEMAP) e = -EINVAL;  // (a file with no write)
   else if (vec && n > 1024) e = -EINVAL;
@@ -148,6 +157,27 @@ int vm_mem_io(vtask_t *t, int nr, const uint64_t *a, int64_t *r) {
     else if (user_read(m, a[1], iov, n * 16)) e = -EFAULT;
   }
   if (!e && (int64_t)off < 0) e = -EINVAL;
+  if (!e && f.kind == CGROUP && !rd) {
+    // kernfs takes at most one page of a write, as one command (also for writev). Never pass data to the host file.
+    char buf[PG + 1];
+    size_t total = 0;
+    for (uint64_t k = 0; k < n; k++) {
+      uint64_t want = iov[2 * k + 1];
+      if (want > PG - total) { e = -22; break; }
+      if (want && user_read(m, iov[2 * k], buf + total, want)) { e = -EFAULT; break; }
+      total += (size_t)want;
+    }
+    if (!e && total) {
+      e = cgroup_write(t, f.live, f.cg_id, buf, total);
+      if (!e) {
+        moved = total;
+        off += total;
+        free(hmem[h].text);
+        hmem[h].text = NULL;
+        hmem[h].len = 0;
+      }
+    }
+  }
   for (uint64_t k = 0; !e && (of || text) && k < n; k++) {
     uint64_t want = iov[2 * k + 1];
     if (!want) continue;

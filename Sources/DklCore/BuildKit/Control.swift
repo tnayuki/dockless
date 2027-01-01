@@ -6,12 +6,22 @@ import SwiftProtobuf
 // The build id is the client's Solve ref, never a path in the store.
 final class BuildCoordinator: @unchecked Sendable {
     struct Output {
-        let id: String
+        var id: String
         let names: [String]
-        let images: [String: String]
+        var images: [String: String]
         var metadata: [String: Data] = [:]
         var definition = Data()
         var evaluation: BuildEvaluation?
+        // Attestations and history attributes belong to the selected solve
+        // result, including when a gateway returns an earlier or lazy result.
+        var frontend: String?
+        var historyAttrs: [String: String]?
+        var attest = false
+        var scan = false
+        var sboms: [String: [OCIOutput.JSON]] = [:]
+        var provenance: [String: BuildProvenance] = [:]
+        var network: [String: NetworkProxyCapture] = [:]
+        var completeMaterials = false
         // SOURCE_DATE_EPOCH by platform: the one each image was made with, and the frontend's own;
         // unclamped: the images made with none, the outputs asking for different ones (each applies
         // its own at export)
@@ -21,13 +31,24 @@ final class BuildCoordinator: @unchecked Sendable {
         func resolved() throws -> Output {
             guard let evaluation, let arch = images.keys.first else { return self }
             let final = try evaluation.value()
-            var out = Output(id: final, names: names, images: [arch: final], metadata: metadata, definition: definition)
-            (out.epochs, out.frontendEpochs, out.unclamped) = (epochs, frontendEpochs, unclamped)
+            var out = self
+            out.id = final
+            out.images = [arch: final]
+            out.evaluation = nil
             return out
+        }
+
+        func validateNetworkMaterials(required: Bool = false) throws {
+            guard completeMaterials || required else { return }
+            for arch in images.keys.sorted() {
+                guard let capture = network[arch] else { throw Failure("missing build network capture for \(arch)") }
+                try capture.validateMaterials()
+            }
         }
     }
     final class Job: @unchecked Sendable {
         let sources = BuildSources()
+        let frontendImages = FrontendImages()
         let cache: ExternalCache
         var roots: [String: String] = [:]
         var pending: [String: Output] = [:]
@@ -35,15 +56,22 @@ final class BuildCoordinator: @unchecked Sendable {
         var result: Result<Output?, Error>?
         var events: [Bk_Progress] = []
         var logBytes = 0
+        var savedLog: BuildLog?
+
+        func emit(_ event: Bk_Progress) {
+            events.append(event)
+            savedLog?.append(event)
+        }
+
         var finished = false
-        var attest = false
-        var scanner: SBOMScanner?
-        var provenance = [String: BuildProvenance]()
         var history: Bk_HistoryRecord
         // what holds the images it makes only on the way to its outputs (Store.registerLayers)
         let hold = "build-" + UUID().uuidString
         init(_ request: Bk_Solve) {
             self.request = request
+            if !request.internalBuild && ProcessInfo.processInfo.environment["DOCKLESS_BUILDKIT_HISTORY_LOGS"] == "1" {
+                savedLog = BuildLog()
+            }
             cache = ExternalCache(exports: request.cache.exports)
             history = Bk_HistoryRecord.with {
                 $0.ref = request.ref
@@ -102,7 +130,7 @@ final class BuildCoordinator: @unchecked Sendable {
     func warning(_ job: Job, _ bytes: Data) {
         condition.lock()
         job.history.warnings += 1
-        job.events.append(Bk_Progress.with { $0.warnings = [bytes] })
+        job.emit(Bk_Progress.with { $0.warnings = [bytes] })
         condition.broadcast()
         condition.unlock()
     }
@@ -118,7 +146,7 @@ final class BuildCoordinator: @unchecked Sendable {
             if !job.finished {
                 if event.cached { job.history.cached += 1 }
                 if event.hasCompleted { job.history.done += 1 } else { job.history.total += 1 }
-                job.events.append(Bk_Progress.with { $0.vertices = [event] })
+                job.emit(Bk_Progress.with { $0.vertices = [event] })
             }
             condition.broadcast()
             condition.unlock()
@@ -138,7 +166,7 @@ final class BuildCoordinator: @unchecked Sendable {
                     $0.msg = data
                 }
                 job.logBytes += data.count
-                job.events.append(Bk_Progress.with { $0.logs = [log] })
+                job.emit(Bk_Progress.with { $0.logs = [log] })
                 condition.broadcast()
             },
             finish: { cached in
@@ -152,11 +180,15 @@ final class BuildCoordinator: @unchecked Sendable {
         try wait(channel) { sessions[id] }
     }
 
+    func sourcePolicy(_ job: Job, mux: BuildStream, channel: Channel, extra: [Data] = []) throws -> SourcePolicy? {
+        try SourcePolicy.make(job.request, sourceSession: mux, sources: job.sources, extra: extra) { id in
+            try waitForSession(id, channel)
+        }
+    }
+
     func waitForJob(_ id: String, _ channel: Channel) throws -> Job {
         try wait(channel) { jobs[id] }
     }
-
-    func currentJob(_ id: String) -> Job? { condition.withLock { jobs[id] } }
 
     func linkedOutput(_ id: String) -> Output? {
         condition.withLock { jobs.values.lazy.compactMap { $0.pending[id] }.first }
@@ -196,12 +228,13 @@ final class BuildCoordinator: @unchecked Sendable {
                     $0.info.size = Int64(data.count)
                 })
         case control + "DiskUsage":
-            try reply.send(Self.diskUsage())
+            let request = try LLBMessage(bytes)
+            try request.check([1], [2])
+            let filter = try CacheFilter(request.all(1).map(LLBMessage.string), age: request.int(2))
+            try reply.send(Self.diskUsage(filter: filter))
         case control + "Prune":
-            let prune = try LLBMessage(bytes)
-            try prune.check([1], [2])
-            guard (0...1).contains(prune.int(2)), prune.all(1).allSatisfy(\.isEmpty) else { throw Failure("only unfiltered prune is supported") }
-            for record in Self.prune(all: prune.int(2) == 1) { try reply.send(record) }
+            let request = try CachePruneRequest(LLBMessage(bytes))
+            for record in try Self.prune(request) { try reply.send(record) }
         case control + "ListWorkers":
             try reply.send(Bk_Workers.with { $0.records = [worker] })
         case control + "Info":
@@ -231,6 +264,16 @@ final class BuildCoordinator: @unchecked Sendable {
 
     private func status(_ id: String, _ reply: Reply) throws {
         let channel = reply.channel
+        // The build's own Status stream takes precedence over replay, even
+        // if a fast build finished before its first reader attached.
+        let replay = condition.withLock {
+            guard let job = jobs[id] else { return true }
+            return job.finished && job.events.isEmpty
+        }
+        if replay, let log = try BuildHistory.log(id) {
+            try BuildLog.replay(log) { try reply.send($0) }
+            return
+        }
         let job = try waitForJob(id, channel)
         while true {
             let batch: [Bk_Progress] = try wait(channel, seconds: 86400) {
@@ -248,8 +291,7 @@ final class BuildCoordinator: @unchecked Sendable {
     private func solve(_ request: Bk_Solve, _ reply: Reply) throws {
         let channel = reply.channel
         guard !request.ref.isEmpty else { throw Failure("missing build ref") }
-        guard !request.proxyNetwork else { throw Failure("build network proxy unsupported") }
-        guard request.policy.isEmpty, request.policySession.isEmpty || request.policySession == request.session else { throw Failure("unsupported source policy") }
+        if !request.policy.isEmpty { _ = try SourceRules(request.policy) }
         let job = Job(request)
         condition.lock()
         if jobs[request.ref] != nil {
@@ -280,6 +322,11 @@ final class BuildCoordinator: @unchecked Sendable {
             return
         }
         architectures = Array(output.images.keys)
+        condition.withLock {
+            if let frontend = output.frontend { job.history.frontend = frontend }
+            if let attrs = output.historyAttrs { job.history.attrs = attrs }
+        }
+        try output.validateNetworkMaterials(required: request.proxyNetwork && BuildProvenance.requiresCompleteMaterials(request.options))
         try export(output, job: job, channel: channel, response: &response)
         success = true
         try reply.send(Bk_Response.with { $0.values = response })
@@ -298,10 +345,12 @@ final class BuildCoordinator: @unchecked Sendable {
             job.history.error.message = "Build failed"
         }
         let history = job.history
+        let log = job.savedLog
+        job.savedLog = nil
         condition.broadcast()
         condition.unlock()
         if !request.internalBuild {
-            do { try BuildHistory.save(history, architectures: architectures) } catch { warn("could not save build history: \(error)") }
+            do { try BuildHistory.save(history, architectures: architectures, log: log) } catch { warn("could not save build history: \(error)") }
         }
         DispatchQueue.global().asyncAfter(deadline: .now() + 30) { [self] in
             condition.lock()

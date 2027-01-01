@@ -95,9 +95,9 @@ int64_t pidfd_info(vtask_t *t, int fd, unsigned size, uint64_t addr) {
   int status = f->status;
   if (p) {
     info.mask = PID | CREDS;
-    info.pid = f->tid;
-    info.tgid = p->pid;
-    info.ppid = p->parent ? p->parent->pid : 0;
+    info.pid = (uint32_t)guest_pid_local_locked(t->proc, f->tid);
+    info.tgid = (uint32_t)guest_pid_local_locked(t->proc, p->pid);
+    info.ppid = p->parent ? (uint32_t)guest_pid_local_locked(t->proc, p->parent->pid) : 0;
     const struct dkl_ids *id = &p->ids;
     for (vtask_t *u = p->tasks; u; u = u->next) if (u->tid == f->tid) { id = &u->ids; break; }
     pthread_mutex_lock(&dkl_ids_mu);
@@ -139,7 +139,8 @@ static int64_t named_pid(vtask_t *t, int fd, int procdir, int *nonblock) {
     long pid = rel && rel[0] == '/' && rel[1] >= '1' && rel[1] <= '9' ? strtol(rel + 1, &end, 10) : 0;
     if (pid > 0 && end && !*end) {
       pthread_mutex_lock(&proc_lock);
-      r = proc_by_pid((int)pid) ? pid : -ESRCH;
+      int global = guest_pid_at_path_locked(path, (int)pid);
+      r = proc_by_pid(global) ? global : -ESRCH;
       pthread_mutex_unlock(&proc_lock);
     }
     pthread_mutex_lock(&proc_lock); href_put(h); pthread_mutex_unlock(&proc_lock);
@@ -153,6 +154,34 @@ int64_t pidfd_wait_pid(vtask_t *t, int fd, int *nonblock) {
   return r == 0 ? -ECHILD : r;
 }
 
+// pidfd_getfd installs another reference to the target's open file description,
+// with FD_CLOEXEC. As on Linux, this needs ptrace's attach access with real credentials.
+int64_t do_pidfd_getfd(vtask_t *t, int fd, int targetfd, unsigned flags) {
+  if (flags) return -EINVAL;
+  pthread_mutex_lock(&proc_lock);
+  int i = slot_of(fd_host(t->proc, fd));
+  int64_t r = -EBADF;
+  if (i >= 0) {
+    struct pidfd *f = &pfds[i];
+    proc_t *q = f->p;
+    vtask_t *o = NULL;
+    for (vtask_t *k = q ? q->tasks : NULL; k; k = k->next)
+      if (k->tid == f->tid && !k->dead && !k->superseded) { o = k; break; }
+    if (!q || !o || q->zombie || !q->files || !guest_pid_visible(t->proc, q)) r = -ESRCH;
+    else {
+      pthread_mutex_lock(&dkl_ids_mu);
+      int allowed = pt_may_attach(t, q, &o->ids, &o->caps);
+      pthread_mutex_unlock(&dkl_ids_mu);
+      int h = fd_host(q, targetfd);
+      if (!allowed) r = -EPERM;
+      else if (h >= 0) r = fd_install(t->proc, h, 0, 1);
+      else if (q->exiting) r = -ESRCH;
+    }
+  }
+  pthread_mutex_unlock(&proc_lock);
+  return r;
+}
+
 int64_t do_pidfd_send_signal(vtask_t *t, int fd, int sig, uint64_t infova, unsigned flags) {
   if (flags & ~7u) return -EINVAL;  // PIDFD_SIGNAL_THREAD, _THREAD_GROUP, _PROCESS_GROUP: one at most
   if (flags & (flags - 1)) return -EINVAL;
@@ -160,11 +189,13 @@ int64_t do_pidfd_send_signal(vtask_t *t, int fd, int sig, uint64_t infova, unsig
   if (pid < 0) return pid;
   if (!pid) return -ESRCH;
   if (sig < 0 || sig > 64) return -EINVAL;
-  if (!infova) return flags & 4 ? do_kill_pgrp_of(t, (int)pid, sig) : do_kill(t, (int)pid, sig);
+  int local = guest_pid_local(t->proc, (int)pid);
+  if (!local) return -EINVAL;
+  if (!infova) return flags & 4 ? do_kill_pgrp_of(t, (int)pid, sig) : do_kill(t, local, sig);
   uint8_t info[128];
   if (user_read(t->mm, infova, info, sizeof info)) return -EFAULT;
   int32_t signo;
   memcpy(&signo, info, 4);
   if (signo != sig) return -EINVAL;
-  return do_sigqueue(t, (int)pid, 0, sig, info);  // (its si_code its own only to the caller's own process: EPERM)
+  return do_sigqueue(t, local, 0, sig, info);  // (its si_code its own only to the caller's own process: EPERM)
 }

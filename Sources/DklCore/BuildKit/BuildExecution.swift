@@ -5,10 +5,13 @@ import SwiftProtobuf
 extension BuildCoordinator {
     // raw: a build request's own definition, not a frontend's or a gateway client's solve
     func execute(
-        _ job: Job, _ frontend: String, _ opts: [String: String], _ definition: Data, _ inputs: [String: Data], _ channel: Channel, lazy: Bool = false, raw: Bool = false
+        _ job: Job, _ frontend: String, _ opts: [String: String], _ definition: Data, _ inputs: [String: Data], _ channel: Channel, lazy: Bool = false, raw: Bool = false,
+        policies: [Data] = []
     ) throws
         -> Output
     {
+        guard definition.isEmpty || frontend.isEmpty else { throw Failure("cannot solve a definition and a frontend together") }
+        let frontendImage = definition.isEmpty ? try DockerfileFrontend.selectImage(frontend, options: opts) : nil
         if let size = opts["shm-size"], Int64(size).map({ $0 >= 0 }) != true { throw Failure("invalid /dev/shm size") }
         var maximum = false
         if let value = opts["attest:provenance"] {
@@ -23,27 +26,20 @@ extension BuildCoordinator {
             }
         }
         let scanner = try opts["attest:sbom"].map(SBOMScanner.init)
-        if scanner != nil, ["BUILDKIT_SBOM_SCAN_CONTEXT", "BUILDKIT_SBOM_SCAN_STAGE"].contains(where: { opts["build-arg:" + $0] != nil }) {
-            throw Failure("only final-image SBOM scans are supported")
+        if scanner != nil, frontendImage != DockerfileFrontend.image {
+            throw Failure("SBOM scanning requires the built-in Dockerfile frontend")
         }
-        if !frontend.isEmpty {
-            condition.lock()
-            job.scanner = scanner
-            job.attest = opts["attest:provenance"] != nil
-            job.history.frontend = frontend
-            job.history.attrs = BuildHistory.attributes(opts)
-            condition.unlock()
-        }
+        guard opts["build-arg:BUILDKIT_ATTEST_SBOM"] == nil else { throw Failure("use the SBOM attestation option") }
         let req = job.request
         let mux = try waitForSession(req.session, channel)
+        let policy = try sourcePolicy(job, mux: mux, channel: channel, extra: policies)
         try job.cache.load(req.cache.imports, session: mux) { [self] in warning(job, $0) }
-        let policy = req.policySession.isEmpty ? nil : SourcePolicy(session: mux, sources: job.sources)
         let dir = NSTemporaryDirectory() + "dockless-build-" + UUID().uuidString
         try FileManager.default.createDirectory(atPath: dir, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
         var retained = false
         defer { if !retained { Store.rmrf(dir) } }
         let context = dir + "/context"
-        if definition.isEmpty && inputs["context"] == nil && opts["context"] == nil {
+        if frontend == "dockerfile.v0" && inputs["context"] == nil && opts["context"] == nil {
             try FileSync.receive(mux, name: "context", into: context)
         }
         let exporters = try Self.exporters(req)
@@ -58,8 +54,7 @@ extension BuildCoordinator {
             names += (exporter.attrs["name"] ?? "").split(separator: ",").map(String.init)
         }
         let df = dir + "/dockerfile"
-        if definition.isEmpty {
-            guard frontend == "dockerfile.v0" else { throw Failure("unsupported frontend \(frontend)") }
+        if frontend == "dockerfile.v0" {
             let file = opts["filename"] ?? "Dockerfile"
             guard file.utf8.allSatisfy({ (32...126).contains($0) }) else { throw Failure("unsupported Dockerfile name") }
             var include = [file, file + ".dockerignore"]
@@ -79,9 +74,15 @@ extension BuildCoordinator {
         var images: [String: String] = [:]
         var resultMetadata: [String: Data] = [:]
         var resultDefinition = definition
+        var output = Output(id: "", names: names, images: [:])
+        output.frontend = frontend
+        output.historyAttrs = BuildHistory.attributes(opts)
+        output.attest = (!frontend.isEmpty && opts["attest:provenance"] != nil) || (maximum && req.proxyNetwork)
+        output.scan = scanner != nil
+        output.completeMaterials = req.proxyNetwork && BuildProvenance.requiresCompleteMaterials(opts)
         for platform in (opts["platform"] ?? "linux/arm64").components(separatedBy: ",") {
             var options = opts
-            options.removeValue(forKey: "attest:sbom")
+            if let scanner { options["attest:sbom"] = "generator=" + scanner.generator }
             let arch: String
             if let native = try? Build.architecture(platform) {
                 arch = native
@@ -95,28 +96,36 @@ extension BuildCoordinator {
                 else { throw Failure("unsupported build platform \(platform)") }
                 arch = "arm64"
             }
-            if definition.isEmpty {
-                let fe = DockerfileFrontend(context: context, dockerfile: df, options: options, arch: arch, session: mux)
+            let networkCapture = req.proxyNetwork ? NetworkProxyCapture() : nil
+            if let frontendImage {
+                let fe = DockerfileFrontend(
+                    context: context, dockerfile: df, options: options, arch: arch, session: mux, sessionID: req.session,
+                    imageRef: frontendImage, explicitImage: frontend == "gateway.v0")
+                fe.frontendImages = job.frontendImages
                 fe.capture = maximum
                 fe.epoch = epoch
                 fe.hold = hold
-                fe.deferResult = lazy && inputs["context"] == nil && !(opts["platform"] ?? "").contains(",") && opts["requestid"] == nil
+                fe.sbomScanner = scanner
+                fe.deferResult = scanner == nil && lazy && inputs["context"] == nil && !(opts["platform"] ?? "").contains(",") && opts["requestid"] == nil
                 fe.cache = job.cache
                 fe.policy = policy
+                fe.proxyNetwork = req.proxyNetwork
+                fe.networkCapture = networkCapture
                 fe.sources = job.sources
                 try linkInputs(inputs, options: opts, to: fe)
                 fe.progress = { [self] in start(job, $0) }
                 fe.warning = { [self] in warning(job, $0) }
                 let image = try fe.run()
+                if scanner != nil { output.sboms[arch] = fe.sbomPredicates }
+                output.network[arch] = networkCapture
                 let resolved = try fe.metadata[ImageTimes.epochKey].flatMap { try ImageTimes.parseEpoch(String(decoding: $0, as: UTF8.self), key: "SOURCE_DATE_EPOCH") }
                 frontendEpochs[arch] = resolved
                 epochs[arch] = epoch ?? resolved
-                if maximum {
-                    condition.lock()
-                    job.provenance[arch] = BuildProvenance(options: options, definition: fe.definition)
-                    condition.unlock()
+                if maximum { output.provenance[arch] = BuildProvenance(options: options, definition: fe.definition, network: networkCapture) }
+                if image.isEmpty {
+                    output.metadata = fe.metadata
+                    return output
                 }
-                if image.isEmpty { return Output(id: "", names: [], images: [:], metadata: fe.metadata) }
                 if let pending = fe.evaluation {
                     retained = true
                     let evaluation = BuildEvaluation {
@@ -128,9 +137,13 @@ extension BuildCoordinator {
                     // Buildx forwards buildinfo to each dependent as input metadata.
                     // The opaque reference is live only during the producing job.
                     metadata["containerimage.buildinfo"] = try JSONEncoder().encode(["dockless.ref": image])
-                    var out = Output(id: image, names: names, images: [arch: image], metadata: metadata, definition: fe.definition, evaluation: evaluation)
-                    (out.epochs, out.frontendEpochs, out.unclamped) = (epochs, frontendEpochs, unclamped)
-                    return out
+                    output.id = image
+                    output.images = [arch: image]
+                    output.metadata = metadata
+                    output.definition = fe.definition
+                    output.evaluation = evaluation
+                    (output.epochs, output.frontendEpochs, output.unclamped) = (epochs, frontendEpochs, unclamped)
+                    return output
                 }
                 images[arch] = image
                 if !(opts["platform"] ?? "").contains(",") {
@@ -141,6 +154,9 @@ extension BuildCoordinator {
             } else {
                 let builder = Build.Builder()
                 builder.buildSession = mux
+                builder.proxyNetwork = req.proxyNetwork
+                builder.networkSourcePolicy = policy
+                builder.networkCapture = networkCapture
                 builder.sources = job.sources
                 builder.externalCache = job.cache
                 builder.progress = { [self] in start(job, $0) }
@@ -148,24 +164,42 @@ extension BuildCoordinator {
                 builder.sourceRoot = { try job.sources.resolve($0, session: mux) }
                 builder.targetArch = arch
                 builder.holdImage = hold
-                let graph = try LLBGraph(definition)
-                builder.checkedImages = try policy?.check(graph, arch: arch) ?? [:]
+                var graph = try LLBGraph(definition)
+                builder.checkedImages = try policy?.check(&graph, arch: arch) ?? [:]
+                if maximum && req.proxyNetwork {
+                    for vertex in graph.vertices where vertex.kind == 3 {
+                        let source = try vertex.op.message(3).text(1)
+                        guard source.hasPrefix("docker-image://") else { continue }
+                        let target = try vertex.op.all(10).isEmpty ? arch : vertex.op.message(10).text(1)
+                        let ref = String(source.dropFirst("docker-image://".count))
+                        let remote = try job.sources.policyImage(ref, arch: target, session: mux)
+                        let mode = try Bk_SourceOp(serializedBytes: vertex.op.one(3)).attrs["image.resolvemode"] ?? ""
+                        let dir = try job.sources.imageDirectory(ref, arch: target, mode: mode, session: mux, checked: builder.checkedImages[vertex.digest])
+                        guard dir == remote.dir else { throw Failure("image material changed during build") }
+                        builder.checkedImages[vertex.digest] = remote.id
+                    }
+                }
                 // a client's own LLB with no frontend (buildctl): the image BuildKit's exporter makes of it
                 // (with the solver's inline cache records, and its steps for rewrite-timestamp), the
                 // only one registered
                 if raw { builder.resultConfig = { st, inline in try ImageTimes.rawConfig(st, epoch: epoch ?? nil, inlineCache: inline) } }
-                let (output, id) = try builder.solve(graph, noCache: opts["no-cache"] != nil)
+                let (builtArch, id) = try builder.solve(graph, noCache: opts["no-cache"] != nil)
                 if raw, let result = builder.result {
-                    epochs[output] = epoch ?? nil
+                    epochs[builtArch] = epoch ?? nil
                     ImageTimes.writeNumber(Int64(min(result.baseLayers.count, result.diffs.count)), ImageTimes.baseFile, to: Store.home + "/i/" + id)
                 }
-                images[output] = id
+                output.network[builtArch] = networkCapture
+                if maximum && req.proxyNetwork { output.provenance[builtArch] = BuildProvenance(options: options, definition: definition, network: networkCapture) }
+                images[builtArch] = id
             }
         }
         guard let id = Registry.preferredImage(images) else { throw Failure("missing build image") }
-        var out = Output(id: id, names: names, images: images, metadata: resultMetadata, definition: resultDefinition)
-        (out.epochs, out.frontendEpochs, out.unclamped) = (epochs, frontendEpochs, unclamped)
-        return out
+        output.id = id
+        output.images = images
+        output.metadata = resultMetadata
+        output.definition = resultDefinition
+        (output.epochs, output.frontendEpochs, output.unclamped) = (epochs, frontendEpochs, unclamped)
+        return output
     }
 
     private func linkInputs(_ inputs: [String: Data], options opts: [String: String], to fe: DockerfileFrontend) throws {

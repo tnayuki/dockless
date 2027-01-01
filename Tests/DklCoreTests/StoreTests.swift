@@ -46,6 +46,27 @@ import Testing
         #expect(Store.Ref("ghcr.io/a/b:c").key == "ghcr.io_a_b_c")
     }
 
+    @Test func distinctNamesRemainDistinctWithLegacyRefs() throws {
+        let name = "fixture.invalid/a/b:\(UUID().uuidString)"
+        let other = name.replacingOccurrences(of: "a/b:", with: "a_b:")
+        let legacy = "\(Store.home)/refs/\(Store.Ref(name).key)"
+        #expect(Store.Ref(name).key == Store.Ref(other).key)
+        #expect(Store.Ref(name).storageKey != Store.Ref(other).storageKey)
+        #expect(Store.Ref("docker.io/library/alpine:latest").storageKey == Store.Ref("alpine").storageKey)
+        Store.mkdirs("\(Store.home)/refs")
+        defer {
+            unlink(legacy)
+            unlink(Store.refPath(other))
+        }
+        try (String(repeating: "a", count: 64) + "\n\(name)\n").write(toFile: legacy, atomically: true, encoding: .utf8)
+        #expect(Store.refPath(name) == legacy)
+        #expect(Store.refPath(other) != legacy)
+        #expect(Store.refName(Store.refPath(other)) == nil)
+        Store.writeRef(other, ["arm64": String(repeating: "b", count: 64)])
+        #expect(Store.refName(Store.refPath(name)) == name)
+        #expect(Store.refName(Store.refPath(other)) == other)
+    }
+
     @Test func onlyCanonicalSha256Digests() {
         #expect(Store.validDigest("sha256:" + String(repeating: "0", count: 64)))
         #expect(!Store.validDigest("sha256:" + String(repeating: "A", count: 64)))  // upper case

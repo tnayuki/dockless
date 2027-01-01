@@ -433,16 +433,17 @@ static void ino_put(int h) {
 }
 
 static int64_t ino_watch(vino_t *v, const char *guest, uint32_t mask) {
-  char host[4096], real[PATH_MAX], rooted[4096];
+  char host[4096], real[PATH_MAX], rooted[4096], place[4096] = "";
   int r;
-  if (sys_rooted()) {
-    if ((r = sys_chroot_path(-100, guest, !(mask & IN_DONT_FOLLOW), 0, rooted))) return r;
+  if (sys_rooted() || gm_active()) {
+    if ((r = sys_chroot_path(-100, guest, !(mask & IN_DONT_FOLLOW), 0, place)) ||
+        (r = gm_path(place, rooted, 0))) return r;
     guest = rooted;
   }
   if (sys_ns_on()) {  // in a name store: by its inode (one of the image's copied up)
     struct stat ns;
     uint64_t ino;
-    if ((r = perm_watch(guest, mask))) return r;
+    if ((r = perm_watch_mapped(guest, mask, place[0] ? place : NULL))) return r;
     if ((r = ov_ns_entry(-100, guest, !(mask & IN_DONT_FOLLOW), &ino, &ns)) < 0) return r;
     if (r == 0) {
       if ((mask & IN_ONLYDIR) && !S_ISDIR(ns.st_mode)) return -20;
@@ -468,7 +469,7 @@ static int64_t ino_watch(vino_t *v, const char *guest, uint32_t mask) {
   }
   r = sys_resolve(guest, host, !(mask & IN_DONT_FOLLOW));
   if (r) return r;
-  if ((r = perm_watch(guest, mask))) return r;  // (the guest's read, as Linux's inode_permission asks)
+  if ((r = perm_watch_mapped(guest, mask, place[0] ? place : NULL))) return r;  // (the guest's read, as Linux's inode_permission asks)
   struct stat st;
   if ((mask & IN_DONT_FOLLOW) ? lstat(host, &st) : stat(host, &st)) return -2;
   if ((mask & IN_ONLYDIR) && !S_ISDIR(st.st_mode)) return -20;

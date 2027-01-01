@@ -13,6 +13,12 @@
 // what a call is judged as: its ids, its groups, its effective capabilities
 struct who { uint32_t u, g, n, groups[DKL_NGROUPS]; uint64_t caps; };
 static int has(const struct who *w, int cap) { return (int)((w->caps >> cap) & 1); }
+static int perm_stat(int dirfd, const char *path, int flags, struct lstat *l, int *special) {
+  int r = sys_stat_at(dirfd, path, flags, l, special);
+  if (!r && (!special || !*special)) idmap_stat_to_vfs(l);
+  return r;
+}
+static int mapped_owner(const struct lstat *l) { return l->uid != UINT32_MAX && l->gid != UINT32_MAX; }
 static int in_group(const struct who *w, uint32_t g) {
   if (w->g == g) return 1;
   for (uint32_t k = 0; k < w->n; k++) if (w->groups[k] == g) return 1;
@@ -37,11 +43,11 @@ static int may(const struct who *w, const struct lstat *l, int mask) {
   uint32_t m = l->mode;
   int have = (int)((w->u == l->uid ? m >> 6 : in_group(w, l->gid) ? m >> 3 : m) & 7), dir = S_ISDIR(m);
   if (!(mask & ~have)) return 0;
-  if (has(w, C_DAC_OVERRIDE) && (dir || !(mask & 1) || (m & 0111))) return 0;
-  if (has(w, C_DAC_READ_SEARCH) && !(mask & 2) && (dir || !(mask & 1))) return 0;
+  if (mapped_owner(l) && has(w, C_DAC_OVERRIDE) && (dir || !(mask & 1) || (m & 0111))) return 0;
+  if (mapped_owner(l) && has(w, C_DAC_READ_SEARCH) && !(mask & 2) && (dir || !(mask & 1))) return 0;
   return -13;
 }
-static int owner_or(const struct who *w, const struct lstat *l) { return w->u == l->uid || has(w, C_FOWNER); }
+static int owner_or(const struct who *w, const struct lstat *l) { return w->u == l->uid || (mapped_owner(l) && has(w, C_FOWNER)); }
 
 // Lookups found searchable, remembered: one word per entry, a hash of who looked (ids, groups, and whether
 // a capability searches for it) and the path gone through, mixed with the generation of owners, modes and
@@ -78,7 +84,7 @@ static int follow_ok(const struct who *w, int dirfd, char *p, size_t s, const st
   int sp, r;
   char c = p[s];
   p[s] = 0;
-  r = s ? sys_stat_at(dirfd, p, 0, &d, &sp) : dirfd == -100 ? sys_stat_at(-100, ".", 0, &d, &sp) : sys_stat_at(dirfd, "", 0x1000, &d, &sp);
+  r = s ? perm_stat(dirfd, p, 0, &d, &sp) : dirfd == -100 ? perm_stat(-100, ".", 0, &d, &sp) : perm_stat(dirfd, "", 0x1000, &d, &sp);
   p[s] = c;
   if (r || sp || dir_kind(&d) != 2 || d.uid == link->uid) return 0;
   return -13;
@@ -170,7 +176,7 @@ static int search_pass(const struct who *w, int dirfd, char *p, int follow) {
     uint64_t hd = fnv(fnv(h0, "\0dir", 4), p, s), hl = fnv(fnv(hd, "\0leaf", 5), p + s, n - s);
     if (cache && pc_get(hl, gen)) return 0;
     if (cache && lc_get(hl, gen, t)) return splice(p, n, s, t);
-    r = sys_stat_at(dirfd, p, 0x100, &l, &sp);
+    r = perm_stat(dirfd, p, 0x100, &l, &sp);
     if (r == -2 || r == -20 || (!r && !sp && !S_ISLNK(l.mode))) {  // (none there, or no link: it becomes one only by a symlink, a link or a rename)
       if (cache) pc_put(hl, gen, 1);
       return 0;
@@ -181,7 +187,7 @@ static int search_pass(const struct who *w, int dirfd, char *p, int follow) {
       struct lstat d;
       char c = p[s];
       p[s] = 0;
-      r = s ? sys_stat_at(dirfd, p, 0, &d, &sp) : dirfd == -100 ? sys_stat_at(-100, ".", 0, &d, &sp) : sys_stat_at(dirfd, "", 0x1000, &d, &sp);
+      r = s ? perm_stat(dirfd, p, 0, &d, &sp) : dirfd == -100 ? perm_stat(-100, ".", 0, &d, &sp) : perm_stat(dirfd, "", 0x1000, &d, &sp);
       p[s] = c;
       if (r || sp) return 0;
       kd = dir_kind(&d);
@@ -196,7 +202,7 @@ static int search_pass(const struct who *w, int dirfd, char *p, int follow) {
   int from = -1, kind = 0;  // the first prefix still to look at (-1: the start's own directory too); the kind of the last one looked at
   for (int k = ne - 1; cache && k >= -1 && from < 0; k--) if ((kind = pc_get(k < 0 ? h0 : hs[k], gen))) from = k + 1;
   if (from < 0) {
-    r = p[0] == '/' ? sys_stat_at(-100, "/", 0, &l, &sp) : dirfd == -100 ? sys_stat_at(-100, ".", 0, &l, &sp) : sys_stat_at(dirfd, "", 0x1000, &l, &sp);
+    r = p[0] == '/' ? perm_stat(-100, "/", 0, &l, &sp) : dirfd == -100 ? perm_stat(-100, ".", 0, &l, &sp) : perm_stat(dirfd, "", 0x1000, &l, &sp);
     if (r || sp || !S_ISDIR(l.mode)) return 0;
     if ((r = may(w, &l, 1))) return r;
     kind = dir_kind(&l);
@@ -208,7 +214,7 @@ static int search_pass(const struct who *w, int dirfd, char *p, int follow) {
     size_t s = ends[k];
     while (s > 0 && p[s - 1] != '/') s--;
     p[ends[k]] = 0;
-    r = sys_stat_at(dirfd, p, 0x100, &l, &sp);
+    r = perm_stat(dirfd, p, 0x100, &l, &sp);
     p[ends[k]] = '/';
     if (r || sp) return 0;
     if (S_ISLNK(l.mode)) return expand(dirfd, p, ends[k], s, NULL);
@@ -225,7 +231,7 @@ static int search_pass(const struct who *w, int dirfd, char *p, int follow) {
   uint64_t hl = cache ? fnv(fnv(ne ? hs[ne - 1] : h0, "\0leaf", 5), p + s, n - s) : 0;
   if (cache && pc_get(hl, gen)) return 0;
   if (cache && lc_get(hl, gen, t)) return splice(p, n, s, t);
-  if (sys_stat_at(dirfd, p, 0x100, &l, &sp) || sp) return 0;
+  if (perm_stat(dirfd, p, 0x100, &l, &sp) || sp) return 0;
   if (!S_ISLNK(l.mode)) {
     if (cache) pc_put(hl, gen, 1);
     return 0;
@@ -260,7 +266,7 @@ uint64_t perm_who(int real) {  // who a walk is searched as, hashed
 int perm_search(const char *dir, int real) {
   struct who w;
   struct lstat l;
-  int sp, r = sys_stat_at(-100, dir, 0x100, &l, &sp);
+  int sp, r = perm_stat(-100, dir, 0x100, &l, &sp);
   if (r || sp) return r;
   if (!S_ISDIR(l.mode)) return -20;
   who_now(&w, real);
@@ -271,11 +277,28 @@ int perm_link(const char *link, int real) {
   struct lstat l;
   char p[4096];
   int sp;
-  if (sys_stat_at(-100, link, 0x100, &l, &sp) || sp) return 0;
+  if (perm_stat(-100, link, 0x100, &l, &sp) || sp) return 0;
   who_now(&w, real);
   size_t s = strlcpy(p, link, sizeof p);
   while (s > 0 && p[s - 1] != '/') s--;
   return follow_ok(&w, -100, p, s, &l);
+}
+// A mount walk searches the logical parent, not the physical backing path's own mount.
+int perm_search_mapped(const char *dir, int real, const char *place) {
+  struct guest_idmap *old = sys_active_idmap;
+  sys_active_idmap = gm_idmap_path_get(place);
+  int r = perm_search(dir, real);
+  guest_idmap_put(sys_active_idmap);
+  sys_active_idmap = old;
+  return r;
+}
+int perm_link_mapped(const char *link, int real, const char *place) {
+  struct guest_idmap *old = sys_active_idmap;
+  sys_active_idmap = gm_idmap_path_get(place);
+  int r = perm_link(link, real);
+  guest_idmap_put(sys_active_idmap);
+  sys_active_idmap = old;
+  return r;
 }
 // whether call nr may change what is remembered above (an owner, a mode, a path, a link where there was none):
 // chmod, chown, rename, unlink and rmdir, symlink and link
@@ -287,30 +310,77 @@ static int parent_stat(int dirfd, const char *gp, struct lstat *l, int *sp) {
   if (n >= sizeof p) return -36;
   while (n > 1 && p[n - 1] == '/') p[--n] = 0;
   char *s = strrchr(p, '/');
-  if (!s) return dirfd == -100 ? sys_stat_at(-100, ".", 0, l, sp) : sys_stat_at(dirfd, "", 0x1000, l, sp);
-  if (s == p) return sys_stat_at(-100, "/", 0, l, sp);
+  if (!s) return dirfd == -100 ? perm_stat(-100, ".", 0, l, sp) : perm_stat(dirfd, "", 0x1000, l, sp);
+  if (s == p) return perm_stat(-100, "/", 0, l, sp);
   *s = 0;
-  return sys_stat_at(dirfd, p, 0, l, sp);
+  return perm_stat(dirfd, p, 0, l, sp);
 }
 // may_create: gp is not there yet (EEXIST the call's), its directory writable and searchable
-static int create_ok(const struct who *w, int dirfd, const char *gp) {
+static int create_ok(const struct who *w, int dirfd, const char *gp, int new_inode) {
   struct lstat l, d;
   int sp;
-  if (!sys_stat_at(dirfd, gp, 0x100, &l, &sp)) return 0;
+  if (!perm_stat(dirfd, gp, 0x100, &l, &sp)) return 0;
   if (parent_stat(dirfd, gp, &d, &sp) || sp) return 0;
+  if (sys_active_idmap && new_inode) {
+    uint32_t u = w->u, g = w->g;
+    int r = idmap_creator_ids(&u, &g);
+    if (r) return r;
+    if ((d.mode & S_ISGID) && d.gid == UINT32_MAX) return -75;
+  }
   return may(w, &d, 3);
+}
+// A pathname bind creates a new socket inode. Check the mapped parent and the creator's
+// representability before creating its host address; an existing name is EADDRINUSE.
+static int bind_permission(const char *path, struct socket_binding *binding) {
+  struct lstat l;
+  struct who w;
+  int sp, r = perm_stat(-100, path, 0x100, &l, &sp);
+  if (!r) return -98;
+  if (r != -2) return r;
+  if ((r = parent_stat(-100, path, &l, &sp))) return r;
+  if (sp) return -95;
+  if (!S_ISDIR(l.mode)) return -20;
+  who_now(&w, 0);
+  if ((r = may(&w, &l, 3))) return r;
+  uint32_t u = w.u, g = w.g;
+  if ((r = idmap_creator_ids(&u, &g))) return r;
+  if (l.mode & S_ISGID) {
+    g = guest_idmap_from_vfs(binding->idmap, l.gid, 1);
+    if (g == UINT32_MAX) return -75;
+  }
+  binding->uid = u;
+  binding->gid = g;
+  binding->parent_dev = l.dev;
+  binding->parent_ino = l.ino;
+  return 0;
+}
+int perm_bind_mapped(const char *path, struct socket_binding *binding) {
+  struct guest_idmap *old = sys_active_idmap;
+  sys_active_idmap = binding->idmap;
+  int r = bind_permission(path, binding);
+  sys_active_idmap = old;
+  return r;
 }
 // may_delete: gp's directory writable and searchable; in a sticky one, the file's owner, the directory's,
 // or CAP_FOWNER (EPERM). d (if given) gets the directory.
 static int delete_ok(const struct who *w, int dirfd, const char *gp, struct lstat *dir_out, struct lstat *l) {
   struct lstat d;
   int sp, r;
-  if (sys_stat_at(dirfd, gp, 0x100, l, &sp) || sp) return 1;  // (none there: the call's error)
+  if (perm_stat(dirfd, gp, 0x100, l, &sp) || sp) return 1;  // (none there: the call's error)
   if (parent_stat(dirfd, gp, &d, &sp) || sp) return 1;
   if (dir_out) *dir_out = d;
   if ((r = may(w, &d, 3))) return r;
   if ((d.mode & S_ISVTX) && w->u != l->uid && w->u != d.uid && !has(w, C_FOWNER)) return -1;
   return 0;
+}
+// An overlay entry and its visible parent can be in different physical directories.
+int perm_overlay_entry(const struct lstat *parent, const struct lstat *entry, int moving) {
+  struct who w;
+  who_now(&w, 0);
+  int r = may(&w, parent, 3);
+  if (r || !entry) return r;
+  if ((parent->mode & S_ISVTX) && w.u != entry->uid && w.u != parent->uid && !has(&w, C_FOWNER)) return -1;
+  return moving && S_ISDIR(entry->mode) ? may(&w, entry, 2) : 0;
 }
 // a hard link's source, as Linux's may_linkat with fs.protected_hardlinks (Docker's hosts have it): its
 // owner, CAP_FOWNER, or a plain file (no set-ID bit that runs) the caller may read and write
@@ -332,13 +402,17 @@ int64_t perm_gate(ctx_t *c) {
     default: return 0;
   }
   struct who w;
+  // The merged walk already searched every directory. Deletion and rename are judged against
+  // the visible directory in go_dispatch, under the same lock as the whiteout or replacement.
+  if (c->args->overlay && (nr == 35 || nr == 38 || nr == 276)) return 0;
   int access = nr == 48 || nr == 439;
   who_now(&w, access && !(nr == 439 && (x[3] & 0x200)));  // (access: the real ids, AT_EACCESS the fs ones)
   struct lstat l, d;
   int sp, r = 0;
   // the lookups: each directory searched, each link followed as protected_symlinks lets it (root's too)
   int fd_only = nr == 52 || nr == 55 || (nr == 54 && !c->args->path[1][0] && (x[4] & 0x1000));
-  switch (nr) {
+  // sys_chroot_path searched the merged ancestors. The physical parents may have other modes.
+  if (!c->args->on_overlay && !sys_active_idmap) switch (nr) {
     case 5: case 6: case 8: case 9: case 11: case 12: case 14: case 15: case 43:  // (the l- ones: the link's own)
       if (nr == 5 || nr == 6 || nr == 14 || nr == 15) {  // (setxattr's and removexattr's arguments first, as Linux copies them)
         char name[257];
@@ -361,15 +435,15 @@ int64_t perm_gate(ctx_t *c) {
   }
   if (r) return r;
   // root's usual capabilities (CHOWN, DAC_OVERRIDE, FOWNER, FSETID): nothing more to refuse
-  if (!access && (w.caps & 0x1b) == 0x1b) return 0;
+  if (!access && !sys_active_idmap && (w.caps & 0x1b) == 0x1b) return 0;
   switch (nr) {
-    case 33: case 34: return create_ok(&w, (int)x[0], c->args->path[1]);
-    case 36: return create_ok(&w, (int)x[1], c->args->path[2]);
+    case 33: case 34: return create_ok(&w, (int)x[0], c->args->path[1], 1);
+    case 36: return create_ok(&w, (int)x[1], c->args->path[2], 1);
     case 35: return (r = delete_ok(&w, (int)x[0], c->args->path[1], NULL, &l)) > 0 ? 0 : r;
     case 37: {  // linkat: the source as protected_hardlinks has it, then a new entry
-      if (sys_stat_at((int)x[0], c->args->path[1], (x[4] & 0x400) ? 0 : 0x100, &l, &sp) || sp) return 0;
-      if (!sys_stat_at((int)x[2], c->args->path[3], 0x100, &d, &sp)) return 0;  // (there already: EEXIST)
-      return (r = link_ok(&w, &l)) ? r : create_ok(&w, (int)x[2], c->args->path[3]);
+      if (perm_stat((int)x[0], c->args->path[1], (x[4] & 0x400) ? 0 : 0x100, &l, &sp) || sp) return 0;
+      if (!perm_stat((int)x[2], c->args->path[3], 0x100, &d, &sp)) return 0;  // (there already: EEXIST)
+      return (r = link_ok(&w, &l)) ? r : create_ok(&w, (int)x[2], c->args->path[3], 0);
     }
     case 38: case 276: {  // renameat: the old entry deleted, the new one made (or replaced); a directory
       // moved to another one, itself writable (its "..")
@@ -385,15 +459,15 @@ int64_t perm_gate(ctx_t *c) {
       return 0;
     }
     case 45:  // truncate: write
-      return sys_stat_at(-100, c->args->path[0], 0, &l, &sp) || sp || S_ISDIR(l.mode) ? 0 : may(&w, &l, 2);
+      return perm_stat(-100, c->args->path[0], 0, &l, &sp) || sp || S_ISDIR(l.mode) ? 0 : may(&w, &l, 2);
     case 48: case 439: {  // faccessat: R_OK, W_OK, X_OK as the ids access asks by (F_OK: the lookup only)
       int dfd = (int)x[0], fl = nr == 439 ? (int)x[3] : 0;
-      if (sys_stat_at(dfd, c->args->path[1], (fl & 0x100) | (fl & 0x1000), &l, &sp) || sp) return 0;
+      if (perm_stat(dfd, c->args->path[1], (fl & 0x100) | (fl & 0x1000), &l, &sp) || sp) return 0;
       return may(&w, &l, (int)x[2] & 7);
     }
     case 52: case 53: case 54: case 55: {  // chmod, chown: the owner's (CAP_FOWNER), chown's CAP_CHOWN's
       int dfd = (int)x[0];
-      if (fd_only ? sys_stat_at(dfd, "", 0x1000, &l, &sp) : sys_stat_at(dfd, c->args->path[1], nr == 54 ? (int)(x[4] & 0x100) : 0, &l, &sp)) return 0;
+      if (fd_only ? perm_stat(dfd, "", 0x1000, &l, &sp) : perm_stat(dfd, c->args->path[1], nr == 54 ? (int)(x[4] & 0x100) : 0, &l, &sp)) return 0;
       if (sp) return 0;
       if (nr == 52 || nr == 53) {
         if (!owner_or(&w, &l)) return -1;
@@ -412,9 +486,16 @@ int64_t perm_gate(ctx_t *c) {
       const char *gp = c->args->path[1];
       if (fl & 010000000) return 0;  // O_PATH: none
       int excl = (fl & 0300) == 0300;
-      r = sys_stat_at(dfd, gp, (fl & 0100000) || excl ? 0x100 : 0, &l, &sp);
-      if (r == -2 && (fl & 0100)) return create_ok(&w, dfd, gp);
+      r = perm_stat(dfd, gp, (fl & 0100000) || excl ? 0x100 : 0, &l, &sp);
+      if (r == -2 && (fl & 0100)) return create_ok(&w, dfd, gp, 1);
       if (r || sp || excl || S_ISLNK(l.mode)) return 0;  // (O_NOFOLLOW's link, O_EXCL's file: the call's errors)
+      if (sys_active_idmap && (fl & 020000000) && S_ISDIR(l.mode)) {
+        uint32_t u = w.u, g = w.g;
+        int e = idmap_creator_ids(&u, &g);
+        if (e) return e;
+        if ((l.mode & S_ISGID) && l.gid == UINT32_MAX) return -75;
+        return may(&w, &l, 3);
+      }
       int acc = fl & 3, mask = acc == 0 ? 4 : acc == 1 ? 2 : 6;
       if (fl & 01000) mask |= 2;
       if (S_ISDIR(l.mode) && (mask & 2)) return 0;  // (EISDIR, the call's)
@@ -423,7 +504,7 @@ int64_t perm_gate(ctx_t *c) {
     }
     case 88: {  // utimensat: now (both UTIME_NOW, or no times) the owner's or a writer's; other times the owner's
       int dfd = (int)x[0], fl = (int)x[3];
-      if (x[1] ? sys_stat_at(dfd, c->args->path[1], fl & 0x100, &l, &sp) : sys_stat_at(dfd, "", 0x1000, &l, &sp)) return 0;
+      if (x[1] ? perm_stat(dfd, c->args->path[1], fl & 0x100, &l, &sp) : perm_stat(dfd, "", 0x1000, &l, &sp)) return 0;
       if (sp || owner_or(&w, &l)) return 0;
       const int64_t *t = x[2] ? c->args->times : NULL;
       const int64_t now = (1l << 30) - 1, omit = (1l << 30) - 2;
@@ -440,22 +521,39 @@ int64_t perm_gate(ctx_t *c) {
 int perm_watch(const char *path, uint32_t mask) {
   struct who w;
   who_now(&w, 0);
-  int follow = !(mask & 0x02000000), sp, r = search_ok(&w, -100, path, follow);
-  if (r || (w.caps & 0x1b) == 0x1b) return r;
+  int follow = !(mask & 0x02000000), sp, r = sys_active_idmap ? 0 : search_ok(&w, -100, path, follow);
+  if (r || (!sys_active_idmap && (w.caps & 0x1b) == 0x1b)) return r;
   struct lstat l;
-  return sys_stat_at(-100, path, follow ? 0 : 0x100, &l, &sp) || sp ? 0 : may(&w, &l, 4);
+  return perm_stat(-100, path, follow ? 0 : 0x100, &l, &sp) || sp ? 0 : may(&w, &l, 4);
 }
 // connecting or sending to a socket by its file: the directories on the way searched, write permission on it
 int perm_connect(const char *path) {
   struct who w;
   who_now(&w, 0);
-  int sp, r = search_ok(&w, -100, path, 1);
+  int sp, r = sys_active_idmap ? 0 : search_ok(&w, -100, path, 1);
   if (r) return r;
   struct lstat l;
-  return sys_stat_at(-100, path, 0, &l, &sp) || sp ? 0 : may(&w, &l, 2);
+  return perm_stat(-100, path, 0, &l, &sp) || sp ? 0 : may(&w, &l, 2);
+}
+int perm_connect_mapped(const char *path, const char *place) {
+  struct guest_idmap *old = sys_active_idmap;
+  sys_active_idmap = gm_idmap_path_get(place);
+  int r = perm_connect(path);
+  guest_idmap_put(sys_active_idmap);
+  sys_active_idmap = old;
+  return r;
+}
+int perm_watch_mapped(const char *path, uint32_t mask, const char *place) {
+  struct guest_idmap *old = sys_active_idmap;
+  sys_active_idmap = gm_idmap_path_get(place);
+  int r = perm_watch(path, mask);
+  guest_idmap_put(sys_active_idmap);
+  sys_active_idmap = old;
+  return r;
 }
 // reading a file's user.* extended attribute: the caller's read permission on it (0 or -EACCES)
 int perm_read(const struct lstat *l) {
+  struct lstat visible = *l; idmap_stat_to_vfs(&visible); l = &visible;
   struct who w;
   who_now(&w, 0);
   return may(&w, l, 4);
@@ -465,6 +563,7 @@ int perm_read(const struct lstat *l) {
 // permission, as a name of no namespace), then commoncap's (security.capability CAP_SETFCAP's, another security.*
 // CAP_SYS_ADMIN's) and ntfs-3g's (system.ntfs_* the owner's or CAP_FOWNER's): 0, -EPERM or -EACCES
 int perm_xattr_write(const struct lstat *l, const char *name) {
+  struct lstat visible = *l; idmap_stat_to_vfs(&visible); l = &visible;
   struct who w;
   who_now(&w, 0);
   if (!strncmp(name, "security.", 9)) return has(&w, strcmp(name, "security.capability") ? 21 : 31) ? 0 : -1;
@@ -490,8 +589,17 @@ int perm_chdir(const char *path, int fd) {
   struct who w;
   who_now(&w, 0);
   struct lstat l;
-  int sp, r = path ? search_ok(&w, -100, path, 1) : 0;
+  int sp, r = path && !sys_active_idmap ? search_ok(&w, -100, path, 1) : 0;
   if (r) return r;
-  if (path ? sys_stat_at(-100, path, 0, &l, &sp) : sys_stat_at(fd, "", 0x1000, &l, &sp)) return 0;
+  if (path ? perm_stat(-100, path, 0, &l, &sp) : perm_stat(fd, "", 0x1000, &l, &sp)) return 0;
   return sp || !S_ISDIR(l.mode) ? 0 : may(&w, &l, 1);
+}
+
+int perm_chdir_mapped(const char *path, int fd, const char *place) {
+  struct guest_idmap *old = sys_active_idmap;
+  sys_active_idmap = fd >= 0 ? gm_idmap_fd_get(fd) : gm_idmap_path_get(place);
+  int r = perm_chdir(path, fd);
+  guest_idmap_put(sys_active_idmap);
+  sys_active_idmap = old;
+  return r;
 }

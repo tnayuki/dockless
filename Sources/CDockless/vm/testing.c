@@ -142,7 +142,7 @@ int64_t dkl_test_vm_syscall(vtask_t *t, int nr, uint64_t a0, uint64_t a1, uint64
   int (*was_proc)(const char *, char *, int, const char *) = dkl_proc_hook, (*was_fd)(int) = dkl_fd_hook, (*was_adopt)(const int *, int, int *) = dkl_adopt_hook;
   struct dkl_caps *was_caps = dkl_caps_cur;
   struct dkl_pflags *was_flags = dkl_pflags_cur;
-  self = t; dkl_mm = t->mm; dkl_ids_cur = &t->ids; dkl_pflags_cur = &t->proc->pflags; dkl_caps_cur = &t->caps; dkl_cwd = t->proc->cwd; dkl_gcwd = t->proc->gcwd; dkl_groot = t->proc->root;
+  self = t; dkl_mm = t->mm; dkl_ids_cur = &t->ids; dkl_pflags_cur = &t->proc->pflags; dkl_caps_cur = &t->caps; dkl_cwd = task_fs(t)->cwd; dkl_gcwd = task_fs(t)->gcwd; dkl_groot = task_fs(t)->root;
   void (*was_rights)(int, const char *, const int *, int, int) = dkl_rights_hook;
   dkl_proc_hook = vm_proc; dkl_fd_hook = vm_fd; dkl_adopt_hook = vm_adopt; dkl_rights_hook = peercred_rights;
   memset(t->ctx.x, 0, sizeof t->ctx.x);
@@ -153,7 +153,10 @@ int64_t dkl_test_vm_syscall(vtask_t *t, int nr, uint64_t a0, uint64_t a1, uint64
   dkl_proc_hook = was_proc; dkl_fd_hook = was_fd; dkl_adopt_hook = was_adopt; dkl_rights_hook = was_rights;
   return (int64_t)t->ctx.x[0];
 }
-void dkl_test_proc_set_cwd(proc_t *p, const char *host) { strlcpy(p->cwd, host, sizeof p->cwd); }
+void dkl_test_proc_set_cwd(proc_t *p, const char *host) {
+  strlcpy(p->cwd, host, sizeof p->cwd);
+  if (p->tasks) strlcpy(task_fs(p->tasks)->cwd, host, sizeof p->cwd);
+}
 uint64_t dkl_test_task_altstack(vtask_t *t) { return t->alt_sp; }
 uint64_t dkl_test_task_clear_tid(vtask_t *t) { return t->clear_tid; }
 int dkl_test_proc_nice(proc_t *p) { return p->tasks ? p->tasks->nice : 0; }  // (its first task's: each thread's own)
@@ -233,8 +236,10 @@ void dkl_test_proc_free(proc_t *p) {
   pthread_mutex_lock(&proc_lock);
   for (int i = 0; i < MAXVTIMERS; i++) if (vtimers[i].used && vtimers[i].p == p) vtimer_free(i);  // (they would fire at it)
   for (int i = 0; i < MAXPROC; i++) if (procs[i] == p) procs[i] = NULL;
-  for (vtask_t *t = p->tasks; t;) { vtask_t *n = t->next; seccomp_drop(t); free(t); t = n; }
+  for (vtask_t *t = p->tasks; t;) { vtask_t *n = t->next; seccomp_drop(t); guest_ns_lookup_done_locked(t); guest_namespaces_drop_locked(&t->namespaces); task_fs_drop(t); session_leave_locked(t); free(t); t = n; }
   if (p->files) files_put(p->files);
+  cg_namespace_put_locked(p->cg_namespace);
+  guest_pid_proc_drop_locked(p);
   pthread_mutex_unlock(&proc_lock);
   free(p->cmdline); free(p->environ);
   free(p);
@@ -244,6 +249,8 @@ vtask_t *dkl_test_task_new(proc_t *p, int tid) {
   t->tid = tid; t->proc = p; t->mm = p->mm;  // no host thread: kick() leaves it be
   t->has_vcpu = 1;  // as while it runs guest code (no backend state)
   pthread_mutex_lock(&proc_lock);
+  t->private_fs = p->tasks && p->tasks->private_fs ? guest_fs_get(p->tasks->private_fs) : guest_fs_copy(&p->fs);
+  if (!t->private_fs) { pthread_mutex_unlock(&proc_lock); free(t); return NULL; }
   t->next = p->tasks; p->tasks = t; p->ntasks++;
   pthread_mutex_unlock(&proc_lock);
   return t;

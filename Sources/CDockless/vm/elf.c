@@ -136,7 +136,13 @@ static int setup_depth(mm_t *m, const char *path, char **argv, char **envp, uint
   // interpreter nothing to open)
   int byfd = !depth && from_fd >= 0, name_goes = !depth && from_cloexec, r;
   int xflags = 1 | (!depth && from_nofollow ? 2 : 0);
-  if (byfd) r = sys_exec_open_fd(from_fd, &fd, &mode, &fu, &fg);
+  struct lstat meta = {0};
+  unsigned mount_flags = byfd ? gm_fd(from_fd, 0) : 0;
+  struct guest_idmap *mapping = byfd ? gm_idmap_fd_get(from_fd) : NULL;
+  if (byfd) {
+    r = mount_flags & GM_NOEXEC ? -EACCES : go_exec_fd(from_fd, &meta);
+    if (!r) r = sys_exec_open_fd(from_fd, &fd, &mode, &fu, &fg, meta.mode);
+  }
   else if (!depth && from_dir >= 0) {
     // the name looked up from the directory held itself, as Linux does (sys_exec_open_below); where it
     // cannot be (one of the image's directories, whose identity here is its path; a link, "..", a mount
@@ -144,27 +150,47 @@ static int setup_depth(mm_t *m, const char *path, char **argv, char **envp, uint
     // directory held before and after: one put in its place meanwhile is never where the program is
     // found (tried again; ENOENT if it stays so)
     const char *name = strchr(path + 8, '/');  // (path: /dev/fd/N/name)
-    r = name ? sys_exec_open_below(from_dir, name + 1, xflags & 2, &fd, &mode, &fu, &fg) : -EBADF;
+    r = !name ? -EBADF : gm_active() || gm_fd(from_dir, 1) ? 1 : sys_exec_open_below(from_dir, name + 1, xflags & 2, &fd, &mode, &fu, &fg);
     for (int tries = 0, by_path = r == 1; by_path && tries < 8; tries++) {
       char dir[4096], below[4096];
       if (sys_fd_guest(from_dir, dir, sizeof dir) < 0) { r = -EBADF; break; }  // (the place it was opened through)
-      if (sys_rooted()) { if ((r = sys_chroot_path(from_dir, name + 1, !(xflags & 2), 0, below))) break; }
+      if (sys_rooted() || gm_active() || gm_fd(from_dir, 1)) {
+        if ((r = sys_chroot_path(from_dir, name + 1, !(xflags & 2), 0, below))) break;
+        mount_flags = gm_flags(below);
+        guest_idmap_put(mapping);
+        mapping = gm_idmap_path_get(below);
+        if (gm_fd(from_dir, 1) && (int)gm_fd(from_dir, 1) != gm_id(dir)) { r = -116; break; }
+        if ((r = go_exec_path(below, &meta)) || (r = gm_path(dir, dir, 0))) break;
+      }
       else if (snprintf(below, sizeof below, "%s%s", strcmp(dir, "/") ? dir : "", name) >= (int)sizeof below) { r = -36; break; }
       if (!sys_same_file(from_dir, dir)) { r = -2; continue; }
-      if ((r = sys_exec_open(below, &fd, &mode, &fu, &fg, xflags))) break;
+      if ((r = sys_exec_open(below, &fd, &mode, &fu, &fg, meta.mode ? 0 : xflags))) break;
       if (sys_same_file(from_dir, dir)) break;
       sys_fd_close(fd);
       r = -2;
     }
     if (r == 1) r = -2;
   } else {
-    r = sys_rooted() ? sys_chroot_path(-100, path, !(xflags & 2), 0, at) : (int)(strlcpy(at, path, sizeof at) >= sizeof at) * -36;
-    if (!r) r = sys_exec_open(at, &fd, &mode, &fu, &fg, xflags);
+    r = (sys_rooted() || gm_active()) ? sys_chroot_path(-100, path, !(xflags & 2), 0, at) : (int)(strlcpy(at, path, sizeof at) >= sizeof at) * -36;
+    if (!r) { mount_flags = gm_flags(at); mapping = gm_idmap_path_get(at); r = go_exec_path(at, &meta); }
+    if (!r) r = sys_exec_open(at, &fd, &mode, &fu, &fg, meta.mode ? 0 : xflags);
   }
   int whole = !byfd && !(!depth && from_dir >= 0);  // (path the program's own, each directory on it searched)
   if (!depth) { from_fd = from_dir = -1; from_cloexec = from_nofollow = 0; }
-  if (r) return r;
-  if ((r = perm_exec(whole ? at : NULL, mode, fu, fg))) { sys_fd_close(fd); return r; }  // (the caller's x: sys/perm.c)
+  if (r) { guest_idmap_put(mapping); return r; }
+  mount_flags |= gm_fd(fd, 0);  // the retained mount of a procfs descriptor
+  if (!mapping) mapping = gm_idmap_fd_get(fd);  // reopen of a retained file descriptor
+  int idmapped = mapping != NULL;
+  if (meta.mode) {
+    // Separate metadata and payload cannot attest one another's set-ID bits or capabilities.
+    mount_flags |= GM_NOSUID;
+    mode = meta.mode; fu = meta.uid; fg = meta.gid;
+  }
+  fu = guest_idmap_to_vfs(mapping, fu, 0);
+  fg = guest_idmap_to_vfs(mapping, fg, 1);
+  guest_idmap_put(mapping);
+  // The mapped final ownership belongs to the logical mount; its ancestors were searched during the walk.
+  if ((r = perm_exec(whole && !meta.mode && !idmapped ? at : NULL, mode, fu, fg))) { sys_fd_close(fd); return r; }  // (the caller's x: sys/perm.c)
   if (exe_writers(fd)) { sys_fd_close(fd); return -26; }  // ETXTBSY: open for writing somewhere
   // a script: its interpreter, with the script's path in front of the arguments
   char head[256] = {0};
@@ -197,9 +223,10 @@ static int setup_depth(mm_t *m, const char *path, char **argv, char **envp, uint
   // setgid only with group execute, and neither once no_new_privs is set, nor for a tracee whose tracer
   // lacks CAP_SYS_PTRACE); the saved ids follow the
   // effective ones
-  int su = (mode & S_ISUID) != 0, sg = (mode & (S_ISGID | S_IXGRP)) == (S_ISGID | S_IXGRP);
+  int su = (mode & S_ISUID) != 0 && fu != UINT32_MAX;
+  int sg = (mode & (S_ISGID | S_IXGRP)) == (S_ISGID | S_IXGRP) && fg != UINT32_MAX;
   exec_setid = 0;
-  if (!m->x86 && (su || sg) && !ids->no_new_privs && !(self && self->pt.unsafe)) {
+  if (!m->x86 && !(mount_flags & GM_NOSUID) && (su || sg) && !ids->no_new_privs && !(self && self->pt.unsafe)) {
     if (su) ids->e_uid = fu;
     if (sg) ids->e_gid = fg;
     exec_setid = 1;
@@ -210,7 +237,9 @@ static int setup_depth(mm_t *m, const char *path, char **argv, char **envp, uint
   // takes settings from its environment); the capabilities the exec gives, its task's once it is done. A
   // program that needs more than the bounding set gives (effective ones) is not run, EPERM; one whose
   // capabilities raised its permitted set clears what a set-ID one clears
-  if (m->x86) memset(&exec_fc, 0, sizeof exec_fc);
+  // File capability root IDs also need mount/user namespace translation. Until that is supported,
+  // do not grant capabilities from an ID-mapped mount's backing inode.
+  if (m->x86 || idmapped || guest_userns_active() || (mount_flags & GM_NOSUID)) memset(&exec_fc, 0, sizeof exec_fc);
   else if ((r = sys_exec_fcaps(fd, &exec_fc))) { sys_fd_close(fd); return r; }
   struct dkl_caps nc = self ? self->caps : *sys_caps();  // (the bounding set kept)
   int how = ids_exec_caps_f(ids, &nc, &exec_fc);
@@ -230,7 +259,14 @@ static int setup_depth(mm_t *m, const char *path, char **argv, char **envp, uint
   }
   load_gnu_stack = -1;
   r = load_elf_fd(m, fd, compat ? 0x56555000 : m->x86 ? 0x555555554000ull : 0xAAAAAAAA0000ull, &exe, interp, sizeof interp);
-  sys_fd_close(fd);
+  // Keep the virtual image entry for /proc/<pid>/exe. Resolving its name to a
+  // host file would copy the executable into the upper layer even on a read.
+  if (!r && (vfd_is(fd) || memfd_seals(fd) >= 0)) {
+    m->execfile = malloc(sizeof *m->execfile);
+    if (!m->execfile) r = -ENOMEM;
+    else { *m->execfile = (struct exec_file){fd, 1}; fd = -1; }
+  }
+  if (fd >= 0) sys_fd_close(fd);
   if (r) return r;
   // the stack executable as Linux makes it: PT_GNU_STACK's X; without one, personality's READ_IMPLIES_EXEC
   if (load_gnu_stack == 1 || (load_gnu_stack < 0 && load_rie)) {
@@ -248,8 +284,9 @@ static int setup_depth(mm_t *m, const char *path, char **argv, char **envp, uint
   }
   *entry = exe.entry;
   if (interp[0]) {
-    if (sys_rooted() && (r = sys_chroot_path(-100, interp, 1, 0, at))) return r;
-    if ((r = load_elf(m, sys_rooted() ? at : interp, 0, &ld, NULL, 0))) return r;
+    int walk = sys_rooted() || gm_active();
+    if (walk && ((r = sys_chroot_path(-100, interp, 1, 0, at)) || (r = go_exec_path(at, &meta)))) return r;
+    if ((r = load_elf(m, walk ? at : interp, 0, &ld, NULL, 0))) return r;
     *entry = ld.entry;
   }
   int64_t vdso = vdso_map(m);  // (after the program and its interpreter, below them, as Linux places it)
@@ -276,7 +313,8 @@ static int setup_depth(mm_t *m, const char *path, char **argv, char **envp, uint
   uint64_t platform = PUSH(arch, strlen(arch) + 1);
   sp &= ~15ull;
   uint64_t aux[] = {3, exe.phdr, 4, compat ? sizeof(phdr32_t) : sizeof(phdr_t), 5, (uint64_t)exe.phnum, 6, PG, 7, interp[0] ? ld.bias : 0, 8, 0, 9, exe.entry,
-                    11, ids->r_uid, 12, ids->e_uid, 13, ids->r_gid, 14, ids->e_gid, 15, platform,
+                    11, guest_user_id_export(ids->r_uid, 0), 12, guest_user_id_export(ids->e_uid, 0),
+                    13, guest_user_id_export(ids->r_gid, 1), 14, guest_user_id_export(ids->e_gid, 1), 15, platform,
                     16, compat ? 0x078bfbff : m->x86 ? 6 : (1 << 0) | (1 << 1) | (1 << 3) | (1 << 4) | (1 << 5) | (1 << 6) | (1 << 7) | (1 << 8),
                     17, 100, 23, ids->e_uid != ids->r_uid || ids->e_gid != ids->r_gid || (how & 1), 25, rndp, 26, 0, 31, execfn,
                     33, (uint64_t)vdso, compat ? 32 : 1, compat ? vdso_vsyscall(m) : 0,  // AT_SYSINFO_EHDR; i386's AT_SYSINFO (else AT_IGNORE)

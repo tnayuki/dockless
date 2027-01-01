@@ -428,8 +428,16 @@ void sobj_truncate_st(const struct stat *stp, uint64_t size) {
 
 void sobj_truncate(int hfd, uint64_t size) { struct stat st; if (!sys_fd_fstat(hfd, &st)) sobj_truncate_st(&st, size); }
 
-void vma_hold(vma_t *v) { mapped_file_get(v->file); sobj_get(v->obj); }
-void vma_release(vma_t *v) { mapped_file_put(v->file); sobj_put(v->obj); }
+void vma_hold(vma_t *v) {
+  mapped_file_get(v->file);
+  sobj_get(v->obj);
+  gm_shared_get(v->shared_mount, !v->nowrite);
+}
+void vma_release(vma_t *v) {
+  mapped_file_put(v->file);
+  sobj_put(v->obj);
+  gm_shared_put(v->shared_mount, !v->nowrite);
+}
 
 // Four 4 KB tables to a RAM chunk. Leaf tables stay live until mm_put.
 uint64_t table_alloc(mm_t *m) {
