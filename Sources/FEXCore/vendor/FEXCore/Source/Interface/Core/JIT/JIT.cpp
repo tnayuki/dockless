@@ -882,6 +882,7 @@ CPUBackend::CompiledCode Arm64JITCore::EmitJITCode(uint64_t Entry, uint64_t Size
   JumpTargets.clear();
   CallReturnTargets.clear();
   PendingJumpThunks.clear();
+  PendingExitStubs.clear();
   JumpTargets.resize(IR->GetHeader()->BlockCount, {});
   Relocations.resize(PrevNumAllocations, FEXCore::CPU::Relocation::Default()); // Discard any relocations generated from a previous attempt
 
@@ -1018,107 +1019,20 @@ CPUBackend::CompiledCode Arm64JITCore::EmitJITCode(uint64_t Entry, uint64_t Size
   }
   PendingTargetLabel = nullptr;
 
-  ARMEmitter::ForwardLabel l_ExitLink;
-  for (auto& PendingJumpThunk : PendingJumpThunks) {
-    // Align as 64-bit atomics are used on the HostCode field.
-    Align(8);
-
-    ARMEmitter::ForwardLabel l_DoLink;
-    uint64_t ThunkAddress = GetCursorAddress<uint64_t>();
-    BindOrRestart(&PendingJumpThunk.Label);
-    b_OrRestart(&l_DoLink);
-    br(TMP1);
-    BindOrRestart(&l_DoLink);
-    ldr(TMP1, &l_ExitLink);
-    blr(TMP1);
-
-    // This is a ExitFunctionLinkData struct
-    BindOrRestart(&l_ExitLink);
-    dc64(0); // HostCode
-    if (PendingJumpThunk.PatchSiteAddress) {
-      // GuestRIP with an extra step
-      PlaceNamedSymbolLiteral(
-        InsertGuestPatchableRIPLiteral(PendingJumpThunk.GuestRIP, PendingJumpThunk.PatchSiteAddress, PendingJumpThunk.PatchSiteSize));
-    } else {
-      PlaceNamedSymbolLiteral(InsertGuestRIPLiteral(PendingJumpThunk.GuestRIP)); // GuestRIP
-    }
-    dc64(PendingJumpThunk.CallerAddress - ThunkAddress); // CallerOffset
-  }
-
-  BindOrRestart(&l_ExitLink);
-  PlaceNamedSymbolLiteral(InsertNamedSymbolLiteral(RelocNamedSymbolLiteral::NamedSymbol::SYMBOL_LITERAL_EXITFUNCTION_LINKER));
+  EmitExitStubs();
 
   // CodeSize not including the header or tail data.
   [[maybe_unused]] const uint64_t CodeOnlySize = GetCursorAddress<uint8_t*>() - CodeBegin;
 
-  // Add the JitCodeTail (written later)
-  Align(alignof(JITCodeTail));
-  const auto JITBlockTailLocation = GetCursorAddress<uint8_t*>();
-  CodeHeader->OffsetToBlockTail = JITBlockTailLocation - CodeData.BlockBegin;
-
-  JITCodeTail JITBlockTail {
-    .RIP = Entry,
-    .GuestSize = Size,
-    .SpinLockFutex = 0,
-    .SingleInst = SingleInst,
-  };
-
-  // Entries that live after the JITCodeTail.
-  // These entries correlate JIT code regions with guest RIP regions.
-  // Using these entries FEX is able to reconstruct the guest RIP accurately when an instruction cause a signal fault.
-  // Packed using two variable length integer entries to ensure the size isn't too large.
-  // These smaller sizes means that each entry is relative to each other instead of absolute offset from the start of the JIT block.
-  // When reconstructing the RIP, each entry must be walked linearly and accumulated with the previous entries.
-  // This is a trade-off between compression inside the JIT code space and execution time when reconstruction the RIP.
-  // RIP reconstruction when faulting is less likely so we are requiring the accumulation.
-  //
-  // struct {
-  //   // The Host PC offset from the previous entry.
-  //   FEXCore::Utils::vl64 HostPCOffset;
-  //   // How much to offset the RIP from the previous entry.
-  //   FEXCore::Utils::vl64 GuestRIPOffset;
-  // };
-
-  const auto JITRIPEntriesBegin = JITBlockTailLocation + sizeof(JITBlockTail);
-  auto JITRIPEntriesLocation = JITRIPEntriesBegin;
-
-  {
-    // Store the RIP entries.
-    JITBlockTail.NumberOfRIPEntries = DebugData->GuestOpcodes.size();
-    JITBlockTail.OffsetToRIPEntries = JITRIPEntriesBegin - JITBlockTailLocation;
-    uintptr_t CurrentRIPOffset = 0;
-    uint64_t CurrentPCOffset = 0;
-
-    for (size_t i = 0; i < DebugData->GuestOpcodes.size(); i++) {
-      const auto& GuestOpcode = DebugData->GuestOpcodes[i];
-      int64_t HostPCOffset = GuestOpcode.HostEntryOffset - CurrentPCOffset;
-      int64_t GuestRIPOffset = GuestOpcode.GuestEntryOffset - CurrentRIPOffset;
-
-      JITRIPEntriesLocation += FEXCore::Utils::vl64pair::Encode(JITRIPEntriesLocation, HostPCOffset, GuestRIPOffset);
-
-      CurrentPCOffset = GuestOpcode.HostEntryOffset;
-      CurrentRIPOffset = GuestOpcode.GuestEntryOffset;
-    }
-  }
-
-  SetCursorOffset(JITRIPEntriesLocation - CodeData.BlockBegin);
-  // Make sure code is 16B aligned on the tail.
-  // Can't use Align16B here as vl64pair can cause non-4byte alignment.
+  // dockless: no JITCodeTail. The engine keeps the guest RIPs in its own table, and a tail
+  // would only spread the code over more pages.
+  CodeHeader->OffsetToBlockTail = 0;
   Align(16);
 
   // Beginning of emission is guaranteed to be offset zero. So the code data size is just the current cursor offset.
   CodeData.Size = GetCursorOffset();
-
-  // Finalize and write block tail data
-  JITBlockTail.Size = CodeData.Size;
-  {
-    memcpy(JITBlockTailLocation, &JITBlockTail, sizeof(JITBlockTail));
-    SetCursorOffset(JITBlockTailLocation - CodeData.BlockBegin + offsetof(JITCodeTail, RIP));
-    PlaceNamedSymbolLiteral(InsertGuestRIPLiteral(JITBlockTail.RIP));
-
-    // Emitter buffer is no longer used, guard against misuse by setting to nullptr.
-    SetBuffer(nullptr, 0);
-  }
+  // Emitter buffer is no longer used, guard against misuse by setting to nullptr.
+  SetBuffer(nullptr, 0);
 
   // Migrate the compile output from temporary storage to the actual CodeBuffer.
   {

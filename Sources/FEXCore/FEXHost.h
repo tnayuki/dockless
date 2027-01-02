@@ -34,6 +34,7 @@ struct fex_thread {
   fex_ldt *ldt = nullptr;
   U watch_seq = 0;
   bool active = false;
+  bool changed = false; // its code failed a check: compile what is there now
   // Single step: this task looks up in a set of its own, holding one block of one instruction (host.cpp, step).
   bool step = false, once = false; // once: for the one instruction, whatever fex_step asks
   int event = 0;                   // fex_event's

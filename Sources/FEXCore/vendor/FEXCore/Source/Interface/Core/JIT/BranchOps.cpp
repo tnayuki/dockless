@@ -45,6 +45,38 @@ DEF_OP(CallbackReturn) {
   ret();
 }
 
+// The stubs of a translation's direct exits, after all of its code: they run
+// until linked, or for a far target, and would spread what runs over more cache lines.
+void Arm64JITCore::EmitExitStubs() {
+  for (auto& Stub : PendingExitStubs) {
+    ARMEmitter::ForwardLabel GuestRIP, HostLow;
+    // HostLow holds the low half of a far target or of the dispatcher's loop
+    // top. The engine fills it and finds it through this first LDR.
+    BindOrRestart(&Stub.Label);
+    ldr(TMP2.W(), &HostLow);
+    movk(TMP2, Core::GuestRuntimeBase >> 32, 32);
+    ldr(TMP3, &GuestRIP);
+    br(TMP2);
+    if (Stub.RIP <= Entry) {
+      BindOrRestart(&Stub.Slow);
+      ldr(TMP3, &GuestRIP);
+      ldr(TMP2, STATE, offsetof(FEXCore::Core::CpuStateFrame, Pointers.DispatcherLoopTop));
+      br(TMP2);
+    }
+    BindOrRestart(&GuestRIP);
+    if (!Stub.IsAbsolute) {
+      Relocation Lit = Relocation::Default();
+      Lit.GuestRIP.Header = {.Offset = GetCursorOffset(), .Type = RelocationTypes::RELOC_GUEST_RIP_LITERAL};
+      Lit.GuestRIP.GuestRIP = Stub.RIP;
+      Relocations.emplace_back(Lit);
+    }
+    dc64(Stub.RIP);
+    BindOrRestart(&HostLow);
+    dc32(0);
+  }
+  PendingExitStubs.clear();
+}
+
 DEF_OP(ExitFunction) {
   auto Op = IROp->C<IR::IROp_ExitFunction>();
 
@@ -61,42 +93,20 @@ DEF_OP(ExitFunction) {
     // An entry point offset moves with the block (docs/x86.md); an absolute constant does not.
     bool IsAbsolute = IsInlineConstant(Op->NewRIP, &NewRIP);
     bool IsInlineRIP = IsAbsolute || IsInlineEntrypointOffset(Op->NewRIP, &NewRIP);
-    ARMEmitter::ForwardLabel l_ExitLink;
     if (IsInlineRIP) {
-      ARMEmitter::ForwardLabel Slow;
+      auto& Stub = PendingExitStubs.emplace_back();
+      Stub.RIP = NewRIP;
+      Stub.IsAbsolute = IsAbsolute;
       // A cycle of direct exits must include a non-increasing RIP.
       // Keep NZCV live and take the ordinary miss path for a pending poll.
       if (NewRIP <= Entry) {
         ldr(TMP1, STATE, Core::GuestPollOffset);
-        cbnz_OrRestart(ARMEmitter::Size::i64Bit, TMP1, &Slow);
+        cbnz_OrRestart(ARMEmitter::Size::i64Bit, TMP1, &Stub.Slow);
       }
-      // B .+4 until linked. A target within B imm26 reach replaces it; a
-      // farther one goes in l_ExitHost instead, which otherwise holds the
-      // low half of the dispatcher's loop top. The engine fills it and
-      // finds it through the LDR that follows the B.
-      ARMEmitter::ForwardLabel l_ExitHost;
+      // B to the exit's stub until linked. A target within B imm26 reach
+      // replaces it; a farther one goes in the stub's HostLow instead.
       DebugData->DirectExits.push_back({NewRIP, GetCursorOffset()});
-      dc32(0x14000001);
-      ldr(TMP2.W(), &l_ExitHost);
-      movk(TMP2, Core::GuestRuntimeBase >> 32, 32);
-      ldr(TMP3, &l_ExitLink);
-      br(TMP2);
-      if (NewRIP <= Entry) {
-        BindOrRestart(&Slow);
-        ldr(TMP3, &l_ExitLink);
-        ldr(TMP2, STATE, offsetof(FEXCore::Core::CpuStateFrame, Pointers.DispatcherLoopTop));
-        br(TMP2);
-      }
-      BindOrRestart(&l_ExitLink);
-      if (!IsAbsolute) {
-        Relocation Lit = Relocation::Default();
-        Lit.GuestRIP.Header = {.Offset = GetCursorOffset(), .Type = RelocationTypes::RELOC_GUEST_RIP_LITERAL};
-        Lit.GuestRIP.GuestRIP = NewRIP;
-        Relocations.emplace_back(Lit);
-      }
-      dc64(NewRIP);
-      BindOrRestart(&l_ExitHost);
-      dc32(0);
+      b_OrRestart(&Stub.Label);
       return;
     }
     // Give each indirect exit its own predictable branch sites.

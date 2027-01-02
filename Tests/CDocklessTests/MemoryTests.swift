@@ -859,6 +859,38 @@ extension Engine {
             for pc in callers { #expect(dkl_test_x86_branch(m, pc, dst) == replacement) }
         }
 
+        // Another address space with the same code gets what a block leads to along with it.
+        @Test func x86PublishesAhead() throws {
+            let src: UInt64 = 0x2300_0000
+            let loop = src + 0x40
+            func space() throws -> OpaquePointer {
+                let m = mm_new()!
+                try #require(vm_mmap(m, src, 4096, rw, anonPrivate | 0x10, -1, 0) == Int64(src))
+                // call +0x3b (the loop), ret; at 0x40 dec ecx, jnz loop, ret
+                for (i, byte) in ([0xe8, 0x3b, 0, 0, 0, 0xc3] as [UInt8]).enumerated() { poke(m, src + UInt64(i), byte) }
+                for (i, byte) in ([0xff, 0xc9, 0x75, 0xfc, 0xc3] as [UInt8]).enumerated() { poke(m, loop + UInt64(i), byte) }
+                try #require(vm_mprotect(m, src, 4096, 5) == 0)
+                return m
+            }
+            var entry: UInt64 = 0
+            var frame: UInt64 = 0
+            let first = try space()
+            defer { mm_put(first) }
+            try #require(dkl_test_x86_compile(first, src, &entry, &frame) == 0 && entry != 0)
+            #expect(dkl_test_x86_branch(first, src, loop) == 0)
+            try #require(dkl_test_x86_compile(first, loop, &entry, &frame) == 0 && entry != 0)
+            #expect(dkl_test_x86_branch(first, loop, loop) == entry)
+            let second = try space()
+            defer { mm_put(second) }
+            try #require(dkl_test_x86_compile(second, src, &entry, &frame) == 0 && entry != 0)
+            let ahead = dkl_test_x86_branch(second, src, loop)
+            #expect(ahead != 0 && ahead != UInt64.max)
+            #expect(dkl_test_x86_branch(second, loop, loop) == ahead)
+            // A change to the page retires it with the rest.
+            #expect(vm_mprotect(second, src, 4096, rw) == 0)
+            #expect(dkl_test_x86_branch(second, src, loop) == UInt64.max)
+        }
+
         // After a fork, a write to a data page beside the code copies their whole chunk. The child
         // may then write the old frame, which the compiler running unlocked still reads.
         @Test func x86CompileDropsAMovedFrame() throws {

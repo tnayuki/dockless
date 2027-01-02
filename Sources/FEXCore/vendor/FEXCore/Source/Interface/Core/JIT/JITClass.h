@@ -378,6 +378,15 @@ private:
     }
   }
 
+  // dockless: the direct exits whose stubs follow the code
+  struct PendingExitStub {
+    uint64_t RIP;
+    bool IsAbsolute;
+    ARMEmitter::ForwardLabel Label, Slow;
+  };
+  fextl::vector<PendingExitStub> PendingExitStubs;
+  void EmitExitStubs();
+
   // Restart helpers
   template<ARMEmitter::IsLabel T>
   void bl_OrRestart(T* Label) {

@@ -6,8 +6,9 @@ SwiftPM compiles this fork for Apple Silicon. The C interface shared by
 
 The source under `vendor/` comes from [FEX-2612](https://github.com/FEX-Emu/FEX/tree/76adaa0f69d5534cd4d6978983d3a165ae39242c)
 (`76adaa0f69d5534cd4d6978983d3a165ae39242c`). [vendor.sh](../../scripts/fex/vendor.sh)
-applies `musl-libcxx.patch`, `safepoints.patch` and `fex-darwin.patch` from that script's
-directory, in order. [host-features.py](../../scripts/fex/host-features.py) extracts
+applies the patches beside it: `musl-libcxx`, `safepoints`, `fex-darwin`, `tsc` (`PR_SET_TSC`),
+`movable` (translations that can be moved) and `exit-stubs` (their exits' stubs after the code), in
+that order. [host-features.py](../../scripts/fex/host-features.py) extracts
 the register decoder and JIT feature mapping from FEX's Source/Common/HostFeatures
 into DarwinFeatures.h and DarwinFeatures.cpp. The bridge supplies HVF register
 values directly, so Linux probes and command-line overrides are omitted.

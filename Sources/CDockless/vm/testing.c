@@ -318,11 +318,11 @@ uint64_t dkl_test_x86_branch(mm_t *m, uint64_t from, uint64_t to) {
   if (!site) return UINT64_MAX;
   uint32_t insn = published(m, site);
   if (insn >> 26 != 5) return UINT64_MAX;
-  int32_t offset = (int32_t)(insn << 6) >> 4;
-  if (offset != 4) return site + offset;
-  // B .+4: the LDR w1 after it names the literal, the dispatcher's or a far target's low half.
-  uint32_t ldr = published(m, site + 4);
-  if ((ldr & 0xff00001f) != 0x18000001) return UINT64_MAX;
-  uint64_t target = FEX_BASE | published(m, site + 4 + (uint64_t)((int64_t)((int32_t)(ldr << 8) >> 11)));
+  uint64_t dest = site + (uint64_t)(int64_t)((int32_t)(insn << 6) >> 4);
+  // The exit's stub begins with an LDR w1, which no translation does. It names the literal, the
+  // dispatcher's or a far target's low half.
+  uint32_t ldr = published(m, dest);
+  if ((ldr & 0xff00001f) != 0x18000001) return dest;
+  uint64_t target = FEX_BASE | published(m, dest + (uint64_t)((int64_t)((int32_t)(ldr << 8) >> 11)));
   return target < FEX_BASE + 0x40000 ? 0 : target;
 }

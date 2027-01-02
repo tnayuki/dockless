@@ -191,22 +191,35 @@ struct Calls final : FEXCore::HLE::SyscallHandler {
   }
 };
 
-// A direct exit's B and the literal its far link goes through.
+// A direct exit's B, the stub it takes until linked and the literal its far
+// link goes through.
 struct Site {
-  U site, literal;
+  U site, stub, literal;
   bool operator==(const Site &) const = default;
 };
 struct Exit { U rip; Site at; };
 
-// The literal named by the LDR w1 after an exit's B, as an offset into the
-// block, or 0 if the code is not laid out as ExitFunction emits it.
+// The stub that an unlinked exit's B names, as an offset into the block, or 0
+// if it is no such branch.
+static U exit_stub(std::span<const uint8_t> arm, U site) {
+  uint32_t insn;
+  if (site % 4 || site + 4 > arm.size()) return 0;
+  memcpy(&insn, arm.data() + site, 4);
+  if ((insn & 0xfe000000) != 0x14000000) return 0; // B, forward
+  U stub = site + U(insn & 0x01ffffff) * 4;
+  return stub != site && stub + 4 <= arm.size() ? stub : 0;
+}
+
+// The literal named by the LDR w1 that begins the stub, or 0 if the code is
+// not laid out as EmitExitStubs has it.
 static U exit_literal(std::span<const uint8_t> arm, U site) {
   uint32_t insn;
-  if (site + 8 > arm.size()) return 0;
-  memcpy(&insn, arm.data() + site + 4, 4);
+  U stub = exit_stub(arm, site);
+  if (!stub) return 0;
+  memcpy(&insn, arm.data() + stub, 4);
   if ((insn & 0xff00001f) != 0x18000001) return 0;
   int64_t offset = int64_t(insn << 8) >> 11; // imm19 * 4
-  U literal = site + 4 + offset;
+  U literal = stub + offset;
   return offset > 0 && literal + 4 <= arm.size() ? literal : 0;
 }
 static bool exits_valid(std::span<const uint8_t> arm, std::span<const FEXCore::Core::DebugData::DirectExit> exits) {
@@ -313,11 +326,11 @@ struct fex_context {
     return 0x14000000u | (((target - site) >> 2) & 0x03ffffffu);
   }
   bool near(U site, U target) const { return !far && target - site + reach < 2 * reach; }
-  // An exit's B and literal: B to a target within reach, or B .+4 and the
+  // An exit's B and literal: B to a target within reach, or to the stub and the
   // literal naming a farther target or (target 0) the dispatcher.
-  std::pair<uint32_t, uint32_t> encode(U site, U target) const {
-    if (target && near(site, target)) return {branch(site, target), loop_top};
-    return {branch(site, site + 4), target ? uint32_t(target) : loop_top};
+  std::pair<uint32_t, uint32_t> encode(const Site &at, U target) const {
+    if (target && near(at.site, target)) return {branch(at.site, target), loop_top};
+    return {branch(at.site, at.stub), target ? uint32_t(target) : loop_top};
   }
   uint32_t *word(U va) {
     U off = va % chunk;
@@ -327,7 +340,7 @@ struct fex_context {
   // Link an exit to target, or unlink it (target 0). Either way the old
   // destination stays valid for a task that has already read it.
   void link(Site at, U target) {
-    auto [insn, literal] = encode(at.site, target);
+    auto [insn, literal] = encode(at, target);
     __atomic_store_n(word(at.literal), literal, __ATOMIC_RELEASE);
     auto dest = word(at.site);
     if (__atomic_load_n(dest, __ATOMIC_RELAXED) == insn) return;
@@ -776,31 +789,36 @@ void fex_invalidate(fex_context *c, U begin, U end) {
 struct Translation {
   U pc, end, entry, low;
   bool compat, movable;
+  int checks; // how the code checks its bytes (code_checks)
   std::vector<uint8_t> input, arm;
   std::vector<FEXCore::Core::DebugData::DirectExit> exits;
   std::vector<FEXCore::Core::DebugDataGuestOpcode> ops;
   std::vector<disk::Reloc> relocs;
   disk::Entry view() const { return {pc, end, entry, low, compat, movable, input, arm, exits, ops, relocs}; }
 };
+// How a translation from this page checks its source as it runs: not at all, each group of
+// instructions, or those after its first store (a watched page). One cannot stand for another.
+static int code_checks() { return !decoding.writable ? 0 : decoding.watched ? 2 : 1; }
 struct TranslationSlot {
   std::unique_ptr<Translation> block;
-  static constexpr size_t count = 16384, lock_count = 64;
+  // Half for code in read-only pages, half for what JIT compilers write.
+  static constexpr size_t half = 16384, count = 2 * half, lock_count = 64;
   // Never destroyed: guest tasks still compiling when the engine calls exit()
   // keep using them while static destructors run.
   static TranslationSlot *const slots;
   static std::mutex *const locks;
   std::mutex &mutex() { return locks[(this - slots) % lock_count]; }
-  static TranslationSlot &at(U key) { return slots[key % count]; }
+  static TranslationSlot &at(U key, int checks) { return slots[key % half + (checks ? half : 0)]; }
   // Keep the first block in each slot. An executable larger than the
   // cache would otherwise evict its own startup code on every launch.
   const Translation *get() {
     std::lock_guard guard(mutex());
     return block.get();
   }
-  void save(const disk::Entry &e) {
+  void save(const disk::Entry &e, int checks) {
     if (e.arm.size() + e.input.size() + e.exits.size_bytes() + e.ops.size_bytes() + e.relocs.size_bytes() > 2048) return;
     auto copy = std::unique_ptr<Translation>(new Translation{
-      e.pc, e.end, e.entry, e.low, e.compat, e.movable, {e.input.begin(), e.input.end()}, {e.arm.begin(), e.arm.end()},
+      e.pc, e.end, e.entry, e.low, e.compat, e.movable, checks, {e.input.begin(), e.input.end()}, {e.arm.begin(), e.arm.end()},
       {e.exits.begin(), e.exits.end()}, {e.ops.begin(), e.ops.end()}, {e.relocs.begin(), e.relocs.end()}});
     std::lock_guard guard(mutex());
     if (!block) block.swap(copy);
@@ -810,10 +828,19 @@ struct TranslationSlot {
 TranslationSlot *const TranslationSlot::slots = new TranslationSlot[TranslationSlot::count];
 std::mutex *const TranslationSlot::locks = new std::mutex[TranslationSlot::lock_count];
 
-// Only a decode confined to one non-writable page is checked by its bytes alone.
+// Only a decode confined to one page is checked by its bytes alone.
 static bool stable_source(U end) {
   auto &d = decoding;
-  return !d.crossed && !d.writable && d.low < d.high && end <= d.base + page;
+  return !d.crossed && d.low < d.high && end <= d.base + page;
+}
+
+// Whether code a JIT compiler wrote has been compiled before, by its content key. Most of it never
+// is again, and making it movable costs padding in the code it runs, so only what returns is kept:
+// for .NET the stubs every method has, half of its blocks.
+static bool seen_before(U key) {
+  static constexpr size_t size = 32768;
+  static std::atomic<U> *const seen = new std::atomic<U>[size]{};
+  return seen[key % size].exchange(key, std::memory_order_relaxed) == key;
 }
 
 // DOCKLESS_X86_CACHE=verify: a translation found on disk, compiled again.
@@ -878,14 +905,15 @@ static bool movable_relocs(const fextl::vector<FEXCore::CPU::Relocation> *in, st
   return true;
 }
 
-// The offset of the RIP literal a direct exit loads after its B, LDR w, MOVK: 0 if not laid out so.
+// The offset of the RIP literal a direct exit's stub loads after its LDR w, MOVK: 0 if not laid out so.
 static U exit_rip_literal(std::span<const uint8_t> arm, U site) {
   uint32_t insn;
-  if (site + 16 > arm.size()) return 0;
-  memcpy(&insn, arm.data() + site + 12, 4);
+  U stub = exit_stub(arm, site), load = stub + 8;
+  if (!stub || load + 4 > arm.size()) return 0;
+  memcpy(&insn, arm.data() + load, 4);
   if ((insn & 0xff000000) != 0x58000000) return 0;  // LDR Xt, literal
   int64_t offset = int64_t(insn << 8) >> 11;
-  U literal = site + 12 + offset;
+  U literal = load + offset;
   return offset > 0 && literal + 8 <= arm.size() ? literal : 0;
 }
 
@@ -991,12 +1019,19 @@ static int open_source(fex_context *c, fex_thread *t, U pc) {
     int watch = fex_watch(c->space, pc, &t->watch_seq);
     if (watch < 0) return 0;
     decoding.watched = watch != 0;
+    // Nothing tells when such a page changes. Decode a copy, so that the instructions, the bytes their
+    // checks compare and the source kept with the translation are the same; the checks compare the page.
+    if (!watch) {
+      static thread_local uint8_t copy[page];
+      memcpy(copy, decoding.bytes, page);
+      decoding.bytes = copy;
+    }
   }
   return 1;
 }
 
 // Compile the opened pc, at most so many instructions (0: a whole block).
-static Compiled compile_unlocked(fex_context *c, fex_thread *t, U pc, U most, pthread_mutex_t *lock) {
+static Compiled compile_unlocked(fex_context *c, fex_thread *t, U pc, U most, bool movable, pthread_mutex_t *lock) {
   // Other tasks keep running, faulting and changing mappings meanwhile.
   // Anything that overlaps the pages read discards this result.
   Pending pending{{decoding.base}};
@@ -1005,8 +1040,8 @@ static Compiled compile_unlocked(fex_context *c, fex_thread *t, U pc, U most, pt
   decoding.lock = lock;
   if (lock) pthread_mutex_unlock(lock);
   if (fex_test_compiling) fex_test_compiling(c->space);
-  // Only a whole block of a read-only page is kept for other addresses.
-  auto out = compile(c, t, pc, most, !most && !decoding.writable);
+  // Only a whole block is kept for other addresses.
+  auto out = compile(c, t, pc, most, !most && movable);
   if (lock) pthread_mutex_lock(lock);
   decoding.lock = nullptr;
   decoding.pending = nullptr;
@@ -1022,7 +1057,7 @@ static int step(fex_thread *t, regs_t *r, pthread_mutex_t *lock) {
   U pc = t->cpu().rip;
   int open = open_source(c, t, pc);
   if (open <= 0) return open ? 11 : 0;
-  auto out = compile_unlocked(c, t, pc, 1, lock);
+  auto out = compile_unlocked(c, t, pc, 1, false, lock);
   decoding = {};
   if (out.error) return out.error;
   if (out.stale) return 0; // retry from RIP
@@ -1035,9 +1070,7 @@ static int step(fex_thread *t, regs_t *r, pthread_mutex_t *lock) {
   static_assert(offsetof(Frame, State) == 0 && sizeof head == 16);
   if (sizeof head + out.arm.size() > chunk) return 4;
   for (auto &e : out.debug->DirectExits) {
-    auto [insn, low] = c->encode(e.HostOffset, 0);
-    memcpy(out.arm.data() + e.HostOffset, &insn, sizeof insn);
-    memcpy(out.arm.data() + exit_literal(out.arm, e.HostOffset), &low, sizeof low);
+    memcpy(out.arm.data() + exit_literal(out.arm, e.HostOffset), &c->loop_top, sizeof c->loop_top);
   }
   out.arm.insert(out.arm.begin(), reinterpret_cast<const uint8_t *>(head), reinterpret_cast<const uint8_t *>(head + 4));
   U dest = c->step_code(t);
@@ -1050,70 +1083,167 @@ static int step(fex_thread *t, regs_t *r, pthread_mutex_t *lock) {
   return 0;
 }
 
+// A translation another address space, run or address made, ready to publish at pc.
+struct Cached {
+  U pc;
+  disk::Entry entry{};
+  Moved moved;
+  bool reused = false, on_disk = false; // from the process-wide cache, or a segment
+  bool returned = false;                // where a call returns: an indirect branch, through the lookup table
+};
+
+// One for the bytes now at pc, on the page that is open. Keyed by content: the same bytes at the same page
+// offset, wherever the page is mapped.
+static bool find_cached(fex_context *c, U pc, int checks, Cached &out) {
+  U key = disk::content_key(c->compat, pc, decoding.bytes) + checks;
+  auto &slot = TranslationSlot::at(key, checks);
+  const Translation *saved = slot.get();
+  out.pc = pc;
+  if (saved && saved->compat == c->compat && saved->checks == checks &&
+      (saved->pc == pc || (saved->movable && !c->compat && ((saved->pc ^ pc) & (page - 1)) == 0)) &&
+      !memcmp(saved->input.data(), decoding.bytes + saved->low, saved->input.size())) {
+    out.entry = saved->view();
+    out.reused = true;
+  } else if (!checks && disk::find(key, c->compat, pc, decoding.bytes, out.entry) &&
+             exits_valid(out.entry.arm, out.entry.exits)) {
+    out.on_disk = true;
+  } else {
+    return false;
+  }
+  // (a breakpoint: where it would end here, not where it was compiled)
+  if (!relocate(out.entry, pc, out.moved) || c->cut(pc, out.moved.end)) return false;
+  if (out.on_disk && !saved && disk::mode() != disk::verify) slot.save(out.entry, checks);
+  return true;
+}
+
+// The cached translations that a block leads to on the open page, and that those do: by a direct exit, or at its
+// end, where a call returns. The program is about to run most of them, and each found here saves it a miss, an
+// exit to the engine.
+static void find_ahead(fex_context *c, int checks, U root, U end,
+                       std::span<const FEXCore::Core::DebugData::DirectExit> exits, std::vector<Cached> &found) {
+  constexpr size_t most = 32;
+  if (disk::mode() == disk::verify) return;
+  auto add = [&](U pc, bool returned) {
+    if (auto f = std::find_if(found.begin(), found.end(), [&](auto &f) { return f.pc == pc; }); f != found.end()) {
+      f->returned |= returned;
+      return;
+    }
+    if (found.size() >= most || pc == root || pc - decoding.base >= page || c->blocks.contains(pc) ||
+        std::binary_search(c->breaks.begin(), c->breaks.end(), pc))
+      return;
+    Cached next;
+    next.returned = returned;
+    if (find_cached(c, pc, checks, next)) found.push_back(std::move(next));
+  };
+  static_assert(std::is_nothrow_move_constructible_v<Cached>); // exits may be found[0]'s
+  size_t at = found.size();
+  for (auto &exit : exits) add(exit.GuestRIP, false);
+  add(end, true);
+  for (; at < found.size(); at++) {
+    auto from = found[at].moved.exits; // (found grows)
+    U after = found[at].moved.end;
+    for (auto &exit : from) add(exit.GuestRIP, false);
+    add(after, true);
+  }
+}
+
+// Put a translation in the arena. False if it has to be reset first, and waits for the other tasks.
+static bool publish(fex_context *c, U pc, U end, U offset, std::span<uint8_t> arm,
+                    std::span<const FEXCore::Core::DebugData::DirectExit> exits,
+                    std::span<const FEXCore::Core::DebugDataGuestOpcode> ops) {
+  // Even a single block larger than the test threshold can make progress.
+  U limit = c->stress ? 64 * 1024 : arena;
+  if (c->next_code != code && c->next_code - code + arm.size() > limit) {
+    c->reset();
+    if (c->draining) return false; // retry from RIP after the last task leaves
+  }
+  U dest = c->next_code;
+  U target = dest + offset;
+  auto &block = c->blocks.emplace(pc, Block{target, end, {}}).first->second;
+  c->index(pc, end, true);
+  // Resolve backward and self links in the private copy. No other vCPU
+  // can enter this block until publication and cache maintenance finish.
+  for (auto [rip, off] : exits) {
+    U literal = exit_literal(arm, off);
+    Site at{dest + off, dest + exit_stub(arm, off), dest + literal};
+    block.exits.push_back({rip, at});
+    auto to = c->blocks.find(rip);
+    auto [insn, low] = c->encode(at, to != c->blocks.end() ? to->second.entry : 0);
+    memcpy(arm.data() + off, &insn, sizeof insn);
+    memcpy(arm.data() + literal, &low, sizeof low);
+  }
+  c->publish(dest, arm.data(), arm.size(), PROT_READ | PROT_EXEC);
+  c->next_code += arm.size();
+  for (auto &op : ops)
+    c->fault_pc.push_back({dest + op.HostEntryOffset, pc + op.GuestEntryOffset});
+  if (auto in = c->incoming.find(pc); in != c->incoming.end())
+    for (Site at : in->second) c->link(at, target);
+  for (auto [rip, at] : block.exits) c->incoming[rip].push_back(at);
+  return true;
+}
+
 static int lookup(fex_thread *t, regs_t *r, pthread_mutex_t *lock) {
   auto c = t->owner;
   if (c->draining) return 0;
   U start = start_time();
   U pc = t->cpu().rip;
+  auto enter = [c](U pc) {
+    // Keep short-lived processes at one chunk. Changing the index mask discards
+    // the old contents, so refill the requested RIP last. A task still using the
+    // old mask indexes the first chunk, which stays mapped, and finds it cleared.
+    auto &table = c->table;
+    if (table.chunks == 1 && ++table.fills > chunk / sizeof(Link)) {
+      table.map(c->space, table_chunks);
+      for (auto u : c->live) if (!u->step) u->cpu().L1Mask = table.mask();
+    }
+    table.insert(pc, c->blocks.find(pc)->second.entry);
+  };
+  bool changed = std::exchange(t->changed, false);
   auto it = c->blocks.find(pc);
   if (it == c->blocks.end()) {
     int open = open_source(c, t, pc);
     if (open <= 0) return open ? 11 : 0;
-    auto publish = [&](U end, U offset, uint8_t *arm, U size, const auto &exits, const auto &ops) {
-      // Even a single block larger than the test threshold can make progress.
-      U limit = c->stress ? 64 * 1024 : arena;
-      if (c->next_code != code && c->next_code - code + size > limit) {
-        c->reset();
-        if (c->draining) return; // retry from RIP after the last task leaves
-      }
-      U dest = c->next_code;
-      U target = dest + offset;
-      it = c->blocks.emplace(pc, Block{target, end, {}}).first;
-      c->index(pc, it->second.end, true);
-      // Resolve backward and self links in the private copy. No other vCPU
-      // can enter this block until publication and cache maintenance finish.
-      for (auto [rip, off] : exits) {
-        U literal = exit_literal({arm, size}, off);
-        it->second.exits.push_back({rip, {dest + off, dest + literal}});
-        auto to = c->blocks.find(rip);
-        auto [insn, low] = c->encode(dest + off, to != c->blocks.end() ? to->second.entry : 0);
-        memcpy(arm + off, &insn, sizeof insn);
-        memcpy(arm + literal, &low, sizeof low);
-      }
-      c->publish(dest, arm, size, PROT_READ | PROT_EXEC);
-      c->next_code += size;
+    int checks = code_checks();
+    std::vector<Cached> ready; // to publish with it, the last first: an exit then finds its target there
+    // Code that has just failed its own check may be one kept with other bytes than it was compiled from.
+    Cached hit;
+    bool cached = !changed && find_cached(c, pc, checks, hit);
+    U first = 0;
+    auto note = [&] { // what this task has to synchronize on its way in
       // A 64-byte step covers both 64 and 128 byte I-cache lines. The translator has none: publish
       // has dropped its copies.
-      r->x[1] = dest & ~63ULL;
+      r->x[1] = first & ~63ULL;
       r->x[0] = vcpu_translate ? 0 : (c->next_code - r->x[1] + 63) / 64;
-      for (auto &op : ops)
-        c->fault_pc.push_back({dest + op.HostEntryOffset, pc + op.GuestEntryOffset});
-      if (auto in = c->incoming.find(pc); in != c->incoming.end())
-        for (Site at : in->second) c->link(at, target);
-      for (auto [rip, at] : it->second.exits) c->incoming[rip].push_back(at);
     };
-    // Keyed by content: the same bytes at the same page offset, wherever the page is mapped.
-    U key = disk::content_key(c->compat, pc, decoding.bytes);
-    auto &slot = TranslationSlot::at(key);
-    const Translation *saved = slot.get();
-    disk::Entry hit{};
-    bool reuse = !decoding.writable && saved && saved->compat == c->compat &&
-                 (saved->pc == pc || (saved->movable && !c->compat && ((saved->pc ^ pc) & (page - 1)) == 0)) &&
-                 !memcmp(saved->input.data(), decoding.bytes + saved->low, saved->input.size());
-    if (reuse) hit = saved->view();
-    bool on_disk = !reuse && !decoding.writable && disk::find(key, c->compat, pc, decoding.bytes, hit) &&
-                   exits_valid(hit.arm, hit.exits);
-    Moved moved; // a private copy for branch patching, at pc
-    bool movable = (reuse || on_disk) && relocate(hit, pc, moved);
-    // (where it would end here, not where it was compiled)
-    if (movable && c->cut(pc, moved.end)) reuse = on_disk = movable = false;
-    if (movable && (reuse || disk::mode() != disk::verify)) {
-      (reuse ? reused : loaded).add(start);
-      if (hit.pc != pc) moves.add(start);
-      if (on_disk && !saved) slot.save(hit);
-      publish(moved.end, hit.entry, moved.arm.data(), moved.arm.size(), moved.exits, hit.ops);
+    U since = start; // the time each is counted from: what came before it is another's
+    auto put = [&](Cached &f) {
+      // The arena has to hold all of them: only the first may reset it.
+      if (!publish(c, f.pc, f.moved.end, f.entry.entry, f.moved.arm, f.moved.exits, f.entry.ops)) return false;
+      (f.reused ? reused : loaded).add(since);
+      if (f.entry.pc != f.pc) moves.add(since);
+      since = start_time();
+      if (f.returned) enter(f.pc);
+      return true;
+    };
+    auto fits = [&](U size) {
+      for (auto &f : ready) size += f.moved.arm.size();
+      return c->next_code - code + size <= (c->stress ? 64 * 1024 : arena);
+    };
+    if (cached && (hit.reused || disk::mode() != disk::verify)) {
+      ready.push_back(std::move(hit));
+      find_ahead(c, checks, pc, ready[0].moved.end, ready[0].moved.exits, ready);
+      if (!fits(0)) ready.resize(1);
+      first = c->next_code;
+      for (size_t i = ready.size(); i--;) {
+        if (!put(ready[i])) break;
+        if (!i && c->next_code - ready[i].moved.arm.size() < first) first = code; // (it reset the arena)
+      }
+      if (!c->draining) note();
     } else {
-      auto out = compile_unlocked(c, t, pc, 0, lock);
+      // A JIT compiler's code is made to be moved and kept the second time it is seen.
+      U key = disk::content_key(c->compat, pc, decoding.bytes) + checks;
+      bool keep = !checks || seen_before(key);
+      auto out = compile_unlocked(c, t, pc, 0, keep, lock);
       bool whole = true;
       // One that goes past a breakpoint again, with the instructions before it, or with one if that jumps past it too.
       while (U at = out.error || out.stale || c->draining ? 0 : c->cut(pc, out.end)) {
@@ -1129,7 +1259,7 @@ static int lookup(fex_thread *t, regs_t *r, pthread_mutex_t *lock) {
         decoding = {};
         int again = open_source(c, t, pc);
         if (again <= 0) return again ? 11 : 0;
-        out = compile_unlocked(c, t, pc, most, lock);
+        out = compile_unlocked(c, t, pc, most, keep, lock);
         if (most == 1) break; // (a breakpoint in the middle of the instruction)
       }
       compiles.add(start);
@@ -1142,13 +1272,13 @@ static int lookup(fex_thread *t, regs_t *r, pthread_mutex_t *lock) {
         return 0; // retry from RIP, through the dispatcher
       }
       // Another task may have published the same RIP meanwhile.
-      if (auto again = c->blocks.find(pc); again != c->blocks.end()) {
-        it = again;
-      } else {
+      if (!c->blocks.contains(pc)) {
         if (vm_stats && c->compiled.insert(pc).second) __atomic_fetch_add(&distinct, 1, __ATOMIC_RELAXED);
         auto &debug = *out.debug;
-        // Not stale, so a non-writable page still holds the bytes decoded.
-        if (whole && stable_source(out.end)) {
+        bool stable = stable_source(out.end);
+        // Not stale, so a non-writable page still holds the bytes decoded. Of a writable one
+        // these are the copy's: if it has changed, the code fails its check.
+        if (whole && keep && stable) {
           auto &d = decoding;
           disk::Entry made{pc,
                            out.end,
@@ -1161,19 +1291,29 @@ static int lookup(fex_thread *t, regs_t *r, pthread_mutex_t *lock) {
                            {debug.DirectExits.data(), debug.DirectExits.size()},
                            {debug.GuestOpcodes.data(), debug.GuestOpcodes.size()},
                            out.relocs};
-          if (!saved) slot.save(made);
+          TranslationSlot::at(key, checks).save(made, checks);
           // Found on disk and moved here: only verify mode compiles it again. A record whose
           // sites are not as it says is replaced by this compilation.
-          if (on_disk && movable) {
-            if (hit.pc != pc) moves.add(start);
-            verify(moved.view(hit, pc), made);
-          } else {
-            if (on_disk && disk::mode() == disk::verify)
-              fprintf(stderr, "[dockless] x86 disk cache: %#llx cannot be moved from %#llx\n", pc, hit.pc);
+          if (cached) {
+            if (hit.entry.pc != pc) moves.add(start);
+            verify(hit.moved.view(hit.entry, pc), made);
+          } else if (!checks) {
+            if (hit.on_disk && disk::mode() == disk::verify)
+              fprintf(stderr, "[dockless] x86 disk cache: %#llx cannot be moved from %#llx\n", pc, hit.entry.pc);
             disk::save(key, made);
           }
         }
-        publish(out.end, out.offset, out.arm.data(), out.arm.size(), debug.DirectExits, debug.GuestOpcodes);
+        since = start_time();
+        if (stable && code_checks() == checks)
+          find_ahead(c, checks, pc, out.end, {debug.DirectExits.data(), debug.DirectExits.size()}, ready);
+        if (!fits(out.arm.size())) ready.clear();
+        first = c->next_code;
+        for (size_t i = ready.size(); i--;) put(ready[i]);
+        if (publish(c, pc, out.end, out.offset, out.arm, {debug.DirectExits.data(), debug.DirectExits.size()},
+                    {debug.GuestOpcodes.data(), debug.GuestOpcodes.size()})) {
+          if (c->next_code - out.arm.size() < first) first = code; // (it reset the arena)
+          note();
+        }
       }
     }
     decoding = {};
@@ -1181,15 +1321,7 @@ static int lookup(fex_thread *t, regs_t *r, pthread_mutex_t *lock) {
   } else {
     hits.add(start);
   }
-  // Keep short-lived processes at one chunk. Changing the index mask discards
-  // the old contents, so refill the requested RIP last. A task still using the
-  // old mask indexes the first chunk, which stays mapped, and finds it cleared.
-  auto &table = c->table;
-  if (table.chunks == 1 && ++table.fills > chunk / sizeof(Link)) {
-    table.map(c->space, table_chunks);
-    for (auto u : c->live) if (!u->step) u->cpu().L1Mask = table.mask();
-  }
-  table.insert(pc, it->second.entry);
+  enter(pc);
   return 0;
 }
 
@@ -1274,6 +1406,7 @@ int fex_svc(fex_thread *t, int op, regs_t *r, U *addr, pthread_mutex_t *lock) {
       return 0;
     case 0x508:
       fex_invalidate(t->owner, r->x[1], r->x[1] + 1);
+      t->changed = true;
       resume(t, r);
       return 0;
     default: return 4;

@@ -1,0 +1,239 @@
+diff --git a/FEXCore/Source/Interface/Core/JIT/BranchOps.cpp b/FEXCore/Source/Interface/Core/JIT/BranchOps.cpp
+index 9a0289e..5a40c55 100644
+--- a/FEXCore/Source/Interface/Core/JIT/BranchOps.cpp
++++ b/FEXCore/Source/Interface/Core/JIT/BranchOps.cpp
+@@ -44,6 +44,38 @@ DEF_OP(CallbackReturn) {
+   ret();
+ }
+ 
++// The stubs of a translation's direct exits, after all of its code: they run
++// until linked, or for a far target, and would spread what runs over more cache lines.
++void Arm64JITCore::EmitExitStubs() {
++  for (auto& Stub : PendingExitStubs) {
++    ARMEmitter::ForwardLabel GuestRIP, HostLow;
++    // HostLow holds the low half of a far target or of the dispatcher's loop
++    // top. The engine fills it and finds it through this first LDR.
++    BindOrRestart(&Stub.Label);
++    ldr(TMP2.W(), &HostLow);
++    movk(TMP2, Core::GuestRuntimeBase >> 32, 32);
++    ldr(TMP3, &GuestRIP);
++    br(TMP2);
++    if (Stub.RIP <= Entry) {
++      BindOrRestart(&Stub.Slow);
++      ldr(TMP3, &GuestRIP);
++      ldr(TMP2, STATE, offsetof(FEXCore::Core::CpuStateFrame, Pointers.DispatcherLoopTop));
++      br(TMP2);
++    }
++    BindOrRestart(&GuestRIP);
++    if (!Stub.IsAbsolute) {
++      Relocation Lit = Relocation::Default();
++      Lit.GuestRIP.Header = {.Offset = GetCursorOffset(), .Type = RelocationTypes::RELOC_GUEST_RIP_LITERAL};
++      Lit.GuestRIP.GuestRIP = Stub.RIP;
++      Relocations.emplace_back(Lit);
++    }
++    dc64(Stub.RIP);
++    BindOrRestart(&HostLow);
++    dc32(0);
++  }
++  PendingExitStubs.clear();
++}
++
+ DEF_OP(ExitFunction) {
+   auto Op = IROp->C<IR::IROp_ExitFunction>();
+ 
+@@ -60,42 +92,20 @@ DEF_OP(ExitFunction) {
+     // An entry point offset moves with the block (docs/x86.md); an absolute constant does not.
+     bool IsAbsolute = IsInlineConstant(Op->NewRIP, &NewRIP);
+     bool IsInlineRIP = IsAbsolute || IsInlineEntrypointOffset(Op->NewRIP, &NewRIP);
+-    ARMEmitter::ForwardLabel l_ExitLink;
+     if (IsInlineRIP) {
+-      ARMEmitter::ForwardLabel Slow;
++      auto& Stub = PendingExitStubs.emplace_back();
++      Stub.RIP = NewRIP;
++      Stub.IsAbsolute = IsAbsolute;
+       // A cycle of direct exits must include a non-increasing RIP.
+       // Keep NZCV live and take the ordinary miss path for a pending poll.
+       if (NewRIP <= Entry) {
+         ldr(TMP1, STATE, Core::GuestPollOffset);
+-        cbnz_OrRestart(ARMEmitter::Size::i64Bit, TMP1, &Slow);
++        cbnz_OrRestart(ARMEmitter::Size::i64Bit, TMP1, &Stub.Slow);
+       }
+-      // B .+4 until linked. A target within B imm26 reach replaces it; a
+-      // farther one goes in l_ExitHost instead, which otherwise holds the
+-      // low half of the dispatcher's loop top. The engine fills it and
+-      // finds it through the LDR that follows the B.
+-      ARMEmitter::ForwardLabel l_ExitHost;
++      // B to the exit's stub until linked. A target within B imm26 reach
++      // replaces it; a farther one goes in the stub's HostLow instead.
+       DebugData->DirectExits.push_back({NewRIP, GetCursorOffset()});
+-      dc32(0x14000001);
+-      ldr(TMP2.W(), &l_ExitHost);
+-      movk(TMP2, Core::GuestRuntimeBase >> 32, 32);
+-      ldr(TMP3, &l_ExitLink);
+-      br(TMP2);
+-      if (NewRIP <= Entry) {
+-        BindOrRestart(&Slow);
+-        ldr(TMP3, &l_ExitLink);
+-        ldr(TMP2, STATE, offsetof(FEXCore::Core::CpuStateFrame, Pointers.DispatcherLoopTop));
+-        br(TMP2);
+-      }
+-      BindOrRestart(&l_ExitLink);
+-      if (!IsAbsolute) {
+-        Relocation Lit = Relocation::Default();
+-        Lit.GuestRIP.Header = {.Offset = GetCursorOffset(), .Type = RelocationTypes::RELOC_GUEST_RIP_LITERAL};
+-        Lit.GuestRIP.GuestRIP = NewRIP;
+-        Relocations.emplace_back(Lit);
+-      }
+-      dc64(NewRIP);
+-      BindOrRestart(&l_ExitHost);
+-      dc32(0);
++      b_OrRestart(&Stub.Label);
+       return;
+     }
+     // Give each indirect exit its own predictable branch sites.
+diff --git a/FEXCore/Source/Interface/Core/JIT/JIT.cpp b/FEXCore/Source/Interface/Core/JIT/JIT.cpp
+index 3cb036a..250505f 100644
+--- a/FEXCore/Source/Interface/Core/JIT/JIT.cpp
++++ b/FEXCore/Source/Interface/Core/JIT/JIT.cpp
+@@ -881,6 +881,7 @@ CPUBackend::CompiledCode Arm64JITCore::EmitJITCode(uint64_t Entry, uint64_t Size
+   JumpTargets.clear();
+   CallReturnTargets.clear();
+   PendingJumpThunks.clear();
++  PendingExitStubs.clear();
+   JumpTargets.resize(IR->GetHeader()->BlockCount, {});
+   Relocations.resize(PrevNumAllocations, FEXCore::CPU::Relocation::Default()); // Discard any relocations generated from a previous attempt
+ 
+@@ -1017,107 +1018,20 @@ CPUBackend::CompiledCode Arm64JITCore::EmitJITCode(uint64_t Entry, uint64_t Size
+   }
+   PendingTargetLabel = nullptr;
+ 
+-  ARMEmitter::ForwardLabel l_ExitLink;
+-  for (auto& PendingJumpThunk : PendingJumpThunks) {
+-    // Align as 64-bit atomics are used on the HostCode field.
+-    Align(8);
+-
+-    ARMEmitter::ForwardLabel l_DoLink;
+-    uint64_t ThunkAddress = GetCursorAddress<uint64_t>();
+-    BindOrRestart(&PendingJumpThunk.Label);
+-    b_OrRestart(&l_DoLink);
+-    br(TMP1);
+-    BindOrRestart(&l_DoLink);
+-    ldr(TMP1, &l_ExitLink);
+-    blr(TMP1);
+-
+-    // This is a ExitFunctionLinkData struct
+-    BindOrRestart(&l_ExitLink);
+-    dc64(0); // HostCode
+-    if (PendingJumpThunk.PatchSiteAddress) {
+-      // GuestRIP with an extra step
+-      PlaceNamedSymbolLiteral(
+-        InsertGuestPatchableRIPLiteral(PendingJumpThunk.GuestRIP, PendingJumpThunk.PatchSiteAddress, PendingJumpThunk.PatchSiteSize));
+-    } else {
+-      PlaceNamedSymbolLiteral(InsertGuestRIPLiteral(PendingJumpThunk.GuestRIP)); // GuestRIP
+-    }
+-    dc64(PendingJumpThunk.CallerAddress - ThunkAddress); // CallerOffset
+-  }
+-
+-  BindOrRestart(&l_ExitLink);
+-  PlaceNamedSymbolLiteral(InsertNamedSymbolLiteral(RelocNamedSymbolLiteral::NamedSymbol::SYMBOL_LITERAL_EXITFUNCTION_LINKER));
++  EmitExitStubs();
+ 
+   // CodeSize not including the header or tail data.
+   [[maybe_unused]] const uint64_t CodeOnlySize = GetCursorAddress<uint8_t*>() - CodeBegin;
+ 
+-  // Add the JitCodeTail (written later)
+-  Align(alignof(JITCodeTail));
+-  const auto JITBlockTailLocation = GetCursorAddress<uint8_t*>();
+-  CodeHeader->OffsetToBlockTail = JITBlockTailLocation - CodeData.BlockBegin;
+-
+-  JITCodeTail JITBlockTail {
+-    .RIP = Entry,
+-    .GuestSize = Size,
+-    .SpinLockFutex = 0,
+-    .SingleInst = SingleInst,
+-  };
+-
+-  // Entries that live after the JITCodeTail.
+-  // These entries correlate JIT code regions with guest RIP regions.
+-  // Using these entries FEX is able to reconstruct the guest RIP accurately when an instruction cause a signal fault.
+-  // Packed using two variable length integer entries to ensure the size isn't too large.
+-  // These smaller sizes means that each entry is relative to each other instead of absolute offset from the start of the JIT block.
+-  // When reconstructing the RIP, each entry must be walked linearly and accumulated with the previous entries.
+-  // This is a trade-off between compression inside the JIT code space and execution time when reconstruction the RIP.
+-  // RIP reconstruction when faulting is less likely so we are requiring the accumulation.
+-  //
+-  // struct {
+-  //   // The Host PC offset from the previous entry.
+-  //   FEXCore::Utils::vl64 HostPCOffset;
+-  //   // How much to offset the RIP from the previous entry.
+-  //   FEXCore::Utils::vl64 GuestRIPOffset;
+-  // };
+-
+-  const auto JITRIPEntriesBegin = JITBlockTailLocation + sizeof(JITBlockTail);
+-  auto JITRIPEntriesLocation = JITRIPEntriesBegin;
+-
+-  {
+-    // Store the RIP entries.
+-    JITBlockTail.NumberOfRIPEntries = DebugData->GuestOpcodes.size();
+-    JITBlockTail.OffsetToRIPEntries = JITRIPEntriesBegin - JITBlockTailLocation;
+-    uintptr_t CurrentRIPOffset = 0;
+-    uint64_t CurrentPCOffset = 0;
+-
+-    for (size_t i = 0; i < DebugData->GuestOpcodes.size(); i++) {
+-      const auto& GuestOpcode = DebugData->GuestOpcodes[i];
+-      int64_t HostPCOffset = GuestOpcode.HostEntryOffset - CurrentPCOffset;
+-      int64_t GuestRIPOffset = GuestOpcode.GuestEntryOffset - CurrentRIPOffset;
+-
+-      JITRIPEntriesLocation += FEXCore::Utils::vl64pair::Encode(JITRIPEntriesLocation, HostPCOffset, GuestRIPOffset);
+-
+-      CurrentPCOffset = GuestOpcode.HostEntryOffset;
+-      CurrentRIPOffset = GuestOpcode.GuestEntryOffset;
+-    }
+-  }
+-
+-  SetCursorOffset(JITRIPEntriesLocation - CodeData.BlockBegin);
+-  // Make sure code is 16B aligned on the tail.
+-  // Can't use Align16B here as vl64pair can cause non-4byte alignment.
++  // dockless: no JITCodeTail. The engine keeps the guest RIPs in its own table, and a tail
++  // would only spread the code over more pages.
++  CodeHeader->OffsetToBlockTail = 0;
+   Align(16);
+ 
+   // Beginning of emission is guaranteed to be offset zero. So the code data size is just the current cursor offset.
+   CodeData.Size = GetCursorOffset();
+-
+-  // Finalize and write block tail data
+-  JITBlockTail.Size = CodeData.Size;
+-  {
+-    memcpy(JITBlockTailLocation, &JITBlockTail, sizeof(JITBlockTail));
+-    SetCursorOffset(JITBlockTailLocation - CodeData.BlockBegin + offsetof(JITCodeTail, RIP));
+-    PlaceNamedSymbolLiteral(InsertGuestRIPLiteral(JITBlockTail.RIP));
+-
+-    // Emitter buffer is no longer used, guard against misuse by setting to nullptr.
+-    SetBuffer(nullptr, 0);
+-  }
++  // Emitter buffer is no longer used, guard against misuse by setting to nullptr.
++  SetBuffer(nullptr, 0);
+ 
+   // Migrate the compile output from temporary storage to the actual CodeBuffer.
+   {
+diff --git a/FEXCore/Source/Interface/Core/JIT/JITClass.h b/FEXCore/Source/Interface/Core/JIT/JITClass.h
+index 54389d7..cfd79a6 100644
+--- a/FEXCore/Source/Interface/Core/JIT/JITClass.h
++++ b/FEXCore/Source/Interface/Core/JIT/JITClass.h
+@@ -378,6 +378,15 @@ private:
+     }
+   }
+ 
++  // dockless: the direct exits whose stubs follow the code
++  struct PendingExitStub {
++    uint64_t RIP;
++    bool IsAbsolute;
++    ARMEmitter::ForwardLabel Label, Slow;
++  };
++  fextl::vector<PendingExitStub> PendingExitStubs;
++  void EmitExitStubs();
++
+   // Restart helpers
+   template<ARMEmitter::IsLabel T>
+   void bl_OrRestart(T* Label) {
